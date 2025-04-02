@@ -238,7 +238,9 @@ class TIA_control():
         eds_data : np.ndarray
             The acquired EDS data.
         '''
-        EDS = self.TIA.XrayServer()
+        
+        if self.TIA.AcquisitionManager().IsAcquiring:
+            self.TIA.AcquisitionManager().Stop()
         
         wEDX = self.TIA.FindDisplayWindow('EDX Window')
         
