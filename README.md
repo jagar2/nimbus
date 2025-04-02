@@ -1,4 +1,8 @@
 # 4DSTEM_EDS
+Author: Tara Mishra; tpmishra@lbl.gov
+
+Core-collaborators: Alexander Pattinson, Peter Ercius
+
 Automation of the 4DSTEM and EDS in the Themis Microscope.
 
 About the package:
