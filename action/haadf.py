@@ -36,7 +36,6 @@ haadf_data = control.get_haadf(dwell, shape, offset)
 haadf_image = haadf_data['reply_data'][0]
 print(haadf_image)
 # Save the HAADF Image
-
 fig,ax = plt.subplots(1,1)
 ax.imshow(haadf_image)
 fig.savefig('HAADF_image_new.pdf')
