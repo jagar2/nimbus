@@ -5,6 +5,7 @@ Then the control is used to communicate with the client.
 """
 import sys
 import os
+import matplotlib.pyplot as plt
 
 # Ensure the parent directory is in the system path so we can import themis_client
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'microscopeControl')))
@@ -25,15 +26,20 @@ stage_pos = control.get_stage_pos()
 print('Stage Position is:',stage_pos)
 
 # Define the parameters for the get_haadf function
-dwell = 3e-6
+dwell = 3e-5
 shape = (512, 512)
 offset = (0, 0)
     
 # Call the get_haadf function and store the result in a variable
-haadf_image = control.get_haadf(dwell, shape, offset)
-    
-# Print the response
+haadf_data = control.get_haadf(dwell, shape, offset)
+
+haadf_image = haadf_data['reply_data'][0]
 print(haadf_image)
+# Save the HAADF Image
+
+fig,ax = plt.subplots(1,1)
+ax.imshow(haadf_image)
+fig.savefig('HAADF_image_new.pdf')
 
 if __name__ == "__main__":
     pass
