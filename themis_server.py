@@ -43,15 +43,19 @@ class TIA_control():
         print('Column valves closed')
 
     def create_or_set_display_window(self, sizeX, sizeY):
-        self.window_name = 'BEACON image'
+        self.TIA.AcquistionManager().Reset()
+        if self.TIA.AcquistionManager().IsAcquiring:
+            self.TIA.AcquistionManager().Stop()
+
+        window_name = 'Image Window'
         winlist = self.TIA.DisplayWindowNames()
         found = False
         for ii in range(winlist.count):
-            if winlist[ii] == self.window_name:
+            if winlist[ii] == window_name:
                 found = True
                 
         if found:
-            self.w2D = self.TIA.FindDisplayWindow(self.window_name)
+            self.w2D = self.TIA.FindDisplayWindow(window_name)
             self.d1 = self.w2D.FindDisplay('Image 1 Display')
             if self.d1 is not None:
                 self.disp = self.d1.Image
@@ -60,9 +64,46 @@ class TIA_control():
                 self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
         else:
             self.w2D = self.TIA.AddDisplayWindow()
-            self.w2D.name = self.window_name
+            self.w2D.name = window_name
             self.d1 = self.w2D.addDisplay('Image 1 Display', 0,0,3,1)
             self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
+
+        if not self.TIA.AcquistionManager().DoesSetupExist(window_name):
+            self.TIA.AcquistionManager().AddSetup(window_name)
+
+        self.TIA.AcquistionManager().SelectSetup(window_name)
+
+    def create_or_set_eds_window(self):
+        self.TIA.AcquistionManager().Reset()
+        if self.TIA.AcquistionManager().IsAcquiring:
+            self.TIA.AcquistionManager().Stop()
+
+        window_name = 'EDX Window'
+        winlist = self.TIA.DisplayWindowNames()
+        found = False
+        for ii in range(winlist.count):
+            print(winlist[ii])
+            if winlist[ii] == window_name:
+                found = True
+
+        if found:
+            self.wEDX = self.TIA.FindDisplayWindow(window_name)
+            self.dEDX = self.wEDX.FindDisplay('EDX Display')
+            if self.dEDX is not None:
+                self.pr1 = self.dEDX.FindObject('EDS Spectrum')
+            else:
+                self.dEDX = self.wEDX.AddDisplay('EDX Display',2,2,3,1.0)
+                self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+        else:
+            self.wEDX = self.TIA.AddDisplayWindow()
+            self.wEDX.name = 'EDX Window'
+            self.dEDX = self.wEDX.AddDisplay('EDX Display',2,2,3,1.0)
+            self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+
+        if not self.TIA.AcquistionManager().DoesSetupExist(window_name):
+            self.TIA.AcquistionManager().AddSetup(window_name)
+
+        self.TIA.AcquistionManager().SelectSetup(window_name)
 
     def get_mag(self):
         return self.Ill.StemMagnification
@@ -226,6 +267,7 @@ class TIA_control():
         calX = self.TIA.ScanningServer().ScanResolution
         calY = self.TIA.ScanningServer().ScanResolution
         return image_data, calX, calY, unitName
+    
     def acquire_eds(self,dwell):
         '''
         Acquire EDS data.
@@ -239,28 +281,11 @@ class TIA_control():
             The acquired EDS data.
         '''
         
-        if self.TIA.AcquisitionManager().IsAcquiring:
-            self.TIA.AcquisitionManager().Stop()
-        
-        wEDX = self.TIA.FindDisplayWindow('EDX Window')
-        
-        if wEDX is None:
-            wEDX = self.TIA.AddDisplayWindow()
-            wEDX.name = 'EDX Window'
-            dEDX = wEDX.AddDisplay('EDX Display', 2, 2, 3, 1.0)
-            pr1 = dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0, 1, 0))
-        else:
-            dEDX = wEDX.FindDisplay('EDX Display')
-            pr1 = dEDX.FindObject('EDX Spectrum')
-        
-        if not self.TIA.AcquisitionManager().DoesSetupExist('EDX Window'):
-            self.TIA.AcquisitionManager().AddSetup('EDX Window')
-        
-        self.TIA.AcquisitionManager().SelectSetup('EDX Window')
+        self.create_or_set_eds_window()
+
         self.TIA.XrayServer().AcquireMode = 1
         self.TIA.XrayServer().DwellTime = dwell
-        
-        self.TIA.AcquisitionManager().LinkSignal('EDX', pr1)
+        self.TIA.AcquisitionManager().LinkSignal('EDX', self.pr1)
         self.TIA.AcquisitionManager().Stop()
         if not self.TIA.AcquisitionManager().CanStart:
             print('Cannot Start')
@@ -272,8 +297,7 @@ class TIA_control():
         NumSecs = 60  ## May be the NumSecs are the time for which the EDS is acquired. 
         self.TIA.AcquisitionManager().AcquireSet(pos, NumSecs)
         self.blank()
-        eds_data = np.array(pr1.Data.Array)
-
+        eds_data = np.array(self.pr1.Data.Array)
         self.TIA.AcquisitionManager().unlinkAllSignals() # Nessary to unlink after EDS to prevent TIA from crashing
         return eds_data
 
