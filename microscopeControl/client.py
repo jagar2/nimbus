@@ -8,6 +8,7 @@ import zmq
 import pickle
 import argparse
 
+
 class themis_client():
     def __init__(self, host, port):
         try:
@@ -75,9 +76,26 @@ class themis_client():
             'shape': shape,
             'offset': offset,
             }
-        
         # Send the message and return the response
         return self.send_traffic(d)
+
+    def get_eds(self, eds_dwell):
+        '''
+        Acquire haadf image
+        
+        Parameters
+        ----------
+        dwell : float
+            The dwell time for the EDS acquisition.
+        
+        '''
+        # Create the message dictionary
+        d = {'type': 'eds',
+            'eds_dwell': eds_dwell,
+            }
+        # Send the message and return the response
+        return self.send_traffic(d)
+        
 
 
 if __name__ == "__main__":

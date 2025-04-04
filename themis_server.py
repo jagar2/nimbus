@@ -43,15 +43,19 @@ class TIA_control():
         print('Column valves closed')
 
     def create_or_set_display_window(self, sizeX, sizeY):
-        self.window_name = 'BEACON image'
+        self.TIA.AcquistionManager().Reset()
+        if self.TIA.AcquistionManager().IsAcquiring:
+            self.TIA.AcquistionManager().Stop()
+
+        window_name = 'Image Window'
         winlist = self.TIA.DisplayWindowNames()
         found = False
         for ii in range(winlist.count):
-            if winlist[ii] == self.window_name:
+            if winlist[ii] == window_name:
                 found = True
                 
         if found:
-            self.w2D = self.TIA.FindDisplayWindow(self.window_name)
+            self.w2D = self.TIA.FindDisplayWindow(window_name)
             self.d1 = self.w2D.FindDisplay('Image 1 Display')
             if self.d1 is not None:
                 self.disp = self.d1.Image
@@ -60,9 +64,46 @@ class TIA_control():
                 self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
         else:
             self.w2D = self.TIA.AddDisplayWindow()
-            self.w2D.name = self.window_name
+            self.w2D.name = window_name
             self.d1 = self.w2D.addDisplay('Image 1 Display', 0,0,3,1)
             self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
+
+        if not self.TIA.AcquistionManager().DoesSetupExist(window_name):
+            self.TIA.AcquistionManager().AddSetup(window_name)
+
+        self.TIA.AcquistionManager().SelectSetup(window_name)
+
+    def create_or_set_eds_window(self):
+        self.TIA.AcquistionManager().Reset()
+        if self.TIA.AcquistionManager().IsAcquiring:
+            self.TIA.AcquistionManager().Stop()
+
+        window_name = 'EDX Window'
+        winlist = self.TIA.DisplayWindowNames()
+        found = False
+        for ii in range(winlist.count):
+            print(winlist[ii])
+            if winlist[ii] == window_name:
+                found = True
+
+        if found:
+            self.wEDX = self.TIA.FindDisplayWindow(window_name)
+            self.dEDX = self.wEDX.FindDisplay('EDX Display')
+            if self.dEDX is not None:
+                self.pr1 = self.dEDX.FindObject('EDS Spectrum')
+            else:
+                self.dEDX = self.wEDX.AddDisplay('EDX Display',2,2,3,1.0)
+                self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+        else:
+            self.wEDX = self.TIA.AddDisplayWindow()
+            self.wEDX.name = 'EDX Window'
+            self.dEDX = self.wEDX.AddDisplay('EDX Display',2,2,3,1.0)
+            self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+
+        if not self.TIA.AcquistionManager().DoesSetupExist(window_name):
+            self.TIA.AcquistionManager().AddSetup(window_name)
+
+        self.TIA.AcquistionManager().SelectSetup(window_name)
 
     def get_mag(self):
         return self.Ill.StemMagnification
@@ -140,7 +181,6 @@ class TIA_control():
         centerY = offset[1]
         
         print('Acquiring image with shape = {}, {}, offset = {}, {}'.format(sizeX, sizeY, centerX, centerY))
-        
         if self.TIA.AcquisitionManager().IsAcquiring:
             self.TIA.AcquisitionManager().Stop()
         
@@ -166,7 +206,6 @@ class TIA_control():
         self.TIA.ScanningServer().ScanMode = 2 #0=spot, 1=line, 2=frame
         
         self.TIA.AcquisitionManager().LinkSignal('Analog3', self.d1.Image)
-        print('Good till here')
         self.unblank()
         self.TIA.AcquisitionManager().Start()
         while self.TIA.AcquisitionManager().IsAcquiring:
@@ -228,8 +267,42 @@ class TIA_control():
         calX = self.TIA.ScanningServer().ScanResolution
         calY = self.TIA.ScanningServer().ScanResolution
         return image_data, calX, calY, unitName
+    
+    def acquire_eds(self,dwell):
+        '''
+        Acquire EDS data.
+        Parameters
+        ----------
+        dwell : float
+            EDS Dwell time
+        Returns
+        -------
+        eds_data : np.ndarray
+            The acquired EDS data.
+        '''
+        
+        self.create_or_set_eds_window()
 
-class BEACON_Server():
+        self.TIA.XrayServer().AcquireMode = 1
+        self.TIA.XrayServer().DwellTime = dwell
+        self.TIA.AcquisitionManager().LinkSignal('EDX', self.pr1)
+        self.TIA.AcquisitionManager().Stop()
+        if not self.TIA.AcquisitionManager().CanStart:
+            print('Cannot Start')
+            return None
+        
+        pos = self.TIA.PositionCollection()
+        pos.AddPosition(0, 0)
+        self.unblank()
+        NumSecs = 60  ## May be the NumSecs are the time for which the EDS is acquired. 
+        self.TIA.AcquisitionManager().AcquireSet(pos, NumSecs)
+        self.blank()
+        eds_data = np.array(self.pr1.Data.Array)
+        self.TIA.AcquisitionManager().unlinkAllSignals() # Nessary to unlink after EDS to prevent TIA from crashing
+        return eds_data
+
+
+class Themis_Server():
     def __init__(self, port, rpchost, rpcport, SIM=False, TEST=False, TIA=True, CEOS=True):
 
         self.SIM = SIM
@@ -290,6 +363,9 @@ class BEACON_Server():
             elif instruction == 'image':
                 reply_message = 'image acquired'
                 reply_data = self.microscope.microscope_acquire_image(self.d['dwell'], self.d['shape'], self.d['offset'])
+            elif instruction == 'eds':
+                reply_message = 'eds acquired'
+                reply_data = self.microscope.acquire_eds(self.d['eds_dwell'])
             elif instruction == 'move_stage':
                 print(self.d)
                 self.microscope.move_stage_delta(self.d['dX'], self.d['dY'], self.d['dZ'], self.d['dA'], self.d['dB'])
@@ -627,35 +703,6 @@ class BEACON_Server():
         else:
             return qval
     
-    def tableau_measurement(self):
-        '''
-        Takes C1A1 measurement at a given beam tilt (information contained in self.d dictionary) and returns the C1A1
-        
-        Returns
-        -------
-        c1a1 : float
-            C1/A1 measurements.
-        '''
-        
-        if self.d is None:
-            ab_values = {'WD_x': 0e-3,
-                         'WD_y': 0e-3}
-        else:
-            ab_values = self.d['ab_values']
-        
-        print(ab_values)
-        
-        self.corrector.correctAberration(name='WD', value=[ab_values['WD_x'], ab_values['WD_y']], select=None)
-        self.microscope.unblank()
-        c1a1 = self.corrector.ceos_corrector.measureC1A1()
-        self.microscope.blank()
-        self.corrector.correctAberration(name='WD', value=[-ab_values['WD_x'], -ab_values['WD_y']], select=None)
-        
-        c1a1_dict = json.loads(c1a1[0].decode('utf-8'))['result']['aberrations']
-        
-        print(c1a1_dict)
-        
-        return c1a1_dict
     
 if __name__ == '__main__':
     
@@ -674,4 +721,4 @@ if __name__ == '__main__':
     tia = True
     ceos = False
 
-    server = BEACON_Server(serverport, rpchost, rpcport, TIA=tia, CEOS=ceos)
+    server = Themis_Server(serverport, rpchost, rpcport, TIA=tia, CEOS=ceos)
