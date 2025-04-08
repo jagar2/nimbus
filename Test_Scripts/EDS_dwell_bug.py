@@ -43,18 +43,22 @@ window_name = 'EDX Window'
 winlist = TIA.DisplayWindowNames()
 found = False
 for ii in range(winlist.count):
- print(winlist[ii])
+
  if winlist[ii] == window_name:
   found = True
 
 if found:
- wEDX = TIA.FindDisplayWindow(window_name)
- dEDX = wEDX.FindDisplay('EDX Display')
- for attribute in dir(dEDX):
-  print(attribute)
- if dEDX is not None:
-  pr1 = dEDX.Spectrum
- else:
+  print('Found EDX Window')
+  wEDX = TIA.FindDisplayWindow(window_name)
+  dEDX = wEDX.FindDisplay('EDX Display')
+  TIA.ActivateDisplayWindow(window_name)
+#  for attribute in dir(dEDX):
+#   print(attribute)
+#  if dEDX is not None:
+#   pr1 = dEDX.FindObject('EDS Spectrum')
+#   print('Found EDS object')
+#   print(f'pr1 = {pr1}')
+#  else:
   dEDX = wEDX.AddDisplay('EDX Display',2,2,3,1.0)
   pr1 = dEDX.AddSpectrum('EDX Spectrum', 2048, TIA.Calibration1D(0,1,0))
 else:
@@ -86,6 +90,8 @@ AcqManager.AcquireSet(pos,NumSecs)
 
 eds0 =np.array(pr1.Data.Array)
 print(eds0)
+
+
 '''
 
 #print("Properties and methods of EDS")
@@ -111,10 +117,12 @@ for ii in range(winlist.count):
  print(winlist[ii])
  if winlist[ii] == window_name:
   found = True
+  print('Found Test image Window')
 
 if found:
  w2D = TIA.FindDisplayWindow(window_name)
  d1 = w2D.FindDisplay('Image 1 Display')
+ TIA.ActivateDisplayWindow(window_name)
  if d1 is not None:
   disp = d1.Image
  else:
@@ -159,5 +167,4 @@ data = disp.Data
 image_data = np.array(data.Array)
 unit1 = d1.SpatialUnit # returns SpatialUnit object
 unitName = unit1.unitstring # returns a string (such as nm)
-
-
+AcqManager.unlinkAllSignals()
