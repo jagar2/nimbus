@@ -139,6 +139,7 @@ if not AcqManager.DoesSetupExist('Test image'):
 
 
 AcqManager.SelectSetup('Test image')
+## Can this scan range be used for a window scan?
 scrange = TIA.ScanningServer().GetTotalScanRange
 length = np.maximum(sizeX, sizeY)
 startX = scrange.StartX/length*sizeX
