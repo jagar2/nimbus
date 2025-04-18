@@ -41,8 +41,8 @@ centerY = offset[1]
 
 ## Marker position: Can be changed later
 
-x = 2e-7
-y = -2e-7
+x = 50e-8
+y = -50e-8
 
 print('Acquiring image with shape = {}, {}, offset = {}, {}'.format(sizeX, sizeY, centerX, centerY))
 
@@ -73,11 +73,37 @@ if not AcqManager.DoesSetupExist(window_name):
     AcqManager.AddSetup(window_name)
 
 AcqManager.SelectSetup(window_name)
+scrange = TIA.ScanningServer().GetTotalScanRange
+length = np.maximum(sizeX, sizeY)
+startX = scrange.StartX/length*sizeX
+endX = scrange.EndX/length*sizeX
+startY = scrange.StartY/length*sizeY
+endY = scrange.EndY/length*sizeY
+resolution = (endX-startX)/sizeX
 
-Marker = disp.FindObject("wtipBeamMarker");
+
+TIA.ScanningServer().SetFrameScan(TIA.Range2D(startX,startY,endX,endY), resolution) # can resolution be different in x and y?
+TIA.ScanningServer().DwellTime = 3e-6
+
+calX = TIA.ScanningServer().ScanResolution
+calY = TIA.ScanningServer().ScanResolution
+
+# Needed in case someone runs search between BEACON searches
+TIA.ScanningServer().AcquireMode = 1 #0=continuous, 1=single
+TIA.ScanningServer().ScanMode = 2 #0=spot, 1=line, 2=frame
+
+Ill.BeamBlanked = False
+AcqManager.LinkSignal('Analog3', d1.Image)
+
+AcqManager.Start()
+while AcqManager.IsAcquiring:
+ pass
+
+
+Marker = d1.FindObject("wtipBeamMarker");
 
 if Marker is None:
-    Marker = disp.AddBeamPositionMarker("wtipBeamMarker", TIA.Position2D(x,y))
+    Marker = d1.AddBeamPositionMarker("wtipBeamMarker", TIA.Position2D(x,y))
 else:
     Marker.Position = TIA.Position2D(x,y)
 
@@ -86,4 +112,4 @@ else:
 TIA.ScanningServer().BeamPosition = TIA.Position2D(x,y)
 
 ## Turn on the beam and check for contamination
-Ill.BeamBlanked = False
+#Ill.BeamBlanked = True
