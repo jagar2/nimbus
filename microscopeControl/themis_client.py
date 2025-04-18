@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Built by @ Tara Mishra. 
+Capabilities currently include:
+- Get stage position
+- Acquire HAADF image
+- Acquire EDS spectrum
+
 Modified from the Beacon client. Originally created for BEACON by @Alexander Pattison. 
 """
 
@@ -9,12 +14,12 @@ import pickle
 import argparse
 
 
-class themis_client():
+class ThemisClient:
     def __init__(self, host, port):
         try:
             context = zmq.Context()
-            self.ClientSocket = context.socket(zmq.REQ)
-            self.ClientSocket.connect(f"tcp://{host}:{port}")
+            self.client_socket = context.socket(zmq.REQ)
+            self.client_socket.connect(f"tcp://{host}:{port}")
             print(f'Connected to themis server at {host}:{port}')
         except ConnectionRefusedError:
             print('Start the themis server')
@@ -36,8 +41,8 @@ class themis_client():
         response : dict
             Response from the server.
         '''
-        self.ClientSocket.send(pickle.dumps(message))
-        response = pickle.loads(self.ClientSocket.recv())
+        self.client_socket.send(pickle.dumps(message))
+        response = pickle.loads(self.client_socket.recv())
         return response
     
     def socket_test(self):
@@ -45,8 +50,8 @@ class themis_client():
         Performs a socket test by sending a ping message to the server.
         '''
         d = {'type': 'ping'}
-        Response = self.send_traffic(d)
-        qval = Response['reply_data']
+        response = self.send_traffic(d)
+        qval = response['reply_data']
         print(qval)
         
     def get_stage_pos(self):
@@ -54,12 +59,12 @@ class themis_client():
         Gets the stage position by sending a request to the server.
         '''
         d = {'type': 'get_stage_pos'}
-        Response = self.send_traffic(d)
-        return(Response['reply_data'])
+        response = self.send_traffic(d)
+        return response['reply_data']
 
     def get_haadf(self, dwell, shape, offset):
         '''
-        Acquire haadf image
+        Acquire HAADF image
         
         Parameters
         ----------
@@ -71,35 +76,37 @@ class themis_client():
             The offset for the image acquisition.
         '''
         # Create the message dictionary
-        d = {'type': 'image',
+        d = {
+            'type': 'HAADF',
             'dwell': dwell,
             'shape': shape,
             'offset': offset,
-            }
+        }
         # Send the message and return the response
         return self.send_traffic(d)
 
-    def get_eds(self, eds_dwell):
+    def get_edx(self, acqsecs, beam_pos,eds_dwell):
         '''
-        Acquire haadf image
+        Acquire EDS spectrum
         
         Parameters
         ----------
-        dwell : float
+        eds_dwell : float
             The dwell time for the EDS acquisition.
-        
         '''
         # Create the message dictionary
-        d = {'type': 'eds',
+        d = {
+            'type': 'point_edx',
+            'acqsecs': acqsecs,
+            'beam_pos': beam_pos,
             'eds_dwell': eds_dwell,
-            }
+
+        }
         # Send the message and return the response
         return self.send_traffic(d)
-        
 
 
 if __name__ == "__main__":
-    
     parser = argparse.ArgumentParser()
     parser.add_argument('--serverhost', action='store', type=str, default='localhost', help='server host')
     parser.add_argument('--serverport', action='store', type=int, default=7001, help='server port')
@@ -109,4 +116,4 @@ if __name__ == "__main__":
     host = args.serverhost
     port = args.serverport
     
-    client = themis_client(host, port)
+    client = ThemisClient(host, port)

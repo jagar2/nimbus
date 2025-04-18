@@ -1,0 +1,285 @@
+"""
+Created by @Tara Mishra for ThemIS 4DSTEM EDX Measurements.
+tpmishra@lbl.gov
+Built upon the original code by @Alexander Pattison for BEACON.
+"""
+
+import zmq
+import pickle
+import numpy as np
+import argparse
+import json
+
+
+# For connections to FEI TEMScripting and TIA
+from comtypes.client import CreateObject
+from comtypes.safearray import safearray_as_ndarray
+
+
+class TIA_control():
+    def __init__(self):
+        #Connect to the microscope
+        self._microscope = CreateObject('TEMScripting.Instrument')
+        self.TIA = CreateObject('ESVision.Application')
+        self.Acq = self._microscope.Acquisition
+        self.Ill = self._microscope.Illumination
+        self.Proj = self._microscope.Projection
+        self.Stage = self._microscope.Stage
+        self.AcqManager = self.TIA.AcquisitionManager()
+        self.spectroscope = self.TIA.XrayServer()
+
+    def create_or_set_display_window(self, sizeX, sizeY, window_name):
+        '''
+        Create or set the display window with given size and name.
+        Parameters
+        ----------
+        sizeX : int
+            width of the image.
+        sizeY : int
+            height of the image.
+        window_name : str
+            name of the display window.
+
+        Returns
+        -------
+        None
+        '''
+
+        winlist = self.TIA.DisplayWindowNames()
+        found = False
+        for ii in range(winlist.count):
+            if winlist[ii] == window_name:
+                found = True
+        
+        if found:
+            self.w2D = self.TIA.FindDisplayWindow(window_name)
+            self.d1 = self.w2D.FindDisplay('Image 1 Display')
+            self.TIA.ActivateDisplayWindow(window_name)
+            if self.d1 is not None:
+                self.disp = self.d1.Image
+            else:
+                self.d1 = self.w2D.addDisplay('Image 1 Display', 0,0,3,1)
+                self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
+        else:
+            self.w2D = self.TIA.AddDisplayWindow()
+            self.w2D.name = window_name
+            self.d1 = self.w2D.addDisplay('Image 1 Display', 0,0,3,1)
+            self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
+
+    def create_or_set_EDX_window(self, window_name):
+        '''
+        Create or set the EDX window with given name.
+        Parameters
+        ----------
+        window_name : str
+            name of the EDX window.
+
+        Returns
+        -------
+        None
+        '''
+
+        winlist = self.TIA.DisplayWindowNames()
+        found = False
+        for ii in range(winlist.count):
+            if winlist[ii] == window_name:
+                found = True
+        if found:
+            self.wEDX = self.TIA.FindDisplayWindow(window_name)
+            self.dEDX = self.wEDX.FindDisplay('EDX Display')
+            self.TIA.ActivateDisplayWindow(window_name)
+            if self.dEDX is not None:
+                self.pr1 = self.dEDX.FindObject('EDX Spectrum')
+            else:
+                self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1.0)
+                self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum',2048, self.TIA.Calibration1D(0,1,0))
+        else:
+            self.wEDX = self.TIA.AddDisplayWindow()
+            self.wEDX.name = window_name
+            self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1.0)
+            self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+       
+
+    def microscope_acquire_point_EDX(self, acqsecs,beam_pos=(0,0),eds_dwell=0.1):
+        '''
+        Acquire EDX spectrum at given beam position.
+        Parameters
+        ----------
+        beam_pos : tuple,array
+            Position of the beam in the image.
+        acqsecs : float
+            acquisition time in seconds.
+        eds_dwell : float
+            dwell time in seconds.
+            
+            I need to figure out what does the difference between acqsecs and dwell time mean 
+            for a point spectrum acquisition.
+
+        Returns
+        -------
+        edx_data : array
+            EDX spectrum.
+        '''
+        self.AcqManager.Reset()
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        
+        window_name = 'EDX Window'
+        self.create_or_set_EDX_window(window_name)
+
+        if not self.AcqManager.DoesSetupExist(window_name):
+            self.AcqManager.AddSetup(window_name)
+
+        self.AcqManager.SelectSetup(window_name)
+
+        ## Set Spectroscope Parameters
+        self.spectroscope.AcquireMode = 1 #0=continuous, 1=single
+        self.spectroscope.DwellTime = eds_dwell
+        self.AcqManager.LinkSignal('EDX', self.pr1)
+
+
+        self.AcqManager.Stop()
+        if (not self.AcqManager.CanStart):
+            print('EDX Cannot Start')
+
+        self.AcqManager.Reset()
+
+        pos = self.TIA.PositionCollection()
+        ## May be Beam Position goes here.
+        pos.AddPosition(0,0)
+
+        self.Ill.BeamBlanked = False
+        self.AcqManager.AcquireSet(pos, acqsecs)
+        while self.AcqManager.IsAcquiring:
+            pass
+        self.Ill.BeamBlanked = True    
+        edx_spectrum = np.array(self.pr1.Data.Array)
+        specSize = (self.spectroscope.AcquireRange.End-self.spectroscope.AcquireRange.Start) / self.pr1.Calibration.Delta
+        Offset = self.pr1.Calibration.Offset
+        Calindex = self.pr1.Calibration.CalIndex
+        print('Pr1 Calibration Delta:',self.pr1.Calibration.Delta)
+        print('Pr1 Spec Size:', specSize)
+        print('Pr1 Calibration Offset:',Offset)
+        print('Pr1 Calibration CalIndex:',Calindex)
+        return edx_spectrum
+
+    def microscope_acquire_haadf(self, dwell, shape, offset=(0,0)):
+        '''
+        Acquire HAADF image with given dwell time and shape.
+        Parameters
+        ----------
+        dwell : float
+            dwell time in seconds.
+        shape : tuple,array
+            shape of the image.
+        offset : tuple,array
+            offset of the image from the current center (might have issues if more than one value is non-zero)
+
+        Returns
+        -------
+        haadf_data : array
+            HAADF image.
+        '''
+
+        sizeX = shape[0]
+        sizeY = shape[1]
+        centerX = offset[0]
+        centerY = offset[1]
+
+        print('Acquiring image with shape = {}, {}, offset = {}, {}'.format(sizeX, sizeY, centerX, centerY))
+
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        window_name = 'HAADF'
+        self.create_or_set_display_window(sizeX,sizeY,window_name)
+        if not self.AcqManager.DoesSetupExist(window_name):
+            self.AcqManager.AddSetup(window_name)
+        self.AcqManager.SelectSetup(window_name)
+        scrange = self.TIA.ScanningServer().GetTotalScanRange
+        length = np.maximum(sizeX, sizeY)
+        startX = scrange.StartX/length*sizeX
+        endX = scrange.EndX/length*sizeX
+        startY = scrange.StartY/length*sizeY
+        endY = scrange.EndY/length*sizeY
+        resolution = (endX-startX)/sizeX
+
+        self.TIA.ScanningServer().SetFrameScan(self.TIA.Range2D(startX,startY,endX,endY), resolution) # can resolution be different in x and y?
+        self.TIA.ScanningServer().DwellTime = dwell
+
+        calX = self.TIA.ScanningServer().ScanResolution
+        calY = self.TIA.ScanningServer().ScanResolution
+
+        # Needed in case someone runs search between Automation searches
+        self.TIA.ScanningServer().AcquireMode = 1 #0=continuous, 1=single
+        self.TIA.ScanningServer().ScanMode = 2 #0=spot, 1=line, 2=frame
+
+        self.TIA.AcquisitionManager().LinkSignal('Analog3', self.d1.Image)
+        self.Ill.BeamBlanked = False
+        self. AcqManager.Start()
+        while self.AcqManager.IsAcquiring:
+            pass
+        self.Ill.BeamBlanked = True
+
+        data = self.disp.Data
+        image_data = np.array(data.Array)
+        unit1 = self.d1.SpatialUnit  # Returns the spatial unit of the image
+        unitName = unit1.unitString # returns the unit of the scale
+        self.AcqManager.unlinkAllSignals()
+        return image_data, calX, calY, unitName
+    
+
+
+class themis_server():
+    def __init__(self,port,rpchost,rpcport,SIM=False,Test=False,TIA=True):
+        self.microscope = TIA_control()
+    
+        context = zmq.Context()
+        serverSocket = context.socket(zmq.REP)
+        serverSocket.bind('tcp://*:'+str(port))
+        print('Server Online')
+
+        self.refImage = None
+
+        while True:
+            data = serverSocket.recv()
+            self.d = pickle.loads(data)
+            instruction = self.d['type']
+            print('Received instruction:', instruction)
+
+            if instruction == 'ping':
+                reply_message = 'pinged'
+                reply_data = None
+
+            elif instruction == 'HAADF':
+                reply_data = self.microscope.microscope_acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
+                print('HAADF Data Acquired')
+            
+            elif instruction == 'point_edx':
+                reply_data = self.microscope.microscope_acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
+                print('EDX Data Acquired')
+
+            reply_d = {'reply_message': reply_message, 
+                        'reply_data': reply_data}
+            serverSocket.send(pickle.dumps(reply_d))
+            
+
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Themis server for 4DSTEM EDX measurements')
+    parser.add_argument('--serverport', action='store', type=int, default=7001, help='server port')
+    parser.add_argument('--rpchost', action='store', type=str, default='localhost', help='rpc host')
+    parser.add_argument('--rpcport', action='store', type=int, default=7072, help='rpc port')
+    parser.add_argument('--tia', action='store', type=bool, default=True, help='set TIA control')
+
+    args = parser.parse_args()
+
+    serverport = args.serverport
+    rpchost = args.rpchost
+    rpcport = args.rpcport
+    ## If we were to add a CEOS control in the future we can build upon this by adding another flag for CEOS
+    tia = True
+    
+    server = themis_server(serverport, rpchost, rpcport, TIA=tia)
+
+        

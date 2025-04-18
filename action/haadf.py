@@ -1,44 +1,58 @@
-"""
-# Code to take an haadf image.
-The code passes the control of the client to the control variable.
-Then the control is used to communicate with the client.
-"""
 import sys
 import os
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
 
 # Ensure the parent directory is in the system path so we can import themis_client
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'microscopeControl')))
 
-import client
+from themis_client import ThemisClient
 
 def run_themis_client():
     server_host = '192.168.0.24'
     server_port = 7001
-    control = client.themis_client(server_host, server_port)
+    control = ThemisClient(server_host, server_port)
     return control
 
-# Initialize the client
-control = run_themis_client()
-
-# Get the stage position
-stage_pos = control.get_stage_pos()
-print('Stage Position is:',stage_pos)
-
-# Define the parameters for the get_haadf function
-dwell = 3e-5
-shape = (512, 512)
-offset = (0, 0)
-    
-# Call the get_haadf function and store the result in a variable
-haadf_data = control.get_haadf(dwell, shape, offset)
-
-haadf_image = haadf_data['reply_data'][0]
-print(haadf_image)
-# Save the HAADF Image
-fig,ax = plt.subplots(1,1)
-ax.imshow(haadf_image)
-fig.savefig('HAADF_image_new.pdf')
-
 if __name__ == "__main__":
-    pass
+    # Initialize the client
+    control = run_themis_client()
+
+    # Check connection by pinging the server
+    # control.socket_test()
+    # Get the stage position
+    # stage_pos = control.get_stage_pos()
+    # print('Stage Position is:', stage_pos)
+
+    # Define the parameters for the get_haadf function
+    dwell = 3e-7
+    shape = (512, 512)
+    offset = (0, 0)
+    
+    # Call the get_haadf function and store the result in a variable
+    haadf_data = control.get_haadf(dwell, shape, offset)
+
+    haadf_image = haadf_data['reply_data'][0]
+    pixel_to_meters = haadf_data['reply_data'][1]  # Pixel to spatial unit scale in meters
+
+
+    # Calculate the length of the scale bar in pixels
+    scale_length_meters = 1e-6  # 1 micron
+    scale_length_pixels = scale_length_meters / pixel_to_meters
+
+    # Save the HAADF Image with a scale bar
+    fig, ax = plt.subplots(1, 1)
+    im = ax.imshow(haadf_image, cmap='magma')  # Adding a colormap for better visualization
+
+    # Add scale bar
+    #ax.plot([0, scale_length_pixels], [0, 0], color="white", linewidth=2)
+    #ax.text(scale_length_pixels / 2, -0.5, '1 µm', color="white", ha="center", va="center")
+
+    # Set the ticks to be in microns
+    ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e6:.0f}'))
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e6:.0f}'))
+
+    ax.set_xlabel('Position (µm)')
+    ax.set_ylabel('Position (µm)')
+
+    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/molten_salt_2025_04_17', 'HAADF_image.pdf'), bbox_inches='tight')

@@ -21,7 +21,7 @@ Acq = _microscope.Acquisition
 #List all properties and methods  of the Acq object
 
 #print("Properties and methods of TIA")
-for attribute in dir(TIA):
+for attribute in dir(TIA.XrayServer()):
  print(attribute)
 
 
