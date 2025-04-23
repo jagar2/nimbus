@@ -27,6 +27,15 @@ class TIA_control():
         self.Stage = self._microscope.Stage
         self.AcqManager = self.TIA.AcquisitionManager()
         self.spectroscope = self.TIA.XrayServer()
+        
+        #Initialize the acquistion devices
+        self.Acq.RemoveAllAcqDevices()
+
+    def get_stage_pos(self):
+        ''' Get stage position '''
+        stageObj = self.Stage.Position
+        print('Stage position = {}'.format(stageObj))
+        return stageObj.X, stageObj.Y, stageObj.Z, stageObj.A, stageObj.B
 
     def create_or_set_display_window(self, sizeX, sizeY, window_name):
         '''
@@ -65,6 +74,7 @@ class TIA_control():
             self.w2D.name = window_name
             self.d1 = self.w2D.addDisplay('Image 1 Display', 0,0,3,1)
             self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
+        self.TIA.ActivateDisplayWindow(window_name)
 
     def create_or_set_EDX_window(self, window_name):
         '''
@@ -98,9 +108,10 @@ class TIA_control():
             self.wEDX.name = window_name
             self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1.0)
             self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+        self.TIA.ActivateDisplayWindow(window_name)
        
 
-    def microscope_acquire_point_EDX(self, acqsecs,beam_pos=(0,0),eds_dwell=0.1):
+    def acquire_point_EDX(self, acqsecs,beam_pos=(0,0),eds_dwell=0.1):
         '''
         Acquire EDX spectrum at given beam position.
         Parameters
@@ -145,7 +156,7 @@ class TIA_control():
         self.AcqManager.Reset()
 
         pos = self.TIA.PositionCollection()
-        ## May be Beam Position goes here.
+        
         pos.AddPosition(0,0)
 
         self.Ill.BeamBlanked = False
@@ -163,7 +174,7 @@ class TIA_control():
         print('Pr1 Calibration CalIndex:',Calindex)
         return edx_spectrum
 
-    def microscope_acquire_haadf(self, dwell, shape, offset=(0,0)):
+    def acquire_haadf(self, dwell, shape, offset=(0,0)):
         '''
         Acquire HAADF image with given dwell time and shape.
         Parameters
@@ -180,6 +191,10 @@ class TIA_control():
         haadf_data : array
             HAADF image.
         '''
+
+        ## Add the haadf detector to the acquistion manager
+        detector_haadf = self.Acq.Detectors(0)
+        self.Acq.AddAcqDevice(detector_haadf)
 
         sizeX = shape[0]
         sizeY = shape[1]
@@ -213,9 +228,9 @@ class TIA_control():
         self.TIA.ScanningServer().AcquireMode = 1 #0=continuous, 1=single
         self.TIA.ScanningServer().ScanMode = 2 #0=spot, 1=line, 2=frame
 
-        self.TIA.AcquisitionManager().LinkSignal('Analog3', self.d1.Image)
+        self.AcqManager.LinkSignal('Analog3', self.d1.Image)
         self.Ill.BeamBlanked = False
-        self. AcqManager.Start()
+        self.AcqManager.Start()
         while self.AcqManager.IsAcquiring:
             pass
         self.Ill.BeamBlanked = True
@@ -225,8 +240,83 @@ class TIA_control():
         unit1 = self.d1.SpatialUnit  # Returns the spatial unit of the image
         unitName = unit1.unitString # returns the unit of the scale
         self.AcqManager.unlinkAllSignals()
+        ## Remove the acqusition device from the acquisition manager
+        # Important to remove since we will use the camera to acquire the ED
+        # However removing and adding the device might be time consuming so may need refactoring into separate function. (Check)
+        self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
-    
+
+    def acquire_point_ed(self, shape,ExposureTime=0.1,binning=2):
+        '''
+        Acquire electron diffraction pattern.
+        Parameters
+            shape : tuple,array
+                shape of the image.
+            ExposureTime : float
+                The ExposureTime of the camera in seconds
+        ----------
+        None
+        Returns
+        -------
+        ed_data : array
+            electron diffraction pattern.
+        '''
+        print('Acquiring electron diffraction pattern with shape = {}'.format(shape))
+
+        ceta_camera = self.Acq.Cameras(0)
+        self.Acq.AddAcqDevice(ceta_camera)
+
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        
+        window_name = 'ED'
+        self.create_or_set_display_window(shape[0],shape[1],window_name)
+        if not self.AcqManager.DoesSetupExist(window_name):
+            self.AcqManager.AddSetup(window_name)
+        self.AcqManager.SelectSetup(window_name)
+
+        ## Set the camera parameters
+
+        self.ceta_camera.AcqParams.ExposureTime = ExposureTime
+        self.ceta_camera.AcqParams.Binning = binning
+        self.AcqManager.LinkSignal('CCD', self.d1.Image)
+
+        self.AcqManager.Reset()
+
+        pos = self.TIA.PositionCollection()
+
+        pos.AddPosition(0,0)
+        self.Ill.BeamBlanked = False
+        self.AcqManager.Start()
+        while self.AcqManager.IsAcquiring:
+            pass
+        self.Ill.BeamBlanked = True
+
+        data = self.disp.Data
+        image_data = np.array(data.Array)
+        unit1 = self.d1.SpatialUnit  # Returns the spatial unit of the image
+        unitName = unit1.unitString # returns the unit of the scale
+        self.AcqManager.unlinkAllSignals()
+        self.Acq.RemoveAllAcqDevices()
+        return image_data, calX, calY, unitName
+
+    def move_beam(self, x, y):
+        '''
+        Move the beam to the given position.
+        Parameters
+        ----------
+        x : float
+            x position of the beam in nm.
+        y : float
+            y position of the beam in nm.
+
+        Returns
+        -------
+        None
+        '''
+        while AcqManager.IsAcquiring:
+            pass
+        Marker = self.d1.FindObject("wtipBeamMarker")
 
 
 class themis_server():
@@ -242,6 +332,7 @@ class themis_server():
 
         while True:
             data = serverSocket.recv()
+            ## May be a security vulnerability in the future to use pickles. 
             self.d = pickle.loads(data)
             instruction = self.d['type']
             print('Received instruction:', instruction)
@@ -249,14 +340,25 @@ class themis_server():
             if instruction == 'ping':
                 reply_message = 'pinged'
                 reply_data = None
+            elif instruction == 'get_stage_pos':
+                repy message = 'stage position obtained'
+                reply_data = self.microscope.get_stage_pos()
 
             elif instruction == 'HAADF':
-                reply_data = self.microscope.microscope_acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
+                reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
             
             elif instruction == 'point_edx':
-                reply_data = self.microscope.microscope_acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
+                reply_data = self.microscope.acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
                 print('EDX Data Acquired')
+            
+            elif instruction == 'point_ed':
+                reply_data = self.microscope.acquire_point_ed(self.d['shape'],self.d['ExposureTime'],self.d['binning'])
+                print('Electron Diffraction Acquired')
+            elif instruction == 'move_beam':
+                self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
+                reply_data = self.microscope.move_beam(self.d['x'], self.d['y'])
+                print('Beam Moved and Marked')
 
             reply_d = {'reply_message': reply_message, 
                         'reply_data': reply_data}
