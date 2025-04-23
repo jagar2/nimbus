@@ -246,7 +246,7 @@ class TIA_control():
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
 
-    def acquire_point_ed(self, shape,ExposureTime=0.1,binning=2):
+    def acquire_point_ed(self, shape, ExposureTime=0.1, binning=2):
         '''
         Acquire electron diffraction pattern.
         Parameters
@@ -277,8 +277,8 @@ class TIA_control():
 
         ## Set the camera parameters
 
-        self.ceta_camera.AcqParams.ExposureTime = ExposureTime
-        self.ceta_camera.AcqParams.Binning = binning
+        ceta_camera.ExposureTime = ExposureTime
+        ceta_camera.Binning = binning
         self.AcqManager.LinkSignal('CCD', self.d1.Image)
 
         self.AcqManager.Reset()
@@ -298,26 +298,96 @@ class TIA_control():
         unitName = unit1.unitString # returns the unit of the scale
         self.AcqManager.unlinkAllSignals()
         self.Acq.RemoveAllAcqDevices()
-        return image_data, calX, calY, unitName
+        return image_data, unitName
 
-    def move_beam(self, x, y):
+    def acquire_haadf_move_beam(self, dwell, shape, offset=(0,0), beam_posX=0, beam_posY=0):
         '''
-        Move the beam to the given position.
+        Acquire HAADF image with given dwell time and shape.
         Parameters
         ----------
-        x : float
-            x position of the beam in nm.
-        y : float
-            y position of the beam in nm.
+        dwell : float
+            dwell time in seconds.
+        shape : tuple,array
+            shape of the image.
+        offset : tuple,array
+            offset of the image from the current center (might have issues if more than one value is non-zero)
+        beam_pos : tuple,array
+            Set the position of the beam in m.
 
         Returns
         -------
-        None
+        haadf_data : array
+            HAADF image.
         '''
-        while AcqManager.IsAcquiring:
-            pass
-        Marker = self.d1.FindObject("wtipBeamMarker")
+        ## Add the haadf detector to the acquistion manager
+        detector_haadf = self.Acq.Detectors(0)
+        self.Acq.AddAcqDevice(detector_haadf)
 
+        sizeX = shape[0]
+        sizeY = shape[1]
+        centerX = offset[0]
+        centerY = offset[1]
+
+        print('Acquiring image with shape = {}, {}, offset = {}, {}'.format(sizeX, sizeY, centerX, centerY))
+
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        window_name = 'HAADF'
+        self.create_or_set_display_window(sizeX,sizeY,window_name)
+        if not self.AcqManager.DoesSetupExist(window_name):
+            self.AcqManager.AddSetup(window_name)
+        self.AcqManager.SelectSetup(window_name)
+        scrange = self.TIA.ScanningServer().GetTotalScanRange
+        length = np.maximum(sizeX, sizeY)
+        startX = scrange.StartX/length*sizeX
+        endX = scrange.EndX/length*sizeX
+        startY = scrange.StartY/length*sizeY
+        endY = scrange.EndY/length*sizeY
+        resolution = (endX-startX)/sizeX
+
+        self.TIA.ScanningServer().SetFrameScan(self.TIA.Range2D(startX,startY,endX,endY), resolution) # can resolution be different in x and y?
+        self.TIA.ScanningServer().DwellTime = dwell
+
+        calX = self.TIA.ScanningServer().ScanResolution
+        calY = self.TIA.ScanningServer().ScanResolution
+
+        # Needed in case someone runs search between Automation searches
+        self.TIA.ScanningServer().AcquireMode = 1 #0=continuous, 1=single
+        self.TIA.ScanningServer().ScanMode = 2 #0=spot, 1=line, 2=frame
+
+        self.AcqManager.LinkSignal('Analog3', self.d1.Image)
+        self.Ill.BeamBlanked = False
+        self.AcqManager.Start()
+        while self.AcqManager.IsAcquiring:
+            pass
+        self.Ill.BeamBlanked = True
+
+        data = self.disp.Data
+        image_data = np.array(data.Array)
+        unit1 = self.d1.SpatialUnit  # Returns the spatial unit of the image
+        unitName = unit1.unitString # returns the unit of the scale
+
+        # --- Scan range check ---
+        # Make sure beam_posX and beam_posY are within the scan range
+        if ((beam_posX < scrange.StartX or beam_posX > scrange.EndX) or
+            (beam_posY < scrange.StartY or beam_posY > scrange.EndY)):
+            print(f"[ERROR] Beam position ({beam_posX}, {beam_posY}) is outside scan range X:[{scrange.StartX}, {scrange.EndX}], Y:[{scrange.StartY}, {scrange.EndY}]. Returning HAADF only.")
+            self.AcqManager.unlinkAllSignals()
+            self.Acq.RemoveAllAcqDevices()
+            return image_data, calX, calY, unitName
+
+        ## Set the beam position to required position
+        Marker = self.d1.FindObject("wtipBeamMarker")
+        if Marker is None:
+            Marker = self.d1.AddBeamPositionMarker("wtipBeamMarker", self.TIA.Position2D(beam_posX, beam_posY))
+        else:
+            Marker.Position = self.TIA.Position2D(beam_posX, beam_posY)
+        self.TIA.ScanningServer().BeamPosition = self.TIA.Position2D(beam_posX, beam_posY)
+
+        self.AcqManager.unlinkAllSignals()
+        ## Remove the acqusition device from the acquisition manager
+        self.Acq.RemoveAllAcqDevices()
+        return image_data, calX, calY, unitName
 
 class themis_server():
     def __init__(self,port,rpchost,rpcport,SIM=False,Test=False,TIA=True):
@@ -341,24 +411,21 @@ class themis_server():
                 reply_message = 'pinged'
                 reply_data = None
             elif instruction == 'get_stage_pos':
-                repy message = 'stage position obtained'
+                reply_message = 'stage position obtained'
                 reply_data = self.microscope.get_stage_pos()
 
             elif instruction == 'HAADF':
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
-            
             elif instruction == 'point_edx':
                 reply_data = self.microscope.acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
                 print('EDX Data Acquired')
-            
             elif instruction == 'point_ed':
                 reply_data = self.microscope.acquire_point_ed(self.d['shape'],self.d['ExposureTime'],self.d['binning'])
                 print('Electron Diffraction Acquired')
-            elif instruction == 'move_beam':
-                self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
-                reply_data = self.microscope.move_beam(self.d['x'], self.d['y'])
-                print('Beam Moved and Marked')
+            elif instruction == 'HAADF_beampos':
+                reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])
+                print('Haadf Acquired with the beam position')
 
             reply_d = {'reply_message': reply_message, 
                         'reply_data': reply_data}

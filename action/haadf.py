@@ -55,4 +55,4 @@ if __name__ == "__main__":
     ax.set_xlabel('Position (µm)')
     ax.set_ylabel('Position (µm)')
 
-    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/molten_salt_2025_04_17', 'HAADF_image.pdf'), bbox_inches='tight')
+    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/molten_salt_2025_04_22', 'HAADF_image.pdf'), bbox_inches='tight')

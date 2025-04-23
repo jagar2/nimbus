@@ -84,6 +84,33 @@ class ThemisClient:
         }
         # Send the message and return the response
         return self.send_traffic(d)
+    
+    def get_haadf_beampos(self, dwell, shape, offset,beampos):
+        '''
+        Acquire HAADF image
+        
+        Parameters
+        ----------
+        dwell : float
+            The dwell time for the image acquisition.
+        shape : tuple
+            The shape of the image to be acquired.
+        offset : tuple
+            The offset for the image acquisition.
+        beampos : tuple
+            Position to setup the beam in meters 
+        '''
+        # Create the message dictionary
+        d = {
+            'type': 'HAADF_beampos',
+            'dwell': dwell,
+            'shape': shape,
+            'offset': offset,
+            'x': beampos[0],
+            'y': beampos[1],
+        }
+        # Send the message and return the response
+        return self.send_traffic(d)
 
     def get_edx(self, acqsecs, beam_pos,eds_dwell):
         '''
@@ -104,6 +131,29 @@ class ThemisClient:
         }
         # Send the message and return the response
         return self.send_traffic(d)
+    
+    def get_point_ed(self,shape,ExposureTime,binning=2):
+        '''
+        Acquire electron diffraction pattern
+        Parameters
+        ----------
+            shape : tuple
+            The shape of the diffraction to be acquired. This is relataed to binning
+            ExposureTime : float
+            The dwell time for the image acquisition.
+            binning : int
+            The binning factor for the image acquisition.
+        '''
+        # Create the message dictionary
+        d = {
+            'type': 'point_ed',
+            'shape': shape,
+            'ExposureTime': ExposureTime,
+            'binning': binning
+        }
+        # Send the message and return the response
+        return self.send_traffic(d)
+    
 
 
 if __name__ == "__main__":
