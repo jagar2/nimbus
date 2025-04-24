@@ -1,61 +1,50 @@
 """
-Min example for testing the TIA microscope
+Minimal Camera Test Script for FEI TEMScripting + TIA
 """
 
 import numpy as np
-
-
-# For connections to FEI TEMScripting and TIA
-
 from comtypes.client import CreateObject
 from comtypes.safearray import safearray_as_ndarray
 
-# Connect to the microscope
-
-_microscope = CreateObject('TEMScripting.Instrument')
+# Connect to microscope and TIA
+microscope = CreateObject('TEMScripting.Instrument')
 TIA = CreateObject('ESVision.Application')
 
-Acq = _microscope.Acquisition
-Proj = _microscope.Projection
-Ill = _microscope.Illumination
-Stage = _microscope.Stage
+Acq = microscope.Acquisition
+Ill = microscope.Illumination
+Acq.RemoveAllAcqDevices()
+# Select camera (CCD) device
 
-# Connect to STEM
+camera = Acq.Cameras(0)
+Acq.AddAcqDevice(camera)
+Acqparams = camera.AcqParams
+# Set image size and binning
+size = 4096  # Change as needed: 128, 256, 512, 1024, etc.
 
-Camera0 = Acq.Cameras(0)
-
-# Add the first detector
-
-_microscope.Acquisition.AddAcqDevice(Camera0)
-
-
-size = 512
-
-if size <512:
- binning = 8
- imsize = int(np.log2(512)-np.log2(size))
+if size < 512:
+    binning = 8
+    imsize = int(np.log2(512) - np.log2(size))
 else:
- binning = int(4096/size)
- imsize = 0
+    binning = int(4096 / size)
+    imsize = 0
 
-#Acquistion Parameters
+# Set camera parameters
+Acqparams.Binning = binning
+Acqparams.ImageSize = 2  # 0=full, 1=half, 2=quarter, etc.
+Acqparams.ExposureTime = 0.1  # seconds, adjust as needed
 
-myStemSearchParams = Acq.Detectors.AcqParams
-
-myStemSearchParams.Binning = binning
-
-myStemSearchParams.ImageSize = imsize  #_microscope.ACQIMAGESIZE_FULL
-
-myStemSearchParams.DwellTime = 3e-6
-
-Acq.Detectors.AcqParams = myStemSearchParams
-
+# Unblank beam
 Ill.BeamBlanked = False
 
-#Acquire an Image
-
+# Acquire image
+print(f"Acquiring CCD image: size={size}, binning={binning}, imsize={imsize}")
 acquiredImageSet = Acq.AcquireImages()
+
 with safearray_as_ndarray:
- image_data = acquiredImageSet(0).AsSafeArray
+    image_data = np.array(acquiredImageSet(0).AsSafeArray)
 
 Ill.BeamBlanked = True
+
+print("Acquired image shape:", image_data.shape)
+print("Image dtype:", image_data.dtype)
+print("Image min/max:", image_data.min(), image_data.max())

@@ -21,6 +21,7 @@ Acq = _microscope.Acquisition
 Proj = _microscope.Projection
 Ill = _microscope.Illumination
 Stage = _microscope.Stage
+beamcontrol = TIA.BeamControl()
 detector0 = Acq.Detectors(0)
 Acq.AddAcqDevice(detector0)
 
@@ -41,8 +42,8 @@ centerY = offset[1]
 
 ## Marker position: Can be changed later
 
-x = 50e-8
-y = -50e-8
+x = 0.2642 *1e-6
+y = -0.7990 *1e-6
 
 print('Acquiring image with shape = {}, {}, offset = {}, {}'.format(sizeX, sizeY, centerX, centerY))
 
@@ -108,8 +109,9 @@ else:
     Marker.Position = TIA.Position2D(x,y)
 
 ## Place the beam at the Marker Position.
-
-TIA.ScanningServer().BeamPosition = TIA.Position2D(x,y)
+TIA.ScanningServer().BeamPosition = TIA.Position2D(x, y)
 
 ## Turn on the beam and check for contamination
-#Ill.BeamBlanked = True
+Ill.BeamBlanked = True
+
+Acq.RemoveAllAcqDevices()

@@ -26,9 +26,10 @@ for ii in range(0,10):
  except:
   print('None')
 '''
+#Acq.Reset()
 wEDX = TIA.FindDisplayWindow('EDX Window')
 
-#print(wEDX)
+#print('wEDX:',wEDX)
 
 if wEDX == None:
  wEDX = TIA.AddDisplayWindow()
@@ -46,7 +47,7 @@ if not Acq.DoesSetupExist('EDX Window'):
 
 Acq.SelectSetup('EDX Window')
 EDS.AcquireMode = 1
-EDS.DwellTime = 130
+EDS.DwellTime = 100
 
 Acq.LinkSignal('EDX',pr1)
 Acq.Stop()
