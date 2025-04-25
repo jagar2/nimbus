@@ -132,28 +132,85 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def get_point_ed(self,shape,ExposureTime,binning=2):
+    def get_point_ed(self,shape,ExposureTime,ImageSize=3):
         '''
         Acquire electron diffraction pattern
         Parameters
         ----------
-            shape : tuple
-            The shape of the diffraction to be acquired. This is relataed to binning
+            shape : int
+                The shape of the diffraction to be acquired. 
+                ED pattern is a square of size shape x shape.
+                It can take the values 4096, 1024, 512, 256, 128.
+                Depending on the size, the binning is set to 2, 4, 8 or 16.
             ExposureTime : float
-            The dwell time for the image acquisition.
-            binning : int
-            The binning factor for the image acquisition.
+                The dwell time for the image acquisition.
+            ImageSize : int
+                The size of the detector used for the acquisition.
+                Note this is different than the shape of the image.
+                I will exlain this in the future when I understand it better.
+                0 = full, 1 = half, 2 = quarterm 3 = eighth.
+                Recommended values are 1 or 2. 
+                I need to check if 3 is valid since it is the avialable in the TIA GUI.
+            
         '''
         # Create the message dictionary
         d = {
             'type': 'point_ed',
             'shape': shape,
             'ExposureTime': ExposureTime,
-            'binning': binning
+            'ImageSize': ImageSize
         }
         # Send the message and return the response
         return self.send_traffic(d)
     
+    def move_stage_delta(self, dX,dY,dZ,dA,dB):
+        '''
+        Move stage by a delta value
+        Parameters
+        ----------
+            dX : float
+                The delta X value for the stage movement.
+            dY : float
+                The delta Y value for the stage movement.
+            dZ : float
+                The delta Z value for the stage movement.
+            dA : float
+                The delta A value for the stage movement.
+            dB : float
+                The delta B value for the stage movement.
+        '''
+        # Create the message dictionary
+        d = {
+            'type': 'move_stage_delta',
+            'dX': dX,
+            'dY': dY,
+            'dZ': dZ,
+            'dA': dA,
+            'dB': dB
+        }
+        # Send the message and return the response
+        return self.send_traffic(d)
+    
+    def auto_focus(self,dwell, shape, offset):
+        '''
+        Make the optimal C1 focus
+        Parameters
+        ----------
+        Following are for the HAADF imaging conditions
+            dwell : float
+                The dwell time for the image acquisition.
+            shape : tuple
+                The shape of the image to be acquired.
+            offset : tuple
+                The offset for the image acquisition.
+        Following parameters are for the defocus search.
+
+        '''
+        '''
+        Make the autofocus using the maximal variance of the HAADF image'''
+        pass
+    
+
 
 
 if __name__ == "__main__":

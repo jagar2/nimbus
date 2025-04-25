@@ -27,6 +27,7 @@ class TIA_control():
         self.Stage = self._microscope.Stage
         self.AcqManager = self.TIA.AcquisitionManager()
         self.spectroscope = self.TIA.XrayServer()
+        self.Stage = self._microscope.Stage
         
         #Initialize the acquistion devices
         self.Acq.RemoveAllAcqDevices()
@@ -246,16 +247,22 @@ class TIA_control():
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
 
-    def acquire_point_ed(self, shape, ExposureTime=0.1, binning=2):
+    def acquire_point_ed(self, shape, ExposureTime=0.1, ImageSize=2):
         '''
         Acquire electron diffraction pattern.
         Parameters
+        ----------
             shape : tuple,array
                 shape of the image.
             ExposureTime : float
-                The ExposureTime of the camera in seconds
-        ----------
-        None
+                The ExposureTime of the camera in seconds.
+            ImageSize : int
+                The size of the detector used for the acquisition.
+                Note this is different than the shape of the image.
+                I will exlain this in the future when I understand it better.
+                0 = full, 1 = half, 2 = quarterm 3 = eighth.
+                Recommended values are 1 or 2. 
+                I need to check if 3 is valid since it is the avialable in the TIA GUI.
         Returns
         -------
         ed_data : array
@@ -263,29 +270,32 @@ class TIA_control():
         '''
         print('Acquiring electron diffraction pattern with shape = {}'.format(shape))
 
+        self.Acq.RemoveAllAcqDevices()
         ceta_camera = self.Acq.Cameras(0)
         self.Acq.AddAcqDevice(ceta_camera)
 
         if self.AcqManager.IsAcquiring:
             self.AcqManager.Stop()
         
+        Camera_AcqParams = ceta_camera.AcqParams
+        if shape <512:
+            binning = 8
+        else: 
+            binning = int(4096/shape)
+        
+        Camera_AcqParams.Binning = binning
+        Camera_AcqParams.ImageSize = ImageSize
+        Camera_AcqParams.ExposureTime = ExposureTime
+
         window_name = 'ED'
-        self.create_or_set_display_window(shape[0],shape[1],window_name)
+        self.create_or_set_display_window(shape,shape,window_name)
         if not self.AcqManager.DoesSetupExist(window_name):
             self.AcqManager.AddSetup(window_name)
         self.AcqManager.SelectSetup(window_name)
 
-        ## Set the camera parameters
-
-        ceta_camera.ExposureTime = ExposureTime
-        ceta_camera.Binning = binning
         self.AcqManager.LinkSignal('CCD', self.d1.Image)
-
         self.AcqManager.Reset()
 
-        pos = self.TIA.PositionCollection()
-
-        pos.AddPosition(0,0)
         self.Ill.BeamBlanked = False
         self.AcqManager.Start()
         while self.AcqManager.IsAcquiring:
@@ -388,6 +398,39 @@ class TIA_control():
         ## Remove the acqusition device from the acquisition manager
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
+    
+    def move_stage_delta(self, dX=0, dY=0, dZ=0, dA=0, dB=0):
+        '''
+        Move the stage by given delta values.
+        Parameters
+        ----------
+        dX : float
+            delta x in m.
+        dY : float
+            delta y in m.
+        dZ: float
+            delta z in m.
+        dA: float
+            delta in alpha tilt in radians.
+        dB: float   
+            delta in beta tilt in radians.
+        Returns
+        -------
+        None
+        '''
+
+        #n = int('{}{}{}{}{}'.format(int(dB==1), int(dA==1), int(dZ==1), int(dY==1), int(dX==1)), 2)
+        n = 15 # Axis involved in the movement of stage
+
+        print('Moving by {}, {}, {}, {}, {}'.format(dX, dY, dZ, dA, dB))
+        stageObj = self.Stage.Position
+        stageObj.X += float(dX)
+        stageObj.Y += float(dY)
+        stageObj.Z += float(dZ)
+        stageObj.A += float(dA)
+        stageObj.B += float(dB)
+        self.Stage.GoTo(stageObj, n) # n =15 is not present in the documentation if it doesn't work then another number.
+        
 
 class themis_server():
     def __init__(self,port,rpchost,rpcport,SIM=False,Test=False,TIA=True):
@@ -421,11 +464,15 @@ class themis_server():
                 reply_data = self.microscope.acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
                 print('EDX Data Acquired')
             elif instruction == 'point_ed':
-                reply_data = self.microscope.acquire_point_ed(self.d['shape'],self.d['ExposureTime'],self.d['binning'])
+                reply_data = self.microscope.acquire_point_ed(self.d['shape'],self.d['ExposureTime'],self.d['ImageSize'])
                 print('Electron Diffraction Acquired')
             elif instruction == 'HAADF_beampos':
                 reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])
                 print('Haadf Acquired with the beam position')
+            elif instruction == ' move_stage':
+                self.microscope.move_stage_delta(self.d['dX'], self.d['dY'], self.d['dZ'], self.d['dA'], self.d['dB'])
+                reply_message = 'stage moved'
+                reply_data = self.microscope.get_stage_pos()
 
             reply_d = {'reply_message': reply_message, 
                         'reply_data': reply_data}
