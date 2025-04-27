@@ -132,33 +132,25 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def get_point_ed(self,shape,ExposureTime,ImageSize=3):
+    def get_point_ed(self,ExposureTime,ImageSize=2,binning=2):
         '''
         Acquire electron diffraction pattern
         Parameters
         ----------
-            shape : int
-                The shape of the diffraction to be acquired. 
-                ED pattern is a square of size shape x shape.
-                It can take the values 4096, 1024, 512, 256, 128.
-                Depending on the size, the binning is set to 2, 4, 8 or 16.
             ExposureTime : float
-                The dwell time for the image acquisition.
+                The exposure time for the image acquisition.
             ImageSize : int
-                The size of the detector used for the acquisition.
-                Note this is different than the shape of the image.
-                I will exlain this in the future when I understand it better.
-                0 = full, 1 = half, 2 = quarterm 3 = eighth.
-                Recommended values are 1 or 2. 
-                I need to check if 3 is valid since it is the avialable in the TIA GUI.
-            
+                The size of the image to be acquired. 0 = Full, 1 = Half, 2 = Quarter(512), 3 = Eighth
+            binning : int
+                The binning factor for the image acquisition. 0 = 1x1, 1 = 2x2, 2 = 4x4 
+        
         '''
         # Create the message dictionary
         d = {
             'type': 'point_ed',
-            'shape': shape,
             'ExposureTime': ExposureTime,
-            'ImageSize': ImageSize
+            'ImageSize': ImageSize,
+            'binning': binning,
         }
         # Send the message and return the response
         return self.send_traffic(d)

@@ -19,18 +19,18 @@ camera = Acq.Cameras(0)
 Acq.AddAcqDevice(camera)
 Acqparams = camera.AcqParams
 # Set image size and binning
-size = 4096  # Change as needed: 128, 256, 512, 1024, etc.
+size = 1024  # Change as needed: 128, 256, 512, 1024, etc.
 
-if size < 512:
+if size < 128:
     binning = 8
     imsize = int(np.log2(512) - np.log2(size))
 else:
-    binning = int(4096 / size)
+    binning = int(1024 / size)
     imsize = 0
 
 # Set camera parameters
-Acqparams.Binning = binning
-Acqparams.ImageSize = 2  # 0=full, 1=half, 2=quarter, etc.
+Acqparams.Binning = 4
+Acqparams.ImageSize = 2  # 0=full(2048), 1=half(1024), 2=quarter(512), 3 = Eighth(256) etc.
 Acqparams.ExposureTime = 0.1  # seconds, adjust as needed
 
 # Unblank beam

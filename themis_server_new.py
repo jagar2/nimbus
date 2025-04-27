@@ -28,6 +28,7 @@ class TIA_control():
         self.AcqManager = self.TIA.AcquisitionManager()
         self.spectroscope = self.TIA.XrayServer()
         self.Stage = self._microscope.Stage
+        self.ccdserver = self.TIA.CCDServer()
         
         #Initialize the acquistion devices
         self.Acq.RemoveAllAcqDevices()
@@ -76,6 +77,43 @@ class TIA_control():
             self.d1 = self.w2D.addDisplay('Image 1 Display', 0,0,3,1)
             self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
         self.TIA.ActivateDisplayWindow(window_name)
+    
+    def create_or_set_display_edwindow(self, shape, window_name):
+        '''
+        Create or set the display window with given name.
+        Parameters
+        ----------
+        window_name : str
+            name of the display window.
+
+        Returns
+        -------
+        None
+        -------
+        w2Dr : object for reciprocal display window
+        d2 : object for reciprocal display
+        '''
+        winlist = self.TIA.DisplayWindowNames()
+        found = False
+        for ii in range(winlist.count):
+            if winlist[ii] == window_name:
+                found = True
+        if found:
+            self.w2Dr = self.TIA.FindDisplayWindow(window_name)
+            self.d2 = self.w2Dr.FindDisplay('ED 1 Display')
+            self.TIA.ActivateDisplayWindow(window_name)
+            if self.d2 is not None:
+                self.recidisp = self.d2.Image
+            else:
+                self.d2= self.d2.addDisplay('ED 1 Display', 0,1,3,1) #0,1,3,1 for reciprocal space
+                self.recidisp = self.d2.AddImage('ED 1', shape, shape, self.TIA.Calibration2D(0,0,1,1,0,0))
+        else:
+            self.w2Dr = self.TIA.AddDisplayWindow()
+            self.w2Dr.name = window_name
+            self.d2 = self.w2Dr.addDisplay('ED 1 Display', 0,1,3,1)
+            self.recidisp = self.d2.AddImage('ED 1', shape, shape, self.TIA.Calibration2D(0,0,1,1,0,0))
+        self.TIA.ActivateDisplayWindow(window_name)
+        
 
     def create_or_set_EDX_window(self, window_name):
         '''
@@ -247,7 +285,7 @@ class TIA_control():
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
 
-    def acquire_point_ed(self, shape, ExposureTime=0.1, ImageSize=2):
+    def acquire_point_ed(self, ExposureTime=0.1, ImageSize=2,binning=2):
         '''
         Acquire electron diffraction pattern.
         Parameters
@@ -268,47 +306,65 @@ class TIA_control():
         ed_data : array
             electron diffraction pattern.
         '''
-        print('Acquiring electron diffraction pattern with shape = {}'.format(shape))
-
-        self.Acq.RemoveAllAcqDevices()
-        ceta_camera = self.Acq.Cameras(0)
-        self.Acq.AddAcqDevice(ceta_camera)
-
+        self.TIA.ActivateDisplayWindow('CCD Search')
         if self.AcqManager.IsAcquiring:
             self.AcqManager.Stop()
-        
-        Camera_AcqParams = ceta_camera.AcqParams
-        if shape <512:
-            binning = 8
-        else: 
-            binning = int(4096/shape)
-        
-        Camera_AcqParams.Binning = binning
-        Camera_AcqParams.ImageSize = ImageSize
-        Camera_AcqParams.ExposureTime = ExposureTime
-
-        window_name = 'ED'
-        self.create_or_set_display_window(shape,shape,window_name)
-        if not self.AcqManager.DoesSetupExist(window_name):
-            self.AcqManager.AddSetup(window_name)
-        self.AcqManager.SelectSetup(window_name)
-
-        self.AcqManager.LinkSignal('CCD', self.d1.Image)
         self.AcqManager.Reset()
+        self.Acq.RemoveAllAcqDevices()
+        
+        # Set the Ceta camera to the ccdserver
+        # self.ccdserver.camera = self.ccdserver.cameraNames[0]
+        # self.ccdserver.AcquireMode = 1
+        # self.ccdserver.IntegrationTime = ExposureTime
+        # self.ccdserver.Binning = binning
 
-        self.Ill.BeamBlanked = False
-        self.AcqManager.Start()
+        ceta_camera = self.Acq.Cameras(0)
+        Acqparams = ceta_camera.AcqParams
+        Acqparams.Binning = binning
+        Acqparams.ImageSize = ImageSize
+        Acqparams.ExposureTime = ExposureTime
+        self.Acq.AddAcqDevice(ceta_camera)
+        if ImageSize == 0:
+            shape = 2048
+        elif ImageSize == 1:
+            shape = 1024
+        elif ImageSize == 2:
+            shape = 512
+        elif ImageSize == 3:
+            shape = 256
+        
+        #self.ccdserver.ImageSize = ImageSize #0 = full, 1 = half, 2 = quarterm 3 = eighth.
+        # window_name = 'ED'
+        # self.create_or_set_display_edwindow(shape,window_name)
+        # if not self.AcqManager.DoesSetupExist(window_name):
+        #     self.AcqManager.AddSetup(window_name)
+        # self.AcqManager.SelectSetup(window_name)
+        acquired_image=self.Acq.AcquireImages()
+
+        with safearray_as_ndarray:
+            image_data = np.array(acquired_image(0).AsSafeArray)
         while self.AcqManager.IsAcquiring:
             pass
         self.Ill.BeamBlanked = True
+        
+        CCD_window = self.TIA.ActiveDisplayWindow()
+        Im1 = CCD_window.FindDisplay(CCD_window.DisplayNames[0])
+        unit = Im1.SpatialUnit
+        
+    
 
-        data = self.disp.Data
-        image_data = np.array(data.Array)
-        unit1 = self.d1.SpatialUnit  # Returns the spatial unit of the image
-        unitName = unit1.unitString # returns the unit of the scale
+
+        
+        # ed_disp = CCD_window.addDisplay('ED Display', 0,1,3,1)
+        # recidisp = ed_disp.AddImage('Image 1', shape, shape, self.TIA.Calibration2D(0,0,1,1,0,0))
+        # acquired_image=self.Acq.AcquireImages()
         self.AcqManager.unlinkAllSignals()
         self.Acq.RemoveAllAcqDevices()
-        return image_data, unitName
+        #print('SPatial Unit:',ed_disp.SpatialUnit)
+        # unit1 =self.ED1.SpatialUnit  # Returns the spatial unit of the image
+        # print('Spatial Unit:',unit1.unitString)
+
+        return image_data
 
     def acquire_haadf_move_beam(self, dwell, shape, offset=(0,0), beam_posX=0, beam_posY=0):
         '''
@@ -464,7 +520,7 @@ class themis_server():
                 reply_data = self.microscope.acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
                 print('EDX Data Acquired')
             elif instruction == 'point_ed':
-                reply_data = self.microscope.acquire_point_ed(self.d['shape'],self.d['ExposureTime'],self.d['ImageSize'])
+                reply_data = self.microscope.acquire_point_ed(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
                 print('Electron Diffraction Acquired')
             elif instruction == 'HAADF_beampos':
                 reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])

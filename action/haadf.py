@@ -2,6 +2,7 @@ import sys
 import os
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
+import pickle
 
 # Ensure the parent directory is in the system path so we can import themis_client
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'microscopeControl')))
@@ -31,13 +32,14 @@ if __name__ == "__main__":
     
     # Call the get_haadf function and store the result in a variable
     haadf_data = control.get_haadf(dwell, shape, offset)
-
+    with open('haadf_data.pkl', 'wb') as f:
+        pickle.dump(haadf_data,f)
     haadf_image = haadf_data['reply_data'][0]
     pixel_to_meters = haadf_data['reply_data'][1]  # Pixel to spatial unit scale in meters
 
 
     # Calculate the length of the scale bar in pixels
-    scale_length_meters = 1e-6  # 1 micron
+    scale_length_meters = 1e-9  # 1 micron
     scale_length_pixels = scale_length_meters / pixel_to_meters
 
     # Save the HAADF Image with a scale bar
@@ -52,7 +54,7 @@ if __name__ == "__main__":
     ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e6:.0f}'))
     ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e6:.0f}'))
 
-    ax.set_xlabel('Position (µm)')
-    ax.set_ylabel('Position (µm)')
+    ax.set_xlabel('Position (nm)')
+    ax.set_ylabel('Position (nm)')
 
-    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/molten_salt_2025_04_22', 'HAADF_image.pdf'), bbox_inches='tight')
+    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/drx_graphene_2025_04_25', 'HAADF_image_2.pdf'), bbox_inches='tight')
