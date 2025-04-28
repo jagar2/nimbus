@@ -3,6 +3,25 @@ Created by @Tara Mishra for ThemIS 4DSTEM EDX Measurements.
 tpmishra@lbl.gov
 Built upon the original code by @Alexander Pattison for BEACON.
 """
+'''
+Help on Common Methods
+--------------------------------
+TIA.Calibration2D
+    object = TIA.Calibration2D(offsetX, offsetY, deltaX, deltaY, calIndexX, calIndexY)
+    Creates a Calibration 2D Object.
+    Usage Example Cal = TIA.Calibration2D(0,0,1,1,0,0).
+    
+retobject = object.AddDisplay(name, type, subtype, splitdirection, newsplitproprotion[,splitdisplay])
+    Adds a new Display or can split another display window.
+    type: 0: Image, 1: Profile, 2: Spectrum
+    subtype: 0: Image, 1: Reciprocal Image, 2: EDX Spectrum, 3: Reciprocal EDX spectrum, 4: PEELS SPectrum, 5: Reciprocal PEELS SPectrum, 6: Profile, 7: Reciprocal Profile
+    splitdirection:
+        0: Splits Pane Vertically new pane on right
+        1: Splits Pane Veritcally new pane on left
+        2: Splits Pane Horizontally new pane on top
+        3: Splits Pane Horizontally new pane on bottom
+    newsplitproprotion: 0.0-1.0: Optional. 
+    '''
 
 import zmq
 import pickle
@@ -105,12 +124,12 @@ class TIA_control():
             if self.d2 is not None:
                 self.recidisp = self.d2.Image
             else:
-                self.d2= self.d2.addDisplay('ED 1 Display', 0,1,3,1) #0,1,3,1 for reciprocal space
+                self.d2= self.d2.addDisplay('ED 1 Display', 0,1,0) 
                 self.recidisp = self.d2.AddImage('ED 1', shape, shape, self.TIA.Calibration2D(0,0,1,1,0,0))
         else:
             self.w2Dr = self.TIA.AddDisplayWindow()
             self.w2Dr.name = window_name
-            self.d2 = self.w2Dr.addDisplay('ED 1 Display', 0,1,3,1)
+            self.d2 = self.w2Dr.addDisplay('ED 1 Display', 0,1,0)
             self.recidisp = self.d2.AddImage('ED 1', shape, shape, self.TIA.Calibration2D(0,0,1,1,0,0))
         self.TIA.ActivateDisplayWindow(window_name)
         
