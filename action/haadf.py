@@ -39,22 +39,22 @@ if __name__ == "__main__":
 
 
     # Calculate the length of the scale bar in pixels
-    scale_length_meters = 1e-9  # 1 micron
+    scale_length_meters = 1e-9  # 1 nm
     scale_length_pixels = scale_length_meters / pixel_to_meters
 
     # Save the HAADF Image with a scale bar
     fig, ax = plt.subplots(1, 1)
     im = ax.imshow(haadf_image, cmap='magma')  # Adding a colormap for better visualization
 
-    # Add scale bar
-    #ax.plot([0, scale_length_pixels], [0, 0], color="white", linewidth=2)
-    #ax.text(scale_length_pixels / 2, -0.5, '1 µm', color="white", ha="center", va="center")
+    #Add scale bar
+    ax.plot([0, scale_length_pixels], [0, 0], color="white", linewidth=2)
+    ax.text(scale_length_pixels / 2, -0.5, '1 µm', color="white", ha="center", va="center")
 
     # Set the ticks to be in microns
-    ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e6:.0f}'))
-    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e6:.0f}'))
+    ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e9:.0f}'))
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda x, pos: f'{x * pixel_to_meters * 1e9:.0f}'))
 
     ax.set_xlabel('Position (nm)')
     ax.set_ylabel('Position (nm)')
 
-    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/drx_graphene_2025_04_25', 'HAADF_image_2.pdf'), bbox_inches='tight')
+    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/drx_graphene_2025_04_28', 'HAADF_image_2.pdf'), bbox_inches='tight')

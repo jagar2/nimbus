@@ -102,7 +102,7 @@ class TIA_control():
             self.disp = self.d1.AddImage('Image 1', sizeX, sizeY, self.TIA.Calibration2D(0,0,1,1,0,0))
         self.TIA.ActivateDisplayWindow(window_name)
     
-    def create_or_set_display_edwindow(self, shape, window_name):
+    def create_or_set_display_ed_window(self, shape, window_name):
         '''
         Create or set the display window with given name.
         Parameters
@@ -168,16 +168,16 @@ class TIA_control():
                 self.pr1 = self.dEDX.FindObject('EDX Spectrum')
             else:
                 self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1)
-                self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum',2048, self.TIA.Calibration1D(0,1,0))
+                self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum',4000, self.TIA.Calibration1D(0,1,0))
         else:
             self.wEDX = self.TIA.AddDisplayWindow()
             self.wEDX.name = window_name
             self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1)
-            self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
+            self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 4000, self.TIA.Calibration1D(0,1,0))
         self.TIA.ActivateDisplayWindow(window_name)
        
 
-    def acquire_point_EDX(self, eds_dwell=0.1,dispersion="5 eV/Channel"):
+    def acquire_point_EDX(self, beamposition, eds_dwell=0.1,dispersion_number=14,spotnumber=3):
         '''
         Acquire EDX spectrum at given beam position.
         Parameters
@@ -198,7 +198,8 @@ class TIA_control():
         self.AcqManager.Reset()
         if self.AcqManager.IsAcquiring:
             self.AcqManager.Stop()
-        
+        current_spotnumber =self.Ill.SpotsizeIndex
+        self.Ill.SpotSizeIndex = spotnumber
         window_name = 'EDX Window'
 
         ## Might have to pass in specific dispersion value to create the EDX window.
@@ -212,7 +213,10 @@ class TIA_control():
         ## Set Spectroscope Parameters
         self.spectroscope.AcquireMode = 1 #0=continuous, 1=single (Indicates adding of spectra)
         self.spectroscope.DwellTime = eds_dwell
-        self.spectroscope.Dispersion = dispersion
+        self.spectroscope.Dispersion = self.spectroscope.DispersionNames[dispersion_number]
+        ## Make a check if the dispersion provided by the user is actually available and can be set.
+        # for ii in range(self.spectroscope.DispersionNames.count):
+        #     print(self.spectroscope.DispersionNames[ii])
         self.AcqManager.LinkSignal('EDX', self.pr1)
         self.AcqManager.Stop()
         if (not self.AcqManager.CanStart):
@@ -220,7 +224,8 @@ class TIA_control():
 
         self.AcqManager.Reset()
         pos = self.TIA.PositionCollection()
-        pos.AddPosition(0,0)
+        ## Fix this
+        pos.AddPosition(beamposition[0],beamposition[1])
         self.Ill.BeamBlanked = False
         self.AcqManager.AcquireSet(pos, eds_dwell)
         while self.AcqManager.IsAcquiring:
@@ -230,11 +235,16 @@ class TIA_control():
         specSize = (self.spectroscope.AcquireRange.End-self.spectroscope.AcquireRange.Start) / self.pr1.Calibration.Delta
         Offset = self.pr1.Calibration.Offset
         Calindex = self.pr1.Calibration.CalIndex
-        print('Pr1 Calibration Delta:',self.pr1.Calibration.Delta)
-        print('Pr1 Spec Size:', specSize)
-        print('Pr1 Calibration Offset:',Offset)
-        print('Pr1 Calibration CalIndex:',Calindex)
-        return edx_spectrum
+        Acquired_Dispersion = self.pr1.Calibration.Delta
+        print('Acquired_Dispersion',Acquired_Dispersion)
+
+        # Set the previous spotsize back
+        self.Ill.SpotSizeIndex = current_spotnumber
+        
+        #print('Pr1 Spec Size:', specSize)
+        #print('Pr1 Calibration Offset:',Offset)
+        #print('Pr1 Calibration CalIndex:',Calindex)
+        return edx_spectrum, Acquired_Dispersion
 
     def acquire_haadf(self, dwell, shape, offset=(0,0)):
         '''
@@ -369,8 +379,8 @@ class TIA_control():
             pass
         self.Ill.BeamBlanked = True
         
-        CCD_window = self.TIA.ActiveDisplayWindow()
-        Im1 = CCD_window.FindDisplay(CCD_window.DisplayNames[0])
+        CCD_window = self.TIA.ActiveDisplayWindow().Name
+        Im1 = CCD_window.FindDisplay(CCD_window.DisplayNames[1])
         unit = Im1.SpatialUnit
         
     
@@ -435,12 +445,14 @@ class TIA_control():
             ED_data = np.array(ED_patternsAcquired(0).AsSafeArray)
 
         current_ed_window = self.TIA.ActiveDisplayWindow()
-        ed_display = current_ed_window.FindDisplay(current_ed_window.DisplayNames[0])
+        print('Current ED Window:', current_ed_window.Name)
+        ed_display = current_ed_window.FindDisplay(current_ed_window.DisplayNames[1])
         ed_Image = ed_display.Image
         unit = ed_display.SpatialUnit
         unitName = unit.unitString
         ed_Image_calibration = ed_Image.Calibration
-        pixel_to_meters = ed_Image_calibration.Delta
+        pixel_to_meters = ed_Image_calibration.DeltaX
+        print('Pixel to meters:', pixel_to_meters)
         ## I need to add a check here to see if the image calibration changes with the magnification.
         self.AcqManager.unlinkAllSignals()
         return ED_data, pixel_to_meters, unitName
@@ -597,7 +609,7 @@ class themis_server():
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
             elif instruction == 'point_edx':
-                reply_data = self.microscope.acquire_point_EDX(self.d['eds_dwell'],self.d['dispersion'])
+                reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'])
                 print('EDX Data Acquired')
             elif instruction == 'point_ed_without_window':
                 reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])

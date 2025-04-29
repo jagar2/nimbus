@@ -112,7 +112,7 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
 
-    def get_point_edx(self, eds_dwell,dispersion="5 eV/Channel"):
+    def get_point_edx(self, beamposition,eds_dwell,dispersion_number=14,spotnumber=3):
         '''
         Acquire EDS spectrum
         
@@ -128,8 +128,10 @@ class ThemisClient:
         # Create the message dictionary
         d = {
             'type': 'point_edx',
+            'beamposition': beamposition,
             'eds_dwell': eds_dwell,
-            'dispersion': dispersion,
+            'dispersion_number': dispersion_number,
+            'spotnumber': spotnumber,
         }
         # Send the message and return the response
         return self.send_traffic(d)
