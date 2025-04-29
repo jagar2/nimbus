@@ -112,7 +112,7 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
 
-    def get_edx(self, acqsecs, eds_dwell):
+    def get_point_edx(self, eds_dwell,dispersion="5 eV/Channel"):
         '''
         Acquire EDS spectrum
         
@@ -121,12 +121,15 @@ class ThemisClient:
         eds_dwell : float
             The dwell time for the EDS acquisition.
         '''
+
+        """
+        Add a dispersion check here. in the server you can check using XrayServer.DispersionNames()
+        """
         # Create the message dictionary
         d = {
             'type': 'point_edx',
-            'acqsecs': acqsecs,
             'eds_dwell': eds_dwell,
-
+            'dispersion': dispersion,
         }
         # Send the message and return the response
         return self.send_traffic(d)

@@ -10,6 +10,10 @@ TIA.Calibration2D
     object = TIA.Calibration2D(offsetX, offsetY, deltaX, deltaY, calIndexX, calIndexY)
     Creates a Calibration 2D Object.
     Usage Example Cal = TIA.Calibration2D(0,0,1,1,0,0).
+
+TIA.Calibration1D
+    object = TIA.Calibration1D(offset, delta, calIndex)
+    Creates 1D Calibration Object.
     
 retobject = object.AddDisplay(name, type, subtype, splitdirection, newsplitproprotion[,splitdisplay])
     Adds a new Display or can split another display window.
@@ -21,6 +25,7 @@ retobject = object.AddDisplay(name, type, subtype, splitdirection, newsplitpropr
         2: Splits Pane Horizontally new pane on top
         3: Splits Pane Horizontally new pane on bottom
     newsplitproprotion: 0.0-1.0: Optional. 
+
     '''
 
 import zmq
@@ -146,6 +151,9 @@ class TIA_control():
         -------
         None
         '''
+        '''
+        Check the number of channels in the ThemIS spectrometer.
+        '''
 
         winlist = self.TIA.DisplayWindowNames()
         found = False
@@ -159,17 +167,17 @@ class TIA_control():
             if self.dEDX is not None:
                 self.pr1 = self.dEDX.FindObject('EDX Spectrum')
             else:
-                self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1.0)
+                self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1)
                 self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum',2048, self.TIA.Calibration1D(0,1,0))
         else:
             self.wEDX = self.TIA.AddDisplayWindow()
             self.wEDX.name = window_name
-            self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1.0)
+            self.dEDX = self.wEDX.addDisplay('EDX Display', 2,2,3,1)
             self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 2048, self.TIA.Calibration1D(0,1,0))
         self.TIA.ActivateDisplayWindow(window_name)
        
 
-    def acquire_point_EDX(self, acqsecs,beam_pos=(0,0),eds_dwell=0.1):
+    def acquire_point_EDX(self, eds_dwell=0.1,dispersion="5 eV/Channel"):
         '''
         Acquire EDX spectrum at given beam position.
         Parameters
@@ -192,6 +200,8 @@ class TIA_control():
             self.AcqManager.Stop()
         
         window_name = 'EDX Window'
+
+        ## Might have to pass in specific dispersion value to create the EDX window.
         self.create_or_set_EDX_window(window_name)
 
         if not self.AcqManager.DoesSetupExist(window_name):
@@ -200,23 +210,19 @@ class TIA_control():
         self.AcqManager.SelectSetup(window_name)
 
         ## Set Spectroscope Parameters
-        self.spectroscope.AcquireMode = 1 #0=continuous, 1=single
+        self.spectroscope.AcquireMode = 1 #0=continuous, 1=single (Indicates adding of spectra)
         self.spectroscope.DwellTime = eds_dwell
+        self.spectroscope.Dispersion = dispersion
         self.AcqManager.LinkSignal('EDX', self.pr1)
-
-
         self.AcqManager.Stop()
         if (not self.AcqManager.CanStart):
             print('EDX Cannot Start')
 
         self.AcqManager.Reset()
-
         pos = self.TIA.PositionCollection()
-        
         pos.AddPosition(0,0)
-
         self.Ill.BeamBlanked = False
-        self.AcqManager.AcquireSet(pos, acqsecs)
+        self.AcqManager.AcquireSet(pos, eds_dwell)
         while self.AcqManager.IsAcquiring:
             pass
         self.Ill.BeamBlanked = True    
@@ -591,7 +597,7 @@ class themis_server():
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
             elif instruction == 'point_edx':
-                reply_data = self.microscope.acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
+                reply_data = self.microscope.acquire_point_EDX(self.d['eds_dwell'],self.d['dispersion'])
                 print('EDX Data Acquired')
             elif instruction == 'point_ed_without_window':
                 reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
