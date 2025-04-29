@@ -112,7 +112,7 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
 
-    def get_edx(self, acqsecs, beam_pos,eds_dwell):
+    def get_edx(self, acqsecs, eds_dwell):
         '''
         Acquire EDS spectrum
         
@@ -125,14 +125,13 @@ class ThemisClient:
         d = {
             'type': 'point_edx',
             'acqsecs': acqsecs,
-            'beam_pos': beam_pos,
             'eds_dwell': eds_dwell,
 
         }
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def get_point_ed(self,ExposureTime,ImageSize=2,binning=2):
+    def get_point_ed_without_window(self,ExposureTime,ImageSize=2,binning=2):
         '''
         Acquire electron diffraction pattern
         Parameters
@@ -140,14 +139,14 @@ class ThemisClient:
             ExposureTime : float
                 The exposure time for the image acquisition.
             ImageSize : int
-                The size of the image to be acquired. 0 = Full, 1 = Half, 2 = Quarter(512), 3 = Eighth
+                The size of the image to be acquired. 0 = Full (2048), 1 = Half(1024), 2 = Quarter(512), 3 = Eighth (256)
             binning : int
                 The binning factor for the image acquisition. 0 = 1x1, 1 = 2x2, 2 = 4x4 
         
         '''
         # Create the message dictionary
         d = {
-            'type': 'point_ed',
+            'type': 'point_ed_without_window',
             'ExposureTime': ExposureTime,
             'ImageSize': ImageSize,
             'binning': binning,

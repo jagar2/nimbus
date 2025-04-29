@@ -174,8 +174,6 @@ class TIA_control():
         Acquire EDX spectrum at given beam position.
         Parameters
         ----------
-        beam_pos : tuple,array
-            Position of the beam in the image.
         acqsecs : float
             acquisition time in seconds.
         eds_dwell : float
@@ -328,7 +326,6 @@ class TIA_control():
         self.TIA.ActivateDisplayWindow('CCD Search')
         if self.AcqManager.IsAcquiring:
             self.AcqManager.Stop()
-        self.AcqManager.Reset()
         self.Acq.RemoveAllAcqDevices()
         
         # Set the Ceta camera to the ccdserver
@@ -384,6 +381,64 @@ class TIA_control():
         # print('Spatial Unit:',unit1.unitString)
 
         return image_data
+    
+    def acquire_point_ed_without_Window(self, ExposureTime=0.1, ImageSize=2,binning=2):
+        '''
+        Acquire electron diffraction pattern without creating a new window. 
+        This splits the HAADF into into two windows and then acquires the ED in the second window.
+        Parameters are taken from the second window.
+        Parameters
+        ----------
+            shape : tuple,array
+                shape of the image.
+            ExposureTime : float
+                The ExposureTime of the camera in seconds.
+            ImageSize : int
+                The size of the detector used for the acquisition.
+                Note this is different than the shape of the image.
+                I will exlain this in the future when I understand it better.
+                0 = full, 1 = half, 2 = quarter, 3 = eighth.
+                Recommended values are 1 or 2. 
+                I need to check if 3 is valid since it is the avialable in the TIA GUI.
+        Returns
+        -------
+        ed_data : array
+            electron diffraction pattern.
+        '''
+        ## Check if we have to activate new display window or not.
+
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        self.Acq.RemoveAllAcqDevices()
+
+        ceta_camera = self.Acq.Cameras(0)
+        self.Acq.AddAcqDevice(ceta_camera)
+
+        Acqparams = ceta_camera.AcqParams
+        Acqparams.Binning = binning
+        Acqparams.ImageSize = ImageSize
+        Acqparams.ExpsosureTime = ExposureTime
+
+        ceta_camera.AcqParams = Acqparams
+        self.Ill.BeamBlanked = False
+
+        ED_patternsAcquired = self.Acq.AcquireImages()
+        self.Ill.BeamBlanked = True
+
+        with safearray_as_ndarray:
+            ED_data = np.array(ED_patternsAcquired(0).AsSafeArray)
+
+        current_ed_window = self.TIA.ActiveDisplayWindow()
+        ed_display = current_ed_window.FindDisplay(current_ed_window.DisplayNames[0])
+        ed_Image = ed_display.Image
+        unit = ed_display.SpatialUnit
+        unitName = unit.unitString
+        ed_Image_calibration = ed_Image.Calibration
+        pixel_to_meters = ed_Image_calibration.Delta
+        ## I need to add a check here to see if the image calibration changes with the magnification.
+        self.AcqManager.unlinkAllSignals()
+        return ED_data, pixel_to_meters, unitName
+        
 
     def acquire_haadf_move_beam(self, dwell, shape, offset=(0,0), beam_posX=0, beam_posY=0):
         '''
@@ -538,8 +593,8 @@ class themis_server():
             elif instruction == 'point_edx':
                 reply_data = self.microscope.acquire_point_EDX(self.d['acqsecs'], self.d['beam_pos'], self.d['eds_dwell'])
                 print('EDX Data Acquired')
-            elif instruction == 'point_ed':
-                reply_data = self.microscope.acquire_point_ed(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
+            elif instruction == 'point_ed_without_window':
+                reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
                 print('Electron Diffraction Acquired')
             elif instruction == 'HAADF_beampos':
                 reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])
