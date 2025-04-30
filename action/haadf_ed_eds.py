@@ -107,7 +107,7 @@ if __name__ == "__main__":
     edx_spectrum, dispersion = edx_data['reply_data']  # Assuming the EDS spectrum is returned in 'reply_data'
     
     # Save the EDS Spectrum as a NumPy file
-    edx_spectrum_file_path = os.path.join(outdir, 'EDS_beam14.npy')
+    edx_spectrum_file_path = os.path.join(outdir, 'EDS_beam15.npy')
     np.save(edx_spectrum_file_path, edx_spectrum)
     print(f"EDS spectrum saved to {edx_spectrum_file_path}")
 
@@ -119,11 +119,11 @@ if __name__ == "__main__":
     ax.set_xlabel('Energy (keV)')
     ax.set_ylabel('Counts')
     ax.set_title('EDS Spectrum')
-    fig.savefig(os.path.join(outdir, 'EDS_beam14.pdf'), bbox_inches='tight')
+    fig.savefig(os.path.join(outdir, 'EDS_beam15.pdf'), bbox_inches='tight')
     plt.close(fig)
 
     # --- Save all data to an HDF5 file ---
-    hdf5_file_path = os.path.join(outdir, 'beam14.hdf5')
+    hdf5_file_path = os.path.join(outdir, 'beam15.hdf5')
     with h5py.File(hdf5_file_path, 'w') as hdf5_file:
         # Save HAADF data
         hdf5_file.create_dataset('haadf_image', data=haadf_image)
