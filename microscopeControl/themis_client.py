@@ -5,6 +5,8 @@ Capabilities currently include:
 - Get stage position
 - Acquire HAADF image
 - Acquire EDS spectrum
+- Acquire electron diffraction pattern
+- Move stage by delta value
 
 Modified from the Beacon client. Originally created for BEACON by @Alexander Pattison. 
 """
