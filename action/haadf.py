@@ -56,5 +56,13 @@ if __name__ == "__main__":
 
     ax.set_xlabel('Position (nm)')
     ax.set_ylabel('Position (nm)')
+    saveDir = '/home/distillery/distillery_tara/data_storage/drx_regheating_2025_05_09'
+    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/drx_regheating_2025_05_09', 'HAADF_image_1.pdf'), bbox_inches='tight')
 
-    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/drx_graphene_2025_04_28', 'HAADF_image_2.pdf'), bbox_inches='tight')
+    ## Test the autofocus:
+    Focus = control.auto_focus_bo(dwell, shape, offset,bounds=(-1000*1e-6, 1000*1e-6),num_iterations=10,ucb_factor=2.0,plot_uncertainty=True,saveDir=saveDir)
+    # Stagepos = control.get_stage_pos()
+    # print('Stage Position is:', Stagepos)
+    # # Change defocus:
+    # defocus = 100e-9
+    # defocus = control.set_defocus(100e-9)

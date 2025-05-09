@@ -18,6 +18,9 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern
 from scipy.signal import argrelextrema
 import numpy as np
+import time
+import matplotlib.pyplot as plt
+import os
 
 
 class ThemisClient:
@@ -201,41 +204,35 @@ class ThemisClient:
         defocus : float
             The defocus value to be set.
         '''
-        d = {
-            'type': 'set_defocus',
-            'df': defocus
-        }
-        return self.send_traffic(d)
-    
-    def instrument_gpcam(self,data):
-        '''
-        Instrument function for gpCam Bayesian Optimization.
-        Parameters
-        ----------
-        data : list
-            Data from the gpcam 
+        try: 
+            d = {
+                'type': 'set_defocus',
+                'df': defocus
+            }
+            return self.send_traffic(d)
+        except Exception as e:
+            logging.error(f"Error setting defocus: {e}")
+            return None
         
-        Returns
-        -------
-        data :list
-            Updated data from the gpcam
-        '''
-
+    
     def evaluate_focus_quality(self,defocus,dwell,shape,offset):
         '''
         Evaluate the quality of the focus using the HAADF image
         '''
-        self.set_defocus(defocus)
+        
+    
+        self.set_defocus(float(defocus))
+        print('Set defocus to:', defocus)
         # Acquire the HAADF image with the set defocus
         haadf_data = self.get_haadf(dwell,shape,offset)
+
         haadf_image = haadf_data['reply_data'][0]
         # Calculate the normalized variance of the HAADF image
         normalized_variance = np.var(haadf_image) / np.mean(haadf_image)**2
         return normalized_variance
 
 
-    
-    def auto_focus_bo(self,dwell, shape, offset,bounds, num_iterations=10,ucb_factor=2.0):
+    def auto_focus_bo(self,dwell, shape, offset,bounds, num_iterations=10,ucb_factor=2.0, plot_uncertainty=False,saveDir=None):
         '''
         Make the optimal C1 focus. Using Bayesian optimization;
         Based on: https://doi.org/10.1088/1361-6528/acf938; https://doi.org/10.1016/0304-3991(90)90081-V
@@ -250,22 +247,22 @@ class ThemisClient:
             offset : tuple
                 The offset for the image acquisition.
         Following parameters are for the defocus search.
-
+    
         '''
         '''
         Make the autofocus using the maximal variance of the HAADF image'''
-
+    
         ### Implement the objective function 
-        
-
+            
+    
         ## Define the kernel; Matern(nu->infinty) = RBF
         kernel = ConstantKernel() * Matern()
-
+    
         ## Intilialize the GP regressor
         gp = GaussianProcessRegressor(kernel=kernel, alpha=1e-10)
-
+    
         # Intialize the data
-
+    
         x_min, x_max = bounds
         # Generate an initial random point from a uniform distribution
         X = np.array([[np.random.uniform(x_min, x_max)]])
@@ -273,26 +270,26 @@ class ThemisClient:
         for i in range(num_iterations):
                 # Fit the GP regressor
                 gp.fit(X, y)
-
+    
                 # Get the mean and uncertainty at the current points
                 x = np.linspace(x_min, x_max, 1000).reshape(-1, 1)
                 mean, std = gp.predict(x, return_std=True)
-
+    
                 # Select the next point using the acquisition function
                 ucb = mean + ucb_factor * std
                 x_next = x[np.argmax(ucb)]
-
+    
                 # Check if x_next is already in X
                 if np.any(np.isclose(X, x_next)):
                     continue
-
+                
                 # Evaluate the focus quality at the new point
                 y_next = self.evaluate_focus_quality(x_next[0],dwell,shape, offset)
-
+    
                 # Append the new data
                 X = np.vstack((X, x_next))
                 y = np.append(y, y_next)
-
+    
                 # Early stopping check
                 if i > 2:
                     maxima_ucb = argrelextrema(ucb, np.greater)[0]
@@ -301,11 +298,32 @@ class ThemisClient:
                         max_ucb_index = np.argmax(ucb)
                         if np.all(ucb[maxima_ucb] < max_ucb * 0.9):
                             break
+                        
+                if plot_uncertainty:
+                    self.plot_uncertainty(X, y, x, mean, ucb_factor, std, x_min=x_min, x_max=x_max,saveDir=saveDir)
+    
         return X[-1, 0]
 
+    def plot_uncertainty(self,X, y_mod, x, y_pred, ucb_factor, sigma, x_min=None, x_max=None,saveDir=None):
+        # Plot the function, the prediction and the confidence interval
+        fig, ax = plt.subplots()
+        ax.plot(X, y_mod, 'r.', markersize=10, label=u'Observations')
+        ax.plot(x, y_pred, 'b-', label=u'Prediction')
+        ax.fill(np.concatenate([x, x[::-1]]),
+                 np.concatenate([y_pred - ucb_factor * sigma,
+                                (y_pred + ucb_factor * sigma)[::-1]]),
+                 alpha=.5, fc='b', ec='None', label='99.7% confidence interval')
+        ax.set_xlabel('$x$')
+        ax.set_ylabel('$f(x)$')
+        if x_min is not None and x_max is not None:
+            ax.set_xlim(x_min, x_max)
+        ax.legend(loc='upper left')
+        fig.savefig(os.path.join(saveDir, f'uncertainty_{time.time()}.pdf'), bbox_inches='tight')
+        return fig, ax
 
     def eucentric_height(self):
         '''
+        TO BE IMPLEMENTED:
         Set the eucentric height of the stage by moving Z.
         
         Parameters
