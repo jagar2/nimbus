@@ -14,6 +14,10 @@ Modified from the Beacon client. Originally created for BEACON by @Alexander Pat
 import zmq
 import pickle
 import argparse
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import ConstantKernel, Matern
+from scipy.signal import argrelextrema
+import numpy as np
 
 
 class ThemisClient:
@@ -189,9 +193,53 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def auto_focus(self,dwell, shape, offset):
+    def set_defocus(self, defocus):
         '''
-        Make the optimal C1 focus
+        Set the defocus value 
+        Parameters:
+        ---------
+        defocus : float
+            The defocus value to be set.
+        '''
+        d = {
+            'type': 'set_defocus',
+            'df': defocus
+        }
+        return self.send_traffic(d)
+    
+    def instrument_gpcam(self,data):
+        '''
+        Instrument function for gpCam Bayesian Optimization.
+        Parameters
+        ----------
+        data : list
+            Data from the gpcam 
+        
+        Returns
+        -------
+        data :list
+            Updated data from the gpcam
+        '''
+
+    def evaluate_focus_quality(self,defocus,dwell,shape,offset):
+        '''
+        Evaluate the quality of the focus using the HAADF image
+        '''
+        self.set_defocus(defocus)
+        # Acquire the HAADF image with the set defocus
+        haadf_data = self.get_haadf(dwell,shape,offset)
+        haadf_image = haadf_data['reply_data'][0]
+        # Calculate the normalized variance of the HAADF image
+        normalized_variance = np.var(haadf_image) / np.mean(haadf_image)**2
+        return normalized_variance
+
+
+    
+    def auto_focus_bo(self,dwell, shape, offset,bounds, num_iterations=10,ucb_factor=2.0):
+        '''
+        Make the optimal C1 focus. Using Bayesian optimization;
+        Based on: https://doi.org/10.1088/1361-6528/acf938; https://doi.org/10.1016/0304-3991(90)90081-V
+        Implemented using the scikit-learn package. 
         Parameters
         ----------
         Following are for the HAADF imaging conditions
@@ -206,8 +254,64 @@ class ThemisClient:
         '''
         '''
         Make the autofocus using the maximal variance of the HAADF image'''
+
+        ### Implement the objective function 
+        
+
+        ## Define the kernel; Matern(nu->infinty) = RBF
+        kernel = ConstantKernel() * Matern()
+
+        ## Intilialize the GP regressor
+        gp = GaussianProcessRegressor(kernel=kernel, alpha=1e-10)
+
+        # Intialize the data
+
+        x_min, x_max = bounds
+        # Generate an initial random point from a uniform distribution
+        X = np.array([[np.random.uniform(x_min, x_max)]])
+        y = np.array([self.evaluate_focus_quality(X[0, 0],dwell, shape, offset)])
+        for i in range(num_iterations):
+                # Fit the GP regressor
+                gp.fit(X, y)
+
+                # Get the mean and uncertainty at the current points
+                x = np.linspace(x_min, x_max, 1000).reshape(-1, 1)
+                mean, std = gp.predict(x, return_std=True)
+
+                # Select the next point using the acquisition function
+                ucb = mean + ucb_factor * std
+                x_next = x[np.argmax(ucb)]
+
+                # Check if x_next is already in X
+                if np.any(np.isclose(X, x_next)):
+                    continue
+
+                # Evaluate the focus quality at the new point
+                y_next = self.evaluate_focus_quality(x_next[0],dwell,shape, offset)
+
+                # Append the new data
+                X = np.vstack((X, x_next))
+                y = np.append(y, y_next)
+
+                # Early stopping check
+                if i > 2:
+                    maxima_ucb = argrelextrema(ucb, np.greater)[0]
+                    if len(maxima_ucb) > 0:
+                        max_ucb = np.max(ucb)
+                        max_ucb_index = np.argmax(ucb)
+                        if np.all(ucb[maxima_ucb] < max_ucb * 0.9):
+                            break
+        return X[-1, 0]
+
+
+    def eucentric_height(self):
+        '''
+        Set the eucentric height of the stage by moving Z.
+        
+        Parameters
+        ----------
+        '''
         pass
-    
 
 
 

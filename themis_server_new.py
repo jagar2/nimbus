@@ -578,6 +578,20 @@ class TIA_control():
         stageObj.A += float(dA)
         stageObj.B += float(dB)
         self.Stage.GoTo(stageObj, n) # n =15 is not present in the documentation if it doesn't work then another number.
+
+    def change_defocus(self, df):
+        '''
+        Changes the defocus
+        
+        Parameters
+        ----------
+        df : float
+            Amount of defocus to change (in metres)
+        '''
+        print('Changing defocus by {}'.format(df))
+        currentDF = self.Proj.Defocus
+        self.Proj.Defocus = currentDF + df
+        return self.Proj.Defocus
         
 
 class themis_server():
@@ -604,7 +618,6 @@ class themis_server():
             elif instruction == 'get_stage_pos':
                 reply_message = 'stage position obtained'
                 reply_data = self.microscope.get_stage_pos()
-
             elif instruction == 'HAADF':
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
@@ -621,6 +634,9 @@ class themis_server():
                 self.microscope.move_stage_delta(self.d['dX'], self.d['dY'], self.d['dZ'], self.d['dA'], self.d['dB'])
                 reply_message = 'stage moved'
                 reply_data = self.microscope.get_stage_pos()
+            elif instruction == 'change_defocus':
+                self.microscope.change_defocus(self.d['df'])
+                reply_message = self.microscope.Proj.Defocus
 
             reply_d = {'reply_message': reply_message, 
                         'reply_data': reply_data}
