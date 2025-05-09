@@ -18,7 +18,7 @@ def run_themis_client():
 
 if __name__ == "__main__":
     # Define the output directory
-    outdir = '/home/distillery/distillery_tara/data_storage/drx_graphene_2025_04_29'
+    outdir = '/home/distillery/distillery_tara/data_storage/drx_regheating_2025_05_09'
     
     # Initialize the client
     control = run_themis_client()
@@ -32,8 +32,8 @@ if __name__ == "__main__":
     offset = (0, 0)
 
     # Beam position in microns (relative to center)
-    beam_x_um = 0.5516
-    beam_y_um = -0.4070
+    beam_x_um = -3.196
+    beam_y_um = -1.095
 
     # Convert to meters for the API
     beam_x_m = beam_x_um * 1e-6
@@ -123,7 +123,7 @@ if __name__ == "__main__":
     plt.close(fig)
 
     # --- Save all data to an HDF5 file ---
-    hdf5_file_path = os.path.join(outdir, 'beam15.hdf5')
+    hdf5_file_path = os.path.join(outdir, 'beam3.hdf5')
     with h5py.File(hdf5_file_path, 'w') as hdf5_file:
         # Save HAADF data
         hdf5_file.create_dataset('haadf_image', data=haadf_image)

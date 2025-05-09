@@ -21,7 +21,12 @@ class ParticleFinding:
         
         if len(image_array.shape) != 2:
             raise ValueError("Input image must be a grayscale image.")
-        
+
+        # Check if the image is not in uint8 format most algorithms work in the unit8 format
+        if image_array.dtype != np.uint8:
+            print(f"Warning: Image is of type {image_array.dtype}. Converting to np.uint8.")
+            # Normalize the image to the range [0, 255] and convert to uint8
+            image_array = cv2.normalize(image_array, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
         self.image = image_array
 
     def adaptive_thresholding(self, max_value=255, adaptive_method=cv2.ADAPTIVE_THRESH_MEAN_C,
@@ -40,12 +45,6 @@ class ParticleFinding:
         
         if block_size % 2 == 0 or block_size < 3:
             raise ValueError("block_size must be an odd number and greater than or equal to 3.")
-        
-        # Check if the image is not in uint8 format
-        if self.image.dtype != np.uint8:
-            print(f"Warning: Image is of type {self.image.dtype}. Converting to np.uint8.")
-            # Normalize the image to the range [0, 255] and convert to uint8
-            self.image = cv2.normalize(self.image, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
 
         thresholded_image = cv2.adaptiveThreshold(
             self.image, max_value, adaptive_method, threshold_type, block_size, C
@@ -113,46 +112,6 @@ class ParticleFinding:
         else:
             return []
         
-    def log_blob_detection(self, sigma=1.0, threshold=0.1, min_blob_size=5):
-        """
-        Detect blobs using the Laplacian of Gaussian (LoG) method.
-
-        Parameters:
-        - sigma: Standard deviation for Gaussian kernel.
-        - threshold: Threshold to identify significant blobs.
-        - min_blob_size: Minimum blob size to consider for detection.
-
-        Returns:
-        - blobs: A list of tuples representing the (x, y, radius) of detected blobs.
-        """
-        # Apply Laplacian of Gaussian
-        log_response = gaussian_laplace(self.image, sigma=sigma)
-        
-        # Square the response to get positive values
-        log_response = log_response ** 2
-        
-        # Threshold the response to find blobs
-        binary_blobs = log_response > threshold
-        labeled_blobs, num_blobs = label(binary_blobs)
-        
-        blobs = []
-        for blob_index in range(1, num_blobs + 1):
-            # Extract blob mask and calculate properties
-            blob_mask = (labeled_blobs == blob_index)
-            blob_area = np.sum(blob_mask)
-            
-            if blob_area < min_blob_size:
-                continue
-            
-            # Compute center of mass
-            y, x = center_of_mass(blob_mask)
-            
-            # Approximate radius as mean distance from the center
-            radius = np.sqrt(blob_area / np.pi)  # Approximate radius from the area
-            
-            blobs.append((int(x), int(y), int(radius)))
-        
-        return blobs
     
     def log_blob_detection(self, min_sigma=1, max_sigma=50, num_sigma=10, threshold=0.2, overlap=0.5):
         """
