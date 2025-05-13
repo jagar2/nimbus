@@ -547,7 +547,7 @@ class TIA_control():
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
     
-    def move_stage_delta(self, dX=0, dY=0, dZ=0, dA=0, dB=0):
+    def move_stage_delta(self, dX=0, dY=0, dZ=0, dA=0, dB=0,axis=15):
         '''
         Move the stage by given delta values.
         Parameters
@@ -562,13 +562,15 @@ class TIA_control():
             delta in alpha tilt in radians.
         dB: float   
             delta in beta tilt in radians.
+        axis: int
+            axis to move axisX = 1, axisY = 2, axisXY = 3, axisZ = 4, axisA = 8, axisB = 16
         Returns
         -------
-        None
-        '''
+        Stage position: 
+        '''                                                 
 
         #n = int('{}{}{}{}{}'.format(int(dB==1), int(dA==1), int(dZ==1), int(dY==1), int(dX==1)), 2)
-        n = 15 # Axis involved in the movement of stage
+        
 
         print('Moving by {}, {}, {}, {}, {}'.format(dX, dY, dZ, dA, dB))
         stageObj = self.Stage.Position
@@ -577,7 +579,10 @@ class TIA_control():
         stageObj.Z += float(dZ)
         stageObj.A += float(dA)
         stageObj.B += float(dB)
-        self.Stage.GoTo(stageObj, n) # n =15 is not present in the documentation if it doesn't work then another number.
+        self.Stage.GoTo(stageObj, axis) # n =15 is not present in the documentation if it doesn't work then another number.
+
+        currentStagePos = self.Stage.Position
+        return currentStagePos.X, currentStagePos.Y, currentStagePos.Z, currentStagePos.A, currentStagePos.B
 
     def change_defocus(self, df):
         '''
@@ -592,6 +597,21 @@ class TIA_control():
         currentDF = self.Proj.Defocus
         self.Proj.Defocus = currentDF + df
         return self.Proj.Defocus
+    
+    def set_stem_mangification(self, magIndex):
+        '''
+        Set the magnification of the STEM mode.
+        This might not be the correct way; In the sense this magnifcation might not be carried over to the scanning server. 
+        Check if the scanning server has a different magnification. 
+        Parameters
+        ----------
+        magIndex : int
+            Index of the magnification to set.
+        '''
+
+        self.Proj.Magnification = magIndex
+        return self.Proj.Magnification
+
         
 
 class themis_server():
@@ -637,6 +657,10 @@ class themis_server():
             elif instruction == 'change_defocus':
                 self.microscope.change_defocus(self.d['df'])
                 reply_message = self.microscope.Proj.Defocus
+            elif instruction == 'set_stem_magnification':
+                self.microscope.set_stem_mangification(self.d['magIndex'])
+                reply_message = self.Proj.Magnification
+    
 
             reply_d = {'reply_message': reply_message, 
                         'reply_data': reply_data}

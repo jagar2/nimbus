@@ -168,7 +168,7 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def move_stage_delta(self, dX,dY,dZ,dA,dB):
+    def move_stage_delta(self, dX,dY,dZ,dA,dB,axis=16):
         '''
         Move stage by a delta value
         Parameters
@@ -183,6 +183,9 @@ class ThemisClient:
                 The delta A value for the stage movement.
             dB : float
                 The delta B value for the stage movement.
+            axis : int
+            axis to move axisX = 1, axisY = 2, axisXY = 3, axisZ = 4, axisA = 8, axisB = 16
+            Alex's code has axis = 16 however, this is not in the documentation; check this in the scope
         '''
         # Create the message dictionary
         d = {
@@ -191,7 +194,8 @@ class ThemisClient:
             'dY': dY,
             'dZ': dZ,
             'dA': dA,
-            'dB': dB
+            'dB': dB,
+            'axis': axis,
         }
         # Send the message and return the response
         return self.send_traffic(d)
@@ -330,6 +334,94 @@ class ThemisClient:
         ----------
         '''
         pass
+    
+    def set_stem_magnifcation(self, magIndex):
+        '''
+        Set the magnifcation of the microscope.
+        Parameters
+        ----------
+        mag : int
+            The discrete magnification index to be set.
+            magIndex:
+                0 = 5kX,
+
+        '''
+        d = {
+            'type': 'set_stem_magnification',
+            'magIndex': magIndex
+        }
+        return self.send_traffic(d)
+    
+    def get_haadf_grid_scan(self, magnification, dwell, shape, offset, bounds, n_tiles_x=3, n_tiles_y=3, wait=1.0):
+        '''
+        Acquire a scan of the grid of the sample by moving the stage.
+
+        Parameters
+        ----------
+        magnification: int
+            Magnification of the HAADF Image (unused, for user reference).
+            ### I will use this later to set the correct magnification.
+        dwell: float
+            Dwell time for each HAADF image.
+        shape: tuple
+            Shape of each HAADF image (ny, nx). Usually (512, 512).
+        offset: tuple
+            Offset for the HAADF image.
+        bounds: tuple
+            ((x_min, x_max), (y_min, y_max)) in meters for the grid scan area.
+        n_tiles_x: int
+            Number of tiles in X (columns).
+        n_tiles_y: int
+            Number of tiles in Y (rows).
+        wait: float
+            Wait time (in seconds) after each stage move.
+
+        Returns
+        -------
+        mosaic : np.ndarray
+            The tiled HAADF image.
+        '''
+
+        # Get initial stage position
+        stage_pos = self.get_stage_pos()
+        x0, y0 = stage_pos['x'], stage_pos['y']
+
+        # Compute grid positions
+        (x_min, x_max), (y_min, y_max) = bounds
+        x_grid = np.linspace(x_min, x_max, n_tiles_x)
+        y_grid = np.linspace(y_min, y_max, n_tiles_y)
+
+        # Prepare storage for images
+        img_shape = shape
+        mosaic = np.zeros((n_tiles_y * img_shape[0], n_tiles_x * img_shape[1]), dtype=np.float32)
+
+        for i, y in enumerate(y_grid):
+            for j, x in enumerate(x_grid):
+                # Move stage to (x, y)
+                dx = x - self.get_stage_pos()['x']
+                dy = y - self.get_stage_pos()['y']
+                self.move_stage_delta(dx, dy, 0, 0, 0, axis=3)  # axis=3: move X and Y
+                time.sleep(wait)  # Wait for the stage to settle
+
+                # Acquire HAADF image
+                haadf_data = self.get_haadf(dwell, shape, offset)
+                haadf_img = haadf_data['reply_data'][0]  # Assuming this is a 2D numpy array
+
+                # Place the image in the correct tile
+                y_start = i * img_shape[0]
+                y_end = y_start + img_shape[0]
+                x_start = j * img_shape[1]
+                x_end = x_start + img_shape[1]
+                mosaic[y_start:y_end, x_start:x_end] = haadf_img
+
+        # Move stage back to original position
+        final_pos = self.get_stage_pos()
+        dx_back = x0 - final_pos['x']
+        dy_back = y0 - final_pos['y']
+        self.move_stage_delta(dx_back, dy_back, 0, 0, 0, axis=3)
+        time.sleep(wait)
+
+        return mosaic   
 
 
 
