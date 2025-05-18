@@ -60,7 +60,6 @@ class TIA_control():
     def get_stage_pos(self):
         ''' Get stage position '''
         stageObj = self.Stage.Position
-        print('Stage position = {}'.format(stageObj))
         return stageObj.X, stageObj.Y, stageObj.Z, stageObj.A, stageObj.B
 
     def create_or_set_display_window(self, sizeX, sizeY, window_name):
@@ -547,7 +546,7 @@ class TIA_control():
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
     
-    def move_stage_delta(self, dX=0, dY=0, dZ=0, dA=0, dB=0,axis=15):
+    def move_stage_delta(self, dX=0, dY=0, dZ=0, dA=0, dB=0,axis=3):
         '''
         Move the stage by given delta values.
         Parameters
@@ -571,7 +570,6 @@ class TIA_control():
 
         #n = int('{}{}{}{}{}'.format(int(dB==1), int(dA==1), int(dZ==1), int(dY==1), int(dX==1)), 2)
         
-
         print('Moving by {}, {}, {}, {}, {}'.format(dX, dY, dZ, dA, dB))
         stageObj = self.Stage.Position
         stageObj.X += float(dX)
@@ -598,18 +596,21 @@ class TIA_control():
         self.Proj.Defocus = currentDF + df
         return self.Proj.Defocus
     
-    def set_stem_mangification(self, magIndex):
+    def set_stem_mangification(self, setMag):
         '''
-        Set the magnification of the STEM mode.
-        This might not be the correct way; In the sense this magnifcation might not be carried over to the scanning server. 
-        Check if the scanning server has a different magnification. 
+        Set the magnification of the STEM mode using the illumination mode
+        
         Parameters
         ----------
-        magIndex : int
-            Index of the magnification to set.
+        magIndex : int the magnification to set
+            
         '''
+        availMag = [5000,7100,10000]
+        if setMag in availMag:
+            self.Ill.StemMagnification = setMag
+        else:
+            print("Available Magnficiation Values are:", availMag)
 
-        self.Proj.Magnification = magIndex
         return self.Proj.Magnification
 
         
@@ -638,7 +639,7 @@ class themis_server():
             elif instruction == 'get_stage_pos':
                 reply_message = 'stage position obtained'
                 reply_data = self.microscope.get_stage_pos()
-            elif instruction == 'HAADF':
+            elif instruction == 'HAADF':      
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
             elif instruction == 'point_edx':
@@ -650,8 +651,8 @@ class themis_server():
             elif instruction == 'HAADF_beampos':
                 reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])
                 print('Haadf Acquired with the beam position')
-            elif instruction == ' move_stage':
-                self.microscope.move_stage_delta(self.d['dX'], self.d['dY'], self.d['dZ'], self.d['dA'], self.d['dB'])
+            elif instruction == 'move_stage_delta':
+                self.microscope.move_stage_delta(self.d['dX'], self.d['dY'], self.d['dZ'], self.d['dA'], self.d['dB'],self.d['axis'])
                 reply_message = 'stage moved'
                 reply_data = self.microscope.get_stage_pos()
             elif instruction == 'change_defocus':

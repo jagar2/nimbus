@@ -168,7 +168,7 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def move_stage_delta(self, dX,dY,dZ,dA,dB,axis=16):
+    def move_stage_delta(self, dX,dY,dZ,dA,dB):
         '''
         Move stage by a delta value
         Parameters
@@ -183,11 +183,19 @@ class ThemisClient:
                 The delta A value for the stage movement.
             dB : float
                 The delta B value for the stage movement.
-            axis : int
-            axis to move axisX = 1, axisY = 2, axisXY = 3, axisZ = 4, axisA = 8, axisB = 16
-            Alex's code has axis = 16 however, this is not in the documentation; check this in the scope
+        
+        axis {determined internally}
+        axis to move axisX = 1, axisY = 2, axisXY = 3, axisZ = 4, axisA = 8, axisB = 16
+        Alex's code has axis = 15 however, this is not in the documentation; check this in the scope
         '''
-        # Create the message dictionary
+        
+        # Now only xy axis is operational
+
+        if dX != 0 or dY!=0:
+            axis = 3
+        else:
+            Print("This movement has not been coded yet")
+            return "This movement has not been coded yet"
         d = {
             'type': 'move_stage_delta',
             'dX': dX,
@@ -335,7 +343,7 @@ class ThemisClient:
         '''
         pass
     
-    def set_stem_magnifcation(self, magIndex):
+    def set_stem_magnification(self, magIndex):
         '''
         Set the magnifcation of the microscope.
         Parameters
@@ -381,11 +389,10 @@ class ThemisClient:
         mosaic : np.ndarray
             The tiled HAADF image.
         '''
-
+        ## Add TQMD progress bar here.
         # Get initial stage position
         stage_pos = self.get_stage_pos()
-        x0, y0 = stage_pos['x'], stage_pos['y']
-
+        x0, y0 = stage_pos[0], stage_pos[1]
         # Compute grid positions
         (x_min, x_max), (y_min, y_max) = bounds
         x_grid = np.linspace(x_min, x_max, n_tiles_x)
@@ -398,9 +405,10 @@ class ThemisClient:
         for i, y in enumerate(y_grid):
             for j, x in enumerate(x_grid):
                 # Move stage to (x, y)
-                dx = x - self.get_stage_pos()['x']
-                dy = y - self.get_stage_pos()['y']
-                self.move_stage_delta(dx, dy, 0, 0, 0, axis=3)  # axis=3: move X and Y
+                dx = float(x - self.get_stage_pos()[0])
+                dy = float(y - self.get_stage_pos()[1])
+                print('dx:',dx,' dy:',dy)
+                self.move_stage_delta(dx, dy, 0, 0, 0)  
                 time.sleep(wait)  # Wait for the stage to settle
 
                 # Acquire HAADF image
@@ -416,9 +424,9 @@ class ThemisClient:
 
         # Move stage back to original position
         final_pos = self.get_stage_pos()
-        dx_back = x0 - final_pos['x']
-        dy_back = y0 - final_pos['y']
-        self.move_stage_delta(dx_back, dy_back, 0, 0, 0, axis=3)
+        dx_back = x0 - final_pos[0]
+        dy_back = y0 - final_pos[1]
+        self.move_stage_delta(dx_back, dy_back, 0, 0, 0)
         time.sleep(wait)
 
         return mosaic   
