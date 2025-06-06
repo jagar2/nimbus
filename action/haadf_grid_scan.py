@@ -35,10 +35,10 @@ def main():
     img_shape       = (512, 512)
     offset          = (0, 0)
     magnification   = 5               # not yet used by server
-    bounds          = ((-150e-6, 150e-6),     # x-range  [m]
-                       (-150e-6, 150e-6))     # y-range  [m]
-    n_tiles_x       = 19
-    n_tiles_y       = 19
+    bounds          = ((-100e-6, 100e-6),     # x-range  [m]
+                       (-100e-6, 100e-6))     # y-range  [m]
+    n_tiles_x       = 5
+    n_tiles_y       = 5
     wait_after_move = 1.0             # s
     outdir          = '/home/distillery/distillery_tara/data_storage/a_lab_scans_2025_05_18/D2_5k_4mm_3s'
     os.makedirs(outdir, exist_ok=True)
