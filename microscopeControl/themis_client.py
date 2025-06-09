@@ -21,6 +21,7 @@ import numpy as np
 import time
 import matplotlib.pyplot as plt
 import os
+from tqdm import tqdm
 
 
 class ThemisClient:
@@ -395,32 +396,37 @@ class ThemisClient:
         x0, y0 = stage_pos[0], stage_pos[1]
         # Compute grid positions
         (x_min, x_max), (y_min, y_max) = bounds
-        x_grid = np.linspace(x_min, x_max, n_tiles_x)
-        y_grid = np.linspace(y_min, y_max, n_tiles_y)
+        x_grid = np.linspace(x0 + x_min, x0 + x_max, n_tiles_x)
+        y_grid = np.linspace(y0 + y_min, y0 + y_max, n_tiles_y)
+
 
         # Prepare storage for images
         img_shape = shape
         mosaic = np.zeros((n_tiles_y * img_shape[0], n_tiles_x * img_shape[1]), dtype=np.float32)
 
-        for i, y in enumerate(y_grid):
-            for j, x in enumerate(x_grid):
-                # Move stage to (x, y)
-                dx = float(x - self.get_stage_pos()[0])
-                dy = float(y - self.get_stage_pos()[1])
-                print('dx:',dx,' dy:',dy)
-                self.move_stage_delta(dx, dy, 0, 0, 0)  
-                time.sleep(wait)  # Wait for the stage to settle
-
-                # Acquire HAADF image
-                haadf_data = self.get_haadf(dwell, shape, offset)
-                haadf_img = haadf_data['reply_data'][0]  # Assuming this is a 2D numpy array
-
-                # Place the image in the correct tile
-                y_start = i * img_shape[0]
-                y_end = y_start + img_shape[0]
-                x_start = j * img_shape[1]
-                x_end = x_start + img_shape[1]
-                mosaic[y_start:y_end, x_start:x_end] = haadf_img
+        total_tiles = n_tiles_x * n_tiles_y
+        with tqdm(total=total_tiles, desc="HAADF Grid Scan") as pbar:
+            for i, y in enumerate(y_grid):
+                for j, x in enumerate(x_grid):
+                    # Move stage to (x, y)
+                    dx = float(x - self.get_stage_pos()[0])
+                    dy = float(y - self.get_stage_pos()[1])
+                    print('dx:', dx, ' dy:', dy)
+                    self.move_stage_delta(dx, dy, 0, 0, 0)
+                    time.sleep(wait)  # Wait for the stage to settle
+    
+                    # Acquire HAADF image
+                    haadf_data = self.get_haadf(dwell, shape, offset)
+                    haadf_img = haadf_data['reply_data'][0]
+    
+                    # Place the image in the correct tile
+                    y_start = i * img_shape[0]
+                    y_end = y_start + img_shape[0]
+                    x_start = j * img_shape[1]
+                    x_end = x_start + img_shape[1]
+                    mosaic[y_start:y_end, x_start:x_end] = haadf_img
+    
+                    pbar.update(1)  # Update progress bar
 
         # Move stage back to original position
         final_pos = self.get_stage_pos()

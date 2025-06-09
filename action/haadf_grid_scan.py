@@ -37,12 +37,12 @@ def main():
     magnification   = 5               # not yet used by server
     bounds          = ((-100e-6, 100e-6),     # x-range  [m]
                        (-100e-6, 100e-6))     # y-range  [m]
-    n_tiles_x       = 5
-    n_tiles_y       = 5
+    n_tiles_x       = 10
+    n_tiles_y       = 10
     wait_after_move = 1.0             # s
-    outdir          = '/home/distillery/distillery_tara/data_storage/a_lab_scans_2025_05_18/D2_5k_4mm_3s'
+    outdir          = '/home/distillery/distillery_tara/data_storage/a_lab_scan_2025_06_05'
     os.makedirs(outdir, exist_ok=True)
-    hdf5_path       = os.path.join(outdir, 'haadf_gridscan.hdf5')
+    hdf5_path       = os.path.join(outdir, 'haadf_gridscan_3.hdf5')
     # -------------------------------------------------------------
 
     client = connect_to_server()
@@ -110,7 +110,7 @@ def main():
     ax.set_xlabel('Position (µm)')
     ax.set_ylabel('Position (µm)')
 
-    pdf_path = os.path.join(outdir, 'haadf_mosaic.pdf')
+    pdf_path = os.path.join(outdir, 'haadf_mosaic_3.pdf')
     fig.tight_layout()
     fig.savefig(pdf_path, dpi=300)
     print(f'Mosaic figure saved to {pdf_path}')
