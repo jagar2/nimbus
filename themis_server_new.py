@@ -175,9 +175,6 @@ class TIA_control():
             self.pr1 = self.dEDX.AddSpectrum('EDX Spectrum', 4000, self.TIA.Calibration1D(0,1,0))
         self.TIA.ActivateDisplayWindow(window_name)
        
-    def acquire_map_EDX(self,window,eds_dwell=0.1,dispersion_number=14,spotsize=3):
-        
-        pass
 
     def acquire_point_EDX(self, beamposition, eds_dwell=0.1,dispersion_number=14,spotnumber=3):
         '''
@@ -646,11 +643,8 @@ class themis_server():
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
             elif instruction == 'point_edx':
-                reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'],self.d['spotsize'])
-                print('Point EDX Acquired')
-            elif instruction == 'map_edx':
-                reply_data = self.microscope.acquire_map_EDX(self.d['window'],self.d['eds_dwell'],self.d['dispersion_number'],self.d['spotsize'])
-                print('Map EDX Acquired')
+                reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'])
+                print('EDX Data Acquired')
             elif instruction == 'point_ed_without_window':
                 reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
                 print('Electron Diffraction Acquired')
