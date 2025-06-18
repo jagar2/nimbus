@@ -30,8 +30,8 @@ class ThemisClient:
             context = zmq.Context()
             self.client_socket = context.socket(zmq.REQ)
             self.client_socket.connect(f"tcp://{host}:{port}")
-            print(f'Connected to themis server at {host}:{port}')
-        except ConnectionRefusedError:
+            print(f'Connecting to themis server at {host}:{port}')
+        except Exception:
             print('Start the themis server')
             exit()
         
@@ -51,18 +51,33 @@ class ThemisClient:
         response : dict
             Response from the server.
         '''
-        self.client_socket.send(pickle.dumps(message))
-        response = pickle.loads(self.client_socket.recv())
-        return response
+        try:
+            self.client_socket.send(pickle.dumps(message))
+            response = pickle.loads(self.client_socket.recv())
+            return response
+        except zmq.error.Again:
+            # Possible during timeout;
+            return None
     
     def socket_test(self):
         '''
         Performs a socket test by sending a ping message to the server.
+        Waits 5 seconds for a reply before checking.
         '''
+        # Set a 2s time out for the initial ping
+        self.client_socket.setsockopt(zmq.RCVTIMEO, 2000)
         d = {'type': 'ping'}
         response = self.send_traffic(d)
-        qval = response['reply_data']
-        print(qval)
+
+        qval = response.get('reply_message') if response else None
+
+        if qval == "pinged":
+            print(qval)
+            print("The server is now connected and ready")
+            # Reset to blocking mode for all future calls
+            self.client_socket.setsockopt(zmq.RCVTIMEO, -1)
+        else:
+            print("Please make sure the server in the support PC is running.")
         
     def get_stage_pos(self):
         '''
