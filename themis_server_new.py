@@ -194,6 +194,7 @@ class TIA_control():
         edx_data : array
             EDX spectrum.
         '''
+        
         self.AcqManager.Reset()
         if self.AcqManager.IsAcquiring:
             self.AcqManager.Stop()
@@ -605,7 +606,7 @@ class TIA_control():
         magIndex : int the magnification to set
             
         '''
-        availMag = [5000,7100,10000]
+        availMag = [2500,5000,7100,10000]
         if setMag in availMag:
             self.Ill.StemMagnification = setMag
         else:
@@ -643,7 +644,7 @@ class themis_server():
                 reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
                 print('HAADF Data Acquired')
             elif instruction == 'point_edx':
-                reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'])
+                reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'],self.d['spotnumber'])
                 print('EDX Data Acquired')
             elif instruction == 'point_ed_without_window':
                 reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
@@ -660,7 +661,7 @@ class themis_server():
                 reply_message = self.microscope.Proj.Defocus
             elif instruction == 'set_stem_magnification':
                 self.microscope.set_stem_mangification(self.d['magIndex'])
-                reply_message = self.Proj.Magnification
+                reply_message = 'Magnificationset to {}'.format(self.microscope.Ill.StemMagnification)
     
 
             reply_d = {'reply_message': reply_message, 

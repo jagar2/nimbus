@@ -150,6 +150,7 @@ class ThemisClient:
         """
         Add a dispersion check here. in the server you can check using XrayServer.DispersionNames()
         """
+        print("Spot number is set to:", spotnumber)
         # Create the message dictionary
         d = {
             'type': 'point_edx',
@@ -210,7 +211,7 @@ class ThemisClient:
         if dX != 0 or dY!=0:
             axis = 3
         else:
-            Print("This movement has not been coded yet")
+            print("This movement has not been coded yet")
             return "This movement has not been coded yet"
         d = {
             'type': 'move_stage_delta',
