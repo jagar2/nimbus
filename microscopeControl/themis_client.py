@@ -162,7 +162,7 @@ class ThemisClient:
         # Send the message and return the response
         return self.send_traffic(d)
     
-    def get_point_ed_without_window(self,ExposureTime,ImageSize=2,binning=2):
+    def get_point_ed_without_window(self,ExposureTime,ImageSize=2,binning=2,spotnumber=9):
         '''
         Acquire electron diffraction pattern
         Parameters
@@ -181,6 +181,7 @@ class ThemisClient:
             'ExposureTime': ExposureTime,
             'ImageSize': ImageSize,
             'binning': binning,
+            'spotnumber': spotnumber,
         }
         # Send the message and return the response
         return self.send_traffic(d)

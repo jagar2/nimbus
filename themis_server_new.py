@@ -398,7 +398,7 @@ class TIA_control():
 
         return image_data
     
-    def acquire_point_ed_without_Window(self, ExposureTime=0.1, ImageSize=2,binning=2):
+    def acquire_point_ed_without_Window(self, ExposureTime=0.1, ImageSize=2,binning=2,spotnumber=9):
         '''
         Acquire electron diffraction pattern without creating a new window. 
         This splits the HAADF into into two windows and then acquires the ED in the second window.
@@ -426,7 +426,7 @@ class TIA_control():
         if self.AcqManager.IsAcquiring:
             self.AcqManager.Stop()
         self.Acq.RemoveAllAcqDevices()
-
+        self.Ill.SpotSizeIndex = spotnumber
         ceta_camera = self.Acq.Cameras(0)
         self.Acq.AddAcqDevice(ceta_camera)
 
@@ -647,7 +647,7 @@ class themis_server():
                 reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'],self.d['spotnumber'])
                 print('EDX Data Acquired')
             elif instruction == 'point_ed_without_window':
-                reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'])
+                reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'],self.d['spotnumber'])
                 print('Electron Diffraction Acquired')
             elif instruction == 'HAADF_beampos':
                 reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])
