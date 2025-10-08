@@ -33,6 +33,8 @@ import pickle
 import numpy as np
 import argparse
 import json
+import sys
+import signal
 
 
 # For connections to FEI TEMScripting and TIA
@@ -613,61 +615,133 @@ class TIA_control():
             print("Available Magnficiation Values are:", availMag)
 
         return self.Proj.Magnification
+    def rotation_center(self, new_center=None):
+        """
+        Get or set the rotation center of the microscope.
+        new_center: tuple or list of (x, y)
+        """
+        rc = self.Ill.RotationCenter  # get the current rotation center object
+
+        if new_center is None:
+        # Read mode: return the current X and Y
+            return {"X": rc.X, "Y": rc.Y}
+
+        else:
+            # Write mode: set new X and Y values
+            rc.X = new_center[0]
+            rc.Y = new_center[1]
+            return {"X": rc.X, "Y": rc.Y}  # return updated values for confirmation
+
 
         
 
 class themis_server():
-    def __init__(self,port,rpchost,rpcport,SIM=False,Test=False,TIA=True):
+    def __init__(self, port, rpchost, rpcport, SIM=False, Test=False, TIA=True):
         self.microscope = TIA_control()
-    
-        context = zmq.Context()
-        serverSocket = context.socket(zmq.REP)
-        serverSocket.bind('tcp://*:'+str(port))
-        print('Server Online')
+
+        # --- Set up ZMQ context and socket ---
+        self.context = zmq.Context()
+        self.serverSocket = self.context.socket(zmq.REP)
+        self.serverSocket.setsockopt(zmq.LINGER, 0)
+
+        address = f"tcp://*:{port}"
+        try:
+            self.serverSocket.bind(address)
+            print(f"[INFO] Themis server online at {address}")
+        except zmq.ZMQError as e:
+            if getattr(e, "errno", None) in (zmq.EADDRINUSE, 98, 10048):
+                print(f"[ERROR] Port {port} is still in use.\n"
+                      f"➡  Close the conflicting process manually or pick another port.")
+                self.serverSocket.close(0)
+                self.context.term()
+                sys.exit(1)
+            else:
+                raise
+
+        # --- Graceful shutdown handler ---
+        def shutdown_handler(signum, frame):
+            print("\n[INFO] Shutting down Themis server...")
+            try:
+                self.serverSocket.close(0)
+                self.context.term()
+            finally:
+                sys.exit(0)
+
+        signal.signal(signal.SIGINT, shutdown_handler)
+        signal.signal(signal.SIGTERM, shutdown_handler)
 
         self.refImage = None
 
-        while True:
-            data = serverSocket.recv()
-            ## May be a security vulnerability in the future to use pickles. 
-            self.d = pickle.loads(data)
-            instruction = self.d['type']
-            print('Received instruction:', instruction)
+        # --- Main server loop ---
+        try:
+            while True:
+                data = self.serverSocket.recv()
+                self.d = pickle.loads(data)
+                instruction = self.d.get('type', None)
+                print(f"[INFO] Received instruction: {instruction}")
 
-            if instruction == 'ping':
-                reply_message = 'pinged'
+                reply_message = 'ok'
                 reply_data = None
-            elif instruction == 'get_stage_pos':
-                reply_message = 'stage position obtained'
-                reply_data = self.microscope.get_stage_pos()
-            elif instruction == 'HAADF':      
-                reply_data = self.microscope.acquire_haadf(self.d['dwell'], self.d['shape'], self.d['offset'])
-                print('HAADF Data Acquired')
-            elif instruction == 'point_edx':
-                reply_data = self.microscope.acquire_point_EDX(self.d['beamposition'],self.d['eds_dwell'],self.d['dispersion_number'],self.d['spotnumber'])
-                print('EDX Data Acquired')
-            elif instruction == 'point_ed_without_window':
-                reply_data = self.microscope.acquire_point_ed_without_Window(self.d['ExposureTime'],self.d['ImageSize'],self.d['binning'],self.d['spotnumber'])
-                print('Electron Diffraction Acquired')
-            elif instruction == 'HAADF_beampos':
-                reply_data = self.microscope.acquire_haadf_move_beam(self.d['dwell'], self.d['shape'], self.d['offset'],self.d['x'], self.d['y'])
-                print('Haadf Acquired with the beam position')
-            elif instruction == 'move_stage_delta':
-                self.microscope.move_stage_delta(self.d['dX'], self.d['dY'], self.d['dZ'], self.d['dA'], self.d['dB'],self.d['axis'])
-                reply_message = 'stage moved'
-                reply_data = self.microscope.get_stage_pos()
-            elif instruction == 'change_defocus':
-                self.microscope.change_defocus(self.d['df'])
-                reply_message = self.microscope.Proj.Defocus
-            elif instruction == 'set_stem_magnification':
-                self.microscope.set_stem_mangification(self.d['magIndex'])
-                reply_message = 'Magnificationset to {}'.format(self.microscope.Ill.StemMagnification)
-    
 
-            reply_d = {'reply_message': reply_message, 
-                        'reply_data': reply_data}
-            serverSocket.send(pickle.dumps(reply_d))
-            
+                if instruction == 'ping':
+                    reply_message = 'pinged'
+                elif instruction == 'get_stage_pos':
+                    reply_message = 'stage position obtained'
+                    reply_data = self.microscope.get_stage_pos()
+                elif instruction == 'HAADF':
+                    reply_message = 'HAADF acquired'
+                    reply_data = self.microscope.acquire_haadf(
+                        self.d['dwell'], self.d['shape'], self.d['offset']
+                    )
+                elif instruction == 'point_edx':
+                    reply_message = 'EDX acquired'
+                    reply_data = self.microscope.acquire_point_EDX(
+                        self.d['beamposition'], self.d['eds_dwell'],
+                        self.d['dispersion_number'], self.d['spotnumber']
+                    )
+                elif instruction == 'point_ed_without_window':
+                    reply_message = 'ED acquired (no window)'
+                    reply_data = self.microscope.acquire_point_ed_without_Window(
+                        self.d['ExposureTime'], self.d['ImageSize'],
+                        self.d['binning'], self.d['spotnumber']
+                    )
+                elif instruction == 'HAADF_beampos':
+                    reply_message = 'HAADF acquired with beam position'
+                    reply_data = self.microscope.acquire_haadf_move_beam(
+                        self.d['dwell'], self.d['shape'], self.d['offset'],
+                        self.d['x'], self.d['y']
+                    )
+                elif instruction == 'move_stage_delta':
+                    self.microscope.move_stage_delta(
+                        self.d['dX'], self.d['dY'], self.d['dZ'],
+                        self.d['dA'], self.d['dB'], self.d['axis']
+                    )
+                    reply_message = 'stage moved'
+                    reply_data = self.microscope.get_stage_pos()
+                elif instruction == 'change_defocus':
+                    new_df = self.microscope.change_defocus(self.d['df'])
+                    reply_message = f'Defocus changed to {new_df}'
+                elif instruction == 'set_stem_magnification':
+                    self.microscope.set_stem_mangification(self.d['magIndex'])
+                    reply_message = f'Magnification set to {self.microscope.Ill.StemMagnification}'
+                elif instruction == 'RotationCenter':
+                    if 'new_center' in self.d and self.d['new_center'] is not None:
+                        reply_data = self.microscope.rotation_center(self.d['new_center'])
+                        reply_message = 'RotationCenter updated'
+                    else:
+                        reply_data = self.microscope.rotation_center()
+                        reply_message = 'RotationCenter read'
+                else:
+                    reply_message = f'Unknown instruction: {instruction}'
+
+                reply_d = {'reply_message': reply_message, 'reply_data': reply_data}
+                self.serverSocket.send(pickle.dumps(reply_d))
+
+        except Exception as e:
+            print(f"[ERROR] Unexpected server error: {e}")
+            self.serverSocket.close(0)
+            self.context.term()
+            raise
 
 
 

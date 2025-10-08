@@ -453,6 +453,44 @@ class ThemisClient:
         time.sleep(wait)
 
         return mosaic   
+    def get_rotation_center(self, new_center=None):
+        '''
+        Get or set the rotation center of the microscope.
+
+        Parameters
+        ----------
+        new_center : tuple or list, optional
+            The new rotation center to set, given as (X, Y). 
+            If not provided, the current rotation center is returned.
+            Range is +/- 0.2 mrad
+
+        Returns
+        -------
+        dict
+            A dictionary containing the current or updated rotation center:
+            {
+                'type': 'RotationCenter',
+                'X': float,
+                'Y': float
+            }
+        '''
+        # If new_center is provided, set the new rotation center
+        if new_center is not None:
+            self.Ill.RotationCenter.X = new_center[0]
+            self.Ill.RotationCenter.Y = new_center[1]
+
+        # Always read the current values
+        rc = self.Ill.RotationCenter
+        d = {
+            'type': 'RotationCenter',
+            'X': rc.X,
+            'Y': rc.Y,
+        }
+
+        # Send the message and return the response
+        return self.send_traffic(d)
+
+
 
 
 
