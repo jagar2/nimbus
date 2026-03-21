@@ -2,12 +2,13 @@ import sys
 import os
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
-import pickle
 
 # Ensure the parent directory is in the system path so we can import themis_client
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'microscopeControl')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from themis_client import ThemisClient
+from datasave.save import save_quantem, save_hyperspy
 
 def run_themis_client():
     server_host = '192.168.0.24'
@@ -32,8 +33,6 @@ if __name__ == "__main__":
     
     # Call the get_haadf function and store the result in a variable
     haadf_data = control.get_haadf(dwell, shape, offset)
-    with open('haadf_data.pkl', 'wb') as f:
-        pickle.dump(haadf_data,f)
     haadf_image = haadf_data['reply_data'][0]
     pixel_to_meters = haadf_data['reply_data'][1]  # Pixel to spatial unit scale in meters
 
@@ -57,7 +56,27 @@ if __name__ == "__main__":
     ax.set_xlabel('Position (nm)')
     ax.set_ylabel('Position (nm)')
     saveDir = '/home/distillery/distillery_tara/data_storage/drx_regheating_2025_05_09'
-    fig.savefig(os.path.join('/home/distillery/distillery_tara/data_storage/drx_regheating_2025_05_09', 'HAADF_image_1.pdf'), bbox_inches='tight')
+    fig.savefig(os.path.join(saveDir, 'HAADF_image_1.pdf'), bbox_inches='tight')
+
+    # --- Save data ---
+    acq_meta = {'dwell_s': dwell, 'img_shape': shape, 'offset': offset}
+
+    # --- quantem (Zarr) – primary format ---
+    save_quantem(
+        os.path.join(saveDir, 'haadf_1.zip'),
+        haadf_image=haadf_image,
+        pixel_to_m=pixel_to_meters,
+        metadata=acq_meta,
+        mode='o',
+    )
+
+    # --- HyperSpy (.hspy) – optional format ---
+    # save_hyperspy(
+    #     os.path.join(saveDir, 'haadf_1'),
+    #     haadf_image=haadf_image,
+    #     pixel_to_m=pixel_to_meters,
+    #     metadata=acq_meta,
+    # )
 
     ## Test the autofocus:
     Focus = control.auto_focus_bo(dwell, shape, offset,bounds=(-1000*1e-6, 1000*1e-6),num_iterations=10,ucb_factor=2.0,plot_uncertainty=True,saveDir=saveDir)

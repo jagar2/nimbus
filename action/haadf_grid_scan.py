@@ -3,7 +3,7 @@
 """
 Acquire a single HAADF test image to obtain the scale, then acquire a
 tiled HAADF mosaic and store everything (plus parameters) in a single
-HDF5 file.
+quantem-compatible Zarr archive.
 
 author: @Tara Mishra
 """
@@ -11,7 +11,6 @@ author: @Tara Mishra
 import os
 import sys
 import time
-import h5py
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
@@ -20,8 +19,11 @@ import matplotlib.ticker as ticker
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..',
                                     'microscopeControl'))
 sys.path.insert(0, ROOT)
+IO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, IO_ROOT)
 
 from themis_client import ThemisClient          # noqa: E402
+from datasave.save import save_quantem, save_hyperspy # noqa: E402
 # ------------------------------------------------------------------
 
 
@@ -42,7 +44,7 @@ def main():
     wait_after_move = 1.0             # s
     outdir          = '/home/distillery/distillery_tara/data_storage/a_lab_scan_2025_06_05'
     os.makedirs(outdir, exist_ok=True)
-    hdf5_path       = os.path.join(outdir, 'haadf_gridscan_3.hdf5')
+    save_base       = os.path.join(outdir, 'haadf_gridscan_3')
     # -------------------------------------------------------------
 
     client = connect_to_server()
@@ -67,25 +69,37 @@ def main():
     print(f'Grid scan finished in {time.time()-t0:.1f} s')
     # # --------------------------------------------------------------
 
-    # # ------------------------ HDF5 SAVE ---------------------------
-    print(f'Saving data to {hdf5_path}')
-    with h5py.File(hdf5_path, 'w') as f:
-    #     # ---- group “single” --------------------------------------
-        grp_single = f.create_group('single_frame')
-        grp_single.create_dataset('image', data=quick_img, compression='gzip')
-        grp_single.attrs['pixel_to_m'] = pixel_to_m
-        grp_single.attrs['dwell'] = dwell
-        grp_single.attrs['shape'] = img_shape
-        grp_single.attrs['offset'] = offset
+    # # ------------------------ SAVE ---------------------------
+    acq_meta = {
+        'dwell_s':      dwell,
+        'img_shape':    img_shape,
+        'offset':       offset,
+        'bounds_m':     bounds,
+        'n_tiles_x':    n_tiles_x,
+        'n_tiles_y':    n_tiles_y,
+        'pixel_to_m':   pixel_to_m,
+    }
 
-    #     # ---- group “mosaic” --------------------------------------
-        grp_mosaic = f.create_group('mosaic')
-        grp_mosaic.create_dataset('image', data=mosaic, compression='gzip')
-        grp_mosaic.attrs['pixel_to_m'] = pixel_to_m
-        grp_mosaic.attrs['bounds'] = np.array(bounds)
-        grp_mosaic.attrs['tiles_x'] = n_tiles_x
-        grp_mosaic.attrs['tiles_y'] = n_tiles_y
-        grp_mosaic.attrs['dwell']   = dwell
+    # --- quantem (Zarr) – primary format ---
+    save_quantem(
+        save_base + '.zip',
+        haadf_image=quick_img,
+        pixel_to_m=pixel_to_m,
+        mosaic_image=mosaic,
+        mosaic_pixel_to_m=pixel_to_m,
+        metadata=acq_meta,
+        mode='o',
+    )
+
+    # --- HyperSpy (.hspy) – optional format ---
+    # save_hyperspy(
+    #     save_base,
+    #     haadf_image=quick_img,
+    #     pixel_to_m=pixel_to_m,
+    #     mosaic_image=mosaic,
+    #     mosaic_pixel_to_m=pixel_to_m,
+    #     metadata=acq_meta,
+    # )
     # # --------------------------------------------------------------
 
     # # ------------------------ PLOT MOSAIC -------------------------

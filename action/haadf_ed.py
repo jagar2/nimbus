@@ -6,8 +6,10 @@ import numpy as np
 
 # Ensure the parent directory is in the system path so we can import themis_client
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'microscopeControl')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from themis_client import ThemisClient
+from datasave.save import save_quantem, save_hyperspy
 
 def run_themis_client():
     server_host = '192.168.0.24'
@@ -93,3 +95,34 @@ if __name__ == "__main__":
 
     fig2.savefig(os.path.join(outfolder, 'ed_pattern_beam1.pdf'), bbox_inches='tight')  # Updated file name
     plt.close(fig2)
+
+    # --- Save data ---
+    acq_meta = {
+        'dwell_s':       dwell,
+        'beam_x_m':      beam_x_m,
+        'beam_y_m':      beam_y_m,
+        'ed_exposure_s': exposure_time,
+        'ed_binning':    binning,
+    }
+    save_base = os.path.join(outfolder, 'beam1')
+
+    # --- quantem (Zarr) – primary format ---
+    save_quantem(
+        save_base + '.zip',
+        haadf_image=haadf_image,
+        pixel_to_m=pixel_to_meters,
+        ed_image=ed_image,
+        pixel_to_inv_nm=pixel_to_inverse_nm,
+        metadata=acq_meta,
+        mode='o',
+    )
+
+    # --- HyperSpy (.hspy) – optional format ---
+    # save_hyperspy(
+    #     save_base,
+    #     haadf_image=haadf_image,
+    #     pixel_to_m=pixel_to_meters,
+    #     ed_image=ed_image,
+    #     pixel_to_inv_nm=pixel_to_inverse_nm,
+    #     metadata=acq_meta,
+    # )
