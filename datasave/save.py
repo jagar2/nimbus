@@ -263,6 +263,17 @@ def save_hyperspy(
     """
     import hyperspy.api as hs
 
+    # HyperSpy v2 moved EDS signals to the separate `exspy` package.
+    # Fall back to a plain Signal1D if exspy is not installed.
+    try:
+        import exspy
+        EDSTEMSpectrum = exspy.signals.EDSTEMSpectrum
+    except Exception:
+        try:
+            EDSTEMSpectrum = hs.signals.EDSTEMSpectrum
+        except AttributeError:
+            EDSTEMSpectrum = hs.signals.Signal1D
+
     base = str(Path(path).with_suffix(''))
     meta = metadata or {}
 
@@ -321,7 +332,7 @@ def save_hyperspy(
         print(f"Saved HyperSpy ED → {out}")
 
     if eds_spectrum is not None:
-        sig = hs.signals.EDSTEMSpectrum(eds_spectrum.astype(float))
+        sig = EDSTEMSpectrum(eds_spectrum.astype(float))
         sig.metadata.General.title = 'EDS'
         ax = sig.axes_manager.signal_axes[0]
         ax.name = 'Energy'
