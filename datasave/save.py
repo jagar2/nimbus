@@ -54,7 +54,8 @@ def _haadf_to_dataset2d(haadf_image, pixel_to_m, name='HAADF', metadata=None):
         units=['m', 'm'],
         signal_units='counts',
     )
-    ds.metadata = dict(metadata) if metadata else {}
+    if metadata:
+        ds.metadata.update(metadata)
     return ds
 
 
@@ -70,7 +71,8 @@ def _ed_to_dataset2d(ed_image, pixel_to_inv_nm, name='ElectronDiffraction', meta
         units=['1/nm', '1/nm'],
         signal_units='counts',
     )
-    ds.metadata = dict(metadata) if metadata else {}
+    if metadata:
+        ds.metadata.update(metadata)
     return ds
 
 
@@ -86,7 +88,8 @@ def _eds_to_dataset(spectrum, dispersion_ev, name='EDS', metadata=None):
         units=['eV'],
         signal_units='counts',
     )
-    ds.metadata = dict(metadata) if metadata else {}
+    if metadata:
+        ds.metadata.update(metadata)
     return ds
 
 
