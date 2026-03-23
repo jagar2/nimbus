@@ -236,21 +236,33 @@ def plot_eds_spectrum_from_hspy(
     dpi : int
         Output DPI.
     """
-    # Approximate Kα energies (keV) for common elements.
-    # HyperSpy's get_lines_intensity picks the best line automatically;
-    # these are used only for the plot markers.
-    ka_lookup_keV = {
-        'Na': 1.041, 'Mg': 1.254, 'Al': 1.487, 'Si': 1.740,
-        'P':  2.013, 'S':  2.307, 'Cl': 2.622, 'K':  3.313,
-        'Ca': 3.690, 'Ti': 4.508, 'V':  4.952, 'Cr': 5.411,
-        'Mn': 5.898, 'Fe': 6.400, 'Co': 6.924, 'Ni': 7.471,
-        'Cu': 8.040, 'Zn': 8.638, 'Zr': 2.042,   # Zr Lα (Ka ~15.7 keV)
-        'Nb': 2.166, 'Mo': 2.293,
-    }
-
     sig = _load_eds(base_path)
-    ax_e = sig.axes_manager.signal_axes[0]
 
+    # Ask HyperSpy which lines it selects for ELEMENTS — exactly the same
+    # lines used during integration — and look up their energies from the
+    # built-in element database.
+    sig.add_elements(ELEMENTS)
+    if XRAY_LINES is not None:
+        sig.set_lines(XRAY_LINES)
+
+    # {line_name: (element, energy_keV, display_label)}  e.g. 'Hf_La': ('Hf', 7.899, 'Hf Lα')
+    line_markers = {}
+    _greek = {'K': 'Kα', 'L': 'Lα', 'M': 'Mα'}
+    try:
+        for line in sig.metadata.Sample.xray_lines:
+            el, ltype = line.split('_')
+            try:
+                energy = float(
+                    hs.material.elements[el].Atomic_properties.Xray_lines[ltype].energy_keV
+                )
+                label = f'{el} {_greek.get(ltype[0], ltype)}'
+                line_markers[line] = (energy, label)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    ax_e = sig.axes_manager.signal_axes[0]
     edx        = np.asarray(sig.data).ravel()
     scale_keV  = ax_e.scale
     offset_keV = ax_e.offset
@@ -276,10 +288,8 @@ def plot_eds_spectrum_from_hspy(
     ymax = np.nanmax(edx_plot) if not logy else np.nanmax(edx_plot[edx_plot > 0])
     y_alpha = ymax * (0.95 if not logy else 0.6)
 
-    for el in ELEMENTS:
-        E = ka_lookup_keV.get(el)
-        if E is not None and energy_keV_range[0] <= E <= energy_keV_range[1]:
-            lbl = f'{el} Lα' if el == 'Zr' else f'{el} Kα'
+    for _line, (E, lbl) in line_markers.items():
+        if energy_keV_range[0] <= E <= energy_keV_range[1]:
             ax.axvline(E, linestyle='--', linewidth=1)
             ax.text(E, y_alpha, lbl, rotation=90, va='top', ha='right', fontsize=14)
 
