@@ -23,14 +23,14 @@ import matplotlib.ticker as ticker
 # *** USER CONFIGURATION ***
 # ---------------------------------------------------------------------------
 
-DataPath     = '/Users/tarawork/Library/CloudStorage/GoogleDrive-tpmishra@lbl.gov/My Drive/LBL_EXP/exp_data_after_2024_May_14/automateEM/drx_1100_NoQ_2025_08_04'
-AnalysisPath = 'analysis_figures'
+DataPath     = '/home/distillery/distillery_tara/data_storage/nasicon_test_2026_03_23'
+AnalysisPath = '/home/distillery/distillery_tara/data_storage/nasicon_test_2026_03_23/analysis_2'
 
 # Elements to quantify (edit freely)
-ELEMENTS = ['Na', 'P', 'Ti', 'Zr']
+ELEMENTS = ['Na', 'Sn', 'Ti', 'Zr']
 
 # All ratios are computed as  <element> / REFERENCE_ELEMENT
-REFERENCE_ELEMENT = 'Ti'
+REFERENCE_ELEMENT = 'Sn'
 
 # X-ray lines to use for integration.
 # Set to None to let HyperSpy pick the strongest line for each element
@@ -40,7 +40,7 @@ XRAY_LINES = None
 
 # Minimum counts threshold: both the element AND the reference must exceed
 # this value for a ratio to be considered reliable.
-MIN_COUNTS = 100
+MIN_COUNTS = 50
 
 # ---------------------------------------------------------------------------
 # Derived config (do not edit)
