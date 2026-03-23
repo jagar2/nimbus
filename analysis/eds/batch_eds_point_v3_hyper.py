@@ -253,7 +253,7 @@ def plot_eds_spectrum_from_hspy(
             el, ltype = line.split('_')
             try:
                 energy = float(
-                    hs.material.elements[el].Atomic_properties.Xray_lines[ltype].energy_keV
+                    hs.material.elements[el].Atomic_properties.Xray_lines[ltype]['energy (keV)']
                 )
                 label = f'{el} {_greek.get(ltype[0], ltype)}'
                 line_markers[line] = (energy, label)
