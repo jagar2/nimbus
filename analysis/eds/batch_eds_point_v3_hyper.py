@@ -23,14 +23,14 @@ import matplotlib.ticker as ticker
 # *** USER CONFIGURATION ***
 # ---------------------------------------------------------------------------
 
-DataPath     = '/home/distillery/distillery_tara/data_storage/nasicon_test_2026_03_23'
-AnalysisPath = '/home/distillery/distillery_tara/data_storage/nasicon_test_2026_03_23/analysis_2'
+DataPath     = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25'
+AnalysisPath = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25/analysis_2'
 
 # Elements to quantify (edit freely)
-ELEMENTS = ['Na', 'Sn', 'Ti', 'Zr']
+ELEMENTS = ['Mn','Ti','O']
 
 # All ratios are computed as  <element> / REFERENCE_ELEMENT
-REFERENCE_ELEMENT = 'Sn'
+REFERENCE_ELEMENT = 'Mn'
 
 # X-ray lines to use for integration.
 # Set to None to let HyperSpy pick the strongest line for each element
