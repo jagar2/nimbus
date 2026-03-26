@@ -632,23 +632,25 @@ class TIA_control():
             rc.Y = new_center[1]
             return {"X": rc.X, "Y": rc.Y}  # return updated values for confirmation
 
-    # ScreenPosition enum values from TEMScripting COM API:
-    #   spUP = 1, spDown = 2, spUnknown = 3
-    _SCREEN_UP   = 1
-    _SCREEN_DOWN = 2
+    # microscope.Camera.MainScreen values (verified on instrument):
+    #   1 = screen in motion (never set)
+    #   2 = screen UP
+    #   3 = screen DOWN
+    _SCREEN_UP   = 2
+    _SCREEN_DOWN = 3
 
     def screen_up(self):
-        """Raise the fluorescent screen (spUP)."""
-        self._microscope.Camera.Screen = self._SCREEN_UP
+        """Raise the fluorescent screen (MainScreen = 2)."""
+        self._microscope.Camera.MainScreen = self._SCREEN_UP
 
     def screen_down(self):
-        """Lower the fluorescent screen (spDown)."""
-        self._microscope.Camera.Screen = self._SCREEN_DOWN
+        """Lower the fluorescent screen (MainScreen = 3)."""
+        self._microscope.Camera.MainScreen = self._SCREEN_DOWN
 
     def get_screen_position(self):
-        """Return current screen position as a string: 'up', 'down', or 'unknown'."""
-        pos = self._microscope.Camera.Screen
-        return {self._SCREEN_UP: 'up', self._SCREEN_DOWN: 'down'}.get(pos, 'unknown')
+        """Return current screen position as a string: 'up', 'down', or 'moving'."""
+        pos = self._microscope.Camera.MainScreen
+        return {self._SCREEN_UP: 'up', self._SCREEN_DOWN: 'down', 1: 'moving'}.get(pos, 'unknown')
 
 
 
