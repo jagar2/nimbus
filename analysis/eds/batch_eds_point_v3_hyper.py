@@ -24,7 +24,7 @@ import matplotlib.ticker as ticker
 # ---------------------------------------------------------------------------
 
 DataPath     = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25'
-AnalysisPath = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25/analysis_2'
+AnalysisPath = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25/analysis_4'
 
 # Elements to quantify (edit freely)
 ELEMENTS = ['Mn','Ti','O']
@@ -163,9 +163,10 @@ def plot_ratio_histograms(ratios, savedir, dpi=300):
 
         fig, ax = plt.subplots(1, 1, figsize=(9.5, 5))
         if clean:
-            ax.hist(clean, bins=30, color='royalblue', edgecolor='black')
+            ax.hist(clean, bins=2000, color='royalblue', edgecolor='black')
         ax.set_xlabel(f'{el} / {REFERENCE_ELEMENT} Intensity Ratio', fontsize=24)
         ax.set_ylabel('Count', fontsize=24)
+        ax.set_xlim(0,1)
         ax.set_title(
             f'{el}/{REFERENCE_ELEMENT}  (n={n_eligible}, mean={mean_val:.3f})',
             fontsize=20
