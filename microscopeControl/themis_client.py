@@ -494,6 +494,23 @@ class ThemisClient:
 
 
 
+    def screen_up(self):
+        '''Raise the fluorescent screen.'''
+        d = {'type': 'screen_up'}
+        return self.send_traffic(d)
+
+    def screen_down(self):
+        '''Lower the fluorescent screen.'''
+        d = {'type': 'screen_down'}
+        return self.send_traffic(d)
+
+    def get_screen_position(self):
+        '''Return current screen position: "up", "down", or "unknown".'''
+        d = {'type': 'get_screen_position'}
+        response = self.send_traffic(d)
+        return response['reply_data']
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--serverhost', action='store', type=str, default='localhost', help='server host')

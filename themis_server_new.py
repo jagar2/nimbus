@@ -632,8 +632,25 @@ class TIA_control():
             rc.Y = new_center[1]
             return {"X": rc.X, "Y": rc.Y}  # return updated values for confirmation
 
+    # ScreenPosition enum values from TEMScripting COM API:
+    #   spUP = 1, spDown = 2, spUnknown = 3
+    _SCREEN_UP   = 1
+    _SCREEN_DOWN = 2
 
-        
+    def screen_up(self):
+        """Raise the fluorescent screen (spUP)."""
+        self._microscope.Camera.Screen = self._SCREEN_UP
+
+    def screen_down(self):
+        """Lower the fluorescent screen (spDown)."""
+        self._microscope.Camera.Screen = self._SCREEN_DOWN
+
+    def get_screen_position(self):
+        """Return current screen position as a string: 'up', 'down', or 'unknown'."""
+        pos = self._microscope.Camera.Screen
+        return {self._SCREEN_UP: 'up', self._SCREEN_DOWN: 'down'}.get(pos, 'unknown')
+
+
 
 class themis_server():
     def __init__(self, port, rpchost, rpcport, SIM=False, Test=False, TIA=True):
@@ -731,6 +748,15 @@ class themis_server():
                     else:
                         reply_data = self.microscope.rotation_center()
                         reply_message = 'RotationCenter read'
+                elif instruction == 'screen_up':
+                    self.microscope.screen_up()
+                    reply_message = 'screen up'
+                elif instruction == 'screen_down':
+                    self.microscope.screen_down()
+                    reply_message = 'screen down'
+                elif instruction == 'get_screen_position':
+                    reply_data = self.microscope.get_screen_position()
+                    reply_message = f'screen position: {reply_data}'
                 else:
                     reply_message = f'Unknown instruction: {instruction}'
 
