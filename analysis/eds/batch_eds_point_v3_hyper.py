@@ -163,7 +163,7 @@ def plot_ratio_histograms(ratios, savedir, dpi=300):
 
         fig, ax = plt.subplots(1, 1, figsize=(9.5, 5))
         if clean:
-            ax.hist(clean, bins=10, color='royalblue', edgecolor='black')
+            ax.hist(clean, bins=30, color='royalblue', edgecolor='black')
         ax.set_xlabel(f'{el} / {REFERENCE_ELEMENT} Intensity Ratio', fontsize=24)
         ax.set_ylabel('Count', fontsize=24)
         ax.set_title(
