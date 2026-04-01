@@ -23,8 +23,8 @@ import matplotlib.ticker as ticker
 # *** USER CONFIGURATION ***
 # ---------------------------------------------------------------------------
 
-DataPath     = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25'
-AnalysisPath = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_03_25/analysis_4'
+DataPath     = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_04_01'
+AnalysisPath = '/home/distillery/distillery_tara/data_storage/DRX_AQ_ELEE_2026_04_01/analysis_1'
 
 # Elements to quantify (edit freely)
 ELEMENTS = ['Mn','Ti','O']
