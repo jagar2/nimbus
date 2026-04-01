@@ -96,26 +96,29 @@ def _eds_to_dataset(spectrum, dispersion_ev, name='EDS', metadata=None):
 # ---------------------------------------------------------------------------
 # Container class for multi-modal acquisitions
 # ---------------------------------------------------------------------------
+# Must be at module level so quantem's deserialiser can locate it by the
+# fully-qualified name  'datasave.save.ThemisAcquisition'.
 
-class _ThemisAcquisition:
-    """
-    Thin wrapper that bundles multiple quantem Datasets from a single
-    acquisition.  Inherits AutoSerialize so that .save() serialises all
-    modalities at once.
+try:
+    from quantem.core.io.serialize import AutoSerialize as _AutoSerialize
 
-    The class is defined at module level so that quantem's deserialiser can
-    reconstruct it by its fully-qualified name.
-    """
-
-
-def _make_acquisition_class():
-    """Return a fresh AutoSerialize-backed container class."""
-    from quantem.core.io.serialize import AutoSerialize
-
-    class ThemisAcquisition(AutoSerialize):
+    class ThemisAcquisition(_AutoSerialize):
         """Multi-modal TEM acquisition container (quantem-compatible)."""
 
-    return ThemisAcquisition
+except Exception:
+    # quantem not installed — define a plain placeholder so the rest of the
+    # module can be imported without error.
+    class ThemisAcquisition:  # type: ignore[no-redef]
+        """Placeholder when quantem is not installed."""
+
+# Backward compatibility: files saved with the old factory function have
+#   class_name = '_make_acquisition_class.<locals>.ThemisAcquisition'
+# quantem resolves the class via getattr(module, class_name), so registering
+# the old name as a module-level alias makes old archives loadable.
+import sys as _sys
+setattr(_sys.modules[__name__],
+        '_make_acquisition_class.<locals>.ThemisAcquisition',
+        ThemisAcquisition)
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +182,6 @@ def save_quantem(
     compression_level : int
         Zstandard compression level 0–9 (0 = none, 4 = default).
     """
-    ThemisAcquisition = _make_acquisition_class()
     acq = ThemisAcquisition()
     acq.metadata = metadata or {}
 
