@@ -109,6 +109,40 @@ class ThemisClient:
         }
         # Send the message and return the response
         return self.send_traffic(d)
+
+    def acquire_haadf_live_scan(self, dwell, shape, offset):
+        '''
+        Start HAADF live scan
+        
+        Parameters
+        ----------
+        dwell : float
+            The dwell time for the image acquisition.
+        shape : tuple
+            The shape of the image to be acquired.
+        offset : tuple
+            The offset for the image acquisition.
+        '''
+        # Create the message dictionary
+        d = {
+            'type': 'acquire_haadf_live_scan',
+            'dwell': dwell,
+            'shape': shape,
+            'offset': offset,
+        }
+        # Send the message and return the response
+        return self.send_traffic(d)
+    
+    def stop_haadf_live_scan(self):
+        '''
+        Stop HAADF live scan
+        '''
+        # Create the message dictionary
+        d = {
+            'type': 'stop_haadf_live_scan',
+        }
+        # Send the message and return the response
+        return self.send_traffic(d)
     
     def get_haadf_beampos(self, dwell, shape, offset,beampos):
         '''
@@ -208,9 +242,16 @@ class ThemisClient:
         '''
         
         # Now only xy axis is operational
+        
+        if not any([dX, dY, dZ, dA, dB]):
+            print("No movement done")
+            return "No movement done"
 
         if dX != 0 or dY!=0:
             axis = 3
+
+        elif dA != 0:
+            axis = 8
         else:
             print("This movement has not been coded yet")
             return "This movement has not been coded yet"
@@ -489,9 +530,6 @@ class ThemisClient:
 
         # Send the message and return the response
         return self.send_traffic(d)
-
-
-
 
 
     def screen_up(self):
