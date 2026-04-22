@@ -320,6 +320,51 @@ class TIA_control():
         self.Acq.RemoveAllAcqDevices()
         return image_data, calX, calY, unitName
 
+    def acquire_haadf_live_scan(self, dwell, shape, offset=(0,0)):
+        detector_haadf = self.Acq.Detectors(0)
+        self.Acq.AddAcqDevice(detector_haadf)
+
+        sizeX = shape[0]
+        sizeY = shape[1]
+        centerX = offset[0]
+        centerY = offset[1]
+
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        window_name = 'HAADF Live Scan'
+        self.create_or_set_display_window(sizeX,sizeY,window_name)
+
+        if not self.AcqManager.DoesSetupExist(window_name):
+            self.AcqManager.AddSetup(window_name)
+        self.AcqManager.SelectSetup(window_name)
+        scrange = self.TIA.ScanningServer().GetTotalScanRange
+        length = np.maximum(sizeX, sizeY)
+        startX = scrange.StartX/length*sizeX
+        endX = scrange.EndX/length*sizeX
+        startY = scrange.StartY/length*sizeY
+        endY = scrange.EndY/length*sizeY
+        resolution = (endX-startX)/sizeX
+        self.TIA.ScanningServer().SetFrameScan(self.TIA.Range2D(startX,startY,endX,endY), resolution) # can resolution be different in x and y?
+        self.TIA.ScanningServer().DwellTime = dwell
+
+        calX = self.TIA.ScanningServer().ScanResolution
+        calY = self.TIA.ScanningServer().ScanResolution
+
+        # Needed in case someone runs search between Automation searches
+        self.TIA.ScanningServer().AcquireMode = 0 #0=continuous, 1=single
+        self.TIA.ScanningServer().ScanMode = 2 #0=spot, 1=line, 2=frame
+
+        self.AcqManager.LinkSignal('Analog3', self.d1.Image)
+        self.Ill.BeamBlanked = False
+        self.AcqManager.Start()
+    
+    def stop_haadf_live_scan(self):
+        if self.AcqManager.IsAcquiring:
+            self.AcqManager.Stop()
+        self.Ill.BeamBlanked = True
+        self.AcqManager.unlinkAllSignals()
+        self.Acq.RemoveAllAcqDevices()
+
     def acquire_point_ed(self, ExposureTime=0.1, ImageSize=2,binning=2):
         '''
         Acquire electron diffraction pattern.
@@ -759,6 +804,12 @@ class themis_server():
                 elif instruction == 'get_screen_position':
                     reply_data = self.microscope.get_screen_position()
                     reply_message = f'screen position: {reply_data}'
+                elif instruction == 'acquire_haadf_live_scan':
+                    reply_data = self.microscope.acquire_haadf_live_scan(self.d['dwell'], self.d['shape'], self.d['offset'])
+                    reply_message = 'HAADF live scan acquiring'
+                elif instruction == 'stop_haadf_live_scan':
+                    reply_data = self.microscope.stop_haadf_live_scan()
+                    reply_message = 'HAADF live scan stopped'
                 else:
                     reply_message = f'Unknown instruction: {instruction}'
 
