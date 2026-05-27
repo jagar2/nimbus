@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+
+from .types import (
+    DiffractionFrame,
+    EDSSpectrum,
+    HAADFFrame,
+    ScreenPosition,
+    StagePosition,
+)
+
+
+@runtime_checkable
+class STEMImager(Protocol):
+    def acquire_haadf(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        park_beam_at: tuple[float, float] | None = None,
+    ) -> HAADFFrame: ...
+
+
+@runtime_checkable
+class EDSSpectrometer(Protocol):
+    def acquire_eds(
+        self,
+        beam_position: tuple[float, float],
+        dwell: float,
+        dispersion_index: int = ...,
+        spot_size: int = ...,
+    ) -> EDSSpectrum: ...
+
+
+@runtime_checkable
+class Diffractor(Protocol):
+    def acquire_ed(
+        self,
+        exposure: float,
+        image_size: int = ...,
+        binning: int = ...,
+        spot_size: int = ...,
+    ) -> DiffractionFrame: ...
+
+
+@runtime_checkable
+class Tiltable(Protocol):
+    def move_stage_by(
+        self,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        da: float = 0.0,
+        db: float = 0.0,
+    ) -> StagePosition: ...
+
+    def get_stage_position(self) -> StagePosition: ...
+
+
+class DualTiltable(Tiltable, Protocol):
+    """Both alpha and beta tilt usable. Runtime detection (via Stage.Holder)
+    lands in PR 2; for now this is a marker subclass of Tiltable."""
+
+
+@runtime_checkable
+class LiveScannable(Protocol):
+    def start_live_scan(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+    ) -> None: ...
+
+    def stop_live_scan(self) -> None: ...
+
+
+@runtime_checkable
+class FocusControl(Protocol):
+    def set_defocus(self, df_m: float) -> float: ...
+
+    def change_defocus(self, df_m: float) -> float: ...
+
+
+@runtime_checkable
+class ScreenControl(Protocol):
+    def screen_up(self) -> None: ...
+
+    def screen_down(self) -> None: ...
+
+    def get_screen_position(self) -> ScreenPosition: ...
