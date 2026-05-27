@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from fourdstem_eds.microscopes.base import TFSMicroscopeBase
+from fourdstem_eds.microscopes.tfs.base import TFSMicroscopeBase
 from fourdstem_eds.microscopes.capabilities import (
     Diffractor,
     EDSSpectrometer,

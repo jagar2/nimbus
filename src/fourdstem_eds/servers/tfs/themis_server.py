@@ -1,0 +1,562 @@
+"""TFS Themis server — runs on the microscope PC; talks COM, speaks ZMQ.
+
+Originally written by Tara Mishra (LBL) as ``themis_server_new.py`` for the
+NCEM Themis. This module ports that code into the ``fourdstem_eds`` package
+with the following changes:
+
+  - typo fix:   ``set_stem_mangification`` → ``set_stem_magnification``
+  - typo fix:   ``Acqparams.ExpsosureTime`` → ``Acqparams.ExposureTime``
+                (previously silently dropped the exposure-time value)
+  - case fix:   ``Ill.SpotsizeIndex`` vs ``SpotSizeIndex`` — unified on
+                ``SpotsizeIndex`` (the TLB-defined name)
+  - new route:  ``set_defocus`` (absolute defocus, so client-side autofocus
+                can drive an absolute Bayesian search rather than incremental)
+  - new route:  ``probe_spec`` (returns COM-discoverable instrument metadata
+                for client-side ``InstrumentSpec`` — used by Phase 1.5
+                runtime probing)
+  - safer:      HAADF detector and ED camera looked up by name (`Info.Name`)
+                rather than hardcoded ``Item(0)``
+
+Foot-gun warning: ``ESVision.Application`` exposes a ``.Microscope()`` server
+with read/write properties ``StemMagnification``, ``HighTension``, etc. Those
+writes change TIA's own opinion of the column for image-header purposes — they
+do **not** drive the column. Use ``TEMScripting.Instrument`` (``self._scope``)
+for all column control. This module never writes through ``self._tia.Microscope()``.
+
+Run on the Themis PC:
+
+    python -m fourdstem_eds.servers.tfs.themis_server --port 7001
+"""
+
+from __future__ import annotations
+
+import argparse
+import pickle
+import signal
+import sys
+
+import numpy as np
+
+# COM imports are guarded so this module is at least *importable* on dev
+# machines (where comtypes can't bind to anything). Construction of
+# ``TIAControl`` still fails outside Windows + TIA, which is the right
+# behaviour — only the microscope PC should be instantiating it.
+try:
+    from comtypes.client import CreateObject
+    from comtypes.safearray import safearray_as_ndarray
+
+    _HAS_COMTYPES = True
+except ImportError:  # pragma: no cover — server is Windows-only
+    CreateObject = None  # type: ignore[assignment]
+    safearray_as_ndarray = None  # type: ignore[assignment]
+    _HAS_COMTYPES = False
+
+import zmq
+
+
+# --- Stage axis mask constants (TEMScripting StageAxes enum) -------------
+AXIS_X = 1
+AXIS_Y = 2
+AXIS_XY = 3
+AXIS_Z = 4
+AXIS_A = 8
+AXIS_B = 16
+
+# --- TIA enum constants --------------------------------------------------
+# Names are documented in the auto-generated comtypes wrappers; integer
+# values verified against `_A95A2BC4_..._0_1_0.py` in the FEI venv snapshot.
+TIA_ACQUIRE_MODE_CONTINUOUS = 0
+TIA_ACQUIRE_MODE_SINGLE = 1
+TIA_SCAN_MODE_SPOT = 0
+TIA_SCAN_MODE_LINE = 1
+TIA_SCAN_MODE_FRAME = 2
+
+# --- Camera.MainScreen ScreenPosition enum -------------------------------
+SCREEN_MOVING = 1
+SCREEN_UP = 2
+SCREEN_DOWN = 3
+
+
+class TIAControl:
+    """Thin Pythonic wrapper around the four FEI/TFS COM objects used by
+    the Themis acquisition stack: TEMScripting.Instrument + ESVision.Application
+    (XrayServer / AcquisitionManager / ScanningServer / CCDServer).
+
+    Methods correspond 1:1 to ZMQ message ``type`` values dispatched by
+    ``themis_server.main``. They return raw tuples / primitives suitable for
+    pickling onto the wire; the client (``TFSMicroscopeBase``) parses them
+    into typed dataclasses.
+    """
+
+    def __init__(self) -> None:
+        if not _HAS_COMTYPES:
+            raise RuntimeError(
+                "comtypes is unavailable — TIAControl can only run on the "
+                "microscope PC."
+            )
+        self._scope = CreateObject("TEMScripting.Instrument")
+        self._tia = CreateObject("ESVision.Application")
+        self._acq = self._scope.Acquisition
+        self._ill = self._scope.Illumination
+        self._proj = self._scope.Projection
+        self._stage = self._scope.Stage
+        self._cam = self._scope.Camera
+        self._acq_manager = self._tia.AcquisitionManager()
+        self._xray = self._tia.XrayServer()
+        self._ccd = self._tia.CCDServer()
+        self._scan = self._tia.ScanningServer()
+
+        self._acq.RemoveAllAcqDevices()
+
+    # ----- internal helpers ----------------------------------------------
+
+    def _detector_by_name(self, name: str):
+        detectors = self._acq.Detectors
+        for i in range(detectors.Count):
+            d = detectors.Item(i)
+            if d.Info.Name == name:
+                return d
+        names = [detectors.Item(i).Info.Name for i in range(detectors.Count)]
+        raise KeyError(f"Detector {name!r} not found. Available: {names!r}")
+
+    def _camera_by_name(self, name: str):
+        cameras = self._acq.Cameras
+        for i in range(cameras.Count):
+            c = cameras.Item(i)
+            if c.Info.Name == name:
+                return c
+        names = [cameras.Item(i).Info.Name for i in range(cameras.Count)]
+        raise KeyError(f"Camera {name!r} not found. Available: {names!r}")
+
+    def _ensure_window(self, sizeX: int, sizeY: int, window_name: str) -> None:
+        win_names = self._tia.DisplayWindowNames()
+        for i in range(win_names.count):
+            if win_names[i] == window_name:
+                self._w2d = self._tia.FindDisplayWindow(window_name)
+                self._d1 = self._w2d.FindDisplay("Image 1 Display")
+                self._tia.ActivateDisplayWindow(window_name)
+                if self._d1 is not None:
+                    self._disp = self._d1.Image
+                else:
+                    self._d1 = self._w2d.addDisplay("Image 1 Display", 0, 0, 3, 1)
+                    self._disp = self._d1.AddImage(
+                        "Image 1", sizeX, sizeY, self._tia.Calibration2D(0, 0, 1, 1, 0, 0)
+                    )
+                return
+        self._w2d = self._tia.AddDisplayWindow()
+        self._w2d.name = window_name
+        self._d1 = self._w2d.addDisplay("Image 1 Display", 0, 0, 3, 1)
+        self._disp = self._d1.AddImage(
+            "Image 1", sizeX, sizeY, self._tia.Calibration2D(0, 0, 1, 1, 0, 0)
+        )
+        self._tia.ActivateDisplayWindow(window_name)
+
+    def _ensure_edx_window(self, window_name: str) -> None:
+        win_names = self._tia.DisplayWindowNames()
+        for i in range(win_names.count):
+            if win_names[i] == window_name:
+                self._w_edx = self._tia.FindDisplayWindow(window_name)
+                self._d_edx = self._w_edx.FindDisplay("EDX Display")
+                self._tia.ActivateDisplayWindow(window_name)
+                if self._d_edx is not None:
+                    self._pr1 = self._d_edx.FindObject("EDX Spectrum")
+                else:
+                    self._d_edx = self._w_edx.addDisplay("EDX Display", 2, 2, 3, 1)
+                    self._pr1 = self._d_edx.AddSpectrum(
+                        "EDX Spectrum", 4000, self._tia.Calibration1D(0, 1, 0)
+                    )
+                return
+        self._w_edx = self._tia.AddDisplayWindow()
+        self._w_edx.name = window_name
+        self._d_edx = self._w_edx.addDisplay("EDX Display", 2, 2, 3, 1)
+        self._pr1 = self._d_edx.AddSpectrum(
+            "EDX Spectrum", 4000, self._tia.Calibration1D(0, 1, 0)
+        )
+        self._tia.ActivateDisplayWindow(window_name)
+
+    # ----- column / stage state ------------------------------------------
+
+    def get_stage_pos(self):
+        p = self._stage.Position
+        return p.X, p.Y, p.Z, p.A, p.B
+
+    def move_stage_delta(
+        self, dX=0.0, dY=0.0, dZ=0.0, dA=0.0, dB=0.0, axis=AXIS_XY
+    ):
+        p = self._stage.Position
+        p.X += float(dX)
+        p.Y += float(dY)
+        p.Z += float(dZ)
+        p.A += float(dA)
+        p.B += float(dB)
+        self._stage.GoTo(p, axis)
+        new = self._stage.Position
+        return new.X, new.Y, new.Z, new.A, new.B
+
+    def change_defocus(self, df: float) -> float:
+        self._proj.Defocus = float(self._proj.Defocus) + float(df)
+        return float(self._proj.Defocus)
+
+    def set_defocus(self, df: float) -> float:
+        """Absolute defocus setter — used by the client-side autofocus loop."""
+        self._proj.Defocus = float(df)
+        return float(self._proj.Defocus)
+
+    def set_stem_magnification(self, mag: float) -> float:
+        self._ill.StemMagnification = float(mag)
+        return float(self._proj.Magnification)
+
+    def rotation_center(self, new_center=None) -> dict[str, float]:
+        rc = self._ill.RotationCenter
+        if new_center is not None:
+            rc.X = float(new_center[0])
+            rc.Y = float(new_center[1])
+        return {"X": rc.X, "Y": rc.Y}
+
+    # ----- screen --------------------------------------------------------
+
+    def screen_up(self) -> None:
+        self._cam.MainScreen = SCREEN_UP
+
+    def screen_down(self) -> None:
+        self._cam.MainScreen = SCREEN_DOWN
+
+    def get_screen_position(self) -> str:
+        pos = self._cam.MainScreen
+        return {SCREEN_UP: "up", SCREEN_DOWN: "down", SCREEN_MOVING: "moving"}.get(
+            pos, "unknown"
+        )
+
+    # ----- HAADF ---------------------------------------------------------
+
+    def acquire_haadf(self, dwell, shape, offset=(0, 0)):
+        self._acq.AddAcqDevice(self._detector_by_name("HAADF"))
+        sizeX, sizeY = int(shape[0]), int(shape[1])
+        if self._acq_manager.IsAcquiring:
+            self._acq_manager.Stop()
+        self._ensure_window(sizeX, sizeY, "HAADF")
+        if not self._acq_manager.DoesSetupExist("HAADF"):
+            self._acq_manager.AddSetup("HAADF")
+        self._acq_manager.SelectSetup("HAADF")
+        scrange = self._scan.GetTotalScanRange
+        length = np.maximum(sizeX, sizeY)
+        startX = scrange.StartX / length * sizeX
+        endX = scrange.EndX / length * sizeX
+        startY = scrange.StartY / length * sizeY
+        endY = scrange.EndY / length * sizeY
+        resolution = (endX - startX) / sizeX
+        self._scan.SetFrameScan(
+            self._tia.Range2D(startX, startY, endX, endY), resolution
+        )
+        self._scan.DwellTime = float(dwell)
+        calX = self._scan.ScanResolution
+        calY = self._scan.ScanResolution
+        self._scan.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
+        self._scan.ScanMode = TIA_SCAN_MODE_FRAME
+        self._acq_manager.LinkSignal("Analog3", self._d1.Image)
+        self._ill.BeamBlanked = False
+        self._acq_manager.Start()
+        while self._acq_manager.IsAcquiring:
+            pass
+        self._ill.BeamBlanked = True
+        image_data = np.array(self._disp.Data.Array)
+        unit_name = self._d1.SpatialUnit.unitString
+        self._acq_manager.unlinkAllSignals()
+        self._acq.RemoveAllAcqDevices()
+        return image_data, calX, calY, unit_name
+
+    def acquire_haadf_move_beam(self, dwell, shape, offset=(0, 0), beam_posX=0, beam_posY=0):
+        """Acquire a HAADF survey, then park the beam at ``(beam_posX, beam_posY)``.
+
+        Note: the beam-park happens *after* acquisition (the survey is taken
+        with the normal scan), so this is "acquire survey then position beam
+        for a follow-up", not "acquire HAADF with beam parked." See the
+        former ``acquire_haadf_move_beam`` docstring confusion fixed here.
+        """
+        image_data, calX, calY, unit_name = self.acquire_haadf(dwell, shape, offset)
+
+        scrange = self._scan.GetTotalScanRange
+        if (
+            beam_posX < scrange.StartX
+            or beam_posX > scrange.EndX
+            or beam_posY < scrange.StartY
+            or beam_posY > scrange.EndY
+        ):
+            print(
+                f"[WARN] Beam position ({beam_posX}, {beam_posY}) outside scan "
+                f"range X:[{scrange.StartX},{scrange.EndX}] "
+                f"Y:[{scrange.StartY},{scrange.EndY}]; not parking."
+            )
+            return image_data, calX, calY, unit_name
+
+        marker = self._d1.FindObject("wtipBeamMarker")
+        if marker is None:
+            self._d1.AddBeamPositionMarker(
+                "wtipBeamMarker", self._tia.Position2D(beam_posX, beam_posY)
+            )
+        else:
+            marker.Position = self._tia.Position2D(beam_posX, beam_posY)
+        self._scan.BeamPosition = self._tia.Position2D(beam_posX, beam_posY)
+        return image_data, calX, calY, unit_name
+
+    def acquire_haadf_live_scan(self, dwell, shape, offset=(0, 0)):
+        self._acq.AddAcqDevice(self._detector_by_name("HAADF"))
+        sizeX, sizeY = int(shape[0]), int(shape[1])
+        if self._acq_manager.IsAcquiring:
+            self._acq_manager.Stop()
+        self._ensure_window(sizeX, sizeY, "HAADF Live Scan")
+        if not self._acq_manager.DoesSetupExist("HAADF Live Scan"):
+            self._acq_manager.AddSetup("HAADF Live Scan")
+        self._acq_manager.SelectSetup("HAADF Live Scan")
+        scrange = self._scan.GetTotalScanRange
+        length = np.maximum(sizeX, sizeY)
+        startX = scrange.StartX / length * sizeX
+        endX = scrange.EndX / length * sizeX
+        startY = scrange.StartY / length * sizeY
+        endY = scrange.EndY / length * sizeY
+        resolution = (endX - startX) / sizeX
+        self._scan.SetFrameScan(
+            self._tia.Range2D(startX, startY, endX, endY), resolution
+        )
+        self._scan.DwellTime = float(dwell)
+        self._scan.AcquireMode = TIA_ACQUIRE_MODE_CONTINUOUS
+        self._scan.ScanMode = TIA_SCAN_MODE_FRAME
+        self._acq_manager.LinkSignal("Analog3", self._d1.Image)
+        self._ill.BeamBlanked = False
+        self._acq_manager.Start()
+
+    def stop_haadf_live_scan(self) -> None:
+        if self._acq_manager.IsAcquiring:
+            self._acq_manager.Stop()
+        self._ill.BeamBlanked = True
+        self._acq_manager.unlinkAllSignals()
+        self._acq.RemoveAllAcqDevices()
+
+    # ----- EDS -----------------------------------------------------------
+
+    def acquire_point_edx(
+        self, beamposition, eds_dwell=0.1, dispersion_number=14, spotnumber=3
+    ):
+        self._acq_manager.Reset()
+        if self._acq_manager.IsAcquiring:
+            self._acq_manager.Stop()
+        prev_spotnumber = self._ill.SpotsizeIndex
+        self._ill.SpotsizeIndex = int(spotnumber)
+        self._ensure_edx_window("EDX Window")
+        if not self._acq_manager.DoesSetupExist("EDX Window"):
+            self._acq_manager.AddSetup("EDX Window")
+        self._acq_manager.SelectSetup("EDX Window")
+        self._xray.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
+        self._xray.DwellTime = float(eds_dwell)
+        self._xray.Dispersion = self._xray.DispersionNames[int(dispersion_number)]
+        self._acq_manager.LinkSignal("EDX", self._pr1)
+        self._acq_manager.Stop()
+        if not self._acq_manager.CanStart:
+            print("[WARN] EDX cannot start")
+        self._acq_manager.Reset()
+        pos = self._tia.PositionCollection()
+        pos.AddPosition(beamposition[0], beamposition[1])
+        self._ill.BeamBlanked = False
+        self._acq_manager.AcquireSet(pos, eds_dwell)
+        while self._acq_manager.IsAcquiring:
+            pass
+        self._ill.BeamBlanked = True
+        edx = np.array(self._pr1.Data.Array)
+        dispersion = self._pr1.Calibration.Delta
+        self._ill.SpotsizeIndex = prev_spotnumber
+        return edx, dispersion
+
+    # ----- ED (electron diffraction) -------------------------------------
+
+    def acquire_point_ed_without_window(
+        self, ExposureTime=0.1, ImageSize=2, binning=2, spotnumber=9
+    ):
+        if self._acq_manager.IsAcquiring:
+            self._acq_manager.Stop()
+        self._acq.RemoveAllAcqDevices()
+        self._ill.SpotsizeIndex = int(spotnumber)
+        ceta = self._camera_by_name("Ceta")
+        self._acq.AddAcqDevice(ceta)
+
+        params = ceta.AcqParams
+        params.Binning = int(binning)
+        params.ImageSize = int(ImageSize)
+        params.ExposureTime = float(ExposureTime)
+        ceta.AcqParams = params
+
+        self._ill.BeamBlanked = False
+        acquired = self._acq.AcquireImages()
+        self._ill.BeamBlanked = True
+
+        with safearray_as_ndarray:
+            ed_data = np.array(acquired(0).AsSafeArray)
+
+        current_window = self._tia.ActiveDisplayWindow()
+        ed_display = current_window.FindDisplay(current_window.DisplayNames[1])
+        unit_name = ed_display.SpatialUnit.unitString
+        pixel_to_inv_nm = ed_display.Image.Calibration.DeltaX
+        self._acq_manager.unlinkAllSignals()
+        return ed_data, pixel_to_inv_nm, unit_name
+
+    # ----- probe ---------------------------------------------------------
+
+    def probe_spec(self) -> dict:
+        """One-time COM survey for client-side InstrumentSpec.
+
+        Used by Phase 1.5 runtime probing. Returns dict of primitives only;
+        the client wraps it into an ``InstrumentSpec`` dataclass.
+        """
+        detectors = self._acq.Detectors
+        cameras = self._acq.Cameras
+        return {
+            "product_family": int(self._scope.Configuration.ProductFamily),
+            "condenser_lens_system": int(
+                self._scope.Configuration.CondenserLensSystem
+            ),
+            "stage_holder": int(self._stage.Holder),
+            "detector_names": [
+                detectors.Item(i).Info.Name for i in range(detectors.Count)
+            ],
+            "camera_names": [
+                cameras.Item(i).Info.Name for i in range(cameras.Count)
+            ],
+            "eds_dispersions": [
+                self._xray.DispersionNames[i]
+                for i in range(self._xray.DispersionNames.count)
+            ],
+        }
+
+
+# --- ZMQ server loop -----------------------------------------------------
+
+
+def _dispatch(microscope: TIAControl, msg: dict) -> dict:
+    instruction = msg.get("type")
+    if instruction == "ping":
+        return {"reply_message": "pinged", "reply_data": None}
+    elif instruction == "get_stage_pos":
+        return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
+    elif instruction == "HAADF":
+        data = microscope.acquire_haadf(msg["dwell"], msg["shape"], msg["offset"])
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "HAADF_beampos":
+        data = microscope.acquire_haadf_move_beam(
+            msg["dwell"], msg["shape"], msg["offset"], msg["x"], msg["y"]
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_haadf_live_scan":
+        microscope.acquire_haadf_live_scan(msg["dwell"], msg["shape"], msg["offset"])
+        return {"reply_message": "ok", "reply_data": None}
+    elif instruction == "stop_haadf_live_scan":
+        microscope.stop_haadf_live_scan()
+        return {"reply_message": "ok", "reply_data": None}
+    elif instruction == "point_edx":
+        data = microscope.acquire_point_edx(
+            msg["beamposition"],
+            msg["eds_dwell"],
+            msg["dispersion_number"],
+            msg["spotnumber"],
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "point_ed_without_window":
+        data = microscope.acquire_point_ed_without_window(
+            msg["ExposureTime"],
+            msg["ImageSize"],
+            msg["binning"],
+            msg["spotnumber"],
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "move_stage_delta":
+        # Infer axis bitmask from non-zero deltas.
+        mask = 0
+        if msg["dX"] or msg["dY"]:
+            mask |= AXIS_XY
+        if msg["dZ"]:
+            mask |= AXIS_Z
+        if msg["dA"]:
+            mask |= AXIS_A
+        if msg["dB"]:
+            mask |= AXIS_B
+        data = microscope.move_stage_delta(
+            msg["dX"], msg["dY"], msg["dZ"], msg["dA"], msg["dB"], mask or AXIS_XY
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "change_defocus":
+        df = microscope.change_defocus(msg["df"])
+        return {"reply_message": "ok", "reply_data": df}
+    elif instruction == "set_defocus":
+        df = microscope.set_defocus(msg["df"])
+        return {"reply_message": "ok", "reply_data": df}
+    elif instruction == "set_stem_magnification":
+        mag = microscope.set_stem_magnification(msg["magIndex"])
+        return {"reply_message": "ok", "reply_data": mag}
+    elif instruction == "RotationCenter":
+        new_center = msg.get("new_center")
+        data = microscope.rotation_center(new_center)
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "screen_up":
+        microscope.screen_up()
+        return {"reply_message": "ok", "reply_data": None}
+    elif instruction == "screen_down":
+        microscope.screen_down()
+        return {"reply_message": "ok", "reply_data": None}
+    elif instruction == "get_screen_position":
+        data = microscope.get_screen_position()
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "probe_spec":
+        return {"reply_message": "ok", "reply_data": microscope.probe_spec()}
+    else:
+        return {
+            "reply_message": f"Unknown instruction: {instruction}",
+            "reply_data": None,
+        }
+
+
+def main(port: int = 7001) -> None:
+    microscope = TIAControl()
+    ctx = zmq.Context()
+    socket = ctx.socket(zmq.REP)
+    socket.setsockopt(zmq.LINGER, 0)
+    address = f"tcp://*:{port}"
+    try:
+        socket.bind(address)
+    except zmq.ZMQError as exc:
+        if getattr(exc, "errno", None) in (zmq.EADDRINUSE, 98, 10048):
+            print(
+                f"[ERROR] Port {port} is still in use. "
+                f"Close the conflicting process and try again."
+            )
+            socket.close(0)
+            ctx.term()
+            sys.exit(1)
+        raise
+    print(f"[INFO] Themis server online at {address}")
+
+    def shutdown(_signum, _frame):
+        print("\n[INFO] Shutting down Themis server.")
+        socket.close(0)
+        ctx.term()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    while True:
+        message = pickle.loads(socket.recv())
+        instruction = message.get("type")
+        print(f"[INFO] {instruction}")
+        try:
+            reply = _dispatch(microscope, message)
+        except Exception as exc:  # noqa: BLE001 — wrap any COM error into reply
+            reply = {"reply_message": f"error: {exc!r}", "reply_data": None}
+            print(f"[ERROR] {instruction}: {exc!r}")
+        socket.send(pickle.dumps(reply))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="TFS Themis microscope server (ZMQ + COM)."
+    )
+    parser.add_argument("--port", type=int, default=7001, help="ZMQ REP port")
+    args = parser.parse_args()
+    main(args.port)

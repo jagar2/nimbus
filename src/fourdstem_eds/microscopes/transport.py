@@ -33,12 +33,3 @@ class InProcessTransport:
         return {"reply_message": "ok", "reply_data": reply_data}
 
 
-class ZMQTransport:
-    """Placeholder for the real ZMQ transport. Wiring lands in PR 2."""
-
-    def __init__(self, host: str, port: int):
-        self.host = host
-        self.port = port
-
-    def send(self, message: dict[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError("ZMQTransport implementation lands in PR 2")

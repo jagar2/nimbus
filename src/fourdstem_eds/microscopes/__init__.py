@@ -1,13 +1,13 @@
-from .types import (
-    StagePosition,
-    HAADFFrame,
-    EDSSpectrum,
-    DiffractionFrame,
-    ScreenPosition,
-)
-from .base import TFSMicroscopeBase
 from .mock import MockMicroscope
-from .transport import Transport, InProcessTransport, ZMQTransport
+from .tfs import TFSMicroscopeBase, ThemisMicroscope, ZMQTransport
+from .transport import InProcessTransport, Transport
+from .types import (
+    DiffractionFrame,
+    EDSSpectrum,
+    HAADFFrame,
+    ScreenPosition,
+    StagePosition,
+)
 
 __all__ = [
     "StagePosition",
@@ -16,6 +16,7 @@ __all__ = [
     "DiffractionFrame",
     "ScreenPosition",
     "TFSMicroscopeBase",
+    "ThemisMicroscope",
     "MockMicroscope",
     "Transport",
     "InProcessTransport",

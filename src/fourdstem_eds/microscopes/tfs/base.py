@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .transport import Transport
-from .types import (
+from ..transport import Transport
+from ..types import (
     DiffractionFrame,
     EDSSpectrum,
     HAADFFrame,
@@ -15,14 +15,14 @@ from .types import (
 class TFSMicroscopeBase:
     """Base for all TFS instruments (Themis, Spectra, Titan, …).
 
-    Concrete subclasses override class-level constants only; the methods
-    dispatch generically through ``self._transport``. The wire format stays
-    primitive (tuples / dicts of primitives) so the server can target older
-    Python; this class parses the wire reply into typed dataclasses.
+    Concrete subclasses (``ThemisMicroscope``, …) override class-level
+    constants only; the methods dispatch generically through
+    ``self._transport``. The wire format stays primitive (tuples / dicts of
+    primitives) so the server can target older Python; this class parses the
+    wire reply into typed dataclasses.
 
-    PR 1: subclasses don't exist yet. The base is directly instantiable for
-    shape verification + tests against ``InProcessTransport``. PR 2 adds
-    ``ThemisMicroscope(TFSMicroscopeBase)``.
+    Direct instantiation is allowed for tests against ``InProcessTransport``
+    and for new TFS instruments where the defaults happen to be correct.
     """
 
     STEM_MAGNIFICATIONS: tuple[float, ...] = ()
