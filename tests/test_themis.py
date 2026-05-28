@@ -32,8 +32,40 @@ from fourdstem_eds.microscopes.types import HAADFFrame, StagePosition
 def test_themis_has_constants():
     assert ThemisMicroscope.STEM_MAGNIFICATIONS == (2500.0, 5000.0, 7100.0, 10000.0)
     assert ThemisMicroscope.HAADF_DETECTOR_NAME == "HAADF"
-    assert ThemisMicroscope.DIFFRACTION_CAMERA_NAME == "Ceta"
+    # BM-Ceta on the NCEM Themis; corrected from "Ceta" after first live test.
+    assert ThemisMicroscope.DIFFRACTION_CAMERA_NAME == "BM-Ceta"
     assert ThemisMicroscope.HAADF_SIGNAL_NAME == "Analog3"
+
+
+def test_themis_acquire_ed_sends_camera_name():
+    """Server now uses the camera name from the message, not a hardcoded
+    'Ceta'. Verify the client passes the class constant through."""
+    seen = {}
+
+    def handle_ed(msg):
+        seen.update(msg)
+        return (np.zeros((128, 128), dtype=np.float32), 0.05, "1/nm")
+
+    mic = ThemisMicroscope(
+        InProcessTransport({"point_ed_without_window": handle_ed})
+    )
+    mic.acquire_ed(exposure=0.1)
+    assert seen.get("camera_name") == "BM-Ceta"
+
+
+def test_themis_move_stage_with_speed_routes_to_message():
+    seen = {}
+
+    def handle_move(msg):
+        seen.update(msg)
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    mic = ThemisMicroscope(InProcessTransport({"move_stage_delta": handle_move}))
+    mic.move_stage_by(dx=1e-7, speed=1e-6)
+    assert seen.get("speed") == 1e-6
+    seen.clear()
+    mic.move_stage_by(dx=1e-7)
+    assert seen.get("speed") is None
 
 
 def test_themis_validates_magnification_against_class_table():

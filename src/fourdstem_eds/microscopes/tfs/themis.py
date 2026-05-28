@@ -16,7 +16,9 @@ class ThemisMicroscope(TFSMicroscopeBase):
 
     STEM_MAGNIFICATIONS: tuple[float, ...] = (2500.0, 5000.0, 7100.0, 10000.0)
     HAADF_DETECTOR_NAME: str = "HAADF"
-    DIFFRACTION_CAMERA_NAME: str = "Ceta"
+    # Bottom-mount Ceta — the only diffraction camera on the NCEM Themis.
+    # Discovered live: ``Acq.Cameras.Item(0).Info.Name == "BM-Ceta"``, not "Ceta".
+    DIFFRACTION_CAMERA_NAME: str = "BM-Ceta"
     HAADF_SIGNAL_NAME: str = "Analog3"
     DEFAULT_DISPERSION_INDEX: int = 14
     DEFAULT_STEM_SPOT_SIZE: int = 3

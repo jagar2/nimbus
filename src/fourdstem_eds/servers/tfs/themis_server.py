@@ -181,15 +181,22 @@ class TIAControl:
         return p.X, p.Y, p.Z, p.A, p.B
 
     def move_stage_delta(
-        self, dX=0.0, dY=0.0, dZ=0.0, dA=0.0, dB=0.0, axis=AXIS_XY
+        self, dX=0.0, dY=0.0, dZ=0.0, dA=0.0, dB=0.0, axis=AXIS_XY, speed=None
     ):
+        """Move stage by deltas. If ``speed`` is given, use
+        ``Stage.GotoWithSpeed`` (m/s for linear, rad/s for tilt). ``speed``
+        is per the TFS COM API: typical safe range is ~1e-6 to ~1e-4 m/s
+        for linear axes; lower values reduce backlash."""
         p = self._stage.Position
         p.X += float(dX)
         p.Y += float(dY)
         p.Z += float(dZ)
         p.A += float(dA)
         p.B += float(dB)
-        self._stage.GoTo(p, axis)
+        if speed is None:
+            self._stage.GoTo(p, axis)
+        else:
+            self._stage.GotoWithSpeed(p, axis, float(speed))
         new = self._stage.Position
         return new.X, new.Y, new.Z, new.A, new.B
 
@@ -369,13 +376,18 @@ class TIAControl:
     # ----- ED (electron diffraction) -------------------------------------
 
     def acquire_point_ed_without_window(
-        self, ExposureTime=0.1, ImageSize=2, binning=2, spotnumber=9
+        self,
+        ExposureTime=0.1,
+        ImageSize=2,
+        binning=2,
+        spotnumber=9,
+        camera_name="BM-Ceta",
     ):
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
         self._acq.RemoveAllAcqDevices()
         self._ill.SpotsizeIndex = int(spotnumber)
-        ceta = self._camera_by_name("Ceta")
+        ceta = self._camera_by_name(camera_name)
         self._acq.AddAcqDevice(ceta)
 
         params = ceta.AcqParams
@@ -464,6 +476,7 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
             msg["ImageSize"],
             msg["binning"],
             msg["spotnumber"],
+            camera_name=msg.get("camera_name", "BM-Ceta"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "move_stage_delta":
@@ -478,7 +491,13 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
         if msg["dB"]:
             mask |= AXIS_B
         data = microscope.move_stage_delta(
-            msg["dX"], msg["dY"], msg["dZ"], msg["dA"], msg["dB"], mask or AXIS_XY
+            msg["dX"],
+            msg["dY"],
+            msg["dZ"],
+            msg["dA"],
+            msg["dB"],
+            mask or AXIS_XY,
+            speed=msg.get("speed"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "change_defocus":

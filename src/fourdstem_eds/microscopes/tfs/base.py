@@ -51,8 +51,28 @@ class TFSMicroscopeBase:
         dz: float = 0.0,
         da: float = 0.0,
         db: float = 0.0,
+        speed: float | None = None,
     ) -> StagePosition:
-        data = self._call("move_stage_delta", dX=dx, dY=dy, dZ=dz, dA=da, dB=db)
+        """Move the stage by a delta on selected axes.
+
+        ``speed`` (optional, m/s for linear axes, rad/s for tilt) routes the
+        move through ``Stage.GotoWithSpeed`` rather than the default
+        ``Stage.GoTo``. Lower speeds reduce backlash but increase move time.
+
+        Safety: ``GotoWithSpeed`` was flagged in the COM capability map as
+        damage-risk at high speed with tilt axes (pole-piece collision on
+        tilt holders). Use modest speeds and keep ``da``/``db`` small until
+        you know the safe range for your holder.
+        """
+        data = self._call(
+            "move_stage_delta",
+            dX=dx,
+            dY=dy,
+            dZ=dz,
+            dA=da,
+            dB=db,
+            speed=speed,
+        )
         return StagePosition(*data)
 
     def set_defocus(self, df_m: float) -> float:
@@ -138,6 +158,7 @@ class TFSMicroscopeBase:
             ImageSize=image_size,
             binning=binning,
             spotnumber=spot_size,
+            camera_name=self.DIFFRACTION_CAMERA_NAME,
         )
         image, pixel_to_inv_nm, unit = data
         return DiffractionFrame(
