@@ -273,3 +273,50 @@ def save_hyperspy(
         out = f"{base}_eds.hspy"
         sig.save(out, overwrite=True)
         print(f"Saved HyperSpy EDS → {out}")
+
+
+# ---------------------------------------------------------------------------
+# Loaders — symmetric with the savers above. Reading data back for analysis.
+# ---------------------------------------------------------------------------
+
+
+def load_quantem(path):
+    """Load a quantem Zarr archive written by :func:`save_quantem`.
+
+    Returns the deserialised :class:`ThemisAcquisition` container, whose
+    ``.haadf`` / ``.ed`` / ``.eds`` / ``.mosaic`` attributes are quantem
+    ``Dataset`` objects (present only for the modalities that were saved).
+    Importing this module registers ``ThemisAcquisition`` and the legacy
+    class aliases, so archives written by older layouts still resolve.
+    """
+    from quantem.core.io import load
+
+    return load(str(path))
+
+
+def load_hyperspy(base_path):
+    """Load the per-modality ``.hspy`` files written by :func:`save_hyperspy`.
+
+    ``base_path`` is the acquisition stem (no suffix); this looks for the
+    ``_haadf.hspy`` / ``_haadf_mosaic.hspy`` / ``_ed.hspy`` / ``_eds.hspy``
+    siblings and loads whichever exist. The EDS signal is returned as loaded;
+    call ``.set_signal_type("EDS_TEM")`` on it before quantification.
+
+    Returns a dict mapping modality name (``"haadf"``, ``"mosaic"``, ``"ed"``,
+    ``"eds"``) to its HyperSpy signal. Missing modalities are omitted.
+    """
+    import hyperspy.api as hs
+
+    base = str(Path(base_path).with_suffix(""))
+    suffixes = {
+        "haadf": "_haadf.hspy",
+        "mosaic": "_haadf_mosaic.hspy",
+        "ed": "_ed.hspy",
+        "eds": "_eds.hspy",
+    }
+    signals = {}
+    for modality, suffix in suffixes.items():
+        candidate = Path(f"{base}{suffix}")
+        if candidate.exists():
+            signals[modality] = hs.load(str(candidate))
+    return signals
