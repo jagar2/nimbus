@@ -172,3 +172,6 @@ cython_debug/
 
 ## VS CODE FILES
 *.DS_Store
+
+
+SAFETY.md

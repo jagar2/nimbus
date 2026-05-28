@@ -1,0 +1,215 @@
+"""HAADF tilt-series acquisition for tomography.
+
+Ported from ``action/tomography_v1.ipynb`` with the manual ``input()``
+checkpoint replaced by automated cross-correlation alignment via the
+``stage_alignment`` workflow.
+
+Flow per tilt step:
+  1. Start live scan so the operator can watch the column.
+  2. Tilt alpha by ``delta_alpha``, optionally with explicit ``speed``.
+  3. Optionally wait ``settle_seconds`` for stage relaxation.
+  4. Stop live scan.
+  5. Acquire a HAADF frame.
+  6. If ``align``: cross-correlate against a reference frame, issue
+     corrective XY moves until residual < ``alignment_tolerance_m``.
+  7. Save (HAADF only — EDS / ED are not part of standard tilt series).
+
+Reference selection for alignment:
+
+  - **Sliding reference (default)**: each step aligns against the
+    *previous step's* frame. Drift accumulates across the series, which
+    is what you want for tilt-by-tilt continuity.
+  - **Zero-anchor (default on for the moment we return to α≈0)**: the
+    very first frame whose cumulative α is within
+    ``zero_anchor_tolerance_rad`` of zero is cached as an "anchor"
+    frame. Whenever a later step's cumulative α returns to zero, it
+    aligns against the anchor instead of the sliding reference. This
+    keeps a tilt-series-and-back schedule (e.g. ``[0, 5, 5, ..., 5, -70]``)
+    from accumulating drift on the return-to-zero step.
+
+Set ``anchor_to_initial_zero=False`` to disable the zero-anchor and
+always use the sliding reference.
+
+⚠ Safety: the loop tilts the alpha axis cumulatively. If you give a
+``tilt_steps`` list whose cumulative sum exceeds your holder's safe tilt
+range, this will collide with the pole pieces. Validate ``np.cumsum(tilt_steps)``
+before running and pick conservative ``speed`` values.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+from tqdm.auto import tqdm
+
+from ...microscopes.capabilities import LiveScannable, STEMImager, Tiltable
+from ...microscopes.types import HAADFFrame, StagePosition
+from ...workflows.stage_alignment import AlignmentResult, align_to_reference
+
+
+@dataclass(slots=True)
+class TiltAcquisition:
+    tilt_index: int
+    alpha_radians: float
+    stage_position: StagePosition
+    haadf: HAADFFrame
+    alignment: Optional[AlignmentResult]
+
+
+@dataclass(slots=True)
+class TiltSeriesResult:
+    tilt_steps_radians: tuple[float, ...]
+    cumulative_alpha_radians: tuple[float, ...]
+    acquisitions: list[TiltAcquisition] = field(default_factory=list)
+
+
+def run_tilt_series(
+    microscope: STEMImager,  # also Tiltable; also LiveScannable if use_live_scan=True
+    *,
+    tilt_steps_radians: Sequence[float],
+    haadf_dwell: float = 3e-6,
+    shape: tuple[int, int] = (512, 512),
+    offset: tuple[float, float] = (0.0, 0.0),
+    use_live_scan: bool = True,
+    live_dwell: float = 1.25e-7,
+    settle_seconds: float = 0.0,
+    tilt_speed: Optional[float] = None,
+    align: bool = True,
+    alignment_tolerance_m: float = 1e-8,
+    alignment_max_corrections: int = 3,
+    anchor_to_initial_zero: bool = True,
+    zero_anchor_tolerance_rad: float = 5e-3,   # ~0.3 degrees
+    save_dir: Optional[str] = None,
+    save_basename: str = "tilt",
+) -> TiltSeriesResult:
+    """Walk a tilt schedule with optional live-scan + automated alignment.
+
+    Parameters
+    ----------
+    tilt_steps_radians
+        Deltas to apply to alpha at each step. Typically the first is 0
+        (no tilt — capture reference) and subsequent steps are e.g.
+        ``np.deg2rad(5)`` for a 5-degree-per-step series.
+    use_live_scan
+        Engages ``start_live_scan`` before each move so the operator sees
+        what's happening, ``stop_live_scan`` before the still acquisition.
+        Requires a ``LiveScannable`` microscope.
+    align
+        If True, run cross-correlation alignment after each tilt step.
+        Reference: sliding (previous step), unless ``anchor_to_initial_zero``
+        is True and the cumulative α has returned to ≈0. The first step
+        has nothing to align against and is skipped.
+    anchor_to_initial_zero
+        If True (default), the first frame whose cumulative α is within
+        ``zero_anchor_tolerance_rad`` of zero is cached as an "anchor".
+        Subsequent steps whose cumulative α returns to ≈0 align against
+        the anchor instead of the sliding reference. Disables: always
+        use sliding reference.
+    zero_anchor_tolerance_rad
+        Angular tolerance for treating cumulative α as ≈0. ~0.3° default.
+    """
+    if not isinstance(microscope, Tiltable):
+        raise TypeError("run_tilt_series requires a Tiltable microscope.")
+    if use_live_scan and not isinstance(microscope, LiveScannable):
+        raise TypeError("use_live_scan=True requires a LiveScannable microscope.")
+
+    cumulative = tuple(float(x) for x in np.cumsum(tilt_steps_radians))
+    result = TiltSeriesResult(
+        tilt_steps_radians=tuple(float(s) for s in tilt_steps_radians),
+        cumulative_alpha_radians=cumulative,
+    )
+
+    if save_dir is not None:
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+
+    prev_frame: Optional[HAADFFrame] = None
+    anchor_zero_frame: Optional[HAADFFrame] = None
+
+    for i, delta_alpha in enumerate(tqdm(tilt_steps_radians, desc="tilt steps")):
+        if use_live_scan:
+            microscope.start_live_scan(live_dwell, shape, offset)  # type: ignore[union-attr]
+
+        if delta_alpha != 0.0:
+            microscope.move_stage_by(da=float(delta_alpha), speed=tilt_speed)
+
+        if settle_seconds > 0:
+            time.sleep(settle_seconds)
+
+        if use_live_scan:
+            microscope.stop_live_scan()  # type: ignore[union-attr]
+
+        frame = microscope.acquire_haadf(haadf_dwell, shape, offset)
+        cum_alpha = cumulative[i]
+
+        alignment: Optional[AlignmentResult] = None
+        if align and prev_frame is not None:
+            # Pick reference: anchor-to-zero when cumulative α is back
+            # at zero and an anchor frame is available; sliding otherwise.
+            use_anchor = (
+                anchor_to_initial_zero
+                and anchor_zero_frame is not None
+                and abs(cum_alpha) < zero_anchor_tolerance_rad
+            )
+            reference = anchor_zero_frame if use_anchor else prev_frame
+            alignment = align_to_reference(
+                microscope,
+                reference=reference,  # type: ignore[arg-type]
+                dwell=haadf_dwell,
+                shape=shape,
+                offset=offset,
+                tolerance_m=alignment_tolerance_m,
+                max_corrections=alignment_max_corrections,
+                speed=tilt_speed,
+            )
+            frame = alignment.final_frame
+
+        # Cache the first frame at α≈0 as the anchor for later returns.
+        if (
+            anchor_to_initial_zero
+            and anchor_zero_frame is None
+            and abs(cum_alpha) < zero_anchor_tolerance_rad
+        ):
+            anchor_zero_frame = frame
+
+        position = microscope.get_stage_position()
+        acq = TiltAcquisition(
+            tilt_index=i,
+            alpha_radians=float(position.alpha),
+            stage_position=position,
+            haadf=frame,
+            alignment=alignment,
+        )
+        result.acquisitions.append(acq)
+        prev_frame = frame
+
+        if save_dir is not None:
+            from ...datasave.save import save_quantem
+
+            save_quantem(
+                str(Path(save_dir) / f"{save_basename}_{i:03d}_alpha{np.rad2deg(position.alpha):+06.2f}deg.zip"),
+                haadf_image=frame.image,
+                pixel_to_m=frame.pixel_size_m,
+                metadata={
+                    "tilt_index": i,
+                    "alpha_radians": float(position.alpha),
+                    "alpha_degrees": float(np.rad2deg(position.alpha)),
+                    "stage_x_m": float(position.x),
+                    "stage_y_m": float(position.y),
+                    "stage_z_m": float(position.z),
+                    "stage_beta_radians": float(position.beta),
+                    "haadf_dwell_s": haadf_dwell,
+                    "alignment_corrective_moves": (
+                        alignment.corrective_moves if alignment is not None else None
+                    ),
+                    "alignment_residual_m": (
+                        list(alignment.residual_shift_m) if alignment is not None else None
+                    ),
+                },
+                mode="o",
+            )
+
+    return result

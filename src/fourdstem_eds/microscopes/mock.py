@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import numpy as np
+
+from .types import (
+    DiffractionFrame,
+    EDSSpectrum,
+    HAADFFrame,
+    ScreenPosition,
+    StagePosition,
+)
+
+
+class MockMicroscope:
+    """In-memory microscope for tests and offline development.
+
+    Structurally satisfies the capability ``Protocol``s in ``capabilities.py``
+    without inheriting from ``TFSMicroscopeBase`` — demonstrates that the
+    abstraction is structural, not nominal.
+
+    Synthetic HAADF: image variance follows a Gaussian peaked at
+    ``FOCUS_OPTIMUM`` with width ``FOCUS_SIGMA``. The autofocus workflow
+    maximises ``np.var(image) / np.mean(image)**2``, so the mock converges
+    to ``FOCUS_OPTIMUM`` under any reasonable optimiser.
+
+    Every call appends ``(name, kwargs)`` to ``self.calls`` for inspection.
+    """
+
+    FOCUS_OPTIMUM: float = 0.0
+    FOCUS_SIGMA: float = 2e-7
+    NOISE_LEVEL: float = 0.01
+
+    def __init__(self, rng: np.random.Generator | None = None):
+        self._stage = StagePosition(0.0, 0.0, 0.0, 0.0, 0.0)
+        self._defocus = 5e-7
+        self._mag = 10_000.0
+        self._screen = ScreenPosition.UP
+        self._rng = rng or np.random.default_rng(0)
+        self.calls: list[tuple[str, dict]] = []
+
+    def _record(self, name: str, **kwargs):
+        self.calls.append((name, kwargs))
+
+    def get_stage_position(self) -> StagePosition:
+        self._record("get_stage_position")
+        return self._stage
+
+    def move_stage_by(
+        self,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        da: float = 0.0,
+        db: float = 0.0,
+        speed: float | None = None,
+    ) -> StagePosition:
+        self._record("move_stage_by", dx=dx, dy=dy, dz=dz, da=da, db=db, speed=speed)
+        s = self._stage
+        self._stage = StagePosition(
+            s.x + dx, s.y + dy, s.z + dz, s.alpha + da, s.beta + db
+        )
+        return self._stage
+
+    def set_defocus(self, df_m: float) -> float:
+        self._record("set_defocus", df_m=df_m)
+        self._defocus = float(df_m)
+        return self._defocus
+
+    def change_defocus(self, df_m: float) -> float:
+        self._record("change_defocus", df_m=df_m)
+        self._defocus += float(df_m)
+        return self._defocus
+
+    def set_stem_magnification(self, mag: float) -> float:
+        self._record("set_stem_magnification", mag=mag)
+        self._mag = float(mag)
+        return self._mag
+
+    def _synthetic_focus_quality(self) -> float:
+        offset = self._defocus - self.FOCUS_OPTIMUM
+        quality = float(np.exp(-0.5 * (offset / self.FOCUS_SIGMA) ** 2))
+        noise = self.NOISE_LEVEL * float(self._rng.standard_normal())
+        return max(quality + noise * quality, 1e-6)
+
+    def acquire_haadf(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        park_beam_at: tuple[float, float] | None = None,
+    ) -> HAADFFrame:
+        self._record(
+            "acquire_haadf",
+            dwell=dwell,
+            shape=shape,
+            offset=offset,
+            park_beam_at=park_beam_at,
+        )
+        q = self._synthetic_focus_quality()
+        image = (
+            1.0
+            + 0.5 * np.sqrt(q) * self._rng.standard_normal(shape).astype(np.float32)
+        )
+        return HAADFFrame(image=image, pixel_size_m=1e-9, unit="m")
+
+    def start_live_scan(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        self._record("start_live_scan", dwell=dwell, shape=shape, offset=offset)
+
+    def stop_live_scan(self) -> None:
+        self._record("stop_live_scan")
+
+    def acquire_eds(
+        self,
+        beam_position: tuple[float, float],
+        dwell: float,
+        dispersion_index: int = 14,
+        spot_size: int = 3,
+    ) -> EDSSpectrum:
+        self._record(
+            "acquire_eds",
+            beam_position=beam_position,
+            dwell=dwell,
+            dispersion_index=dispersion_index,
+            spot_size=spot_size,
+        )
+        counts = self._rng.poisson(50, size=4000).astype(np.float32)
+        return EDSSpectrum(counts=counts, dispersion_ev=5.0, offset_ev=0.0)
+
+    def acquire_ed(
+        self,
+        exposure: float,
+        image_size: int = 2,
+        binning: int = 2,
+        spot_size: int = 9,
+    ) -> DiffractionFrame:
+        self._record(
+            "acquire_ed",
+            exposure=exposure,
+            image_size=image_size,
+            binning=binning,
+            spot_size=spot_size,
+        )
+        sizes = {0: 2048, 1: 1024, 2: 512, 3: 256}
+        n = sizes.get(image_size, 512) // max(binning, 1)
+        image = self._rng.poisson(10, size=(n, n)).astype(np.float32)
+        return DiffractionFrame(image=image, pixel_to_inv_nm=0.1, unit="1/nm")
+
+    def get_rotation_center(self) -> dict[str, float]:
+        self._record("get_rotation_center")
+        return {"X": 0.0, "Y": 0.0}
+
+    def set_rotation_center(self, x: float, y: float) -> dict[str, float]:
+        self._record("set_rotation_center", x=x, y=y)
+        return {"X": float(x), "Y": float(y)}
+
+    def screen_up(self) -> None:
+        self._record("screen_up")
+        self._screen = ScreenPosition.UP
+
+    def screen_down(self) -> None:
+        self._record("screen_down")
+        self._screen = ScreenPosition.DOWN
+
+    def get_screen_position(self) -> ScreenPosition:
+        self._record("get_screen_position")
+        return self._screen

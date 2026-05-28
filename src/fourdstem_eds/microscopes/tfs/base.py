@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from ..transport import Transport
+from ..types import (
+    DiffractionFrame,
+    EDSSpectrum,
+    HAADFFrame,
+    ScreenPosition,
+    StagePosition,
+)
+
+
+class TFSMicroscopeBase:
+    """Base for all TFS instruments (Themis, Spectra, Titan, …).
+
+    Concrete subclasses (``ThemisMicroscope``, …) override class-level
+    constants only; the methods dispatch generically through
+    ``self._transport``. The wire format stays primitive (tuples / dicts of
+    primitives) so the server can target older Python; this class parses the
+    wire reply into typed dataclasses.
+
+    Direct instantiation is allowed for tests against ``InProcessTransport``
+    and for new TFS instruments where the defaults happen to be correct.
+    """
+
+    STEM_MAGNIFICATIONS: tuple[float, ...] = ()
+    HAADF_DETECTOR_NAME: str = "HAADF"
+    DIFFRACTION_CAMERA_NAME: str = "Ceta"
+    HAADF_SIGNAL_NAME: str = "Analog3"
+    DEFAULT_DISPERSION_INDEX: int = 14
+    DEFAULT_STEM_SPOT_SIZE: int = 3
+    DEFAULT_ED_SPOT_SIZE: int = 9
+
+    # Number of CCW 90° rotations applied to raw HAADF images so they
+    # display in microscope orientation. The TFS server returns the
+    # image in TIA's native orientation, which is rotated relative to
+    # the operator's intuitive view. The original codebase noted this
+    # in the README ("apply np.rot90 where needed"); we apply it
+    # uniformly here so downstream code (particle finding, plotting,
+    # pixel→beam mapping) doesn't have to think about it.
+    HAADF_ROT90_K: int = 0
+
+    def __init__(self, transport: Transport):
+        self._transport = transport
+
+    def _call(self, msg_type: str, **kwargs: Any) -> Any:
+        reply = self._transport.send({"type": msg_type, **kwargs})
+        return reply.get("reply_data")
+
+    def get_stage_position(self) -> StagePosition:
+        data = self._call("get_stage_pos")
+        return StagePosition(*data)
+
+    def move_stage_by(
+        self,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        da: float = 0.0,
+        db: float = 0.0,
+        speed: float | None = None,
+    ) -> StagePosition:
+        """Move the stage by a delta on selected axes.
+
+        ``speed`` (optional, m/s for linear axes, rad/s for tilt) routes the
+        move through ``Stage.GotoWithSpeed`` rather than the default
+        ``Stage.GoTo``. Lower speeds reduce backlash but increase move time.
+
+        Safety: ``GotoWithSpeed`` was flagged in the COM capability map as
+        damage-risk at high speed with tilt axes (pole-piece collision on
+        tilt holders). Use modest speeds and keep ``da``/``db`` small until
+        you know the safe range for your holder.
+        """
+        data = self._call(
+            "move_stage_delta",
+            dX=dx,
+            dY=dy,
+            dZ=dz,
+            dA=da,
+            dB=db,
+            speed=speed,
+        )
+        return StagePosition(*data)
+
+    def set_defocus(self, df_m: float) -> float:
+        return float(self._call("set_defocus", df=df_m))
+
+    def change_defocus(self, df_m: float) -> float:
+        return float(self._call("change_defocus", df=df_m))
+
+    def set_stem_magnification(self, mag: float) -> float:
+        if self.STEM_MAGNIFICATIONS and mag not in self.STEM_MAGNIFICATIONS:
+            raise ValueError(
+                f"Magnification {mag} not in valid set {self.STEM_MAGNIFICATIONS}"
+            )
+        return float(self._call("set_stem_magnification", magIndex=mag))
+
+    def acquire_haadf(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        park_beam_at: tuple[float, float] | None = None,
+    ) -> HAADFFrame:
+        if park_beam_at is None:
+            data = self._call("HAADF", dwell=dwell, shape=shape, offset=offset)
+        else:
+            data = self._call(
+                "HAADF_beampos",
+                dwell=dwell,
+                shape=shape,
+                offset=offset,
+                x=park_beam_at[0],
+                y=park_beam_at[1],
+            )
+        image, cal_x, _cal_y, unit = data
+        if self.HAADF_ROT90_K:
+            image = np.rot90(image, k=self.HAADF_ROT90_K)
+        return HAADFFrame(image=image, pixel_size_m=float(cal_x), unit=str(unit))
+
+    def pixel_to_beam_position_m(
+        self,
+        pixel: tuple[int, int],
+        shape: tuple[int, int],
+        pixel_size_m: float,
+    ) -> tuple[float, float]:
+        """Convert a (row, col) pixel coordinate in the **displayed** HAADF
+        (post-rotation) to ``(beam_x_m, beam_y_m)`` in the server's
+        coordinate system, accounting for ``HAADF_ROT90_K``.
+
+        Server convention (un-rotated frame): ``beam_x_m`` is the row
+        direction, ``beam_y_m`` is the col direction; both measured from
+        the image centre.
+
+        Use this in any workflow that picks a particle by pixel coordinate
+        in a HAADF image and wants to park the beam on it.
+        """
+        row, col = pixel
+        rows_post, cols_post = shape
+        k = self.HAADF_ROT90_K % 4
+
+        # Map (row, col) in post-rotation frame back to (row, col) in
+        # un-rotated frame, then to centred metres.
+        if k == 0:
+            row_orig, col_orig = row, col
+            rows_orig, cols_orig = rows_post, cols_post
+        elif k == 1:
+            # np.rot90 CCW 90°: rotated[i,j] = unrotated[j, cols_orig-1-i]
+            rows_orig, cols_orig = cols_post, rows_post
+            row_orig = col
+            col_orig = cols_orig - 1 - row
+        elif k == 2:
+            rows_orig, cols_orig = rows_post, cols_post
+            row_orig = rows_orig - 1 - row
+            col_orig = cols_orig - 1 - col
+        else:  # k == 3, CCW 270° == CW 90°
+            rows_orig, cols_orig = cols_post, rows_post
+            row_orig = rows_orig - 1 - col
+            col_orig = row
+
+        beam_x_m = (row_orig - rows_orig / 2.0) * pixel_size_m
+        beam_y_m = (col_orig - cols_orig / 2.0) * pixel_size_m
+        return float(beam_x_m), float(beam_y_m)
+
+    def start_live_scan(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        self._call("acquire_haadf_live_scan", dwell=dwell, shape=shape, offset=offset)
+
+    def stop_live_scan(self) -> None:
+        self._call("stop_haadf_live_scan")
+
+    def acquire_eds(
+        self,
+        beam_position: tuple[float, float],
+        dwell: float,
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+    ) -> EDSSpectrum:
+        if dispersion_index is None:
+            dispersion_index = self.DEFAULT_DISPERSION_INDEX
+        if spot_size is None:
+            spot_size = self.DEFAULT_STEM_SPOT_SIZE
+        data = self._call(
+            "point_edx",
+            beamposition=beam_position,
+            eds_dwell=dwell,
+            dispersion_number=dispersion_index,
+            spotnumber=spot_size,
+        )
+        counts, dispersion = data
+        return EDSSpectrum(
+            counts=counts, dispersion_ev=float(dispersion), offset_ev=0.0
+        )
+
+    def acquire_ed(
+        self,
+        exposure: float,
+        image_size: int = 2,
+        binning: int = 2,
+        spot_size: int | None = None,
+    ) -> DiffractionFrame:
+        if spot_size is None:
+            spot_size = self.DEFAULT_ED_SPOT_SIZE
+        data = self._call(
+            "point_ed_without_window",
+            ExposureTime=exposure,
+            ImageSize=image_size,
+            binning=binning,
+            spotnumber=spot_size,
+            camera_name=self.DIFFRACTION_CAMERA_NAME,
+        )
+        image, pixel_to_inv_nm, unit = data
+        return DiffractionFrame(
+            image=image, pixel_to_inv_nm=float(pixel_to_inv_nm), unit=str(unit)
+        )
+
+    def get_rotation_center(self) -> dict[str, float]:
+        return self._call("RotationCenter", new_center=None)
+
+    def set_rotation_center(self, x: float, y: float) -> dict[str, float]:
+        return self._call("RotationCenter", new_center=(x, y))
+
+    def screen_up(self) -> None:
+        self._call("screen_up")
+
+    def screen_down(self) -> None:
+        self._call("screen_down")
+
+    def get_screen_position(self) -> ScreenPosition:
+        data = self._call("get_screen_position")
+        try:
+            return ScreenPosition(data)
+        except ValueError:
+            return ScreenPosition.UNKNOWN

@@ -1,0 +1,131 @@
+"""Single-position multi-modal acquisition: HAADF + ED + EDS at one beam position.
+
+Ported from ``action/haadf_ed_eds.py``. Capability-bound; works on any TFS
+instrument satisfying ``STEMImager + EDSSpectrometer + Diffractor``.
+
+⚠ Safety: ED acquisition involves a CCD camera. Per the user testing log,
+do not run real ED unsupervised — operate with a scientist nearby for
+holder / camera-protector safety. The ``run_ed`` flag below defaults to
+False for this reason.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from ...microscopes.capabilities import (
+    Diffractor,
+    EDSSpectrometer,
+    STEMImager,
+)
+from ...microscopes.types import (
+    DiffractionFrame,
+    EDSSpectrum,
+    HAADFFrame,
+)
+
+
+@dataclass(slots=True)
+class PointEDSResult:
+    haadf: HAADFFrame
+    eds: Optional[EDSSpectrum]
+    ed: Optional[DiffractionFrame]
+    beam_position_m: tuple[float, float]
+    metadata: dict
+
+
+def run_point_eds(
+    microscope: STEMImager,  # also requires EDSSpectrometer for run_eds, Diffractor for run_ed
+    *,
+    beam_position_m: tuple[float, float],
+    haadf_dwell: float = 3e-5,
+    shape: tuple[int, int] = (512, 512),
+    offset: tuple[float, float] = (0.0, 0.0),
+    run_eds: bool = True,
+    eds_dwell: float = 50.0,
+    dispersion_index: int = 13,
+    spot_size: int = 3,
+    run_ed: bool = False,
+    ed_exposure: float = 0.5,
+    ed_image_size: int = 2,
+    ed_binning: int = 2,
+    save_dir: Optional[str] = None,
+    save_basename: str = "point_eds",
+) -> PointEDSResult:
+    """Single-position multi-modal acquisition.
+
+    Workflow:
+      1. Acquire a HAADF survey, parking the beam at ``beam_position_m``.
+      2. If ``run_eds``: acquire EDS at that beam position.
+      3. If ``run_ed``: acquire an electron diffraction pattern.
+
+    Returns a ``PointEDSResult`` with whichever modalities were acquired.
+
+    If ``save_dir`` is given, the result is written as a quantem Zarr
+    archive at ``<save_dir>/<save_basename>.zip``.
+    """
+    haadf = microscope.acquire_haadf(
+        dwell=haadf_dwell,
+        shape=shape,
+        offset=offset,
+        park_beam_at=beam_position_m,
+    )
+
+    eds: Optional[EDSSpectrum] = None
+    if run_eds:
+        if not isinstance(microscope, EDSSpectrometer):
+            raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
+        eds = microscope.acquire_eds(
+            beam_position=beam_position_m,
+            dwell=eds_dwell,
+            dispersion_index=dispersion_index,
+            spot_size=spot_size,
+        )
+
+    ed: Optional[DiffractionFrame] = None
+    if run_ed:
+        if not isinstance(microscope, Diffractor):
+            raise TypeError("run_ed=True requires a Diffractor microscope.")
+        ed = microscope.acquire_ed(
+            exposure=ed_exposure,
+            image_size=ed_image_size,
+            binning=ed_binning,
+            spot_size=spot_size,
+        )
+
+    metadata = {
+        "haadf_dwell_s": haadf_dwell,
+        "beam_position_m": beam_position_m,
+        "eds_dwell_s": eds_dwell if run_eds else None,
+        "dispersion_index": dispersion_index if run_eds else None,
+        "ed_exposure_s": ed_exposure if run_ed else None,
+        "ed_binning": ed_binning if run_ed else None,
+        "ed_image_size": ed_image_size if run_ed else None,
+        "spot_size": spot_size,
+    }
+
+    if save_dir is not None:
+        from pathlib import Path
+        from ...datasave.save import save_quantem
+
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+        save_quantem(
+            str(Path(save_dir) / f"{save_basename}.zip"),
+            haadf_image=haadf.image,
+            pixel_to_m=haadf.pixel_size_m,
+            eds_spectrum=eds.counts if eds is not None else None,
+            dispersion_ev=eds.dispersion_ev if eds is not None else None,
+            ed_image=ed.image if ed is not None else None,
+            pixel_to_inv_nm=ed.pixel_to_inv_nm if ed is not None else None,
+            metadata=metadata,
+            mode="o",
+        )
+
+    return PointEDSResult(
+        haadf=haadf,
+        eds=eds,
+        ed=ed,
+        beam_position_m=beam_position_m,
+        metadata=metadata,
+    )
