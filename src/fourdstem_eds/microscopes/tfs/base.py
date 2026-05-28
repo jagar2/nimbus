@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+
 from ..transport import Transport
 from ..types import (
     DiffractionFrame,
@@ -32,6 +34,15 @@ class TFSMicroscopeBase:
     DEFAULT_DISPERSION_INDEX: int = 14
     DEFAULT_STEM_SPOT_SIZE: int = 3
     DEFAULT_ED_SPOT_SIZE: int = 9
+
+    # Number of CCW 90° rotations applied to raw HAADF images so they
+    # display in microscope orientation. The TFS server returns the
+    # image in TIA's native orientation, which is rotated relative to
+    # the operator's intuitive view. The original codebase noted this
+    # in the README ("apply np.rot90 where needed"); we apply it
+    # uniformly here so downstream code (particle finding, plotting,
+    # pixel→beam mapping) doesn't have to think about it.
+    HAADF_ROT90_K: int = 0
 
     def __init__(self, transport: Transport):
         self._transport = transport
@@ -107,7 +118,53 @@ class TFSMicroscopeBase:
                 y=park_beam_at[1],
             )
         image, cal_x, _cal_y, unit = data
+        if self.HAADF_ROT90_K:
+            image = np.rot90(image, k=self.HAADF_ROT90_K)
         return HAADFFrame(image=image, pixel_size_m=float(cal_x), unit=str(unit))
+
+    def pixel_to_beam_position_m(
+        self,
+        pixel: tuple[int, int],
+        shape: tuple[int, int],
+        pixel_size_m: float,
+    ) -> tuple[float, float]:
+        """Convert a (row, col) pixel coordinate in the **displayed** HAADF
+        (post-rotation) to ``(beam_x_m, beam_y_m)`` in the server's
+        coordinate system, accounting for ``HAADF_ROT90_K``.
+
+        Server convention (un-rotated frame): ``beam_x_m`` is the row
+        direction, ``beam_y_m`` is the col direction; both measured from
+        the image centre.
+
+        Use this in any workflow that picks a particle by pixel coordinate
+        in a HAADF image and wants to park the beam on it.
+        """
+        row, col = pixel
+        rows_post, cols_post = shape
+        k = self.HAADF_ROT90_K % 4
+
+        # Map (row, col) in post-rotation frame back to (row, col) in
+        # un-rotated frame, then to centred metres.
+        if k == 0:
+            row_orig, col_orig = row, col
+            rows_orig, cols_orig = rows_post, cols_post
+        elif k == 1:
+            # np.rot90 CCW 90°: rotated[i,j] = unrotated[j, cols_orig-1-i]
+            rows_orig, cols_orig = cols_post, rows_post
+            row_orig = col
+            col_orig = cols_orig - 1 - row
+        elif k == 2:
+            rows_orig, cols_orig = rows_post, cols_post
+            row_orig = rows_orig - 1 - row
+            col_orig = cols_orig - 1 - col
+        else:  # k == 3, CCW 270° == CW 90°
+            rows_orig, cols_orig = cols_post, rows_post
+            row_orig = rows_orig - 1 - col
+            col_orig = row
+
+        beam_x_m = (row_orig - rows_orig / 2.0) * pixel_size_m
+        beam_y_m = (col_orig - cols_orig / 2.0) * pixel_size_m
+        return float(beam_x_m), float(beam_y_m)
 
     def start_live_scan(
         self,

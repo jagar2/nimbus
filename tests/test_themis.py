@@ -88,6 +88,78 @@ def test_themis_acquire_haadf_round_trip_through_in_process_transport():
     assert frame.pixel_size_m == 1e-9
 
 
+def test_themis_acquire_haadf_applies_rot90():
+    """Themis sets HAADF_ROT90_K=1; the raw 'server' image is rotated 90°
+    CCW before being returned to the user.
+
+    Use a non-uniform sentinel image so the rotation is observable."""
+    # Server returns this raw image:
+    raw = np.array(
+        [
+            [1, 2, 3],
+            [4, 5, 6],
+            [7, 8, 9],
+        ],
+        dtype=np.float32,
+    )
+    handlers = {"HAADF": lambda msg: (raw, 1e-9, 1e-9, "m")}
+    mic = ThemisMicroscope(InProcessTransport(handlers))
+    frame = mic.acquire_haadf(dwell=1e-6, shape=(3, 3))
+    # np.rot90(raw, k=1) is:
+    #   [3, 6, 9]
+    #   [2, 5, 8]
+    #   [1, 4, 7]
+    np.testing.assert_array_equal(
+        frame.image,
+        np.array([[3, 6, 9], [2, 5, 8], [1, 4, 7]], dtype=np.float32),
+    )
+
+
+def test_themis_pixel_to_beam_round_trips_to_server_coords():
+    """Round-trip: pick a pixel in the displayed (post-rotation) image,
+    convert to beam coordinates, and verify the resulting (beam_x_m, beam_y_m)
+    matches the equivalent point in the un-rotated server frame.
+
+    Sentinel: image content is a marker placed at one un-rotated row/col;
+    after k=1 rotation, the marker ends up at a known post-rotation row/col;
+    the beam coords derived from the post-rotation position should equal
+    the un-rotated position (in metres, relative to centre)."""
+    mic = ThemisMicroscope(InProcessTransport({}))
+    # Un-rotated convention: beam_x = row direction, beam_y = col direction.
+    # Pick un-rotated pixel (row=1, col=2) in a 4x4 frame, pixel size 1 nm.
+    # un-rotated beam_x = (1 - 2) * 1e-9 = -1e-9 m
+    # un-rotated beam_y = (2 - 2) * 1e-9 =  0.0 m
+    # After np.rot90(k=1): the same physical point appears at post-rotation
+    # row = N-1-col_orig = 4-1-2 = 1, post-rotation col = row_orig = 1.
+    beam_x, beam_y = mic.pixel_to_beam_position_m(
+        pixel=(1, 1), shape=(4, 4), pixel_size_m=1e-9
+    )
+    assert beam_x == pytest.approx(-1e-9)
+    assert beam_y == pytest.approx(0.0)
+
+    # Centre of a 4x4 image rounds to (2, 2) → beam (0, 0).
+    beam_x, beam_y = mic.pixel_to_beam_position_m(
+        pixel=(2, 2), shape=(4, 4), pixel_size_m=1e-9
+    )
+    # post-rotation (2,2) corresponds to un-rotated (2, 4-1-2) = (2, 1)
+    # un-rotated beam_x = (2 - 2)*1e-9 = 0, beam_y = (1 - 2)*1e-9 = -1e-9
+    assert beam_x == pytest.approx(0.0)
+    assert beam_y == pytest.approx(-1e-9)
+
+
+def test_no_rotation_when_k_zero():
+    """A microscope with HAADF_ROT90_K=0 (the TFSMicroscopeBase default)
+    must NOT rotate the image."""
+    from fourdstem_eds.microscopes.tfs.base import TFSMicroscopeBase
+
+    raw = np.array([[1, 2], [3, 4]], dtype=np.float32)
+    handlers = {"HAADF": lambda msg: (raw, 1e-9, 1e-9, "m")}
+    mic = TFSMicroscopeBase(InProcessTransport(handlers))
+    assert mic.HAADF_ROT90_K == 0
+    frame = mic.acquire_haadf(dwell=1e-6, shape=(2, 2))
+    np.testing.assert_array_equal(frame.image, raw)
+
+
 def test_themis_move_stage_returns_typed_position():
     handlers = {
         "move_stage_delta": lambda msg: (

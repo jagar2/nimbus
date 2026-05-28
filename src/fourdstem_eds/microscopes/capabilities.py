@@ -53,6 +53,7 @@ class Tiltable(Protocol):
         dz: float = 0.0,
         da: float = 0.0,
         db: float = 0.0,
+        speed: float | None = None,
     ) -> StagePosition: ...
 
     def get_stage_position(self) -> StagePosition: ...

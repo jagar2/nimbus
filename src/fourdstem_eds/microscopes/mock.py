@@ -52,8 +52,9 @@ class MockMicroscope:
         dz: float = 0.0,
         da: float = 0.0,
         db: float = 0.0,
+        speed: float | None = None,
     ) -> StagePosition:
-        self._record("move_stage_by", dx=dx, dy=dy, dz=dz, da=da, db=db)
+        self._record("move_stage_by", dx=dx, dy=dy, dz=dz, da=da, db=db, speed=speed)
         s = self._stage
         self._stage = StagePosition(
             s.x + dx, s.y + dy, s.z + dz, s.alpha + da, s.beta + db

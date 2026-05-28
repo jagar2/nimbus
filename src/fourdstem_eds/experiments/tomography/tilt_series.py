@@ -10,9 +10,25 @@ Flow per tilt step:
   3. Optionally wait ``settle_seconds`` for stage relaxation.
   4. Stop live scan.
   5. Acquire a HAADF frame.
-  6. If ``align_to_reference``: cross-correlate against the previous tilt's
-     frame, issue corrective XY moves until residual < ``alignment_tolerance_m``.
+  6. If ``align``: cross-correlate against a reference frame, issue
+     corrective XY moves until residual < ``alignment_tolerance_m``.
   7. Save (HAADF only — EDS / ED are not part of standard tilt series).
+
+Reference selection for alignment:
+
+  - **Sliding reference (default)**: each step aligns against the
+    *previous step's* frame. Drift accumulates across the series, which
+    is what you want for tilt-by-tilt continuity.
+  - **Zero-anchor (default on for the moment we return to α≈0)**: the
+    very first frame whose cumulative α is within
+    ``zero_anchor_tolerance_rad`` of zero is cached as an "anchor"
+    frame. Whenever a later step's cumulative α returns to zero, it
+    aligns against the anchor instead of the sliding reference. This
+    keeps a tilt-series-and-back schedule (e.g. ``[0, 5, 5, ..., 5, -70]``)
+    from accumulating drift on the return-to-zero step.
+
+Set ``anchor_to_initial_zero=False`` to disable the zero-anchor and
+always use the sliding reference.
 
 ⚠ Safety: the loop tilts the alpha axis cumulatively. If you give a
 ``tilt_steps`` list whose cumulative sum exceeds your holder's safe tilt
@@ -65,6 +81,8 @@ def run_tilt_series(
     align: bool = True,
     alignment_tolerance_m: float = 1e-8,
     alignment_max_corrections: int = 3,
+    anchor_to_initial_zero: bool = True,
+    zero_anchor_tolerance_rad: float = 5e-3,   # ~0.3 degrees
     save_dir: Optional[str] = None,
     save_basename: str = "tilt",
 ) -> TiltSeriesResult:
@@ -81,9 +99,18 @@ def run_tilt_series(
         what's happening, ``stop_live_scan`` before the still acquisition.
         Requires a ``LiveScannable`` microscope.
     align
-        If True, run cross-correlation alignment after each tilt step
-        against the *previous step's* HAADF. The first step has nothing
-        to align against and is skipped.
+        If True, run cross-correlation alignment after each tilt step.
+        Reference: sliding (previous step), unless ``anchor_to_initial_zero``
+        is True and the cumulative α has returned to ≈0. The first step
+        has nothing to align against and is skipped.
+    anchor_to_initial_zero
+        If True (default), the first frame whose cumulative α is within
+        ``zero_anchor_tolerance_rad`` of zero is cached as an "anchor".
+        Subsequent steps whose cumulative α returns to ≈0 align against
+        the anchor instead of the sliding reference. Disables: always
+        use sliding reference.
+    zero_anchor_tolerance_rad
+        Angular tolerance for treating cumulative α as ≈0. ~0.3° default.
     """
     if not isinstance(microscope, Tiltable):
         raise TypeError("run_tilt_series requires a Tiltable microscope.")
@@ -100,6 +127,7 @@ def run_tilt_series(
         Path(save_dir).mkdir(parents=True, exist_ok=True)
 
     prev_frame: Optional[HAADFFrame] = None
+    anchor_zero_frame: Optional[HAADFFrame] = None
 
     for i, delta_alpha in enumerate(tqdm(tilt_steps_radians, desc="tilt steps")):
         if use_live_scan:
@@ -115,12 +143,21 @@ def run_tilt_series(
             microscope.stop_live_scan()  # type: ignore[union-attr]
 
         frame = microscope.acquire_haadf(haadf_dwell, shape, offset)
+        cum_alpha = cumulative[i]
 
         alignment: Optional[AlignmentResult] = None
         if align and prev_frame is not None:
+            # Pick reference: anchor-to-zero when cumulative α is back
+            # at zero and an anchor frame is available; sliding otherwise.
+            use_anchor = (
+                anchor_to_initial_zero
+                and anchor_zero_frame is not None
+                and abs(cum_alpha) < zero_anchor_tolerance_rad
+            )
+            reference = anchor_zero_frame if use_anchor else prev_frame
             alignment = align_to_reference(
                 microscope,
-                reference=prev_frame,
+                reference=reference,  # type: ignore[arg-type]
                 dwell=haadf_dwell,
                 shape=shape,
                 offset=offset,
@@ -129,6 +166,14 @@ def run_tilt_series(
                 speed=tilt_speed,
             )
             frame = alignment.final_frame
+
+        # Cache the first frame at α≈0 as the anchor for later returns.
+        if (
+            anchor_to_initial_zero
+            and anchor_zero_frame is None
+            and abs(cum_alpha) < zero_anchor_tolerance_rad
+        ):
+            anchor_zero_frame = frame
 
         position = microscope.get_stage_position()
         acq = TiltAcquisition(

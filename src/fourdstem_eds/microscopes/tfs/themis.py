@@ -23,6 +23,12 @@ class ThemisMicroscope(TFSMicroscopeBase):
     DEFAULT_DISPERSION_INDEX: int = 14
     DEFAULT_STEM_SPOT_SIZE: int = 3
     DEFAULT_ED_SPOT_SIZE: int = 9
+    # The raw HAADF image from TIA on this Themis displays rotated -90°
+    # relative to the operator's intuitive view (the original README noted
+    # "apply np.rot90 where needed"). Rotate +90° CCW (k=1) so that
+    # plt.imshow shows it the right way up and pixel→beam mapping is
+    # correct for particle-loop EDS parking.
+    HAADF_ROT90_K: int = 1
 
     @classmethod
     def connect(
