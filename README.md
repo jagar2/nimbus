@@ -1,7 +1,7 @@
 # 4DSTEM_EDS / `fourdstem_eds`
 
 **Original author:** Tara Mishra — tpmishra@lbl.gov
-**Core collaborators:** Alexander Pattison, Karen Bustillo, Peter Ercius, Mary Scott
+**Core collaborators:** Cedric Lim, Alexander Pattison, Karen Bustillo, Peter Ercius, Mary Scott
 
 Multi-modal acquisition (HAADF, EDS, electron diffraction) and tomography
 workflows for TFS (Thermo Fisher / FEI) electron microscopes. Originally
