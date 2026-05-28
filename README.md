@@ -1,6 +1,8 @@
-# 4DSTEM_EDS / `fourdstem_eds`
+# NIMBUS
 
-**Original author:** Tara Mishra — tpmishra@lbl.gov
+NIMBUS a package for Next-gen infrastructure for Microscopy and Built-in Unified Solutions for Analysis.
+
+**Original author:** Tara Mishra — t.mishra@fkf.mpg.de
 **Core collaborators:** Cedric Lim, Alexander Pattison, Karen Bustillo, Peter Ercius, Mary Scott
 
 Multi-modal acquisition (HAADF, EDS, electron diffraction) and tomography
