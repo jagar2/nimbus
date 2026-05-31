@@ -4,6 +4,7 @@ import numpy as np
 
 from .types import (
     DiffractionFrame,
+    EDSMap,
     EDSSpectrum,
     HAADFFrame,
     ScreenPosition,
@@ -130,6 +131,39 @@ class MockMicroscope:
         )
         counts = self._rng.poisson(50, size=4000).astype(np.float32)
         return EDSSpectrum(counts=counts, dispersion_ev=5.0, offset_ev=0.0)
+
+    def acquire_eds_map(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int] = (512, 512),
+        offset: tuple[float, float] = (0.0, 0.0),
+        dispersion_index: int = 14,
+        spot_size: int = 3,
+    ) -> EDSMap:
+        self._record(
+            "acquire_eds_map",
+            scan_shape=scan_shape,
+            eds_dwell=eds_dwell,
+            haadf_dwell=haadf_dwell,
+            haadf_shape=haadf_shape,
+            offset=offset,
+            dispersion_index=dispersion_index,
+            spot_size=spot_size,
+        )
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        haadf = self.acquire_haadf(haadf_dwell, haadf_shape, offset)
+        cube = self._rng.poisson(50, size=(rows, cols, 4000)).astype(np.float32)
+        beam_positions = np.zeros((rows, cols, 2), dtype=float)
+        return EDSMap(
+            cube=cube,
+            dispersion_ev=5.0,
+            offset_ev=0.0,
+            haadf=haadf,
+            beam_positions_m=beam_positions,
+            scan_shape=(rows, cols),
+        )
 
     def acquire_ed(
         self,

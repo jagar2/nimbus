@@ -1,0 +1,119 @@
+"""EDS-map experiment: acquire a hyperspectral spectrum image + companion HAADF.
+
+Thin orchestrator over the two acquisition mechanisms (parallel to
+``experiments/point_eds``):
+
+  - ``method="rastered"`` → the client-side ``eds_map_scan`` workflow
+    (mechanism A); works on any ``STEMImager + EDSSpectrometer``.
+  - ``method="native"``   → the server-driven ``acquire_eds_map`` capability
+    (mechanism B); requires an ``EDSMapper`` microscope.
+
+Both produce the same :class:`EDSMap`. This wrapper picks the mechanism,
+optionally persists the result, and is the recommended entry point.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from ...microscopes.capabilities import EDSMapper, STEMImager
+from ...microscopes.types import EDSMap
+from ...workflows.eds_map_scan import eds_map_scan
+
+
+def run_eds_map(
+    microscope: STEMImager,  # also EDSSpectrometer (rastered) or EDSMapper (native)
+    *,
+    method: str = "rastered",
+    scan_shape: tuple[int, int] = (32, 32),
+    eds_dwell: float = 1.0,
+    haadf_dwell: float = 3e-5,
+    haadf_shape: tuple[int, int] = (512, 512),
+    offset: tuple[float, float] = (0.0, 0.0),
+    dispersion_index: Optional[int] = None,
+    spot_size: Optional[int] = None,
+    save_dir: Optional[str] = None,
+    save_basename: str = "eds_map",
+) -> EDSMap:
+    """Acquire an EDS map and optionally save it.
+
+    Parameters
+    ----------
+    method
+        ``"rastered"`` (mechanism A, client-side loop) or ``"native"``
+        (mechanism B, one server-side ``AcquireSet``).
+    scan_shape
+        ``(rows, cols)`` of the spectrum image.
+    eds_dwell, haadf_dwell, haadf_shape, offset, dispersion_index, spot_size
+        Acquisition parameters forwarded to the chosen mechanism.
+    save_dir
+        If given, the map is written as a quantem Zarr archive at
+        ``<save_dir>/<save_basename>.zip``.
+
+    Returns
+    -------
+    EDSMap with ``cube`` shaped ``(rows, cols, channels)`` and a companion
+    HAADF.
+    """
+    if method == "rastered":
+        eds_map = eds_map_scan(
+            microscope,
+            scan_shape=scan_shape,
+            eds_dwell=eds_dwell,
+            haadf_dwell=haadf_dwell,
+            haadf_shape=haadf_shape,
+            offset=offset,
+            dispersion_index=dispersion_index,
+            spot_size=spot_size,
+        )
+    elif method == "native":
+        if not isinstance(microscope, EDSMapper):
+            raise TypeError(
+                "method='native' requires an EDSMapper microscope "
+                "(acquire_eds_map)."
+            )
+        # Forward EDS settings only when set; let the microscope apply its own
+        # defaults otherwise (the protocol declares them with ``...`` stubs).
+        eds_kwargs: dict = {}
+        if dispersion_index is not None:
+            eds_kwargs["dispersion_index"] = dispersion_index
+        if spot_size is not None:
+            eds_kwargs["spot_size"] = spot_size
+        eds_map = microscope.acquire_eds_map(
+            scan_shape=scan_shape,
+            eds_dwell=eds_dwell,
+            haadf_dwell=haadf_dwell,
+            haadf_shape=haadf_shape,
+            offset=offset,
+            **eds_kwargs,
+        )
+    else:
+        raise ValueError(
+            f"method must be 'rastered' or 'native', got {method!r}"
+        )
+
+    if save_dir is not None:
+        from pathlib import Path
+
+        from ...datasave.save import save_quantem
+
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+        save_quantem(
+            str(Path(save_dir) / f"{save_basename}.zip"),
+            haadf_image=eds_map.haadf.image,
+            pixel_to_m=eds_map.haadf.pixel_size_m,
+            eds_cube=eds_map.cube,
+            eds_cube_pixel_to_m=eds_map.haadf.pixel_size_m,
+            eds_cube_dispersion_ev=eds_map.dispersion_ev,
+            metadata={
+                "method": method,
+                "scan_shape": eds_map.scan_shape,
+                "eds_dwell_s": eds_dwell,
+                "haadf_dwell_s": haadf_dwell,
+                "dispersion_index": dispersion_index,
+                "spot_size": spot_size,
+            },
+            mode="o",
+        )
+
+    return eds_map
