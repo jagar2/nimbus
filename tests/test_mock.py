@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from fourdstem_eds.microscopes.tfs.base import TFSMicroscopeBase
-from fourdstem_eds.microscopes.capabilities import (
+from nimbus.microscopes.tfs.base import TFSMicroscopeBase
+from nimbus.microscopes.capabilities import (
     Diffractor,
     EDSSpectrometer,
     FocusControl,
@@ -11,9 +11,9 @@ from fourdstem_eds.microscopes.capabilities import (
     STEMImager,
     Tiltable,
 )
-from fourdstem_eds.microscopes.mock import MockMicroscope
-from fourdstem_eds.microscopes.transport import InProcessTransport
-from fourdstem_eds.microscopes.types import (
+from nimbus.microscopes.mock import MockMicroscope
+from nimbus.microscopes.transport import InProcessTransport
+from nimbus.microscopes.types import (
     DiffractionFrame,
     EDSSpectrum,
     HAADFFrame,

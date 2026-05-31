@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from fourdstem_eds.microscopes.mock import MockMicroscope
-from fourdstem_eds.microscopes.types import HAADFFrame
-from fourdstem_eds.workflows.grid_scan import GridScanResult, haadf_grid_scan
-from fourdstem_eds.workflows.stage_alignment import (
+from nimbus.microscopes.mock import MockMicroscope
+from nimbus.microscopes.types import HAADFFrame
+from nimbus.workflows.grid_scan import GridScanResult, haadf_grid_scan
+from nimbus.workflows.stage_alignment import (
     align_to_reference,
     measure_actual_displacement,
 )
@@ -79,7 +79,7 @@ class _ShiftedMicroscope:
         self.calls: list = []
 
     def get_stage_position(self):
-        from fourdstem_eds.microscopes.types import StagePosition
+        from nimbus.microscopes.types import StagePosition
         return StagePosition(self._dx_total_m, self._dy_total_m, 0.0, 0.0, 0.0)
 
     def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0, speed=None):
@@ -89,7 +89,7 @@ class _ShiftedMicroscope:
         # 5% backlash: actual motion lags commanded by 5%
         self._actual_dx_m += dx * 0.95
         self._actual_dy_m += dy * 0.95
-        from fourdstem_eds.microscopes.types import StagePosition
+        from nimbus.microscopes.types import StagePosition
         return StagePosition(self._dx_total_m, self._dy_total_m, 0.0, 0.0, 0.0)
 
     def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):

@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from fourdstem_eds.experiments.multi_modal_particle import run_particle_loop
-from fourdstem_eds.experiments.point_eds import run_point_eds
-from fourdstem_eds.microscopes.mock import MockMicroscope
+from nimbus.experiments.multi_modal_particle import run_particle_loop
+from nimbus.experiments.point_eds import run_point_eds
+from nimbus.microscopes.mock import MockMicroscope
 
 
 def test_point_eds_returns_haadf_and_eds_by_default():
@@ -43,12 +43,12 @@ def test_survey_for_particles_then_run_loop_two_step():
     """Operator-review flow: survey → inspect → subset → loop. Verifies
     that ``run_particle_loop`` with a pre-computed survey + indices
     acquires only on the selected particles."""
-    from fourdstem_eds.experiments.multi_modal_particle import (
+    from nimbus.experiments.multi_modal_particle import (
         ParticleSurvey,
         survey_for_particles,
     )
-    from fourdstem_eds.experiments.multi_modal_particle import particle_loop as pl
-    from fourdstem_eds.processing import particle_finding as pf_module
+    from nimbus.experiments.multi_modal_particle import particle_loop as pl
+    from nimbus.processing import particle_finding as pf_module
 
     fake_blobs = [(10, 20, 3), (30, 40, 2), (50, 60, 4), (70, 80, 3)]
 
@@ -89,7 +89,7 @@ def test_survey_for_particles_then_run_loop_two_step():
 def test_redetect_particles_does_not_call_microscope():
     """Re-tuning detection thresholds on an existing survey must not
     re-acquire (otherwise the operator-review pattern is wasteful)."""
-    from fourdstem_eds.experiments.multi_modal_particle import (
+    from nimbus.experiments.multi_modal_particle import (
         redetect_particles,
         survey_for_particles,
     )
@@ -107,7 +107,7 @@ def test_redetect_particles_does_not_call_microscope():
 def test_particle_loop_returns_one_acquisition_per_blob():
     """MockMicroscope's synthetic HAADF is noisy and won't have real blobs.
     We patch ParticleFinding to return a known list of (y, x, r) blobs."""
-    from fourdstem_eds.processing import particle_finding as pf_module
+    from nimbus.processing import particle_finding as pf_module
 
     fake_blobs = [(10, 20, 3), (40, 50, 2)]
 
@@ -120,7 +120,7 @@ def test_particle_loop_returns_one_acquisition_per_blob():
     orig = pf_module.ParticleFinding
     pf_module.ParticleFinding = _FakeFinder  # type: ignore[misc]
     # also patch the import target in the experiment module
-    from fourdstem_eds.experiments.multi_modal_particle import particle_loop as pl
+    from nimbus.experiments.multi_modal_particle import particle_loop as pl
     orig_pl = pl.ParticleFinding
     pl.ParticleFinding = _FakeFinder  # type: ignore[misc]
     try:
@@ -146,7 +146,7 @@ def test_particle_loop_pixel_to_beam_position_centred():
     both measured from the image centre. This is the convention the
     original codebase actually used on the wire, even though the README
     and `action/haadf_ed_eds.py` had the *names* swapped."""
-    from fourdstem_eds.experiments.multi_modal_particle.particle_loop import (
+    from nimbus.experiments.multi_modal_particle.particle_loop import (
         _pixel_to_beam_position_m,
     )
     bx, by = _pixel_to_beam_position_m((256, 256), (512, 512), pixel_size_m=1e-9)
@@ -172,7 +172,7 @@ def test_particle_loop_pixel_to_beam_with_themis_rotation():
     After np.rot90(k=1) the same feature appears at post-rotation
     (row=N-1-300=211, col=200). Round-tripping through _pixel_to_beam_position_m
     with rot90_k=1 must recover (-56e-9, 44e-9)."""
-    from fourdstem_eds.experiments.multi_modal_particle.particle_loop import (
+    from nimbus.experiments.multi_modal_particle.particle_loop import (
         _pixel_to_beam_position_m,
     )
     bx, by = _pixel_to_beam_position_m(

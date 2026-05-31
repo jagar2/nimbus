@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from fourdstem_eds.experiments.tomography import run_tilt_series
-from fourdstem_eds.microscopes.mock import MockMicroscope
+from nimbus.experiments.tomography import run_tilt_series
+from nimbus.microscopes.mock import MockMicroscope
 
 
 def _patched_align(calls_log, ts_module):
     """Replace align_to_reference inside the tilt_series module with one
     that records (reference_frame) and returns a no-op AlignmentResult."""
-    from fourdstem_eds.workflows.stage_alignment import AlignmentResult
+    from nimbus.workflows.stage_alignment import AlignmentResult
 
     def fake_align(
         microscope,
@@ -50,7 +50,7 @@ def _patched_align(calls_log, ts_module):
 def test_tilt_series_uses_sliding_reference_by_default():
     """0° → 2° → 4° (no return-to-zero): every alignment uses the
     previous step's frame (sliding reference)."""
-    from fourdstem_eds.experiments.tomography import tilt_series as ts_module
+    from nimbus.experiments.tomography import tilt_series as ts_module
 
     calls: list = []
     orig = _patched_align(calls, ts_module)
@@ -77,7 +77,7 @@ def test_tilt_series_uses_sliding_reference_by_default():
 def test_tilt_series_anchor_on_return_to_zero():
     """Schedule 0° → 2° → 4° → 0°. Step 3 (return to zero) must align
     against step 0's frame (the original zero), not step 2's frame."""
-    from fourdstem_eds.experiments.tomography import tilt_series as ts_module
+    from nimbus.experiments.tomography import tilt_series as ts_module
 
     calls: list = []
     orig = _patched_align(calls, ts_module)
@@ -110,7 +110,7 @@ def test_tilt_series_anchor_on_return_to_zero():
 def test_tilt_series_anchor_disabled_uses_sliding_even_at_zero():
     """With anchor_to_initial_zero=False, the return-to-zero step uses
     the sliding reference like every other step."""
-    from fourdstem_eds.experiments.tomography import tilt_series as ts_module
+    from nimbus.experiments.tomography import tilt_series as ts_module
 
     calls: list = []
     orig = _patched_align(calls, ts_module)

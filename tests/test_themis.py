@@ -20,10 +20,10 @@ import numpy as np
 import pytest
 import zmq
 
-from fourdstem_eds.microscopes.tfs.themis import ThemisMicroscope
-from fourdstem_eds.microscopes.tfs.transport import ZMQTransport
-from fourdstem_eds.microscopes.transport import InProcessTransport
-from fourdstem_eds.microscopes.types import HAADFFrame, StagePosition
+from nimbus.microscopes.tfs.themis import ThemisMicroscope
+from nimbus.microscopes.tfs.transport import ZMQTransport
+from nimbus.microscopes.transport import InProcessTransport
+from nimbus.microscopes.types import HAADFFrame, StagePosition
 
 
 # --- ThemisMicroscope basics ----------------------------------------------
@@ -150,7 +150,7 @@ def test_themis_pixel_to_beam_round_trips_to_server_coords():
 def test_no_rotation_when_k_zero():
     """A microscope with HAADF_ROT90_K=0 (the TFSMicroscopeBase default)
     must NOT rotate the image."""
-    from fourdstem_eds.microscopes.tfs.base import TFSMicroscopeBase
+    from nimbus.microscopes.tfs.base import TFSMicroscopeBase
 
     raw = np.array([[1, 2], [3, 4]], dtype=np.float32)
     handlers = {"HAADF": lambda msg: (raw, 1e-9, 1e-9, "m")}

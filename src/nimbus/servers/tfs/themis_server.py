@@ -1,7 +1,7 @@
 """TFS Themis server — runs on the microscope PC; talks COM, speaks ZMQ.
 
 Originally written by Tara Mishra (LBL) as ``themis_server_new.py`` for the
-NCEM Themis. This module ports that code into the ``fourdstem_eds`` package
+NCEM Themis. This module ports that code into the ``nimbus`` package
 with the following changes:
 
   - typo fix:   ``set_stem_mangification`` → ``set_stem_magnification``
@@ -25,7 +25,7 @@ for all column control. This module never writes through ``self._tia.Microscope(
 
 Run on the Themis PC:
 
-    python -m fourdstem_eds.servers.tfs.themis_server --port 7001
+    python -m nimbus.servers.tfs.themis_server --port 7001
 """
 
 from __future__ import annotations

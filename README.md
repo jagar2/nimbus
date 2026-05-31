@@ -31,7 +31,7 @@ at the workspace level for the full design rationale.
 ## Package layout
 
 ```
-src/fourdstem_eds/
+src/nimbus/
 ├── microscopes/
 │   ├── capabilities.py      Protocols: STEMImager, EDSSpectrometer,
 │   │                                   Diffractor, Tiltable, …
@@ -74,13 +74,13 @@ pip install -e ".[dev,hyperspy]"  # add HyperSpy support
 ### Run the server (microscope PC)
 
 ```cmd
-python -m fourdstem_eds.servers.tfs.themis_server --port 7001
+python -m nimbus.servers.tfs.themis_server --port 7001
 ```
 
 ### Connect from the analysis PC
 
 ```python
-from fourdstem_eds.microscopes.tfs.themis import ThemisMicroscope
+from nimbus.microscopes.tfs.themis import ThemisMicroscope
 
 mic = ThemisMicroscope.connect('192.168.0.24', port=7001)
 
@@ -93,7 +93,7 @@ spectrum = mic.acquire_eds(beam_position=(0.0, 0.0), dwell=5.0)
 ### Run a workflow
 
 ```python
-from fourdstem_eds.workflows.autofocus import bayesian_optimisation
+from nimbus.workflows.autofocus import bayesian_optimisation
 
 best_df = bayesian_optimisation(
     mic, dwell=1e-6, shape=(256, 256),
@@ -106,7 +106,7 @@ best_df = bayesian_optimisation(
 
 ```python
 import numpy as np
-from fourdstem_eds.experiments.tomography import run_tilt_series
+from nimbus.experiments.tomography import run_tilt_series
 
 result = run_tilt_series(
     mic,

@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from fourdstem_eds.datasave import save as ds
+from nimbus.datasave import save as ds
 
 
 def _synthetic():

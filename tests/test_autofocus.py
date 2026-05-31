@@ -1,7 +1,7 @@
 import numpy as np
 
-from fourdstem_eds.microscopes.mock import MockMicroscope
-from fourdstem_eds.workflows.autofocus import bayesian_optimisation
+from nimbus.microscopes.mock import MockMicroscope
+from nimbus.workflows.autofocus import bayesian_optimisation
 
 
 def test_autofocus_converges_on_mock_focus_curve():
