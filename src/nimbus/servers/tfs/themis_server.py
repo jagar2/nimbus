@@ -373,6 +373,18 @@ class TIAControl:
         edx = np.array(self._pr1.Data.Array)
         dispersion = self._pr1.Calibration.Delta
         self._ill.SpotsizeIndex = prev_spotnumber
+        # Release the EDX signal and clear the accumulated spectrum series so
+        # TIA frees the temporary series file
+        # (C:\ProgramData\FEI\TIA\Temporary Files\EDXSeries*.ser). Without this,
+        # repeated point acquisitions into the same reused display — e.g. the
+        # software-rastered EDS map looping over many pixels — keep writing the
+        # same .SER and TIA eventually fails with "Can't write .SER file".
+        # (The native acquire_eds_map already unlinks; mirror that here.)
+        try:
+            self._pr1.ClearSeries()
+        except Exception:
+            pass
+        self._acq_manager.unlinkAllSignals()
         return edx, dispersion
 
     def acquire_eds_map(
@@ -428,7 +440,12 @@ class TIAControl:
         # companion HAADF field of view.
         scrange = self._scan.GetTotalScanRange
         xs = np.linspace(scrange.StartX, scrange.EndX, cols)
-        ys = np.linspace(scrange.StartY, scrange.EndY, rows)
+        # Rows run high-Y -> low-Y so cube row 0 is the top of the displayed
+        # (rotated) companion HAADF, matching the software-rastered map.
+        # Without this the native cube comes out vertically flipped (np.flipud)
+        # relative to the HAADF and the rastered map. Both `cube` and
+        # `beam_positions` are built from this order, so they stay registered.
+        ys = np.linspace(scrange.EndY, scrange.StartY, rows)
         pos = self._tia.PositionCollection()
         beam_positions = np.zeros((rows, cols, 2), dtype=float)
         for r in range(rows):
@@ -444,21 +461,41 @@ class TIAControl:
             pass
         self._ill.BeamBlanked = True
 
-        # Read back per-position spectra into a cube. ``AcquireSet`` populates
-        # the linked spectrum object with one spectrum per position, in the
-        # order positions were added; ``Data.Array`` exposes them as
-        # ``(n_positions, channels)``. Reshape to ``(rows, cols, channels)``.
-        raw = np.array(self._pr1.Data.Array)
+        # Read back per-position spectra into a cube. ``AcquireSet`` stores one
+        # spectrum per position as a SERIES on the linked spectrum object — it
+        # does NOT expose them through ``Data.Array``, which only ever returns
+        # the *current* series frame. Walk the series via the ``NumberInSeries``
+        # property (confirmed on-hardware: ``SeriesCount`` == n_positions, the
+        # ``NumberInSeries`` setter selects a frame, and ``MoveSeries`` is not
+        # available on this TIA build). Positions were added row-major
+        # (index = r*cols + c), so frame i maps straight to (r, c).
         dispersion = self._pr1.Calibration.Delta
-        if raw.ndim == 1:
-            # Single channel-vector returned (older TIA): tile defensively so
-            # the cube shape is still correct rather than crashing.
-            channels = raw.shape[0]
-            cube = np.zeros((rows, cols, channels), dtype=raw.dtype)
-            cube[:] = raw
+        n_positions = rows * cols
+        try:
+            series_count = int(self._pr1.SeriesCount)
+        except Exception:
+            series_count = 0
+
+        if series_count >= n_positions:
+            channels = np.asarray(self._pr1.Data.Array).shape[0]
+            flat = np.zeros((n_positions, channels), dtype=float)
+            for i in range(n_positions):
+                self._pr1.NumberInSeries = i
+                flat[i] = np.asarray(self._pr1.Data.Array)
+            cube = flat.reshape(rows, cols, channels)
         else:
-            channels = raw.shape[-1]
-            cube = raw.reshape(rows, cols, channels)
+            # No usable series (older/!= TIA build): tile the single spectrum so
+            # the shape is still correct, but warn — the map is NOT spatially
+            # resolved in this case.
+            print(
+                f"[WARN] EDX SeriesCount={series_count} < {n_positions} "
+                f"positions; returning a tiled single spectrum (the EDS map "
+                f"will be spatially flat). Validate the series read-back."
+            )
+            raw = np.asarray(self._pr1.Data.Array)
+            channels = raw.shape[0]
+            cube = np.zeros((rows, cols, channels), dtype=float)
+            cube[:] = raw
 
         self._ill.SpotsizeIndex = prev_spotnumber
         self._acq_manager.unlinkAllSignals()
