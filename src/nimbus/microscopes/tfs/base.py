@@ -50,6 +50,15 @@ class TFSMicroscopeBase:
 
     def _call(self, msg_type: str, **kwargs: Any) -> Any:
         reply = self._transport.send({"type": msg_type, **kwargs})
+        message = reply.get("reply_message", "")
+        # The server wraps any handler exception as {"reply_message": "error: ...",
+        # "reply_data": None} and unknown instructions as "Unknown instruction: ...".
+        # Surface both instead of silently returning None (which then blows up far
+        # from the real cause, e.g. StagePosition(*None)).
+        if isinstance(message, str) and (
+            message.startswith("error:") or message.startswith("Unknown instruction")
+        ):
+            raise RuntimeError(f"themis_server rejected {msg_type!r}: {message}")
         return reply.get("reply_data")
 
     def get_stage_position(self) -> StagePosition:
@@ -300,6 +309,20 @@ class TFSMicroscopeBase:
 
     def set_rotation_center(self, x: float, y: float) -> dict[str, float]:
         return self._call("RotationCenter", new_center=(x, y))
+
+    def get_beam_shift(self) -> dict[str, float]:
+        """Read the current STEM beam shift (``Illumination.Shift``), native units."""
+        return self._call("BeamShift", new_shift=None)
+
+    def set_beam_shift(self, x: float, y: float) -> dict[str, float]:
+        # float() casts strip numpy scalars so the numpy<2 server can unpickle
+        # (see the numpy-wire-version-mismatch note).
+        return self._call("BeamShift", new_shift=(float(x), float(y)))
+
+    def add_beam_shift(self, dx: float, dy: float) -> dict[str, float]:
+        """Increment the beam shift by (dx, dy) in native shift units."""
+        cur = self.get_beam_shift()
+        return self.set_beam_shift(cur["X"] + float(dx), cur["Y"] + float(dy))
 
     def screen_up(self) -> None:
         self._call("screen_up")

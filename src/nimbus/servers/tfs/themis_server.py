@@ -222,6 +222,24 @@ class TIAControl:
             rc.Y = float(new_center[1])
         return {"X": rc.X, "Y": rc.Y}
 
+    def beam_shift(self, new_shift=None) -> dict[str, float]:
+        """Read (and optionally set) the STEM beam shift (``Illumination.Shift``).
+
+        In STEM the image is the probe raster, so a static probe deflection via
+        ``Illumination.Shift`` translates the whole field of view on the sample —
+        a backlash-free fine corrector, unlike the stage. ``Shift`` is a COM
+        Vector returned by value, so we read it, mutate ``.X``/``.Y``, and assign
+        the whole Vector back (the documented TEM-scripting pattern for settable
+        Vector properties). Units are native TIA shift units — the image-metres
+        mapping is calibrated separately, not assumed here.
+        """
+        s = self._ill.Shift
+        if new_shift is not None:
+            s.X = float(new_shift[0])
+            s.Y = float(new_shift[1])
+            self._ill.Shift = s
+        return {"X": s.X, "Y": s.Y}
+
     # ----- screen --------------------------------------------------------
 
     def screen_up(self) -> None:
@@ -651,6 +669,10 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
     elif instruction == "RotationCenter":
         new_center = msg.get("new_center")
         data = microscope.rotation_center(new_center)
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "BeamShift":
+        new_shift = msg.get("new_shift")
+        data = microscope.beam_shift(new_shift)
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "screen_up":
         microscope.screen_up()

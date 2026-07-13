@@ -107,6 +107,22 @@ class FocusControl(Protocol):
 
 
 @runtime_checkable
+class BeamShiftable(Protocol):
+    """Backlash-free fine field-of-view corrector via ``Illumination.Shift``.
+
+    In STEM a static probe deflection translates the whole FOV on the sample.
+    Values are native TIA shift units; the image-metres mapping is calibrated
+    per session (see the beam-shift calibration workflow), not assumed.
+    """
+
+    def get_beam_shift(self) -> dict[str, float]: ...
+
+    def set_beam_shift(self, x: float, y: float) -> dict[str, float]: ...
+
+    def add_beam_shift(self, dx: float, dy: float) -> dict[str, float]: ...
+
+
+@runtime_checkable
 class ScreenControl(Protocol):
     def screen_up(self) -> None: ...
 
