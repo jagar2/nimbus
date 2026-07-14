@@ -14,6 +14,8 @@ with the following changes:
   - new route:  ``probe_spec`` (returns COM-discoverable instrument metadata
                 for client-side ``InstrumentSpec`` — used by Phase 1.5
                 runtime probing)
+  - new route:  ``eds_map`` (native spectrum imaging — one ``AcquireSet`` over
+                a full grid of beam positions + a companion HAADF survey)
   - safer:      HAADF detector and ED camera looked up by name (`Info.Name`)
                 rather than hardcoded ``Item(0)``
 
@@ -371,7 +373,133 @@ class TIAControl:
         edx = np.array(self._pr1.Data.Array)
         dispersion = self._pr1.Calibration.Delta
         self._ill.SpotsizeIndex = prev_spotnumber
+        # Release the EDX signal and clear the accumulated spectrum series so
+        # TIA frees the temporary series file
+        # (C:\ProgramData\FEI\TIA\Temporary Files\EDXSeries*.ser). Without this,
+        # repeated point acquisitions into the same reused display — e.g. the
+        # software-rastered EDS map looping over many pixels — keep writing the
+        # same .SER and TIA eventually fails with "Can't write .SER file".
+        # (The native acquire_eds_map already unlinks; mirror that here.)
+        try:
+            self._pr1.ClearSeries()
+        except Exception:
+            pass
+        self._acq_manager.unlinkAllSignals()
         return edx, dispersion
+
+    def acquire_eds_map(
+        self,
+        scan_shape,
+        eds_dwell=0.1,
+        haadf_dwell=3e-5,
+        haadf_shape=(512, 512),
+        offset=(0, 0),
+        dispersion_number=14,
+        spotnumber=3,
+    ):
+        """Native spectrum image: one ``AcquireSet`` over a full grid of beam
+        positions, plus a companion HAADF survey acquired over the same field.
+
+        Returns ``(cube, dispersion, haadf_image, calX, unit, beam_positions)``
+        where ``cube`` is ``(rows, cols, channels)`` and ``beam_positions`` is
+        ``(rows, cols, 2)`` in TIA scan coordinates — both registered to the
+        companion HAADF.
+
+        The grid spans ``GetTotalScanRange`` (same range math as
+        ``acquire_haadf``); each position's spectrum is read back from the
+        linked EDX spectrum object after the set completes.
+        """
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+
+        # Companion HAADF first (same field of view, normal frame raster).
+        haadf_image, calX, _calY, unit_name = self.acquire_haadf(
+            haadf_dwell, haadf_shape, offset
+        )
+
+        # Configure the X-ray (EDS) acquisition exactly as point EDS does.
+        self._acq_manager.Reset()
+        if self._acq_manager.IsAcquiring:
+            self._acq_manager.Stop()
+        prev_spotnumber = self._ill.SpotsizeIndex
+        self._ill.SpotsizeIndex = int(spotnumber)
+        self._ensure_edx_window("EDX Window")
+        if not self._acq_manager.DoesSetupExist("EDX Window"):
+            self._acq_manager.AddSetup("EDX Window")
+        self._acq_manager.SelectSetup("EDX Window")
+        self._xray.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
+        self._xray.DwellTime = float(eds_dwell)
+        self._xray.Dispersion = self._xray.DispersionNames[int(dispersion_number)]
+        self._acq_manager.LinkSignal("EDX", self._pr1)
+        self._acq_manager.Stop()
+        if not self._acq_manager.CanStart:
+            print("[WARN] EDX map cannot start")
+        self._acq_manager.Reset()
+
+        # Build the full-grid PositionCollection across the scan range. Mirror
+        # acquire_haadf's range normalisation so the grid lines up with the
+        # companion HAADF field of view.
+        scrange = self._scan.GetTotalScanRange
+        xs = np.linspace(scrange.StartX, scrange.EndX, cols)
+        # Rows run high-Y -> low-Y so cube row 0 is the top of the displayed
+        # (rotated) companion HAADF, matching the software-rastered map.
+        # Without this the native cube comes out vertically flipped (np.flipud)
+        # relative to the HAADF and the rastered map. Both `cube` and
+        # `beam_positions` are built from this order, so they stay registered.
+        ys = np.linspace(scrange.EndY, scrange.StartY, rows)
+        pos = self._tia.PositionCollection()
+        beam_positions = np.zeros((rows, cols, 2), dtype=float)
+        for r in range(rows):
+            for c in range(cols):
+                bx, by = float(xs[c]), float(ys[r])
+                pos.AddPosition(bx, by)
+                beam_positions[r, c] = (bx, by)
+
+        # One acquisition over the whole grid.
+        self._ill.BeamBlanked = False
+        self._acq_manager.AcquireSet(pos, eds_dwell)
+        while self._acq_manager.IsAcquiring:
+            pass
+        self._ill.BeamBlanked = True
+
+        # Read back per-position spectra into a cube. ``AcquireSet`` stores one
+        # spectrum per position as a SERIES on the linked spectrum object — it
+        # does NOT expose them through ``Data.Array``, which only ever returns
+        # the *current* series frame. Walk the series via the ``NumberInSeries``
+        # property (confirmed on-hardware: ``SeriesCount`` == n_positions, the
+        # ``NumberInSeries`` setter selects a frame, and ``MoveSeries`` is not
+        # available on this TIA build). Positions were added row-major
+        # (index = r*cols + c), so frame i maps straight to (r, c).
+        dispersion = self._pr1.Calibration.Delta
+        n_positions = rows * cols
+        try:
+            series_count = int(self._pr1.SeriesCount)
+        except Exception:
+            series_count = 0
+
+        if series_count >= n_positions:
+            channels = np.asarray(self._pr1.Data.Array).shape[0]
+            flat = np.zeros((n_positions, channels), dtype=float)
+            for i in range(n_positions):
+                self._pr1.NumberInSeries = i
+                flat[i] = np.asarray(self._pr1.Data.Array)
+            cube = flat.reshape(rows, cols, channels)
+        else:
+            # No usable series (older/!= TIA build): tile the single spectrum so
+            # the shape is still correct, but warn — the map is NOT spatially
+            # resolved in this case.
+            print(
+                f"[WARN] EDX SeriesCount={series_count} < {n_positions} "
+                f"positions; returning a tiled single spectrum (the EDS map "
+                f"will be spatially flat). Validate the series read-back."
+            )
+            raw = np.asarray(self._pr1.Data.Array)
+            channels = raw.shape[0]
+            cube = np.zeros((rows, cols, channels), dtype=float)
+            cube[:] = raw
+
+        self._ill.SpotsizeIndex = prev_spotnumber
+        self._acq_manager.unlinkAllSignals()
+        return cube, dispersion, haadf_image, calX, unit_name, beam_positions
 
     # ----- ED (electron diffraction) -------------------------------------
 
@@ -466,6 +594,17 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
         data = microscope.acquire_point_edx(
             msg["beamposition"],
             msg["eds_dwell"],
+            msg["dispersion_number"],
+            msg["spotnumber"],
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "eds_map":
+        data = microscope.acquire_eds_map(
+            msg["scan_shape"],
+            msg["eds_dwell"],
+            msg["haadf_dwell"],
+            msg["haadf_shape"],
+            msg["offset"],
             msg["dispersion_number"],
             msg["spotnumber"],
         )

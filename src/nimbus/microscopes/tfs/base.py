@@ -7,6 +7,7 @@ import numpy as np
 from ..transport import Transport
 from ..types import (
     DiffractionFrame,
+    EDSMap,
     EDSSpectrum,
     HAADFFrame,
     ScreenPosition,
@@ -195,9 +196,81 @@ class TFSMicroscopeBase:
             dispersion_number=dispersion_index,
             spotnumber=spot_size,
         )
+        if data is None:
+            # The server returned no payload — the EDS acquisition raised on the
+            # scope side (commonly TIA's "Cannot start with none of the channels
+            # selected", i.e. the EDX signal channel was not linked/available).
+            # Check the server console for the wrapped 'error:' line. Confirm the
+            # EDS detector is inserted/enabled in TIA before retrying.
+            raise RuntimeError(
+                "Point EDS (server 'point_edx' route) returned no data — the "
+                "acquisition failed on the microscope. Check the server console "
+                "for the error (often 'Cannot start with none of the channels "
+                "selected' = EDX channel not linked/available)."
+            )
         counts, dispersion = data
         return EDSSpectrum(
             counts=counts, dispersion_ev=float(dispersion), offset_ev=0.0
+        )
+
+    def acquire_eds_map(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+    ) -> EDSMap:
+        """Native (server-driven) EDS map — one TIA ``AcquireSet`` over a full
+        grid of beam positions, plus a companion HAADF survey.
+
+        This is mechanism B: the entire raster runs server-side in a single
+        round-trip, in contrast to the client-side ``eds_map_scan`` workflow.
+        Both return the same :class:`EDSMap`.
+        """
+        if dispersion_index is None:
+            dispersion_index = self.DEFAULT_DISPERSION_INDEX
+        if spot_size is None:
+            spot_size = self.DEFAULT_STEM_SPOT_SIZE
+        data = self._call(
+            "eds_map",
+            scan_shape=scan_shape,
+            eds_dwell=eds_dwell,
+            haadf_dwell=haadf_dwell,
+            haadf_shape=haadf_shape,
+            offset=offset,
+            dispersion_number=dispersion_index,
+            spotnumber=spot_size,
+        )
+        if data is None:
+            # The server returned no payload. Most often this means the
+            # ``eds_map`` route is missing (an older themis_server.py is still
+            # running on the scope PC — it replies "Unknown instruction:
+            # eds_map" with reply_data=None) or the server raised a COM error
+            # that got wrapped to a null reply. Either way, fail loudly with a
+            # pointer rather than an opaque "cannot unpack NoneType".
+            raise RuntimeError(
+                "Native EDS map (server 'eds_map' route) returned no data. "
+                "Deploy this branch's themis_server.py on the microscope PC "
+                "and restart the server process, or use the software-rastered "
+                "mechanism (eds_map_scan) instead. Check the server console "
+                "for an 'Unknown instruction' or 'error:' line."
+            )
+        cube, dispersion, haadf_image, cal_x, unit, beam_positions = data
+        if self.HAADF_ROT90_K:
+            haadf_image = np.rot90(haadf_image, k=self.HAADF_ROT90_K)
+        haadf = HAADFFrame(
+            image=haadf_image, pixel_size_m=float(cal_x), unit=str(unit)
+        )
+        return EDSMap(
+            cube=np.asarray(cube, dtype=np.float32),
+            dispersion_ev=float(dispersion),
+            offset_ev=0.0,
+            haadf=haadf,
+            beam_positions_m=np.asarray(beam_positions, dtype=float),
+            scan_shape=(int(scan_shape[0]), int(scan_shape[1])),
         )
 
     def acquire_ed(

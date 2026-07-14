@@ -69,6 +69,28 @@ def _eds_to_dataset(spectrum, dispersion_ev, name="EDS", metadata=None):
     return ds
 
 
+def _eds_cube_to_dataset(cube, pixel_to_m, dispersion_ev, name="EDS_map", metadata=None):
+    """3D spectrum image ``(rows, cols, channels)`` → quantem Dataset.
+
+    Two spatial axes (metres, from the companion HAADF sampling) plus one
+    energy axis (eV, from the EDS dispersion). Mirrors ``_eds_to_dataset``
+    but for the hyperspectral cube produced by EDS mapping.
+    """
+    from quantem.core.datastructures import Dataset
+
+    ds = Dataset.from_array(
+        array=cube.astype(float),
+        name=name,
+        origin=[0.0, 0.0, 0.0],
+        sampling=[pixel_to_m, pixel_to_m, dispersion_ev],
+        units=["m", "m", "eV"],
+        signal_units="counts",
+    )
+    if metadata:
+        ds.metadata.update(metadata)
+    return ds
+
+
 # ---------------------------------------------------------------------------
 # Container class — must be module-level so quantem's deserialiser can locate
 # it by the fully qualified name.
@@ -118,6 +140,9 @@ def save_quantem(
     pixel_to_inv_nm=None,
     eds_spectrum=None,
     dispersion_ev=None,
+    eds_cube=None,
+    eds_cube_pixel_to_m=None,
+    eds_cube_dispersion_ev=None,
     metadata: Optional[dict] = None,
     mode: str = "w",
     store: str = "auto",
@@ -162,6 +187,24 @@ def save_quantem(
         )
         if dispersion_ev is None:
             acq.eds.units = ["channel"]
+
+    if eds_cube is not None:
+        if eds_cube_pixel_to_m is None:
+            raise ValueError(
+                "eds_cube_pixel_to_m is required when eds_cube is provided"
+            )
+        _disp = (
+            eds_cube_dispersion_ev if eds_cube_dispersion_ev is not None else 1.0
+        )
+        acq.eds_map = _eds_cube_to_dataset(
+            eds_cube,
+            eds_cube_pixel_to_m,
+            _disp,
+            name="EDS_map",
+            metadata=metadata,
+        )
+        if eds_cube_dispersion_ev is None:
+            acq.eds_map.units = ["m", "m", "channel"]
 
     acq.save(str(path), mode=mode, store=store, compression_level=compression_level)
     print(f"Saved quantem archive → {path}")

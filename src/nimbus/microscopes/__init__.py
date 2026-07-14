@@ -3,6 +3,7 @@ from .tfs import TFSMicroscopeBase, ThemisMicroscope, ZMQTransport
 from .transport import InProcessTransport, Transport
 from .types import (
     DiffractionFrame,
+    EDSMap,
     EDSSpectrum,
     HAADFFrame,
     ScreenPosition,
@@ -13,6 +14,7 @@ __all__ = [
     "StagePosition",
     "HAADFFrame",
     "EDSSpectrum",
+    "EDSMap",
     "DiffractionFrame",
     "ScreenPosition",
     "TFSMicroscopeBase",

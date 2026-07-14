@@ -4,6 +4,7 @@ from typing import Protocol, runtime_checkable
 
 from .types import (
     DiffractionFrame,
+    EDSMap,
     EDSSpectrum,
     HAADFFrame,
     ScreenPosition,
@@ -31,6 +32,28 @@ class EDSSpectrometer(Protocol):
         dispersion_index: int = ...,
         spot_size: int = ...,
     ) -> EDSSpectrum: ...
+
+
+@runtime_checkable
+class EDSMapper(Protocol):
+    """Native spectrum-imaging capability: acquire a full EDS map in one call.
+
+    Distinct from the software-rastered ``eds_map_scan`` workflow (which only
+    needs ``STEMImager + EDSSpectrometer``); this marks instruments that drive
+    the whole grid server-side (e.g. TIA ``AcquireSet`` over a full
+    ``PositionCollection``).
+    """
+
+    def acquire_eds_map(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        dispersion_index: int = ...,
+        spot_size: int = ...,
+    ) -> EDSMap: ...
 
 
 @runtime_checkable
