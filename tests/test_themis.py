@@ -281,6 +281,62 @@ def test_themis_set_defocus_routes_to_server(fake_server):
         transport.close()
 
 
+def test_zmq_transport_recovers_from_interrupt_during_recv(fake_server):
+    """A KeyboardInterrupt inside the blocking recv (live_view's stop path)
+    must not wedge the REQ socket: the next send() drains the orphaned reply
+    and proceeds."""
+    transport = ZMQTransport("127.0.0.1", fake_server)
+    try:
+        # Simulate the interrupt: request sent, reply never collected.
+        transport._awaiting_reply = True
+        transport._socket.send(pickle.dumps({"type": "get_stage_pos"}))
+        time.sleep(0.1)  # let the orphaned reply arrive
+        reply = transport.send({"type": "get_stage_pos"})
+        assert reply["reply_data"] == (1e-6, 2e-6, 3e-6, 0.1, -0.1)
+    finally:
+        transport.close()
+
+
+def test_zmq_transport_recovers_from_interrupt_before_send(fake_server):
+    """If the abort landed before the request went out, recovery rebuilds the
+    socket instead of dying on EFSM."""
+    transport = ZMQTransport("127.0.0.1", fake_server)
+    try:
+        transport._awaiting_reply = True  # flag set, nothing actually sent
+        reply = transport.send({"type": "get_stage_pos"})
+        assert reply["reply_data"] == (1e-6, 2e-6, 3e-6, 0.1, -0.1)
+    finally:
+        transport.close()
+
+
+def test_zmq_transport_recovers_when_server_still_busy():
+    """If the server is still processing the aborted request when the next
+    send() happens, the drain times out, the socket is rebuilt, and the new
+    request is served after the server finishes."""
+    handlers = {
+        "slow": lambda msg: time.sleep(0.6) or "done",
+        "get_stage_pos": lambda msg: (1e-6, 2e-6, 3e-6, 0.1, -0.1),
+    }
+    port = _free_port()
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=_fake_server_loop, args=(port, handlers, stop), daemon=True
+    )
+    thread.start()
+    time.sleep(0.05)
+    transport = ZMQTransport("127.0.0.1", port, recover_timeout_ms=100)
+    try:
+        transport._awaiting_reply = True
+        transport._socket.send(pickle.dumps({"type": "slow"}))
+        # Server sleeps 0.6 s; drain (100 ms) must give up and rebuild.
+        reply = transport.send({"type": "get_stage_pos"})
+        assert reply["reply_data"] == (1e-6, 2e-6, 3e-6, 0.1, -0.1)
+    finally:
+        transport.close()
+        stop.set()
+        thread.join(timeout=2.0)
+
+
 def test_zmq_transport_times_out_with_no_server():
     """Connecting to a port nobody is listening on must raise ConnectionError
     instead of hanging."""
