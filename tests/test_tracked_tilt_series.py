@@ -107,3 +107,29 @@ def test_tracked_loop_keeps_residual_and_focus_small():
     assert max(residuals) < 5e-9
     assert max(focus_err) <= 5e-9
     assert all(a.beam_shift is not None for a in res.acquisitions)
+
+
+def test_tracked_loop_streams_to_live_view():
+    """The optional live= display gets one update per tilt and doesn't perturb
+    the loop (headless LiveView under pytest -> counts updates via a spy)."""
+    from nimbus.workflows.live_view import LiveView
+
+    class _SpyView(LiveView):
+        def __init__(self):
+            super().__init__()
+            self.updates = 0
+
+        def update(self, image, *, title=None, info=None):
+            self.updates += 1
+
+    m = _SynthScope()
+    m.x = m.h * np.sin(m.alpha)
+    cal = calibrate_beam_shift(m, dwell=1e-6, shape=(256, 256), x_step=1e-7, y_step=1e-7)
+    spy = _SpyView()
+    steps = [0.0] + [np.deg2rad(20)] * 3
+    res = run_tracked_tilt_series(
+        m, tilt_steps_rad=steps, calibration=cal, model=None,
+        dwell=1e-6, shape=(256, 256), align_dwell=1e-6, autofocus=False,
+        use_live_scan=False, settle_seconds=0.0, live=spy,
+    )
+    assert spy.updates == len(res.acquisitions) == 4

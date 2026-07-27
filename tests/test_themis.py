@@ -30,7 +30,9 @@ from nimbus.microscopes.types import HAADFFrame, StagePosition
 
 
 def test_themis_has_constants():
-    assert ThemisMicroscope.STEM_MAGNIFICATIONS == (2500.0, 5000.0, 7100.0, 10000.0)
+    # STEM mags are not enumerated (real range runs to 160 kx+); empty = no
+    # client-side validation, values pass through to the scope.
+    assert ThemisMicroscope.STEM_MAGNIFICATIONS == ()
     assert ThemisMicroscope.HAADF_DETECTOR_NAME == "HAADF"
     # BM-Ceta on the NCEM Themis; corrected from "Ceta" after first live test.
     assert ThemisMicroscope.DIFFRACTION_CAMERA_NAME == "BM-Ceta"
@@ -68,14 +70,20 @@ def test_themis_move_stage_with_speed_routes_to_message():
     assert seen.get("speed") is None
 
 
-def test_themis_validates_magnification_against_class_table():
-    transport = InProcessTransport(
-        {"set_stem_magnification": lambda msg: float(msg["magIndex"])}
-    )
-    mic = ThemisMicroscope(transport)
-    mic.set_stem_magnification(5000.0)
+def test_themis_magnification_passes_arbitrary_value_through():
+    """Themis doesn't enumerate its STEM mags, so any positive value (e.g. a real
+    160 kx working mag) is sent straight through; only non-positive raises."""
+    seen = {}
+
+    def handle(msg):
+        seen.update(msg)
+        return float(msg["magIndex"])
+
+    mic = ThemisMicroscope(InProcessTransport({"set_stem_magnification": handle}))
+    mic.set_stem_magnification(160000.0)
+    assert seen.get("magIndex") == 160000.0
     with pytest.raises(ValueError):
-        mic.set_stem_magnification(12345.0)
+        mic.set_stem_magnification(0.0)
 
 
 def test_themis_acquire_haadf_round_trip_through_in_process_transport():

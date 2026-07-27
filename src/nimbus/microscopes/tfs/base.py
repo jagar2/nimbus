@@ -103,9 +103,27 @@ class TFSMicroscopeBase:
         return float(self._call("change_defocus", df=df_m))
 
     def set_stem_magnification(self, mag: float) -> float:
+        """Set the STEM magnification (server writes ``Illumination.StemMagnification``).
+
+        ``STEM_MAGNIFICATIONS``, when non-empty, is a *known subset* for the
+        instrument — not exhaustive (real STEM ranges run to hundreds of kx and
+        the full set is instrument-specific; runtime probing is deferred). The
+        server accepts any positive value and snaps to its nearest available
+        magnification, so a value outside the known set **warns** rather than
+        raising — hard-rejecting a real working mag (e.g. 160000x) was worse than
+        letting it through. Returns the resulting projection magnification.
+        """
+        mag = float(mag)
+        if not mag > 0:
+            raise ValueError(f"STEM magnification must be positive, got {mag}")
         if self.STEM_MAGNIFICATIONS and mag not in self.STEM_MAGNIFICATIONS:
-            raise ValueError(
-                f"Magnification {mag} not in valid set {self.STEM_MAGNIFICATIONS}"
+            import warnings
+
+            warnings.warn(
+                f"STEM magnification {mag:g}x is not in this instrument's known set "
+                f"{self.STEM_MAGNIFICATIONS}; sending anyway (the scope uses its "
+                f"nearest available mag).",
+                stacklevel=2,
             )
         return float(self._call("set_stem_magnification", magIndex=mag))
 

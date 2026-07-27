@@ -14,7 +14,13 @@ class ThemisMicroscope(TFSMicroscopeBase):
     hardcoded for the NCEM Themis-Z.
     """
 
-    STEM_MAGNIFICATIONS: tuple[float, ...] = (2500.0, 5000.0, 7100.0, 10000.0)
+    # STEM magnifications on the NCEM Themis span a wide range (to 160 kx+); the
+    # true available set isn't enumerated here yet (runtime ``probe_spec`` is
+    # deferred). Left empty = "not validated": ``set_stem_magnification`` passes
+    # any positive value straight to the scope, which snaps to its nearest
+    # available mag. The earlier hardcoded ``(2500, 5000, 7100, 10000)`` was a
+    # placeholder that wrongly rejected real working mags.
+    STEM_MAGNIFICATIONS: tuple[float, ...] = ()
     HAADF_DETECTOR_NAME: str = "HAADF"
     # Bottom-mount Ceta — the only diffraction camera on the NCEM Themis.
     # Discovered live: ``Acq.Cameras.Item(0).Info.Name == "BM-Ceta"``, not "Ceta".

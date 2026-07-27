@@ -43,6 +43,7 @@ from ...microscopes.capabilities import (
 from ...microscopes.types import HAADFFrame, StagePosition
 from ...workflows.autofocus import AutofocusResult, autofocus_variance
 from ...workflows.beam_shift import BeamShiftCalibration, null_residual
+from ...workflows.live_view import LiveView
 from ...workflows.stage_alignment import measure_actual_displacement
 
 
@@ -203,6 +204,7 @@ def run_tracked_tilt_series(
     beam_shift_warn_m: float = 500e-9,
     save_dir: Optional[str] = None,
     save_basename: str = "track",
+    live: Optional[LiveView] = None,
 ) -> TrackedSeriesResult:
     """Tracked tilt series: stage feed-forward + beam-shift residual + autofocus.
 
@@ -301,6 +303,14 @@ def run_tracked_tilt_series(
         # --- final saved frame (reflects all corrections) --------------------
         frame = microscope.acquire_haadf(dwell, shape, offset)
         pos = microscope.get_stage_position()
+        if live is not None:
+            rtxt = "" if residual is None else f"  resid {np.hypot(*residual) * 1e9:.0f} nm"
+            live.update(
+                frame.image,
+                title=f"track {i + 1}/{len(tilt_steps_rad)}",
+                info=f"α={np.rad2deg(float(pos.alpha)):+.1f}°"
+                f"{'' if running_df is None else f'  df={running_df * 1e9:+.0f} nm'}{rtxt}",
+            )
         bs = microscope.get_beam_shift() if isinstance(microscope, BeamShiftable) else {"X": 0.0, "Y": 0.0}
 
         # range guard: beam shift magnitude in image metres via calibration
