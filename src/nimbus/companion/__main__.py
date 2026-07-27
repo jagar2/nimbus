@@ -13,7 +13,10 @@ import sys
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="python -m nimbus.companion",
-        description="Serve the NIMBUS Companion live view.",
+        description=(
+            "Serve the NIMBUS Companion: live view, control pen and the "
+            "command relay the notebook's attend() loop polls."
+        ),
     )
     p.add_argument("--host", default="127.0.0.1", help="HTTP bind host")
     p.add_argument("--port", type=int, default=8641, help="HTTP/WebSocket port")
@@ -26,7 +29,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--static-dir",
         default=None,
-        help="Built web app directory (default: repo web-app/dist)",
+        help=(
+            "Built web app directory (default: the repo's web-app/dist, "
+            "else the copy vendored into the installed package)"
+        ),
+    )
+    p.add_argument(
+        "--bookmarks-file",
+        default=None,
+        help=(
+            "Where the ROI library is persisted "
+            "(default: ~/.nimbus/companion/bookmarks.json)"
+        ),
     )
     p.add_argument(
         "--publisher-timeout",
@@ -34,17 +48,44 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help=(
             "Seconds of kernel silence before the browser is told the "
-            "publisher is gone (a killed kernel never sends 'bye')"
+            "publisher is gone (a killed kernel never sends 'bye'). The same "
+            "budget marks the command relay detached when attend() stops "
+            "polling"
         ),
+    )
+    p.add_argument(
+        "--max-clients",
+        type=int,
+        default=8,
+        help="Most browsers served at once; further connections are refused",
+    )
+    p.add_argument(
+        "--kernel-auth",
+        dest="kernel_auth",
+        action="store_true",
+        default=True,
+        help=(
+            "Require a token on /api/kernel/* from off-box callers (default). "
+            "The token is generated at startup, printed once and written to "
+            "the token file, which a local attend() reads by itself"
+        ),
+    )
+    p.add_argument(
+        "--no-kernel-auth",
+        dest="kernel_auth",
+        action="store_false",
+        help="Serve the kernel relay to anyone who can reach the port",
     )
     args = p.parse_args(argv)
     if not (args.publisher_timeout > 0):
         p.error("--publisher-timeout must be greater than 0")
+    if args.max_clients < 1:
+        p.error("--max-clients must be at least 1")
 
     try:
         import uvicorn
 
-        from .server import create_app
+        from .server import create_app, generate_kernel_token, write_kernel_token
     except ImportError as exc:
         print(
             f"[companion] missing dependency ({exc.name}). "
@@ -53,13 +94,31 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    token = generate_kernel_token() if args.kernel_auth else None
     frames_address = f"tcp://127.0.0.1:{args.frames_port}"
     app = create_app(
         frames_address=frames_address,
         static_dir=args.static_dir,
         publisher_timeout=args.publisher_timeout,
+        kernel_token=token,
+        max_clients=args.max_clients,
+        bookmarks_file=args.bookmarks_file,
     )
     print(f"[companion] http://{args.host}:{args.port}  frames <- {frames_address}")
+    if token is not None:
+        # Printed once, and once only: a kernel on this machine reads the file
+        # and never needs it, so the line is here for the case the file could
+        # not be written or the notebook runs somewhere else.
+        path = write_kernel_token(token)
+        print(f"[companion] kernel token: {token}")
+        if path is not None:
+            print(f"[companion] kernel token written to {path} (0600)")
+        else:
+            print(
+                "[companion] could not write the token file — pass the token "
+                "to attend(token=...) by hand",
+                file=sys.stderr,
+            )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
 

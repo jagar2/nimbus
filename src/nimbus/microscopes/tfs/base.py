@@ -127,6 +127,94 @@ class TFSMicroscopeBase:
             )
         return float(self._call("set_stem_magnification", magIndex=mag))
 
+    def get_stem_magnification(self) -> float:
+        """Read the current STEM magnification (server reads
+        ``Illumination.StemMagnification``)."""
+        data = self._call("get_stem_magnification")
+        # No float() coercion: the wire contract is a plain Python float, and
+        # anything else (None from a stale server, a numpy scalar that would
+        # not survive the numpy<2/2.x pickle boundary) is a protocol error we
+        # must surface rather than launder into a number.
+        if type(data) is not float:
+            raise RuntimeError(
+                f"get_stem_magnification: expected a plain float from the "
+                f"server, got {data!r}"
+            )
+        return data
+
+    def set_beam_blank(self, on: bool) -> bool:
+        """Blank (``on=True``) or unblank the beam.
+
+        The server writes ``Illumination.BeamBlanked``, reads it back, and
+        raises if it cannot confirm the requested state — so a value returned
+        here is always a state the column actually reported.
+
+        Dose-safety constraints: ``on`` must be a real ``bool`` (``None`` must
+        never coerce to ``False`` and silently unblank), and the reply must be
+        a plain ``bool`` (also keeps numpy scalars off the pickle wire — the
+        scope-side server runs numpy<2; see the numpy-wire-version-mismatch
+        note).
+        """
+        if not isinstance(on, bool):
+            raise TypeError(
+                f"set_beam_blank(on=...) requires a bool, got {on!r} "
+                f"({type(on).__name__})"
+            )
+        data = self._call("blank_beam", on=on)
+        if type(data) is not bool:
+            raise RuntimeError(
+                f"set_beam_blank: expected a plain bool from the server, got "
+                f"{data!r} — beam blank state is UNKNOWN"
+            )
+        return data
+
+    def get_beam_blank(self) -> bool:
+        """True when the beam is currently blanked (``Illumination.BeamBlanked``).
+
+        Never reports a state it did not read: a non-bool reply (e.g. ``None``
+        from a server that predates this route) raises instead of reading as
+        "not blanked".
+        """
+        data = self._call("get_beam_blank")
+        if type(data) is not bool:
+            raise RuntimeError(
+                f"get_beam_blank: expected a plain bool from the server, got "
+                f"{data!r} — beam blank state is UNKNOWN"
+            )
+        return data
+
+    # ----- remote capability probes ---------------------------------------
+    # The Protocols in ``microscopes.capabilities`` only prove this class has
+    # the right methods; they pass even when the server on the other end of
+    # the socket predates the route. These probes make one cheap real call and
+    # report what the *remote* actually supports.
+
+    def probe_beam_blank(self) -> bool:
+        """True when the connected server answers the beam-blanker routes.
+
+        One ``get_beam_blank`` round trip (a property read, no column motion).
+        Returns ``False`` on any ``RuntimeError`` — an old server replying
+        "Unknown instruction", a wrapped COM error, or a state the server
+        could not confirm. All of those mean "do not offer blanker control".
+        """
+        try:
+            self.get_beam_blank()
+        except RuntimeError:
+            return False
+        return True
+
+    def probe_stem_magnification(self) -> bool:
+        """True when the connected server answers ``get_stem_magnification``.
+
+        One property-read round trip; ``False`` on any ``RuntimeError`` (see
+        :meth:`probe_beam_blank`).
+        """
+        try:
+            self.get_stem_magnification()
+        except RuntimeError:
+            return False
+        return True
+
     def acquire_haadf(
         self,
         dwell: float,

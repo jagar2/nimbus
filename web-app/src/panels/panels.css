@@ -59,6 +59,10 @@
   flex-direction: column;
   gap: 10px;
   min-height: 0;
+  /* The rail is allowed to scroll when drive + stage + windowing + dose do not
+     fit; the page itself never does. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .rail-spacer {

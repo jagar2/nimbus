@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import uuid
 import warnings
 from typing import Any, Optional
 
@@ -56,16 +57,30 @@ _warned = False
 
 
 def _warn_dropped(what: str, exc: BaseException) -> None:
+    """Say something, once, and never at the cost of the caller.
+
+    ``warnings.warn`` is not a safe call in someone else's kernel: a notebook
+    run under ``warnings.simplefilter("error")`` — or with a ``-W error`` in
+    ``PYTHONWARNINGS``, which CI images set routinely — turns this line into a
+    raised ``RuntimeWarning`` inside a tilt series. The whole module promises
+    never to raise into the kernel, and that promise has to cover the code that
+    reports the failures too.
+    """
     global _warned
     if _warned:
         return
     _warned = True
-    warnings.warn(
-        f"companion publisher dropped a {what} ({type(exc).__name__}: {exc}); "
-        "further drops are silent",
-        RuntimeWarning,
-        stacklevel=3,
-    )
+    try:
+        warnings.warn(
+            f"companion publisher dropped a {what} ({type(exc).__name__}: {exc}); "
+            "further drops are silent",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001 — warnings-as-errors, or a broken filter
+        pass
 
 
 class CompanionView:
@@ -92,11 +107,23 @@ class CompanionView:
         source: str = "live_view",
         dwell_us: Optional[float] = None,
         mag_kx: Optional[float] = None,
+        capabilities: Optional[dict[str, bool]] = None,
     ) -> None:
         self.address = address
         self.source = source
         self.dwell_us = dwell_us
         self.mag_kx = mag_kx
+        # Identifies *this* publisher on the wire. The companion binds and
+        # outlives us; a kernel restarted without closing the old view leaves
+        # two publishers on the same port, and without an id the dead one's
+        # ``bye`` would blank the live one's badge and its stale dose state
+        # would overwrite the running guardrail.
+        self.publisher_id = uuid.uuid4().hex
+        # What this kernel can actually do, probed once by the caller (see
+        # ``attend``). Announced in ``hello`` so the browser can grey out a
+        # control instead of offering a button that will 409 — the scope PC
+        # runs whatever server build was last deployed on site.
+        self.capabilities = capabilities
         self.pixel_size_m: Optional[float] = None
         self.unit = "m"
 
@@ -130,9 +157,16 @@ class CompanionView:
             return
 
         try:
-            hello = _dumps(
-                {"source": _text(self.source) or "unknown", "ts": time.time()}
-            )
+            info: dict[str, Any] = {
+                "source": _text(self.source) or "unknown",
+                "ts": time.time(),
+                "publisher_id": self.publisher_id,
+            }
+            if self.capabilities is not None:
+                info["capabilities"] = {
+                    str(k): bool(v) for k, v in dict(self.capabilities).items()
+                }
+            hello = _dumps(info)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -266,13 +300,83 @@ class CompanionView:
                 stage = {k: _num(getattr(pos, k, None)) for k in keys}
             parts = [
                 b"state",
-                _dumps({"kind": "stage", "ts": time.time(), "stage": stage}),
+                _dumps({
+                    "kind": "stage",
+                    "ts": time.time(),
+                    "publisher_id": self.publisher_id,
+                    "stage": stage,
+                }),
             ]
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:  # noqa: BLE001
             self.dropped += 1
             _warn_dropped("stage position", exc)
+            return
+        self._send(parts)
+
+    def publish_state(self, kind: str, **fields: Any) -> None:
+        """Publish a non-frame state message of any ``kind``.
+
+        Same ``state`` topic as :meth:`publish_stage` — the companion routes on
+        ``kind``. Used for the dose guardrail (``kind="dose"``) so a browser can
+        show how long the beam stays on the sample without asking the kernel.
+
+        Never raises: an unencodable field costs the message, not the loop.
+        """
+        if self._closed or self._sock is None:
+            return
+        try:
+            payload = {
+                "kind": _text(kind) or "unknown",
+                "ts": time.time(),
+                "publisher_id": self.publisher_id,
+            }
+            for key, value in fields.items():
+                if isinstance(value, bool) or value is None:
+                    payload[str(key)] = value
+                elif isinstance(value, (int, float)):
+                    payload[str(key)] = _num(value)
+                else:
+                    payload[str(key)] = _text(value)
+            parts = [b"state", _dumps(payload)]
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("state message", exc)
+            return
+        self._send(parts)
+
+    def publish_capabilities(self, caps: Any) -> None:
+        """Re-announce what this kernel can do, mid-session.
+
+        ``hello`` carries the capability set probed at startup, but a
+        capability can be *disproved* later — a magnification readback that
+        turns out not to exist on the deployed server, for instance. Rather
+        than let the browser keep offering a control that will always fail,
+        the loop publishes the corrected set and the companion re-broadcasts
+        it. Never raises.
+        """
+        if self._closed or self._sock is None:
+            return
+        try:
+            clean = {str(k): bool(v) for k, v in dict(caps).items()}
+            self.capabilities = clean
+            parts = [
+                b"state",
+                _dumps({
+                    "kind": "capabilities",
+                    "ts": time.time(),
+                    "publisher_id": self.publisher_id,
+                    "capabilities": clean,
+                }),
+            ]
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("capabilities message", exc)
             return
         self._send(parts)
 
@@ -290,7 +394,8 @@ class CompanionView:
             if sock is not None:
                 sock.send_multipart(
                     [b"bye", _dumps({"source": _text(self.source) or "unknown",
-                                     "ts": time.time()})],
+                                     "ts": time.time(),
+                                     "publisher_id": self.publisher_id})],
                     flags=zmq.NOBLOCK,
                 )
         except (KeyboardInterrupt, SystemExit):

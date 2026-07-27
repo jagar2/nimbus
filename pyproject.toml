@@ -23,8 +23,27 @@ companion = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
 
+# The built companion web app is vendored into the wheel: the scope PC has no
+# Node toolchain, so `pip install nimbus[companion]` has to be the whole
+# install. Build the UI first (`cd web-app && npm ci && npm run build`).
+#
+# `only-include` + `sources` rather than `force-include` on purpose:
+# force-include *fails the build* when its source is missing, and a wheel must
+# still build from a checkout that has never run npm (CI, a source install).
+# With this form web-app/dist is simply an empty pattern when absent and the
+# wheel ships no UI — the server then serves its "not built" page.
+# `artifacts` re-admits the directory, which is gitignored and would otherwise
+# be filtered out by hatchling's VCS-aware file selection.
+# nimbus.companion.server.default_static_dir() prefers the repo's web-app/dist
+# over the packaged copy, so a developer rebuild is never shadowed by a stale
+# one inside site-packages.
 [tool.hatch.build.targets.wheel]
-packages = ["src/nimbus"]
+only-include = ["src/nimbus", "web-app/dist"]
+artifacts = ["web-app/dist/**"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src" = ""
+"web-app/dist" = "nimbus/companion/static"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

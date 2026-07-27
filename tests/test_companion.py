@@ -5,6 +5,7 @@ import json
 import struct
 import threading
 import time
+import warnings
 
 import numpy as np
 import pytest
@@ -360,6 +361,52 @@ def test_unopenable_socket_degrades_to_a_no_op(recwarn):
     view.close()
 
 
+def test_warnings_as_errors_cannot_break_the_kernel(monkeypatch):
+    """A notebook run under ``-W error`` must still survive a bad frame.
+
+    The publisher promises never to raise into a microscope routine, and that
+    promise has to cover the code that *reports* its failures: with warnings
+    turned into errors — routine in CI images, and one ``simplefilter`` call
+    away in any notebook — an unguarded ``warnings.warn`` would raise a
+    RuntimeWarning out of the middle of a tilt series.
+    """
+    import nimbus.companion.publisher as publisher_module
+
+    monkeypatch.setattr(publisher_module, "_warned", False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        view = CompanionView("not-a-valid-endpoint", source="strict")
+        assert view._sock is None
+
+        monkeypatch.setattr(publisher_module, "_warned", False)
+        alive = _voidview()
+        alive.update(np.array([[object(), object()], [object(), object()]]))
+        monkeypatch.setattr(publisher_module, "_warned", False)
+        alive.publish_stage(_Exploding())
+        monkeypatch.setattr(publisher_module, "_warned", False)
+        alive.publish_state("dose", auto_stop_in_sec=_Exploding())
+        monkeypatch.setattr(publisher_module, "_warned", False)
+        alive.publish_capabilities(_Exploding())
+        monkeypatch.setattr(publisher_module, "_warned", False)
+        alive.publish_frame(_Exploding())
+        alive.close()
+        assert alive.dropped >= 4
+
+
+class _Exploding:
+    """Every attribute access and conversion fails — the shape of a workflow
+    object the publisher was never designed for."""
+
+    def __getattr__(self, name):
+        raise RuntimeError(f"no {name} here")
+
+    def __str__(self):
+        raise RuntimeError("not stringifiable either")
+
+    def keys(self):
+        raise RuntimeError("not a mapping either")
+
+
 @pytest.mark.parametrize("fps", ["0", "-1", "nan", "inf", "1e6"])
 def test_demo_rejects_unusable_fps(fps):
     from nimbus.companion.demo import main
@@ -413,9 +460,10 @@ class TestServer:
                 pub = ws.receive_json()
                 assert pub["type"] == "publisher"
                 assert pub["status"] == "connected"
-
-                msg = ws.receive()
-                assert msg.get("bytes"), f"expected a cached frame, got {msg}"
+                # Then the rest of the stateful burst (pen, capabilities,
+                # kernel, dose — see test_companion_relay.py), and last the
+                # cached frame.
+                msg = _first_binary(ws)
                 header, data = _unpack(msg["bytes"])
                 assert header["type"] == "frame"
                 assert header["source"] == "ws-test"
@@ -521,13 +569,7 @@ class TestServer:
                     time.sleep(0.05)
                 view.close()
 
-                header = None
-                for _ in range(10):
-                    msg = fast.receive()
-                    if msg.get("bytes"):
-                        header, _ = _unpack(msg["bytes"])
-                        break
-                assert header is not None, "fast client got nothing"
+                header, _ = _unpack(_first_binary(fast)["bytes"])
                 assert header["source"] == "fanout"
                 assert slow is not None
 
@@ -592,6 +634,15 @@ def _free_address() -> str:
     port = probe.bind_to_random_port("tcp://127.0.0.1")
     probe.close(linger=0)
     return f"tcp://127.0.0.1:{port}"
+
+
+def _first_binary(ws, tries: int = 20):
+    """Skip the burst's text messages and return the first binary one."""
+    for _ in range(tries):
+        msg = ws.receive()
+        if msg.get("bytes"):
+            return msg
+    raise AssertionError("no binary frame message arrived")
 
 
 def _unpack(data: bytes):

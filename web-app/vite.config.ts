@@ -13,6 +13,10 @@ export default defineConfig({
         ws: true,
         changeOrigin: true,
       },
+      '/api': {
+        target: 'http://127.0.0.1:8641',
+        changeOrigin: true,
+      },
     },
   },
   build: {

@@ -16,6 +16,9 @@ with the following changes:
                 runtime probing)
   - new route:  ``eds_map`` (native spectrum imaging — one ``AcquireSet`` over
                 a full grid of beam positions + a companion HAADF survey)
+  - new routes: ``blank_beam`` / ``get_beam_blank`` / ``get_stem_magnification``
+                (explicit beam-blanker control and magnification read-back, so a
+                remote client can park the beam safely and label live frames)
   - safer:      HAADF detector and ED camera looked up by name (`Info.Name`)
                 rather than hardcoded ``Item(0)``
 
@@ -72,6 +75,33 @@ TIA_ACQUIRE_MODE_SINGLE = 1
 TIA_SCAN_MODE_SPOT = 0
 TIA_SCAN_MODE_LINE = 1
 TIA_SCAN_MODE_FRAME = 2
+
+# --- VARIANT_BOOL read-back values ---------------------------------------
+# comtypes normally hands a Python bool back from a VARIANT_BOOL property,
+# but raw/marshalled values also turn up: 0 is VARIANT_FALSE and -1 is
+# VARIANT_TRUE (some paths give 1). Nothing else is a state.
+VARIANT_FALSE_VALUES = (0,)
+VARIANT_TRUE_VALUES = (-1, 1)
+
+
+def _variant_bool(value, what: str) -> bool:
+    """Normalise a COM VARIANT_BOOL read-back to a plain Python bool.
+
+    Constraint: an unrecognised value must **raise**, never collapse to
+    ``False``. ``None`` is what an absent/failed property read looks like,
+    and for the beam blanker ``False`` means "beam is on the sample" — so a
+    silent coercion would report a definite unblanked state we never read.
+    Callers are on a dose-safety path; unknown is an error, not a value.
+    """
+    if value is True or value is False:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value in VARIANT_FALSE_VALUES:
+            return False
+        if value in VARIANT_TRUE_VALUES:
+            return True
+    raise RuntimeError(f"{what} unknown (COM returned {value!r})")
+
 
 # --- Camera.MainScreen ScreenPosition enum -------------------------------
 SCREEN_MOVING = 1
@@ -214,6 +244,92 @@ class TIAControl:
     def set_stem_magnification(self, mag: float) -> float:
         self._ill.StemMagnification = float(mag)
         return float(self._proj.Magnification)
+
+    def get_stem_magnification(self) -> float:
+        """Read the STEM magnification (TEM scripting:
+        ``Instrument.Illumination.StemMagnification``, a double).
+
+        Note this is the *illumination* STEM mag, the same property
+        ``set_stem_magnification`` writes — not ``Projection.Magnification``
+        (the TEM-mode imaging mag), which reads meaninglessly in STEM.
+
+        The ``float()`` cast is load-bearing: the reply is pickled to a client
+        running numpy 2.x while this server runs numpy<2, so only plain Python
+        scalars may go on the wire.
+        """
+        return float(self._ill.StemMagnification)
+
+    # ----- beam blanker ---------------------------------------------------
+
+    def _force_blank(self) -> str:
+        """Best-effort re-blank after a failed or ambiguous blanker operation.
+
+        Never raises: the caller is already reporting an error and needs the
+        outcome of this attempt in that message, not to be pre-empted by a
+        second COM failure. Returns a phrase naming the *final* state, which
+        is either confirmed blanked or explicitly unknown — never assumed.
+        """
+        try:
+            self._ill.BeamBlanked = True
+            if _variant_bool(self._ill.BeamBlanked, "beam blank state") is True:
+                return "beam re-blanked, final state CONFIRMED BLANKED"
+            return (
+                "re-blank attempted but final state is UNKNOWN "
+                "(read-back did not confirm blanked)"
+            )
+        except Exception as exc:  # noqa: BLE001 — best effort, must not mask
+            return (
+                f"re-blank attempted but final state is UNKNOWN "
+                f"(COM error during re-blank: {exc!r})"
+            )
+
+    def blank_beam(self, on: bool) -> bool:
+        """Blank (``on=True``) or unblank the beam.
+
+        TEM scripting: ``Instrument.Illumination.BeamBlanked`` (bool,
+        get/set) — the same property the acquisition routines above toggle
+        around every exposure. Not ``BlankerShutter``, which overrides the
+        shutter interlocks.
+
+        Fail-closed contract, because this is a dose guard:
+          * ``on`` must be a real bool — a stray ``None`` coerced to ``False``
+            would silently unblank;
+          * the write is always verified by a read-back;
+          * if the read-back raises, is unrecognised, or disagrees with the
+            request, the beam is force-blanked and an error is raised naming
+            whether the final state is confirmed blanked or unknown.
+
+        Returns the confirmed read-back state as a plain Python bool (never a
+        COM VARIANT_BOOL or numpy bool_ — the wire is pickle and the client
+        runs a different numpy major version).
+        """
+        if not isinstance(on, bool):
+            raise TypeError(f"blank_beam 'on' must be a bool, got {on!r}")
+        try:
+            self._ill.BeamBlanked = on
+            actual = _variant_bool(self._ill.BeamBlanked, "beam blank state")
+        except Exception as exc:  # noqa: BLE001 — COM error or unknown state
+            # We do not know where the beam is. This is worst on an unblank
+            # (the sample may be under an unverified beam), so blank first and
+            # report second.
+            outcome = self._force_blank()
+            raise RuntimeError(
+                f"blank_beam({on}) failed: {exc}; {outcome}"
+            ) from exc
+        if actual != on:
+            outcome = self._force_blank()
+            raise RuntimeError(
+                f"blank_beam requested {on} but instrument reads {actual}; {outcome}"
+            )
+        return actual
+
+    def get_beam_blank(self) -> bool:
+        """Read ``Instrument.Illumination.BeamBlanked`` as a plain bool.
+
+        Raises rather than guessing if the property does not read as a
+        recognised VARIANT_BOOL — see :func:`_variant_bool`.
+        """
+        return _variant_bool(self._ill.BeamBlanked, "beam blank state")
 
     def rotation_center(self, new_center=None) -> dict[str, float]:
         rc = self._ill.RotationCenter
@@ -666,6 +782,17 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
     elif instruction == "set_stem_magnification":
         mag = microscope.set_stem_magnification(msg["magIndex"])
         return {"reply_message": "ok", "reply_data": mag}
+    elif instruction == "get_stem_magnification":
+        mag = microscope.get_stem_magnification()
+        return {"reply_message": "ok", "reply_data": mag}
+    elif instruction == "blank_beam":
+        # "ok" + the confirmed bool in reply_data. blank_beam raises on any
+        # unverified state, so a normal reply here always means the requested
+        # state was read back from the column.
+        blanked = microscope.blank_beam(msg["on"])
+        return {"reply_message": "ok", "reply_data": blanked}
+    elif instruction == "get_beam_blank":
+        return {"reply_message": "ok", "reply_data": microscope.get_beam_blank()}
     elif instruction == "RotationCenter":
         new_center = msg.get("new_center")
         data = microscope.rotation_center(new_center)

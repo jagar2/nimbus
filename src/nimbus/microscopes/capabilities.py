@@ -123,6 +123,42 @@ class BeamShiftable(Protocol):
 
 
 @runtime_checkable
+class BeamBlankable(Protocol):
+    """Explicit beam-blanker control via ``Illumination.BeamBlanked``.
+
+    Blanking deflects the beam off the sample without closing the column
+    valves — the cheap dose guard between acquisitions. Instruments that only
+    blank implicitly around exposures do not satisfy this protocol.
+
+    Scope: this is a **client-side shape check only**. ``isinstance`` against a
+    remote wrapper (``TFSMicroscopeBase``) passes as soon as the methods exist
+    locally — including when the server at the other end of the socket predates
+    the ``blank_beam`` route. For remote truth call
+    ``TFSMicroscopeBase.probe_beam_blank()``, which makes one real round trip.
+    """
+
+    def set_beam_blank(self, on: bool) -> bool: ...
+
+    def get_beam_blank(self) -> bool: ...
+
+
+@runtime_checkable
+class MagnificationReadable(Protocol):
+    """STEM magnification read-back (``Illumination.StemMagnification``).
+
+    Separate from ``set_stem_magnification``: a client may be able to command
+    a magnification on a server that predates the read-back route, so the
+    remote view can't assume one implies the other.
+
+    Scope: client-side shape check only, as for :class:`BeamBlankable` — the
+    remote answer comes from
+    ``TFSMicroscopeBase.probe_stem_magnification()``.
+    """
+
+    def get_stem_magnification(self) -> float: ...
+
+
+@runtime_checkable
 class ScreenControl(Protocol):
     def screen_up(self) -> None: ...
 

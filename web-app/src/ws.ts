@@ -1,9 +1,23 @@
 import {
+  applyPenFromWs,
+  resetForDisconnect,
+  setBookmarks,
+  setCapabilities,
   setConnection,
+  setDose,
   setFrame,
+  setKernelAttached,
+  setLive,
   setPublisher,
   setStage,
+  setSynced,
+  upsertCommand,
+  type Bookmark,
+  type BookmarkProvenance,
+  type CommandRow,
   type IncomingFrame,
+  type Pen,
+  type PenKind,
   type TypedArray,
 } from './store';
 
@@ -109,6 +123,137 @@ interface TextMessage {
   [key: string]: unknown;
 }
 
+const PEN_KINDS: PenKind[] = ['web', 'notebook', 'claude'];
+
+function asPenKind(value: unknown): PenKind {
+  return PEN_KINDS.includes(value as PenKind) ? (value as PenKind) : 'notebook';
+}
+
+/**
+ * The wire spells the command row's frame reference `frameId`, but the rest of
+ * the protocol is snake_case; accept either rather than lose the one field that
+ * explains a stale-view rejection.
+ */
+function pick(o: Record<string, unknown>, camel: string, snake: string): unknown {
+  return o[camel] !== undefined ? o[camel] : o[snake];
+}
+
+/**
+ * `session` and `rev` are optional on the wire: a companion that predates them
+ * simply omits them, and the store's fallbacks cover that case. When they are
+ * present they are load-bearing — see `derive` and `applyPenFromWs`.
+ */
+export function toPen(value: unknown): Pen | null {
+  if (!value || typeof value !== 'object') return null;
+  const p = value as Record<string, unknown>;
+  if (typeof p.holder !== 'string') return null;
+  const session = p.session;
+  const rev = p.rev;
+  return {
+    holder: p.holder,
+    kind: asPenKind(p.kind),
+    reason: typeof p.reason === 'string' ? p.reason : '',
+    since: typeof p.since === 'number' ? p.since : Date.now() / 1000,
+    ...(typeof session === 'string' ? { session } : {}),
+    ...(typeof rev === 'number' ? { rev } : {}),
+  };
+}
+
+/**
+ * The rev of a pen *message*, which is carried on the pen itself when present.
+ * A release has no pen object, so the companion puts the rev on the envelope;
+ * accept it from either place.
+ */
+export function penRevOf(envelope: Record<string, unknown>, pen: Pen | null): number | undefined {
+  if (pen && typeof pen.rev === 'number') return pen.rev;
+  const rev = envelope.rev;
+  return typeof rev === 'number' ? rev : undefined;
+}
+
+function toCommandRow(value: unknown): CommandRow | null {
+  if (!value || typeof value !== 'object') return null;
+  const r = value as Record<string, unknown>;
+  if (typeof r.id !== 'string' || typeof r.kind !== 'string') return null;
+
+  const actorRaw = (r.actor ?? {}) as Record<string, unknown>;
+  const frameId = pick(r, 'frameId', 'frame_id');
+  const status = r.status;
+  const ms = r.ms;
+  const reason = r.reason;
+  const clientRef = pick(r, 'clientRef', 'client_ref');
+
+  return {
+    id: r.id,
+    t: typeof r.t === 'number' ? r.t : Date.now() / 1000,
+    actor: {
+      holder: typeof actorRaw.holder === 'string' ? actorRaw.holder : 'unknown',
+      kind: asPenKind(actorRaw.kind),
+    },
+    kind: r.kind,
+    params: r.params && typeof r.params === 'object' ? (r.params as Record<string, unknown>) : {},
+    frameId: typeof frameId === 'number' ? frameId : null,
+    status:
+      status === 'executing' || status === 'done' || status === 'rejected' || status === 'error'
+        ? status
+        : 'queued',
+    ...(typeof ms === 'number' ? { ms } : {}),
+    ...(typeof reason === 'string' ? { reason } : {}),
+    ...(typeof clientRef === 'string' ? { clientRef } : {}),
+  };
+}
+
+const PROVENANCES: BookmarkProvenance[] = ['human', 'llm', 'sam2'];
+
+/**
+ * A bookmark off the wire.
+ *
+ * The pose fields are the whole point of the record — a bookmark missing a
+ * coordinate is not a bookmark you can restore, so it is dropped rather than
+ * defaulted to zero, which would be an instruction to drive to the origin.
+ */
+export function toBookmark(value: unknown): Bookmark | null {
+  if (!value || typeof value !== 'object') return null;
+  const b = value as Record<string, unknown>;
+  if (typeof b.id !== 'string') return null;
+
+  const pose: Record<string, number> = {};
+  for (const axis of ['x', 'y', 'z', 'alpha', 'beta'] as const) {
+    const v = b[axis];
+    if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+    pose[axis] = v;
+  }
+
+  const provenance = b.provenance;
+  const thumbnail = b.thumbnail;
+  return {
+    id: b.id,
+    name: typeof b.name === 'string' && b.name ? b.name : 'untitled',
+    created: typeof b.created === 'number' ? b.created : 0,
+    x: pose.x,
+    y: pose.y,
+    z: pose.z,
+    alpha: pose.alpha,
+    beta: pose.beta,
+    provenance: PROVENANCES.includes(provenance as BookmarkProvenance)
+      ? (provenance as BookmarkProvenance)
+      : 'human',
+    // Only ever a data-uri: a remote URL here would be an unreviewed fetch from
+    // whatever the companion was told to store.
+    thumbnail: typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') ? thumbnail : null,
+  };
+}
+
+/** `{type:'bookmarks', bookmarks:[…]}` — always the whole list. */
+export function toBookmarks(value: unknown): Bookmark[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: Bookmark[] = [];
+  for (const raw of value) {
+    const bookmark = toBookmark(raw);
+    if (bookmark) out.push(bookmark);
+  }
+  return out;
+}
+
 function handleText(raw: string): void {
   let msg: TextMessage;
   try {
@@ -137,6 +282,54 @@ function handleText(raw: string): void {
       }
       break;
     }
+    case 'pen': {
+      const pen = toPen(msg.pen);
+      applyPenFromWs(pen, penRevOf(msg, pen));
+      break;
+    }
+    case 'command': {
+      const row = toCommandRow(msg.row);
+      if (row) upsertCommand(row);
+      break;
+    }
+    case 'bookmarks': {
+      const list = toBookmarks(msg.bookmarks);
+      if (list) setBookmarks(list);
+      break;
+    }
+    case 'capabilities': {
+      const caps = msg.capabilities;
+      if (caps && typeof caps === 'object') {
+        const out: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(caps as Record<string, unknown>)) out[k] = v === true;
+        setCapabilities(out);
+      }
+      break;
+    }
+    case 'dose': {
+      const secs = pick(msg, 'autoStopInSec', 'auto_stop_in_sec');
+      const beamOn = pick(msg, 'beamOn', 'beam_on');
+      setDose({
+        autoStopInSec: typeof secs === 'number' ? secs : null,
+        beamOn: beamOn === true,
+      });
+      break;
+    }
+    case 'live':
+      // `{type:'live', on:bool}` — in the initial burst, on every transition and
+      // on resync. A message whose `on` is not a boolean tells us nothing, and
+      // "we do not know" is a state the UI can render honestly.
+      setLive(typeof msg.on === 'boolean' ? msg.on : null);
+      break;
+    case 'kernel':
+      setKernelAttached(msg.attached === true);
+      // The burst that follows every connect carries pen, capabilities, dose
+      // and kernel; the kernel message is the one that is always present, so
+      // receiving it is our evidence that the control state has landed and the
+      // gate may open. Anything earlier would be gating on the previous
+      // connection's leftovers.
+      setSynced(true);
+      break;
     default:
       break;
   }
@@ -179,6 +372,9 @@ function open(): void {
   let stableTimer: ReturnType<typeof setTimeout> | null = null;
 
   ws.onopen = () => {
+    // Open is not synced: the burst has not arrived yet, and until it does we
+    // know nothing about who holds the pen on *this* connection.
+    setSynced(false);
     setConnection('open');
     stableTimer = setTimeout(() => {
       backoffMs = RECONNECT_MIN_MS;
@@ -210,6 +406,10 @@ function open(): void {
     socket = null;
     setConnection('closed');
     setPublisher('unknown');
+    // We can no longer be told whether the relay is alive, who holds the pen or
+    // what the scope can do, so stop claiming any of it: the reconnect burst
+    // re-establishes the lot. See `resetForDisconnect`.
+    resetForDisconnect();
     scheduleReconnect();
   };
 }
