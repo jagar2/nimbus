@@ -1,0 +1,200 @@
+/* Console shell — direction 1a "Rail console".
+   Viewport hero + one 400px right rail. Nothing scrolls at 1600x900. */
+
+.app {
+  height: 100vh;
+  padding: var(--page-pad);
+  display: grid;
+  grid-template-rows: var(--topbar-h) minmax(0, 1fr);
+  gap: var(--gap);
+  background: var(--bg);
+}
+
+.app-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--rail-w);
+  gap: 12px;
+  min-height: 0;
+}
+
+.app-hero {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.app-rail {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Below the design's target width the rail is the first thing to go.
+   No mobile layout is intended. */
+@media (max-width: 1279px) {
+  .app-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .app-rail {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------- top bar --- */
+
+.topbar {
+  height: var(--topbar-h);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+}
+
+.topbar-spacer {
+  flex: 1 1 auto;
+}
+
+.wordmark {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  user-select: none;
+}
+
+.wordmark-mark {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  transform: rotate(45deg);
+  background: linear-gradient(140deg, var(--accent), var(--accent-deep));
+  flex: none;
+}
+
+.wordmark-text {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.wordmark-name {
+  font-family: var(--font-ui);
+  font-weight: 700;
+  font-size: 12.5px;
+  letter-spacing: 0.05em;
+  color: var(--ink);
+}
+
+.wordmark-sub {
+  font-family: var(--font-ui);
+  font-weight: 500;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.topbar-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  flex: none;
+}
+
+/* Mode badge — mutually exclusive, always visible. */
+.mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.mode-badge {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--notebook);
+  background: var(--notebook-fill);
+  border: 1px solid var(--notebook-line);
+}
+
+.mode-caption {
+  font-family: var(--font-ui);
+  font-weight: 400;
+  font-size: 10.5px;
+  color: var(--ink-4);
+}
+
+/* Connection cluster — calm by design; a kernel restart is not an error. */
+.conn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.conn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  flex: none;
+}
+
+.conn-dot--fresh {
+  background: var(--fresh);
+  animation: pulse 2.4s ease-in-out infinite;
+}
+
+.conn-dot--aging {
+  background: var(--aging);
+  animation: creep 1.4s ease-in-out infinite;
+}
+
+.conn-dot--stale {
+  background: var(--stale);
+}
+
+.conn-text {
+  font-family: var(--font-ui);
+  font-weight: 500;
+  font-size: 10.5px;
+  color: var(--ink-2);
+}
+
+.conn-fps {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+}
+
+/* Icon buttons. */
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 7px;
+  background: var(--surface-3);
+  border: 1px solid var(--border-2);
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--ink-4);
+}
+
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

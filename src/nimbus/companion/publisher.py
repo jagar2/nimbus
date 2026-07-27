@@ -1,0 +1,351 @@
+"""Kernel-side publisher for the NIMBUS Companion.
+
+The notebook kernel owns the one ZMQ REQ socket that talks to the microscope
+server (strict send/recv alternation — see
+:class:`nimbus.microscopes.tfs.transport.ZMQTransport`), so anything that also
+wants to *see* the frames must not become a second conversation with the scope.
+:class:`CompanionView` therefore never acquires: it is a passive tee. Workflows
+already hand every frame they acquire to a display object (``live=LiveView()``);
+``CompanionView`` implements that same duck type and, instead of drawing into
+the notebook, shoves the pixels out of a ``zmq.PUB`` socket to the companion
+process, which serves them to the browser.
+
+Design constraints:
+
+* **Fire-and-forget.** Every send is ``NOBLOCK`` with ``SNDHWM=4`` and
+  ``LINGER=0``. If nobody is listening, or the browser is slow, frames are
+  dropped on the floor — silently. A stalled or crashed companion must never
+  block, slow, or raise into a microscope routine that is mid-tilt-series.
+* **No exception escapes.** Not just the send: array conversion, metadata
+  construction and JSON encoding all live inside the guard, because a workflow
+  can legitimately hand over an object-dtype array or a ``np.float32`` title
+  and a viewer must not be able to abort a tilt series over it. Drops are
+  counted in :attr:`CompanionView.dropped` and warned about once per process.
+* **Connect, don't bind.** The companion is the long-lived process and binds;
+  publishers come and go with every kernel restart.
+* **No readbacks.** ``dwell_us`` / ``mag_kx`` / ``pixel_size_m`` are plain
+  mutable attributes the caller sets after it changes the corresponding
+  microscope state. Querying the scope for them would cost a round-trip per
+  frame and, worse, interleave with whatever the routine is doing.
+
+See ``CONTRACT.md`` for the wire format; it is frozen.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+import warnings
+from typing import Any, Optional
+
+import numpy as np
+import zmq
+
+from ..microscopes.types import HAADFFrame
+
+# Dtypes the browser can build a TypedArray from directly. Anything else
+# (int8, uint32, float16, complex, bool…) is cast to float32 on the way out.
+ALLOWED_DTYPES = ("uint8", "uint16", "int32", "float32", "float64")
+
+DEFAULT_ADDRESS = "tcp://127.0.0.1:8642"
+
+# One warning per process, not per frame: a workflow publishing a bad array at
+# 5 fps would otherwise bury the notebook in identical warnings.
+_warned = False
+
+
+def _warn_dropped(what: str, exc: BaseException) -> None:
+    global _warned
+    if _warned:
+        return
+    _warned = True
+    warnings.warn(
+        f"companion publisher dropped a {what} ({type(exc).__name__}: {exc}); "
+        "further drops are silent",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
+class CompanionView:
+    """A :class:`~nimbus.workflows.live_view.LiveView`-compatible sink that
+    publishes frames to the companion web app instead of the notebook.
+
+    Drop-in for any routine that takes ``live=``::
+
+        cv = CompanionView(source="tilt_series", mag_kx=160.0)
+        tracked_tilt_series(mic, ..., live=cv)
+        cv.close()
+
+    or use it as a context manager. Because workflows call
+    ``live.update(frame.image, ...)`` with a bare array, the pixel calibration
+    cannot be inferred per frame — set :attr:`pixel_size_m` (and :attr:`unit`)
+    once after you know it, or use :meth:`publish_frame` with the full
+    :class:`HAADFFrame`, which sets them for you.
+    """
+
+    def __init__(
+        self,
+        address: str = DEFAULT_ADDRESS,
+        *,
+        source: str = "live_view",
+        dwell_us: Optional[float] = None,
+        mag_kx: Optional[float] = None,
+    ) -> None:
+        self.address = address
+        self.source = source
+        self.dwell_us = dwell_us
+        self.mag_kx = mag_kx
+        self.pixel_size_m: Optional[float] = None
+        self.unit = "m"
+
+        self._frame_id = 0
+        self._closed = False
+        self._sock: Optional[zmq.Socket] = None
+        self.dropped = 0  # frames/messages lost to conversion or backpressure
+
+        # A publisher that cannot open its socket degrades to a no-op rather
+        # than failing the cell that constructed it.
+        sock = None
+        try:
+            self._ctx = zmq.Context.instance()
+            sock = self._ctx.socket(zmq.PUB)
+            sock.setsockopt(zmq.SNDHWM, 4)
+            sock.setsockopt(zmq.LINGER, 0)
+            sock.connect(address)
+            self._sock = sock
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._closed = True
+            self._sock = None
+            self.dropped += 1
+            _warn_dropped("socket", exc)
+            if sock is not None:
+                try:
+                    sock.close(linger=0)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+
+        try:
+            hello = _dumps(
+                {"source": _text(self.source) or "unknown", "ts": time.time()}
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("hello", exc)
+            return
+        self._send([b"hello", hello])
+
+    # -- transport ---------------------------------------------------------
+
+    def _send(self, parts: list[bytes]) -> None:
+        """Best-effort multipart send. Drops on a full queue, and swallows any
+        socket error — a broken companion is not the caller's problem."""
+        if self._closed or self._sock is None:
+            return
+        try:
+            self._sock.send_multipart(parts, flags=zmq.NOBLOCK)
+        except zmq.Again:
+            self.dropped += 1
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("message", exc)
+
+    # -- frames ------------------------------------------------------------
+
+    def _meta(
+        self,
+        img: np.ndarray,
+        *,
+        frame_id: int,
+        title: Optional[str],
+        info: Optional[str],
+        ts: float,
+    ) -> dict[str, Any]:
+        # Every value is sanitised here rather than trusted: the calibration
+        # attributes are public and a caller may well have parked a numpy
+        # scalar, a nan or an arbitrary object in one of them.
+        return {
+            "frame_id": frame_id,
+            "ts": _num(ts),
+            "dtype": str(img.dtype),
+            "shape": [int(n) for n in img.shape],
+            "pixel_size_m": _num(self.pixel_size_m),
+            "unit": _text(self.unit) or "m",
+            "dwell_us": _num(self.dwell_us),
+            "mag_kx": _num(self.mag_kx),
+            "title": _text(title),
+            "info": _text(info),
+            "source": _text(self.source) or "unknown",
+        }
+
+    def update(
+        self,
+        image: np.ndarray,
+        *,
+        title: Optional[str] = None,
+        info: Optional[str] = None,
+    ) -> None:
+        """Publish one frame. Signature matches ``LiveView.update`` so a
+        routine cannot tell the two apart.
+
+        Never raises: a frame that cannot be converted or encoded is dropped.
+        """
+        if self._closed or self._sock is None:
+            return  # checked before any conversion work
+        try:
+            img = _wire_array(np.asarray(image))
+            frame_id = self._frame_id + 1
+            meta = self._meta(
+                img, frame_id=frame_id, title=title, info=info, ts=time.time()
+            )
+            parts = [b"frame", _dumps(meta), img.tobytes()]
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("frame", exc)
+            return
+        self._frame_id = frame_id  # only a wire-ready frame consumes an id
+        self._send(parts)
+
+    def publish_frame(
+        self,
+        frame: HAADFFrame,
+        *,
+        title: Optional[str] = None,
+        info: Optional[str] = None,
+    ) -> None:
+        """Publish a full :class:`HAADFFrame`, adopting its calibration.
+
+        Preferred over :meth:`update` when you hold the dataclass: the pixel
+        size travels with the pixels, so the browser's scale bar is right even
+        after a magnification change. Never raises.
+        """
+        if self._closed or self._sock is None:
+            return
+        try:
+            self.pixel_size_m = _num(frame.pixel_size_m)
+            self.unit = _text(frame.unit) or "m"
+            image = frame.image
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("frame", exc)
+            return
+        self.update(image, title=title, info=info)
+
+    # -- state -------------------------------------------------------------
+
+    def publish_stage(self, pos: Any) -> None:
+        """Publish a stage position: a :class:`StagePosition` (or anything with
+        ``.x .y .z .alpha .beta``), or a dict of the same keys.
+
+        Sent in the microscope's own units — metres and **radians**. The
+        frontend does the degree/micron conversion for display; converting here
+        would mean two places to get it wrong.
+
+        Never raises: an axis that will not become a finite float goes out as
+        ``null``, and a position that cannot be read at all is dropped.
+        """
+        if self._closed or self._sock is None:
+            return
+        keys = ("x", "y", "z", "alpha", "beta")
+        try:
+            if isinstance(pos, dict):
+                stage = {k: _num(pos.get(k)) for k in keys}
+            else:
+                stage = {k: _num(getattr(pos, k, None)) for k in keys}
+            parts = [
+                b"state",
+                _dumps({"kind": "stage", "ts": time.time(), "stage": stage}),
+            ]
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.dropped += 1
+            _warn_dropped("stage position", exc)
+            return
+        self._send(parts)
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def close(self) -> None:
+        """Say goodbye and drop the socket. Safe to call more than once, and
+        never raises — ``close()`` runs in ``finally`` blocks that must not be
+        able to mask the real exception."""
+        if self._closed:
+            return
+        sock, self._sock = self._sock, None
+        self._closed = True
+        try:
+            if sock is not None:
+                sock.send_multipart(
+                    [b"bye", _dumps({"source": _text(self.source) or "unknown",
+                                     "ts": time.time()})],
+                    flags=zmq.NOBLOCK,
+                )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 — goodbye is advisory; the server
+            pass          # also infers death from the liveness timeout
+        try:
+            if sock is not None:
+                sock.close(linger=0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self) -> "CompanionView":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+def _wire_array(img: np.ndarray) -> np.ndarray:
+    """C-contiguous, two-dimensional and in a dtype the browser knows how to
+    unpack. Raises for anything else — the caller drops the frame."""
+    if img.ndim != 2:
+        raise ValueError(f"frame must be 2-D, got shape {img.shape}")
+    if str(img.dtype) not in ALLOWED_DTYPES:
+        img = img.astype(np.float32)
+    return np.ascontiguousarray(img)
+
+
+def _num(v: Any) -> Optional[float]:
+    """A JSON-safe float, or ``None``. Non-finite is ``None`` too: ``nan`` is
+    not valid JSON and a browser cannot render it either way."""
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _text(v: Any) -> Optional[str]:
+    """A JSON-safe string, or ``None``. Numpy scalars and dataclasses stringify
+    rather than blowing up the encoder."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v
+    try:
+        return str(v)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _dumps(obj: Any) -> bytes:
+    """Encode, with ``allow_nan=False`` as the backstop behind the field-level
+    sanitisers: strict JSON is what the browser's ``JSON.parse`` accepts."""
+    return json.dumps(obj, allow_nan=False).encode("utf-8")

@@ -1,0 +1,204 @@
+/* NIMBUS Companion — design tokens.
+   Colours are authored in oklch and copied verbatim from the design spec.
+   Nothing in the app should hard-code a colour: use var(--…). The only sanctioned
+   exceptions live inside the image canvas and the pure-white scale bar. */
+
+/* ---------------------------------------------------------------- fonts --- */
+/* Self-hosted latin subsets. The runtime has no external network dependency. */
+
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/plus-jakarta-sans-400.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('/fonts/plus-jakarta-sans-500.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/plus-jakarta-sans-600.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/fonts/plus-jakarta-sans-700.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url('/fonts/plus-jakarta-sans-800.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/jetbrains-mono-400.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('/fonts/jetbrains-mono-500.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/jetbrains-mono-600.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/fonts/jetbrains-mono-700.woff2') format('woff2');
+}
+
+/* --------------------------------------------------------------- tokens --- */
+
+:root {
+  /* Surfaces & ink */
+  --canvas: oklch(0.145 0.010 285);
+  --bg: oklch(0.195 0.012 285);
+  --surface: oklch(0.255 0.013 285);
+  --surface-2: oklch(0.238 0.012 285);
+  --surface-3: oklch(0.290 0.014 285);
+  --border: oklch(0.330 0.014 285);
+  --border-2: oklch(0.400 0.016 285);
+  --ink: oklch(0.95 0.008 285);
+  --ink-2: oklch(0.78 0.012 285);
+  --ink-3: oklch(0.62 0.012 285);
+  --ink-4: oklch(0.50 0.012 285);
+  --void: oklch(0.115 0.008 285);
+
+  /* Accent & semantics — each colour means exactly one thing. */
+  --accent: oklch(0.70 0.13 285);
+  --accent-deep: oklch(0.62 0.14 285);
+  --accent-soft: oklch(0.32 0.06 285);
+  --fresh: oklch(0.74 0.10 158);
+  --aging: oklch(0.78 0.12 70);
+  --stale: oklch(0.72 0.15 25);
+  --agent: oklch(0.72 0.11 45);
+  --notebook: oklch(0.72 0.03 255);
+
+  /* Tinted backfills for status bands and chips */
+  --agent-fill: oklch(0.28 0.05 45);
+  --agent-line: oklch(0.45 0.07 45);
+  --notebook-fill: oklch(0.32 0.02 255);
+  --notebook-line: oklch(0.42 0.03 255);
+
+  /* Type */
+  --font-ui: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  /* Geometry (direction 1a) */
+  --radius-panel: 12px;
+  --radius-control: 8px;
+  --radius-chip: 7px;
+  --radius-pill: 99px;
+  --page-pad: 12px;
+  --gap: 10px;
+  --topbar-h: 48px;
+  --rail-w: 400px;
+
+  color-scheme: dark;
+}
+
+/* ---------------------------------------------------------------- base --- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+code,
+kbd,
+samp,
+pre {
+  font-family: var(--font-mono);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+/* Keyboard-first app: focus rings are not optional. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* -------------------------------------------------------------- motion --- */
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes creep {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

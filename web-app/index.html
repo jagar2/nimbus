@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- The inline background mirrors --bg in src/tokens.css on purpose: it paints
+     the page before the stylesheet loads, which avoids a white flash. Keep the
+     two values in step. -->
+<html lang="en" style="background: oklch(0.195 0.012 285); color-scheme: dark;">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>NIMBUS Companion</title>
+    <link rel="preload" href="/fonts/plus-jakarta-sans-600.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/jetbrains-mono-600.woff2" as="font" type="font/woff2" crossorigin />
+  </head>
+  <body style="background: oklch(0.195 0.012 285); margin: 0;">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
