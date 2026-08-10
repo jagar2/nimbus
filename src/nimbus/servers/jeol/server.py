@@ -1,0 +1,535 @@
+"""JEOL RPC shim. Runs on the TEM PC, next to PyJEM.
+
+Model-agnostic: the instrument is declared once at startup with ``--model``,
+because PyJEM exposes no instrument-model getter and the machine the microscope
+is physically attached to is the only place that fact is unambiguous.
+
+    python -m nimbus.servers.jeol.server --model f200 --port 7002
+
+Deliberately thin, and deliberately importing **nothing** from nimbus — same
+rule as ``servers/tfs/themis_server.py``, so it can run on whatever Python the
+TEM PC has. Capability tables live on the client. This shim reads what it is
+asked for, reports vendor units verbatim, and never converts: conversion in two
+places is conversion that disagrees.
+
+Two things it must never do, and does not: touch anything on the DO NOT TOUCH
+list (see ``microscopes/jeol/models.py::EXCLUDED_CALLS``), or pretend a failed
+read succeeded.
+
+PyJEM is licensed software. It is not vendored here, not redistributed, and
+this module only imports it — on the machine where it is installed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import pickle
+import signal
+import sys
+
+import zmq
+
+# PyJEM imports are guarded so this module stays importable on a development
+# machine, exactly as the TFS server guards comtypes. Constructing JEOLControl
+# still fails without PyJEM, which is correct: only the TEM PC should.
+try:  # pragma: no cover - depends on a licensed install
+    from PyJEM import TEM3, detector
+
+    _HAS_PYJEM = True
+except ImportError:  # pragma: no cover
+    TEM3 = None
+    detector = None
+    _HAS_PYJEM = False
+
+# Offline stubs, for development without an instrument. Same API surface,
+# canned values. Selected with --offline.
+try:  # pragma: no cover
+    from PyJEM.offline import TEM3 as OFFLINE_TEM3
+    from PyJEM.offline import detector as OFFLINE_DETECTOR
+
+    _HAS_PYJEM_OFFLINE = True
+except ImportError:  # pragma: no cover
+    OFFLINE_TEM3 = None
+    OFFLINE_DETECTOR = None
+    _HAS_PYJEM_OFFLINE = False
+
+
+#: Declared models. Kept in step with
+#: ``nimbus/microscopes/jeol/models.py::MODELS`` by a test, because this
+#: module cannot import it: same forced duplication as the TFS server's
+#: instrument-state field list, made safe the same way.
+_MODELS = ("f200", "arm200f")
+
+#: Instrument-state fields, duplicated from
+#: ``nimbus/metadata/fields.py::INSTRUMENT_STATE_FIELDS`` for the same reason
+#: and held equal by the same test.
+_INSTRUMENT_STATE_FIELDS = (
+    "defocus",
+    "magnification",
+    "camera_length",
+    "semi_convergence_angle",
+    "field_of_view",
+    "probe",
+    "probe_current",
+    "rotation",
+    "high_tension",
+    "screen_current",
+    "dwell_time",
+    "detector_gain",
+    "detector_offset",
+    "eds_dead_time",
+    "eds_input_count_rate",
+    "eds_output_count_rate",
+)
+
+
+class JEOLControl:
+    """Thin wrapper over PyJEM. One instance per server process."""
+
+    def __init__(self, model, offline=False):
+        if offline:
+            if not _HAS_PYJEM_OFFLINE:
+                raise RuntimeError(
+                    "PyJEM.offline is unavailable — a licensed PyJEM install is "
+                    "required even for offline development."
+                )
+            tem3, det = OFFLINE_TEM3, OFFLINE_DETECTOR
+        else:
+            if not _HAS_PYJEM:
+                raise RuntimeError(
+                    "PyJEM is unavailable — this server can only run on the "
+                    "TEM PC. Use --offline for development."
+                )
+            tem3, det = TEM3, detector
+
+        self.model = model
+        self.offline = offline
+        self._tem3 = tem3
+        self._detector_mod = det
+
+        self._stage = tem3.Stage3()
+        self._eos = tem3.EOS3()
+        self._lens = tem3.Lens3()
+        self._ht = tem3.HT3()
+        self._gun = tem3.GUN3()
+        self._scan = tem3.Scan3()
+        self._det3 = tem3.Detector3()
+
+    # --- identity -------------------------------------------------------
+
+    def identify(self):
+        """What this server is attached to.
+
+        The model is what the operator declared at startup; the gun type is
+        read from the instrument. The client compares them and refuses to
+        proceed if they disagree.
+        """
+        gun_type = None
+        error = None
+        try:
+            gun_type = int(self._gun.GetGunTypeEx())
+        except Exception as exc:
+            error = "%s: %s" % (type(exc).__name__, exc)
+        return {
+            "model": self.model,
+            "gun_type": gun_type,
+            "gun_type_error": error,
+            "offline": self.offline,
+        }
+
+    # --- stage ----------------------------------------------------------
+
+    def get_stage_pos(self):
+        """Raw PyJEM units: nanometres and degrees. The client converts."""
+        return list(self._stage.GetPos())
+
+    def move_stage_delta(self, dX=0.0, dY=0.0, dZ=0.0, dA=0.0, dB=0.0, speed=None):
+        """Relative move in nanometres and degrees, then poll to rest.
+
+        JEOL stage setters return immediately, so without polling the next
+        acquisition happens mid-move. GetStatus reports per axis:
+        0 = Rest, 1 = Moving, 2 = hardware limiter error. A limiter is raised
+        rather than ignored — a stage stopped against a limit mid-series
+        invalidates every step after it, and silence there is worse than a
+        failed run.
+        """
+        if dX:
+            self._stage.SetXRel(dX)
+        if dY:
+            self._stage.SetYRel(dY)
+        if dZ:
+            self._stage.SetZRel(dZ)
+        if dA:
+            self._stage.SetTXRel(dA)
+        if dB:
+            self._stage.SetTYRel(dB)
+
+        self._wait_for_stage()
+        return list(self._stage.GetPos())
+
+    def _wait_for_stage(self, timeout_s=120.0, poll_s=0.05):
+        import time
+
+        deadline = time.time() + timeout_s
+        axes = ("x", "y", "z", "tilt-x", "tilt-y")
+        while time.time() < deadline:
+            status = list(self._stage.GetStatus())
+            limited = [axes[i] for i, s in enumerate(status[:5]) if int(s) == 2]
+            if limited:
+                raise RuntimeError(
+                    "stage hardware limiter on axis/axes: %s (GetStatus=%r). "
+                    "The move did not complete." % (", ".join(limited), status)
+                )
+            if all(int(s) == 0 for s in status[:5]):
+                return
+            time.sleep(poll_s)
+        raise RuntimeError(
+            "stage did not come to rest within %.0fs (GetStatus=%r)"
+            % (timeout_s, list(self._stage.GetStatus()))
+        )
+
+    # --- state ----------------------------------------------------------
+
+    def get_instrument_state(self):
+        """One sweep of every scalar, each field failing independently.
+
+        Availability varies with model, gun and mode — camera length is
+        meaningless outside STEM/diffraction, EDS counters only exist while an
+        acquisition runs. A single try block would let one unsupported call
+        null the whole snapshot, which is the failure the null list exists to
+        prevent. Each field records why it is missing instead.
+
+        Values are reported in **PyJEM's own units**, named accordingly
+        (``_nm``, ``_us``, ``_deg``, ``_ua``, ``_raw``). The client converts.
+        """
+        state = dict((name, None) for name in _INSTRUMENT_STATE_FIELDS)
+        unavailable = {}
+
+        def read(field, getter):
+            try:
+                state[field] = getter()
+            except Exception as exc:
+                unavailable[field] = "%s: %s" % (type(exc).__name__, exc)
+
+        read("magnification", lambda: float(self._eos.GetMagValue()[0]))
+        read("probe", lambda: int(self._eos.GetSpotSize()))
+        read("high_tension", lambda: float(self._ht.GetHtValue()))
+
+        # Vendor units, converted client-side.
+        read("camera_length_nm", lambda: float(self._eos.GetStemCamValue()[0]) * 1e6)
+        read("rotation_deg", lambda: float(self._scan.GetRotationAngleEx()))
+        read("defocus_raw", lambda: int(self._eos.GetDefocus()))
+        read("probe_current_ua", lambda: float(self._gun.GetEmissionCurrentValue()))
+
+        # Detector contrast/brightness are indices, not physical gain/offset;
+        # recorded as-is rather than relabelled into units they do not have.
+        read("detector_gain", lambda: int(self._det3.GetCont(0)))
+        read("detector_offset", lambda: int(self._det3.GetBrt(0)))
+
+        for field in (
+            "semi_convergence_angle",
+            "field_of_view",
+            "screen_current",
+            "dwell_time",
+            "eds_dead_time",
+            "eds_input_count_rate",
+            "eds_output_count_rate",
+        ):
+            unavailable.setdefault(field, "not yet mapped to a PyJEM accessor")
+
+        state["_unavailable"] = unavailable
+        return state
+
+    def get_screen_position(self):
+        """Screen angle index: 0 = 0 deg, 1 = 7 deg, 2 = 90 deg."""
+        return int(self._det3.GetScreen())
+
+    # --- imaging --------------------------------------------------------
+    #
+    # UNVERIFIED against an instrument. The call *names* below come from the
+    # PyJEM API; the sequencing, the dtype and above all the array orientation
+    # are this author's reading and must be checked on the scope before any of
+    # it is trusted. See the reshape note in _decode_frame.
+
+    def _haadf(self):
+        """The HAADF detector handle.
+
+        Chosen by name from the attached list rather than by index: index 0 is
+        whatever happens to be first, which differs between installations.
+        """
+        names = list(self._detector_mod.get_attached_detector())
+        for wanted in ("HAADF", "ADF", "DF"):
+            if wanted in names:
+                return self._detector_mod.Detector(wanted), wanted
+        raise RuntimeError(
+            "no HAADF-like detector among attached detectors: %r" % (names,)
+        )
+
+    def _pixel_size_m(self, shape):
+        """Metres per scan pixel, or None if it cannot be established.
+
+        UNVERIFIED: the field-of-view accessor is not confirmed, so this
+        currently has no source and returns None. That is deliberate — see
+        _beam_m_to_scan_px, which refuses rather than guessing.
+        """
+        return None
+
+    def _beam_m_to_scan_px(self, beam_m, shape):
+        """Metres from the image centre -> scan pixel (row, col).
+
+        Inverts ``geometry.pixel_to_beam_position_m``: beam_x runs along rows,
+        beam_y along columns, origin at the image centre. Done here rather than
+        client-side because only this process knows the live imaging area and
+        pixel calibration.
+
+        Refuses when the pixel size is unknown. Parking the beam at a guessed
+        position is worse than not parking it: the acquisition would look
+        successful and the spectrum would come from the wrong place.
+        """
+        pixel_size = self._pixel_size_m(shape)
+        if not pixel_size:
+            raise RuntimeError(
+                "cannot convert a beam position to scan pixels: pixel size is "
+                "not established on this instrument yet (see _pixel_size_m). "
+                "Parking the beam at a guessed position would silently "
+                "acquire from the wrong place."
+            )
+        rows, cols = int(shape[0]), int(shape[1])
+        beam_x_m, beam_y_m = beam_m
+        row = int(round(beam_x_m / pixel_size + rows / 2.0))
+        col = int(round(beam_y_m / pixel_size + cols / 2.0))
+        return row, col
+
+    def _current_scan_shape(self):
+        """(rows, cols) of the live imaging area, for calls that carry none."""
+        det, _name = self._haadf()
+        area = det.get_detectorsetting().get("ImagingArea", {})
+        return int(area.get("Height")), int(area.get("Width"))
+
+    def _decode_frame(self, raw, width, height):
+        """Bytes -> 2D array.
+
+        **The orientation hazard.** JEOL's own shipped detector code reshapes
+        ``(width, height)`` — width first — which for a non-square scan is a
+        transpose relative to the row-major ``(rows, cols)`` nimbus assumes
+        everywhere else. Reproduced here deliberately so this server matches
+        the vendor's own convention, and flagged loudly so the conventions
+        test settles it on hardware rather than anyone guessing later.
+
+        If the on-scope test shows this is wrong, fix it *here*, at the
+        boundary, not in a workflow.
+        """
+        import numpy as np
+
+        return np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((width, height))
+
+    def acquire_haadf(self, dwell_us, shape, offset=(0.0, 0.0), beam_m=None):
+        """One HAADF frame.
+
+        ``beam_m`` parks the beam before acquiring, in metres from the image
+        centre. JEOL addresses the beam in scan pixels; the conversion happens
+        here because it needs the live pixel calibration.
+        """
+        det, _name = self._haadf()
+        rows, cols = int(shape[0]), int(shape[1])
+
+        det.set_exposuretime_value(float(dwell_us))
+        det.set_imaging_area(Width=cols, Height=rows)
+
+        if beam_m is None:
+            det.set_scanmode(0)  # 0 = Scan
+        else:
+            row, col = self._beam_m_to_scan_px(beam_m, (rows, cols))
+            det.set_scanmode(1)  # 1 = Spot
+            det.set_spotposition(X=col, Y=row)
+
+        raw = det.snapshot_rawdata()
+        image = self._decode_frame(raw, cols, rows)
+        return image, self._pixel_size_m(shape)
+
+    # --- EDS ------------------------------------------------------------
+
+    def acquire_eds(self, beam_m, dwell_s, dispersion_index=None, spot_size=None):
+        """Point EDS at a beam position.
+
+        Energy calibration is returned as ``None``: PyJEM exposes no
+        eV-per-channel or offset anywhere in its eds tree, so there is nothing
+        to read. Inventing one would put a plausible, wrong energy axis on
+        every spectrum.
+        """
+        from PyJEM import eds  # local: only needed on the EDS path
+
+        shape = self._current_scan_shape()
+        row, col = self._beam_m_to_scan_px(beam_m, shape)
+        det, _name = self._haadf()
+        det.set_scanmode(1)
+        det.set_spotposition(X=col, Y=row)
+
+        eds.acquisition.set_acquisition_settings(
+            {"CollectionMode": "LiveTime", "EDSOutput": "Spectrum"}
+        )
+        result = eds.acquisition.get_acquisition_result(
+            eds.acquisition.get_acquisition_status()
+        )
+        return result, None, None
+
+    def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us, haadf_shape):
+        """Native spectrum image via EDSOutput=DataCube.
+
+        JEOL supports this server-side, the same shape as TIA's AcquireSet —
+        and with the same limitation: one call, no sub-acquisition streaming,
+        so nothing can watch it progress.
+        """
+        from PyJEM import eds
+
+        eds.acquisition.set_acquisition_settings(
+            {
+                "CollectionMode": "LiveTime",
+                "EDSOutput": "DataCube",
+                "EnableCubeExport": True,
+            }
+        )
+        result = eds.acquisition.get_acquisition_result(
+            eds.acquisition.get_acquisition_status()
+        )
+        haadf, pixel_size = self.acquire_haadf(haadf_dwell_us, haadf_shape)
+        return result, None, None, haadf, pixel_size
+
+    def start_live_scan(self, dwell_us, shape, offset=(0.0, 0.0)):
+        det, _name = self._haadf()
+        det.set_exposuretime_value(float(dwell_us))
+        det.set_imaging_area(Width=int(shape[1]), Height=int(shape[0]))
+        det.livestart()
+
+    def stop_live_scan(self):
+        det, _name = self._haadf()
+        det.livestop()
+
+
+def _dispatch(microscope, msg):
+    instruction = msg.get("type")
+    if instruction == "ping":
+        return {"reply_message": "pinged", "reply_data": None}
+    elif instruction == "identify":
+        return {"reply_message": "ok", "reply_data": microscope.identify()}
+    elif instruction == "get_stage_pos":
+        return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
+    elif instruction == "move_stage_delta":
+        data = microscope.move_stage_delta(
+            msg.get("dX", 0.0),
+            msg.get("dY", 0.0),
+            msg.get("dZ", 0.0),
+            msg.get("dA", 0.0),
+            msg.get("dB", 0.0),
+            msg.get("speed"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "get_instrument_state":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_instrument_state(),
+        }
+    elif instruction == "get_screen_position":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_screen_position(),
+        }
+    elif instruction == "acquire_haadf":
+        data = microscope.acquire_haadf(
+            msg["dwell_us"],
+            msg["shape"],
+            msg.get("offset", (0.0, 0.0)),
+            msg.get("beam_m"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_eds":
+        data = microscope.acquire_eds(
+            msg["beam_m"],
+            msg["dwell_s"],
+            msg.get("dispersion_index"),
+            msg.get("spot_size"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "start_live_scan":
+        microscope.start_live_scan(
+            msg["dwell_us"], msg["shape"], msg.get("offset", (0.0, 0.0))
+        )
+        return {"reply_message": "ok", "reply_data": None}
+    elif instruction == "stop_live_scan":
+        microscope.stop_live_scan()
+        return {"reply_message": "ok", "reply_data": None}
+    else:
+        return {
+            "reply_message": "Unknown instruction: %s" % (instruction,),
+            "reply_data": None,
+        }
+
+
+def main(model, port=7002, offline=False):
+    if model not in _MODELS:
+        raise SystemExit(
+            "unknown --model %r; declared models: %s" % (model, ", ".join(_MODELS))
+        )
+
+    microscope = JEOLControl(model, offline=offline)
+    info = microscope.identify()
+    ctx = zmq.Context()
+    socket = ctx.socket(zmq.REP)
+    socket.setsockopt(zmq.LINGER, 0)
+    address = "tcp://*:%d" % (port,)
+    try:
+        socket.bind(address)
+    except zmq.ZMQError as exc:
+        if getattr(exc, "errno", None) in (zmq.EADDRINUSE, 98, 10048):
+            print("[ERROR] Port %d is still in use." % (port,))
+            socket.close(0)
+            ctx.term()
+            sys.exit(1)
+        raise
+
+    print("[INFO] JEOL server online at %s" % (address,))
+    print("[INFO] declared model: %s%s" % (model, " (offline)" if offline else ""))
+    print("[INFO] reported gun type: %r" % (info.get("gun_type"),))
+    if info.get("gun_type_error"):
+        print("[WARN] gun type unreadable: %s" % (info["gun_type_error"],))
+
+    def shutdown(_signum, _frame):
+        print("\n[INFO] Shutting down JEOL server.")
+        socket.close(0)
+        ctx.term()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    while True:
+        message = pickle.loads(socket.recv())
+        try:
+            reply = _dispatch(microscope, message)
+        except Exception as exc:
+            reply = {
+                "reply_message": "error: %s: %s" % (type(exc).__name__, exc),
+                "reply_data": None,
+            }
+        # Protocol 4 is the newest every supported Python can read; PyJEM
+        # documents 3.5-3.12, and an unpinned default would emit protocol 5
+        # from a modern client that an older server cannot load.
+        socket.send(pickle.dumps(reply, protocol=4))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="nimbus JEOL RPC server")
+    parser.add_argument(
+        "--model",
+        required=True,
+        choices=_MODELS,
+        help="which instrument this server is attached to",
+    )
+    parser.add_argument("--port", type=int, default=7002, help="ZMQ REP port")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="use PyJEM.offline stubs instead of the instrument",
+    )
+    args = parser.parse_args()
+    main(args.model, port=args.port, offline=args.offline)

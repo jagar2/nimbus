@@ -1,0 +1,222 @@
+"""JEOL instrument models: what varies between them, in one place.
+
+PyJEM annotates method availability **per method**, in terms of gun type and
+instrument family — "This works for ARM200F", "This does not work for FEG",
+"ARM200F or later, 6-axis compatible". Those notes are the whole reason this
+module exists: they are enumerable, so capability can be declared rather than
+discovered by hitting COM errors mid-run.
+
+Two facts shape the design:
+
+* **The model is not discoverable.** PyJEM exposes no instrument-model getter,
+  so which microscope this is must be *declared* — see ``--model`` on
+  ``servers/jeol/server.py``.
+* **The gun is discoverable.** ``GUN3.GetGunTypeEx()`` reports it, so cold
+  versus thermal FEG needs no declaring: one model class covers both and the
+  instrument says which. That same call also fills NXem's required
+  ``electron_source/emitter_type``, so it is read on every connect regardless.
+
+Nothing here imports PyJEM. These are facts *about* the API, taken from its
+public documentation; the vendor package is licensed and must never be
+vendored into this repository.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Final
+
+# --- gun types, as reported by GUN3.GetGunTypeEx() -----------------------
+
+#: index -> (short name, NXem emitter_type)
+#:
+#: The second column matters: NXem *requires*
+#: ``electron_source/emitter_type``, and this call is its source. Mapping it
+#: here means the required field is filled from the instrument rather than
+#: from an operator's memory.
+GUN_TYPES: Final[dict[int, tuple[str, str]]] = {
+    1: ("W", "filament"),
+    2: ("LaB6", "LaB6"),
+    3: ("FEG", "field_emission"),
+    4: ("W (self bias)", "filament"),
+    5: ("LaB6 (self bias)", "LaB6"),
+    6: ("LaB6 (1000k self bias)", "LaB6"),
+    11: ("TFEG (ARM200F)", "thermionic_field_emission"),
+    12: ("CFEG (ARM200F)", "cold_field_emission"),
+    13: ("TFEG (ARM300F)", "thermionic_field_emission"),
+    14: ("CFEG (ARM300F)", "cold_field_emission"),
+    15: ("TFEG (monochromator)", "thermionic_field_emission"),
+    16: ("CFEG (60kV TripleC3)", "cold_field_emission"),
+    19: ("TFEG (ARM200F Slim)", "thermionic_field_emission"),
+    20: ("CFEG (ARM200F Slim)", "cold_field_emission"),
+    21: ("TFEG (ARM300F2)", "thermionic_field_emission"),
+    22: ("CFEG (ARM300F2)", "cold_field_emission"),
+}
+
+#: Every field-emission gun, whatever the family. Used to decide the
+#: "does not work for FEG" exclusions.
+FIELD_EMISSION_GUNS: Final[frozenset[int]] = frozenset(
+    {3, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22}
+)
+
+#: Guns fitted to ARM200F-family instruments, whose documentation notes say
+#: the gun-current getters work.
+ARM200F_FAMILY_GUNS: Final[frozenset[int]] = frozenset({11, 12, 19, 20})
+
+
+def emitter_type_for(gun_type: int) -> str | None:
+    """NXem ``emitter_type`` for a reported gun index, or ``None`` if unknown.
+
+    Unknown rather than guessed: a wrong emitter type in an archive is worse
+    than an absent one, because nothing downstream can tell it is wrong.
+    """
+    entry = GUN_TYPES.get(gun_type)
+    return entry[1] if entry else None
+
+
+def gun_name_for(gun_type: int) -> str:
+    entry = GUN_TYPES.get(gun_type)
+    return entry[0] if entry else f"unknown ({gun_type})"
+
+
+# --- what is never exposed ----------------------------------------------
+
+#: PyJEM calls this package must not wrap, drawn from ``SAFETY.md``'s DO NOT
+#: TOUCH list and the JEOL API surface. Enforced by test, not just by
+#: omission: a client that happens not to call one of these today is one
+#: refactor away from calling it.
+#:
+#: Two entries have no TFS analogue and would be missed by porting the
+#: existing list across:
+#:   * ``Stage3.SetOrg`` drives *all five* axes to origin, tilts included — a
+#:     single call producing a large uncommanded move with a specimen and
+#:     inserted detectors in the path.
+#:   * the ``detector.Auto*`` routines move the stage and lenses outside our
+#:     control and outside our logging; ``AutoZ`` moves stage Z. Excluded not
+#:     because they are unsafe in an operator's hands, but because an unlogged
+#:     instrument-initiated move breaks both the provenance record and the
+#:     bounded-executor guarantee.
+EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        # high tension
+        "HT3.SetHtValue",
+        "GUN3.SetHtStts",
+        "GUN3.SetHtWobbler",
+        # gun / emission
+        "GUN3.SetBeamSw",  # initiates filament heating
+        "GUN3.SetFilamentVal",
+        "GUN3.SetSelfBias",
+        "GUN3.SetA2Abs",
+        "GUN3.SetA2Rel",
+        "GUN3.SetA2Wobbler",
+        "FEG3.SetBeamValve",
+        "FEG3.SetFEGEmissionOff",
+        "FEG3.ExecAutoFlashing",
+        "FEG3.ExecEmissionOn",
+        # apertures
+        "Apt3.SelectKind",
+        "Apt3.SetSize",
+        "Apt3.SetPosition",
+        "Apt3.SelectExpKind",
+        "Apt3.SetExpSize",
+        "Apt3.SetPhasePlateToNext",
+        # blanker — behaviour is instrument-configured and unknowable from the API
+        "Def3.SetBeamBlank",
+        # screen and detector mechanics
+        "Detector3.SetScreen",
+        "Detector3.SetPosition",
+        "detector.Detector.insert",
+        "detector.Detector.retract",
+        "eds.acquisition.set_detector_status",
+        # vacuum and cryogen
+        "VACUUM3.SetPegMonitorSw",
+        "VACUUM3.SetPigMonitorSw",
+        "Nitrogen3",
+        # whole-stage moves
+        "Stage3.SetOrg",
+        # instrument-side automatic routines
+        "detector.Detector.AutoFocus",
+        "detector.Detector.AutoZ",
+        "detector.Detector.AutoStigmator",
+        "detector.Detector.AutoOrientation",
+        "detector.Detector.AutoContrastBrightness",
+    }
+)
+
+
+# --- model declarations --------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpec:
+    """Declared capability for one instrument model.
+
+    ``expected_gun_types`` is checked against ``GUN3.GetGunTypeEx()`` on
+    connect. A mismatch refuses the connection: a mislabelled session writes
+    subtly wrong metadata into every archive it produces, and nothing
+    downstream can detect that afterwards.
+    """
+
+    name: str
+    #: Gun indices this model may legitimately report. Empty means "accept
+    #: any", which should be rare and deliberate.
+    expected_gun_types: frozenset[int]
+    #: GetPosEx / GetStatusEx / SetRotation — "ARM200F or later" in the docs.
+    has_six_axis_stage: bool
+    #: CCW 90-degree rotations applied to a raw frame at acquire time.
+    #: Unknown until measured on the instrument; 0 until then.
+    haadf_rot90_k: int = 0
+
+    def supports_gun(self, gun_type: int) -> bool:
+        if not self.expected_gun_types:
+            return True
+        return gun_type in self.expected_gun_types
+
+    def gun_current_available(self, gun_type: int) -> bool:
+        """Whether ``GUN3.GetEmissionCurrentValue()`` is expected to work.
+
+        The docs note it works for ARM200F, which is a field-emission
+        instrument — so this is *not* the blanket "no current on a FEG" that
+        an earlier reading of the summary suggested. Still model- and
+        gun-scoped rather than universal, and still worth confirming on the
+        instrument, because a wrong assumption here silently removes dose
+        from every archive.
+        """
+        return gun_type in ARM200F_FAMILY_GUNS
+
+
+#: The F200 is a field-emission instrument. Which *kind* of FEG it reports is
+#: unknown until read on the scope — it may be a generic 3 or an
+#: ARM200F-family index — and that answer decides whether beam current, and
+#: therefore dose, is available. First on-scope check.
+F200 = ModelSpec(
+    name="f200",
+    expected_gun_types=frozenset({3, 11, 12, 19, 20}),
+    has_six_axis_stage=False,
+)
+
+#: ARM200F: 6-axis stage, thermal or cold FEG. One class covers both because
+#: the instrument reports which.
+ARM200F = ModelSpec(
+    name="arm200f",
+    expected_gun_types=frozenset({11, 12, 19, 20}),
+    has_six_axis_stage=True,
+)
+
+#: Declared models, keyed by the string passed to the server's ``--model``.
+MODELS: Final[dict[str, ModelSpec]] = {
+    F200.name: F200,
+    ARM200F.name: ARM200F,
+}
+
+
+def model_spec(name: str) -> ModelSpec:
+    """Look up a declared model, or raise naming the ones that exist."""
+    try:
+        return MODELS[name]
+    except KeyError:
+        raise KeyError(
+            f"unknown JEOL model {name!r}; declared models: {sorted(MODELS)}. "
+            "Add a ModelSpec rather than passing an undeclared name — the "
+            "capability differences are what this registry exists to record."
+        ) from None

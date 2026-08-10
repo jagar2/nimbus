@@ -141,7 +141,7 @@ def test_a_microscope_without_the_protocols_produces_reasons_not_a_crash():
     reasons = s["unavailable_reasons"]
     assert reasons["defocus"] == "microscope does not implement InstrumentState"
     assert reasons["screen_position"] == (
-        "microscope does not implement ScreenControl"
+        "microscope does not implement ScreenReadable"
     )
 
 
