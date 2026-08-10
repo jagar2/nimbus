@@ -55,6 +55,8 @@ except ImportError:  # pragma: no cover — server is Windows-only
 
 import zmq
 
+from ..runlock import RunLock
+
 
 # --- Instrument-state field set ------------------------------------------
 #
@@ -663,8 +665,39 @@ class TIAControl:
 # --- ZMQ server loop -----------------------------------------------------
 
 
-def _dispatch(microscope: TIAControl, msg: dict) -> dict:
+#: Instructions that only read state. Everything else drives the instrument —
+#: acquisitions included, since they move the beam and occupy a detector — and
+#: so requires ownership.
+_READ_ONLY = frozenset(
+    {
+        "ping",
+        "get_stage_pos",
+        "get_screen_position",
+        "get_defocus",
+        "get_instrument_state",
+        "probe_spec",
+        "lock_status",
+    }
+)
+
+
+def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
     instruction = msg.get("type")
+    client_id = msg.get("client_id")
+
+    if lock is not None:
+        if instruction == "acquire_lock":
+            return {
+                "reply_message": "ok",
+                "reply_data": lock.acquire(client_id, msg.get("info")),
+            }
+        if instruction == "release_lock":
+            return {"reply_message": "ok", "reply_data": lock.release(client_id)}
+        if instruction == "lock_status":
+            return {"reply_message": "ok", "reply_data": lock.status()}
+        if instruction not in _READ_ONLY:
+            lock.require(client_id)
+
     if instruction == "ping":
         return {"reply_message": "pinged", "reply_data": None}
     elif instruction == "get_stage_pos":
@@ -770,6 +803,7 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
 
 def main(port: int = 7001) -> None:
     microscope = TIAControl()
+    lock = RunLock()
     ctx = zmq.Context()
     socket = ctx.socket(zmq.REP)
     socket.setsockopt(zmq.LINGER, 0)
@@ -802,7 +836,7 @@ def main(port: int = 7001) -> None:
         instruction = message.get("type")
         print(f"[INFO] {instruction}")
         try:
-            reply = _dispatch(microscope, message)
+            reply = _dispatch(microscope, message, lock)
         except Exception as exc:  # noqa: BLE001 — wrap any COM error into reply
             reply = {"reply_message": f"error: {exc!r}", "reply_data": None}
             print(f"[ERROR] {instruction}: {exc!r}")
