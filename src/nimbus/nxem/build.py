@@ -122,6 +122,35 @@ def _sample_group(root: Group, snapshot: dict[str, Any]) -> Group:
     return sample
 
 
+def _eds_indexing(entry: Group, snapshot: dict[str, Any]) -> None:
+    """The ``eds`` branch: which elements this acquisition was configured for.
+
+    NXem requires ``eds/indexing/atom_types`` when the group is present. That
+    is **not** an analysis result nimbus has to produce — element
+    identification lives downstream on the dataset — it is operator knowledge
+    supplied before the run, the same as ``sample_id``.
+
+    Distinct from ``sample/atom_types`` on purpose. The sample field says what
+    the specimen is made of; this says what the acquisition looked for, and EDS
+    cannot find an element nobody configured it to seek. A reader who sees no
+    Fe peak needs to know whether Fe was absent or simply unsought. They are
+    the same list unless the operator says otherwise.
+    """
+    elements = snapshot.get("elements") or snapshot.get("sample", {}).get("atom_types")
+    if not elements:
+        # No element list means no valid eds branch, and an empty one would be
+        # a claim we cannot support. Omitted rather than half-written.
+        return
+    # NXem places eds under a region of interest — /NXentry/roiID/eds — not at
+    # entry level. Putting it directly under entry drew "has no documentation"
+    # for the whole branch, which is the validator's way of saying the group
+    # does not belong there.
+    roi = entry.group("roi1", "NXroi_process")
+    eds = roi.group("eds", "NXem_eds")
+    indexing = eds.group("indexing", "NXprocess")
+    indexing.field("atom_types", elements)
+
+
 def build_nxem_tree(
     snapshot: dict[str, Any],
     *,
@@ -179,6 +208,9 @@ def build_nxem_tree(
     if eds_cube is not None:
         cube = event.group("spectrum_image", "NXspectrum")
         cube.children["spectrum_2d"] = _spectrum_2d(eds_cube)
+
+    if eds_spectrum is not None or eds_cube is not None:
+        _eds_indexing(entry, snapshot)
 
     # Everything NeXus has no name for. Verified silent to the validator,
     # unlike the same fields loose in a group.
@@ -256,6 +288,9 @@ def _spectrum_2d(eds_map: Any) -> Group:
     pixel_size = float(
         getattr(getattr(eds_map, "haadf", None), "pixel_size_m", 1.0) or 1.0
     )
+    # Mixed units: two spatial axes and one energy axis. The validator checks
+    # unit category per axis, so a single shared unit fails whichever axis it
+    # does not describe.
     return nxdata(
         "intensity",
         cube,
@@ -264,5 +299,17 @@ def _spectrum_2d(eds_map: Any) -> Group:
             "axis_i": np.arange(cols, dtype=float) * pixel_size,
             "axis_energy": energy,
         },
-        long_names={"intensity": "X-ray counts"},
+        axis_units={
+            "axis_j": "m",
+            "axis_i": "m",
+            # Omitted when there is no calibration, so an uncalibrated axis
+            # carries channel numbers and says so rather than claiming eV.
+            **({"axis_energy": units} if units else {}),
+        },
+        long_names={
+            "intensity": "X-ray counts",
+            "axis_j": "row position",
+            "axis_i": "column position",
+            "axis_energy": "photon energy",
+        },
     )

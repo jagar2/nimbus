@@ -60,6 +60,7 @@ def run_point_eds(
     save_basename: str = "point_eds",
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
+    elements: Optional[list[str]] = None,
 ) -> PointEDSResult:
     """Single-position multi-modal acquisition.
 
@@ -116,6 +117,7 @@ def run_point_eds(
             microscope,
             sample_id=sample_id,
             sample_source=sample_source,
+            elements=elements,
             parameters={
                 "haadf_dwell_s": haadf_dwell,
                 "beam_position_m": beam_position_m,

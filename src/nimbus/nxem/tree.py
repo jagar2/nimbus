@@ -129,7 +129,7 @@ def nxdata(
     axes: dict[str, Any],
     *,
     signal_units: str | None = None,
-    axis_units: str | None = None,
+    axis_units: str | dict[str, str] | None = None,
     long_names: dict[str, str] | None = None,
 ) -> Group:
     """An ``NXdata`` group wired up the way the validator expects.
@@ -155,10 +155,19 @@ def nxdata(
         # NX_UINT, not a Python int: the validator checks the stored dtype and
         # a plain int lands as int64, which it rejects.
         group.attrs[f"{axis_name}_indices"] = _np_uint(index)
+        # Per-axis units, because a spectrum image mixes them: two spatial
+        # axes in NX_LENGTH and an energy axis in NX_ENERGY. A single shared
+        # unit silently mislabels one of them, and the validator checks unit
+        # *category* per axis.
+        units = (
+            axis_units.get(axis_name)
+            if isinstance(axis_units, dict)
+            else axis_units
+        )
         group.field(
             axis_name,
             values,
-            units=axis_units,
+            units=units,
             long_name=names.get(axis_name, axis_name),
         )
     return group

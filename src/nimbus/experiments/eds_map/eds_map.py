@@ -42,6 +42,7 @@ def run_eds_map(
     save_basename: str = "eds_map",
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
+    elements: Optional[list[str]] = None,
 ) -> EDSMap:
     """Acquire an EDS map and optionally save it.
 
@@ -115,6 +116,7 @@ def run_eds_map(
             microscope,
             sample_id=sample_id,
             sample_source=sample_source,
+            elements=elements,
             parameters={
                 "method": method,
                 "scan_shape": eds_map.scan_shape,

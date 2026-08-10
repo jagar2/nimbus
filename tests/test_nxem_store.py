@@ -38,7 +38,7 @@ pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
 
 def _snapshot():
     source = StaticSampleSource(
-        {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08"}}
+        {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08T09:00:00+00:00"}}
     )
     mic = MockMicroscope(rng=np.random.default_rng(0))
     return acquisition_snapshot(mic, sample_id=SAMPLE, sample_source=source), mic

@@ -512,7 +512,7 @@ def test_quantem_sink_round_trips_through_quantem(tmp_path):
     from nimbus.runs import QuantemSink
 
     source = StaticSampleSource(
-        {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08"}}
+        {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08T09:00:00+00:00"}}
     )
     mic = MockMicroscope(rng=np.random.default_rng(0))
     snapshot = acquisition_snapshot(mic, sample_id=SAMPLE, sample_source=source)

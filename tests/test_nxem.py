@@ -243,6 +243,84 @@ def test_validates_apart_from_known_validator_artifacts(tmp_path):
     assert not unexplained, "new validator findings:\n" + "\n".join(unexplained)
 
 
+@pytest.mark.parametrize(
+    "modality",
+    ["haadf", "eds_point", "eds_map", "diffraction"],
+)
+def test_all_four_modalities_validate(tmp_path, modality):
+    """The Phase 2B sweep: every modality, against the real validator.
+
+    Four findings came out of running this that reading the schema did not
+    give: the eds branch belongs under a region of interest rather than at
+    entry level, a spectrum image needs *per-axis* units because it mixes
+    length and energy, and preparation_date must be timezone-aware.
+    """
+    pytest.importorskip("pynxtools", reason="optional extra; not installed here")
+    from nimbus.nxem import validate, validation_findings, write_nxs
+
+    snap, mic = _snapshot()
+    payloads = {
+        "haadf": {"haadf": mic.acquire_haadf(3e-6, (16, 16))},
+        "eds_point": {"eds_spectrum": mic.acquire_eds((0.0, 0.0), 1.0)},
+        "eds_map": {"eds_cube": mic.acquire_eds_map((4, 4), 1.0, 3e-6, (16, 16))},
+        "diffraction": {"diffraction": mic.acquire_ed(0.5)},
+    }
+    tree = build_nxem_tree(snap, **payloads[modality])
+    path = write_nxs(tree, tmp_path / f"{modality}.nxs")
+
+    _valid, report = validate(path)
+    unexplained = [
+        finding
+        for finding in validation_findings(report)
+        if not any(a in finding for a in KNOWN_VALIDATOR_ARTIFACTS)
+        and "is NOT valid" not in finding
+    ]
+    assert not unexplained, f"{modality}:\n" + "\n".join(unexplained)
+
+
+def test_the_eds_branch_sits_under_a_region_of_interest():
+    """NXem puts eds at /NXentry/roiID/eds, not at entry level.
+
+    Placing it directly under entry drew 'has no documentation' for the whole
+    branch — the validator's way of saying the group does not belong there.
+    """
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, eds_spectrum=mic.acquire_eds((0.0, 0.0), 1.0))
+    assert tree.get("/entry/eds") is None
+    assert tree.get("/entry/roi1/eds/indexing/atom_types") is not None
+
+
+def test_the_element_list_defaults_to_the_sample_composition():
+    """Operator knowledge supplied upfront, not an analysis result: element
+    identification lives downstream on the dataset."""
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, eds_spectrum=mic.acquire_eds((0.0, 0.0), 1.0))
+    assert tree.get("/entry/roi1/eds/indexing/atom_types").value == "Ti,O"
+
+
+def test_an_explicit_element_list_overrides_the_sample_composition():
+    """'Absent' and 'unsought' must stay distinguishable: EDS cannot find an
+    element nobody configured it to look for."""
+    snap, mic = _snapshot()
+    snap["elements"] = ["Cr", "Ni"]
+    tree = build_nxem_tree(snap, eds_spectrum=mic.acquire_eds((0.0, 0.0), 1.0))
+    assert tree.get("/entry/roi1/eds/indexing/atom_types").value == ["Cr", "Ni"]
+    # The sample still says what the specimen is made of.
+    assert tree.get("/entry/sample/atom_types").value == "Ti,O"
+
+
+def test_a_spectrum_image_carries_per_axis_units():
+    """It mixes length and energy; one shared unit mislabels whichever axis it
+    does not describe, and the validator checks category per axis."""
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(
+        snap, eds_cube=mic.acquire_eds_map((4, 4), 1.0, 3e-6, (16, 16))
+    )
+    base = "/entry/measurement/event/spectrum_image/spectrum_2d"
+    assert tree.get(f"{base}/axis_j").units == "m"
+    assert tree.get(f"{base}/axis_i").units == "m"
+
+
 def test_the_exit_code_is_not_trusted():
     """Measured in Phase 0: the validator returns 0 for an invalid file.
 

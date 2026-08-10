@@ -222,6 +222,7 @@ def acquisition_metadata(
     parameters: dict[str, Any],
     sample_source: SampleSource | None = None,
     vendor: str = "tfs",
+    elements: list[str] | str | None = None,
 ) -> dict[str, Any]:
     """A snapshot plus the parameters that produced it.
 
@@ -242,6 +243,12 @@ def acquisition_metadata(
         vendor=vendor,
     )
     snapshot["parameters"] = parameters
+    # Which elements this acquisition was configured to look for. Distinct from
+    # the sample's composition: EDS cannot find an element nobody set it to
+    # seek, so "absent" and "unsought" must stay distinguishable. Defaults to
+    # the sample composition when the operator does not narrow it.
+    if elements is not None:
+        snapshot["elements"] = elements
     return snapshot
 
 
