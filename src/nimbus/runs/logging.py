@@ -77,6 +77,22 @@ class RunLogger:
             logging.INFO, "step", f"step {step_index}", step_index=step_index, **fields
         )
 
+    def resumed(self, at_step: int, **fields: Any) -> None:
+        """A run picked up from a previous, interrupted one.
+
+        Its own event rather than a ``step`` with extra fields: a resumed run
+        is a materially different thing from a fresh one, and someone grepping
+        a year of logs for interrupted sessions should not have to know that
+        it was recorded as step -1.
+        """
+        self._emit(
+            logging.WARNING,
+            "resumed",
+            f"resumed at step {at_step}",
+            at_step=at_step,
+            **fields,
+        )
+
     def retry(self, step_index: int, attempt: int, exc: BaseException) -> None:
         self._emit(
             logging.WARNING,

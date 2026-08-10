@@ -55,7 +55,11 @@ def _instrument_group(parent: Group, snapshot: dict[str, Any]) -> Group:
     # Required. On JEOL this comes from GUN3.GetGunTypeEx() rather than
     # configuration, so it cannot drift out of step with the hardware.
     source.field("emitter_type", snapshot.get("emitter_type", "field_emission"))
-    source.field("voltage", snapshot["instrument_state"].get("high_tension"), units="V")
+    # .get throughout: a partial snapshot must produce a partial tree, not an
+    # exception. The sink builds the static half before any acquisition has
+    # happened, so this is called with less than a full snapshot by design.
+    state = snapshot.get("instrument_state") or {}
+    source.field("voltage", state.get("high_tension"), units="V")
     return instrument
 
 
@@ -82,6 +86,39 @@ def _optics_group(parent: Group, state: dict[str, Any]) -> None:
 
     dose = state.get("_dose") or {}
     optics.field("dose_management", dose.get("dose_management"))
+
+
+def _stage_group(parent: Group, snapshot: dict[str, Any]) -> None:
+    """Where the stage was, per event.
+
+    NXem models the stage as an ``NXmanipulator`` and requires nothing inside
+    it, so this is written for our own sake rather than the validator's — and
+    it is not optional in practice: **resume restores from this**. A run that
+    dies at step 40 needs the absolute position of step 39, because replaying
+    the relative tilt schedule from wherever the stage now sits compounds the
+    error that caused the crash.
+    """
+    position = snapshot.get("stage_position") or {}
+    if not position:
+        return
+    stage = parent.group("stage", "NXmanipulator")
+    # NXmanipulator names these `position` and `rotation` — vectors, not
+    # per-axis fields. Writing x/y/z/alpha/beta drew "has no documentation" for
+    # every one of them plus "required field position hasn't been supplied",
+    # which is the validator saying the shape is wrong rather than the values.
+    stage.field(
+        "position",
+        [position.get(axis, 0.0) for axis in ("x", "y", "z")],
+        units="m",
+    )
+    # tilt1/tilt2 are the two tilt axes; `rotation` is the in-plane rotation
+    # axis, which a five-axis stage does not have. Mapping alpha/beta onto
+    # `rotation` would satisfy the validator's presence check while saying
+    # something false about the geometry, so they go where they belong and
+    # rotation is written as zero.
+    stage.field("tilt1", position.get("alpha"), units="rad")
+    stage.field("tilt2", position.get("beta"), units="rad")
+    stage.field("rotation", 0.0, units="rad")
 
 
 def _sample_group(root: Group, snapshot: dict[str, Any]) -> Group:
@@ -192,6 +229,7 @@ def build_nxem_tree(
         event_instrument = event.group("instrument", "NXem_instrument")
         event_instrument.group("ebeam_column", "NXebeam_column")
         _optics_group(event_instrument, state)
+        _stage_group(event_instrument, snapshot)
 
     if haadf is not None:
         image = event.group("image", "NXimage")
