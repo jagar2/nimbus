@@ -6,10 +6,20 @@ NIMBUS a package for Next-gen infrastructure for Microscopy and Built-in Unified
 **Core collaborators:** Cedric Lim, Alexander Pattison, Karen Bustillo, Peter Ercius, Mary Scott
 
 Multi-modal acquisition (HAADF, EDS, electron diffraction) and tomography
-workflows for TFS (Thermo Fisher / FEI) electron microscopes. Originally
-written for the FEI Themis at NCEM; refactored into a vendor-abstracted
-package layout to support the full TFS family (Themis, Spectra, Titan, …)
-with JEOL planned as a future sibling.
+workflows for TFS (Thermo Fisher / FEI) and JEOL electron microscopes.
+Originally written for the FEI Themis at NCEM; refactored into a
+vendor-abstracted package layout supporting the full TFS family (Themis,
+Spectra, Titan, …) alongside JEOL (JEM-F200, ARM200F) via PyJEM.
+
+Acquisitions are written as [NXem](https://fairmat-nfdi.github.io/nexus_definitions/classes/applications/NXem.html)
+— the ratified NeXus application definition for electron microscopy — to a
+Zarr store while a run is in flight, then packaged into a single `.nxs` file
+for archival. Runs are resumable, and each one can be registered in a
+metadata catalog.
+
+**Vendor status:** the TFS path is hardware-validated. The JEOL path is
+complete and tested against mocks and `PyJEM.offline`, but has not yet run on
+an instrument — see *On-scope discovery* below.
 
 See `SAFETY.md` for routines that require a scientist present and for the
 DO NOT TOUCH list of COM operations the abstraction deliberately does not
@@ -39,12 +49,41 @@ src/nimbus/
 │   ├── types.py             StagePosition, HAADFFrame, EDSSpectrum,
 │   │                        DiffractionFrame, ScreenPosition
 │   ├── mock.py              MockMicroscope (no hardware)
-│   └── tfs/
-│       ├── base.py          TFSMicroscopeBase (concrete, transport-based)
-│       ├── themis.py        ThemisMicroscope (Themis-specific constants)
-│       └── transport.py     ZMQTransport
-├── servers/tfs/
-│   └── themis_server.py     Runs on the microscope PC; touches COM
+│   ├── tfs/
+│   │   ├── base.py          TFSMicroscopeBase (concrete, transport-based)
+│   │   ├── themis.py        ThemisMicroscope (Themis-specific constants)
+│   │   └── transport.py     ZMQTransport
+│   └── jeol/
+│       ├── models.py        Gun types, per-model specs, excluded calls
+│       ├── base.py          JEOLMicroscopeBase (PyJEM unit conversion)
+│       ├── f200.py          F200Microscope (5-axis, FEG)
+│       └── arm200f.py       ARM200FMicroscope (6-axis, TFEG/CFEG)
+├── servers/
+│   ├── runlock.py           Session ownership lease (shared by both servers)
+│   ├── tfs/themis_server.py Runs on the microscope PC; touches COM
+│   └── jeol/server.py       Model-agnostic; --model selects the instrument
+├── metadata/
+│   ├── conventions.py       SITE CONFIGURATION; sample-id grammar
+│   ├── fields.py            Instrument-state schema (NXem names + units)
+│   ├── sample.py            SampleSource protocol (ELN lookup seam)
+│   └── snapshot.py          One-round-trip acquisition snapshot
+├── nxem/
+│   ├── tree.py              Backend-neutral IR (Group / Field / nxdata)
+│   ├── build.py             Snapshot + data -> NXem tree
+│   ├── zarr_store.py        Zarr v3 working store
+│   ├── sink.py              ZarrSink (streams during a run)
+│   ├── hdf5.py              .nxs writer + pynxtools validation
+│   └── package.py           Idempotent store -> .nxs packaging
+├── runs/
+│   ├── sink.py              Sink protocol; MemorySink, QuantemSink
+│   ├── errors.py            Retry / fatal / needs-human taxonomy
+│   ├── logging.py           Structured run log
+│   ├── teardown.py          run_context: guaranteed close, mark incomplete
+│   └── resume.py            Resume state + discontinuity record
+├── catalog/
+│   ├── record.py            CatalogRecord built by walking the tree
+│   ├── config.py            Host, PAT from env, external-payload policy
+│   └── backends/            CatalogBackend protocol; MemoryCatalog
 ├── workflows/
 │   ├── autofocus.py         Bayesian optimisation defocus search
 │   ├── grid_scan.py         Tiled HAADF mosaic
@@ -67,9 +106,19 @@ src/nimbus/
 
 ```bash
 pip install -e ".[dev]"           # core + pytest
+pip install -e ".[dev,nxem]"      # add NeXus/NXem writing + validation
 pip install -e ".[dev,quantem]"   # add quantem support
 pip install -e ".[dev,hyperspy]"  # add HyperSpy support
 ```
+
+`nxem` installs `pynxtools` **bare, and pinned**. Do not change it to
+`pynxtools[em]`: that extra pulls `pyxem`, which pins `zarr<3.0.0`, and zarr 2
+has no sharding and a different store format — it would silently break the v3
+working store the acquisition path writes.
+
+PyJEM is **not** a dependency and is never vendored: the JEOL licence forbids
+reproduction and bars the software from leaving the country of installation.
+Tests import it optionally and skip when it is absent.
 
 ### Configure the site (once per installation)
 
@@ -97,8 +146,19 @@ Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
 ### Run the server (microscope PC)
 
 ```cmd
+:: TFS
 python -m nimbus.servers.tfs.themis_server --port 7001
+
+:: JEOL — --model declares the instrument, since PyJEM cannot report it
+python -m nimbus.servers.jeol.server --model f200 --port 7002
 ```
+
+The server imports nothing from `nimbus`, so it runs on the constrained Python
+that ships with the microscope PC. `--model` is declared once, on the machine
+the instrument is physically attached to; the *gun* is probed at runtime via
+`GUN3.GetGunTypeEx()`. If the declared model and the probed gun disagree the
+server refuses to start, naming both — a mislabelled session would otherwise
+write subtly wrong metadata into every archive it produces.
 
 ### Connect from the analysis PC
 
@@ -112,6 +172,19 @@ pos = mic.get_stage_position()
 frame = mic.acquire_haadf(dwell=3e-6, shape=(512, 512))
 spectrum = mic.acquire_eds(beam_position=(0.0, 0.0), dwell=5.0)
 ```
+
+JEOL is the same interface behind a different client, so workflows and
+experiments are unchanged:
+
+```python
+from nimbus.microscopes.jeol.f200 import F200Microscope
+
+mic = F200Microscope.connect('192.168.0.31', port=7002)
+```
+
+Units are SI at this boundary on both vendors — metres, radians, seconds. The
+JEOL client converts PyJEM's nm, degrees and microseconds on the way through,
+so nothing above it needs to know which vendor it is talking to.
 
 ### Run a workflow
 
@@ -140,14 +213,69 @@ result = run_tilt_series(
 )
 ```
 
+### Write a run as NXem
+
+A run streams into a Zarr store as it goes, then is packaged into one `.nxs`
+file. `run_context` guarantees the sink is closed even if the acquisition
+raises — a crashed store is marked incomplete rather than being left looking
+finished, which is what makes it resumable.
+
+```python
+from nimbus.metadata.snapshot import acquisition_snapshot
+from nimbus.nxem.package import package
+from nimbus.nxem.sink import ZarrSink
+from nimbus.runs.teardown import run_context
+
+sink = ZarrSink('./run.zarr')
+snap = acquisition_snapshot(mic, sample_id='fkf-tio2-20260808-01')
+
+with run_context('tilt_series', sink=sink, snapshot=snap,
+                 sample_id='fkf-tio2-20260808-01') as run:
+    run.on_teardown('stop_live_scan', mic.stop_live_scan)
+    for i, step in enumerate(tilt_steps_radians):
+        mic.move_stage_by(da=step)          # tilt steps are relative
+        sink.append(i, {'haadf': mic.acquire_haadf(dwell=3e-6, shape=(512, 512))})
+        run.step_done()
+
+package('./run.zarr', './run.nxs')      # idempotent; safe to re-run
+```
+
+Teardown actions are registered *once, before the loop* — a `stop_live_scan`
+registered inside it would only cover the iteration that registered it, and the
+failure this guards against is exactly the one at step 40 of 60 with the scan
+still running.
+
+Packaging is idempotent, so a run can be repackaged after a schema fix without
+producing a second copy. Resuming an interrupted run writes a discontinuity
+record into the file rather than pretending the gap did not happen.
+
+### On-scope discovery (first contact with a new instrument)
+
+Before the JEOL path is trusted on hardware, a read-only checklist establishes
+what the instrument actually reports — gun type, defocus units, pixel-size
+accessor, frame orientation:
+
+```cmd
+set NIMBUS_ONSCOPE=1
+python tests\test_instrument_discovery.py
+```
+
+It writes `nimbus_onscope_report.txt`. Checks that move the stage or acquire
+are gated separately behind `NIMBUS_ONSCOPE_ACTIVE=1` and are skipped by
+default, so first contact cannot disturb a live session. Without
+`NIMBUS_ONSCOPE=1` the whole module skips, so a stray `pytest` on the
+microscope PC does nothing.
+
 ### Tests (no hardware needed)
 
 ```bash
 pytest tests/ -v
 ```
 
-Workflows and experiments are exercised against `MockMicroscope`; the
-ZMQ transport is exercised against a local thread-spawned REP socket.
+Workflows and experiments are exercised against `MockMicroscope`; the ZMQ
+transport against a local thread-spawned REP socket; the NXem writer against
+`pynxtools`, and the catalog against an in-memory backend. Nothing in the
+suite needs an instrument, a licence server, or a network.
 
 ## Architecture references
 
