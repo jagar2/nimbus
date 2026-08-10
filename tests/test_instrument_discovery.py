@@ -28,24 +28,134 @@ wrong is the point — an error here is a result, not a problem.
 
 from __future__ import annotations
 
+import datetime
+import json
 import os
+import pathlib
+import traceback
 
-import pytest
+try:
+    import pytest
+
+    _HAS_PYTEST = True
+except ImportError:  # pragma: no cover - microscope PC may not have pytest
+    # Asking for an install on a new instrument, in order to answer questions
+    # about that instrument, is backwards. Without pytest the file still runs
+    # as a plain script; these stubs are only enough for the decorators and
+    # the module to import.
+    _HAS_PYTEST = False
+
+    class _PytestStub:
+        class mark:
+            @staticmethod
+            def skipif(condition, reason=""):
+                def decorate(func):
+                    func._skip_if = (condition, reason)
+                    return func
+
+                return decorate
+
+        @staticmethod
+        def fixture(*a, **kw):
+            def decorate(func):
+                return func
+
+            return decorate
+
+        @staticmethod
+        def skip(reason=""):
+            print(f"    SKIPPED: {reason}")
+
+        @staticmethod
+        def importorskip(name, reason=""):
+            import importlib
+
+            return importlib.import_module(name)
+
+    pytest = _PytestStub()  # type: ignore[assignment]
+
+# --- findings collector --------------------------------------------------
+#
+# Every _report call appends here, and the whole lot is written out at the end
+# as one file. Scattered prints interleaved with pytest output are awkward to
+# copy back accurately; a single file is not.
+FINDINGS: list[dict] = []
+REPORT_PATH = pathlib.Path(
+    os.environ.get("NIMBUS_ONSCOPE_REPORT", "nimbus_onscope_report.txt")
+)
+
+
+def write_report() -> pathlib.Path:
+    """Write everything collected so far to one file. Safe to call repeatedly."""
+    lines = [
+        "nimbus on-scope discovery report",
+        f"written: {datetime.datetime.now().astimezone().isoformat()}",
+        "=" * 70,
+        "",
+    ]
+    for entry in FINDINGS:
+        lines.append(f"[{entry['item']}] {entry['question']}")
+        lines.append(f"    -> {entry['value']}")
+        for extra in entry.get("detail", []):
+            lines.append(f"    {extra}")
+        lines.append("")
+    lines += [
+        "=" * 70,
+        f"{len(FINDINGS)} findings.",
+        "Paste this whole file back. Failures are results, not problems:",
+        "several accessor names were guesses and this is how we learn which.",
+    ]
+    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    return REPORT_PATH
 
 pytestmark = [
     pytest.mark.skipif(
         os.environ.get("NIMBUS_ONSCOPE") != "1",
         reason="on-scope only; set NIMBUS_ONSCOPE=1 on the microscope PC",
     ),
+    pytest.mark.skipif(
+        not globals().get("_HAS_PYJEM", False),
+        reason="PyJEM not importable here",
+    ),
 ]
 
-# Import PyJEM once, at collection, so a missing install skips rather than
-# erroring on every test.
-TEM3 = pytest.importorskip("PyJEM.TEM3", reason="PyJEM not installed here")
+# Probed rather than importorskip'd: that raises at module level, which is
+# right under pytest but crashes the plain-script path with a traceback. A
+# missing PyJEM is an ordinary condition off-scope, not an error.
+try:
+    from PyJEM import TEM3 as _TEM3_PROBE  # noqa: F401
+
+    _HAS_PYJEM = True
+except Exception:  # pragma: no cover - the off-scope case
+    _HAS_PYJEM = False
 
 
 def _report(item: str, question: str, value) -> None:
     print(f"\n[checklist {item}] {question}\n    -> {value!r}")
+    FINDINGS.append(
+        {"item": item, "question": question, "value": repr(value), "detail": []}
+    )
+
+
+def _detail(line: str) -> None:
+    """A supporting line, attached to the finding it belongs to."""
+    print(f"    {line}")
+    if FINDINGS:
+        FINDINGS[-1].setdefault("detail", []).append(line)
+
+
+def _try(item: str, label: str, call):
+    """Call something that may not exist, and record either way.
+
+    Several accessor names here are guesses; a failure is the finding.
+    """
+    try:
+        value = call()
+        _detail(f"{label:28} -> {value!r}")
+        return value
+    except Exception as exc:
+        _detail(f"{label:28} -> FAILED {type(exc).__name__}: {exc}")
+        return None
 
 
 active_only = pytest.mark.skipif(
@@ -72,11 +182,20 @@ def test_01_gun_type():
     gun_type = TEM3.GUN3().GetGunTypeEx()
     _report("1", "GUN3.GetGunTypeEx()", gun_type)
 
-    from nimbus.microscopes.jeol.models import F200, emitter_type_for, gun_name_for
-
-    print(f"    name        : {gun_name_for(int(gun_type))}")
-    print(f"    emitter_type: {emitter_type_for(int(gun_type))}")
-    print(f"    F200 expects: {sorted(F200.expected_gun_types)}")
+    # Inlined rather than imported from nimbus: this file must run on a
+    # microscope PC where nothing is installed but PyJEM.
+    known = {
+        1: "W", 2: "LaB6", 3: "FEG",
+        11: "TFEG (ARM200F)", 12: "CFEG (ARM200F)",
+        13: "TFEG (ARM300F)", 14: "CFEG (ARM300F)",
+        19: "TFEG (ARM200F Slim)", 20: "CFEG (ARM200F Slim)",
+    }
+    _detail(f"name        : {known.get(int(gun_type), 'UNKNOWN — report this')}")
+    _detail("F200 expects: [3, 11, 12, 19, 20]")
+    if int(gun_type) in (11, 12, 19, 20):
+        _detail("ARM200F-family gun: emission current expected to work, so dose")
+    elif int(gun_type) == 3:
+        _detail("generic FEG: emission current UNCONFIRMED — see checklist 2")
     assert isinstance(gun_type, int)
 
 
@@ -359,3 +478,76 @@ def test_99_full_instrument_state_sweep():
     print(f"\n    {len(working)} readable, {len(failed)} unavailable")
     if failed:
         print(f"    unavailable: {failed}")
+
+
+# --- writing the report --------------------------------------------------
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _write_report_at_the_end():
+    """Write the collected findings once, after every test in this module."""
+    yield
+    path = write_report()
+    print(f"\n\n=== report written to {path.resolve()} ===")
+    print("Send that file back — it is the deliverable.")
+
+
+# --- running without pytest ----------------------------------------------
+
+
+def _main() -> int:
+    """Run every check directly, no pytest needed.
+
+    The vjem environment on a microscope PC may not have pytest, and asking
+    for an install on a new instrument to answer questions about that
+    instrument is backwards. This runs the same checks with the standard
+    library alone:
+
+        set NIMBUS_ONSCOPE=1
+        python test_instrument_discovery.py
+
+    Active checks still require NIMBUS_ONSCOPE_ACTIVE=1; they are skipped
+    otherwise, exactly as under pytest.
+    """
+    if os.environ.get("NIMBUS_ONSCOPE") != "1":
+        print("Refusing to touch the instrument without NIMBUS_ONSCOPE=1.")
+        return 1
+    if not _HAS_PYJEM:
+        print("PyJEM is not importable here. Run this on the microscope PC,")
+        print("in the environment where PyJEM is installed (e.g. vjem).")
+        return 1
+
+    active = os.environ.get("NIMBUS_ONSCOPE_ACTIVE") == "1"
+    checks = [
+        (name, obj)
+        for name, obj in sorted(globals().items())
+        if name.startswith("test_") and callable(obj)
+    ]
+
+    for name, func in checks:
+        is_active = getattr(func, "_onscope_active", False) or "04b" in name or "07_" in name or "08_" in name
+        if is_active and not active:
+            print(f"\n--- {name}: SKIPPED (needs NIMBUS_ONSCOPE_ACTIVE=1)")
+            continue
+        print(f"\n--- {name}")
+        try:
+            func()
+        except BaseException as exc:  # noqa: BLE001 - a failure is a finding
+            print(f"    !! {type(exc).__name__}: {exc}")
+            FINDINGS.append(
+                {
+                    "item": name,
+                    "question": "raised",
+                    "value": f"{type(exc).__name__}: {exc}",
+                    "detail": traceback.format_exc().strip().splitlines()[-3:],
+                }
+            )
+
+    path = write_report()
+    print(f"\n\n=== report written to {path.resolve()} ===")
+    print("Send that file back — it is the deliverable.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
