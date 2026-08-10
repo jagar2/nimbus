@@ -494,6 +494,71 @@ def test_all_four_entry_points_accept_a_sink_and_close_it(call):
     assert len(sink.steps) >= 1
 
 
+def test_quantem_sink_round_trips_through_quantem(tmp_path):
+    """The compatibility that must not regress.
+
+    The NXem work added a *second* Zarr writer with a different layout, so the
+    question is whether the original quantem path still produces archives
+    quantem can load. It is a separate target, not a replacement: nothing in
+    datasave/ was modified, and this asserts that rather than assuming it.
+
+    Skipped where quantem is absent — an optional extra, never core.
+    """
+    pytest.importorskip("quantem", reason="optional extra; not installed here")
+    from quantem.core.io.serialize import load
+
+    from nimbus.metadata.sample import StaticSampleSource
+    from nimbus.metadata.snapshot import acquisition_snapshot
+    from nimbus.runs import QuantemSink
+
+    source = StaticSampleSource(
+        {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08"}}
+    )
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    snapshot = acquisition_snapshot(mic, sample_id=SAMPLE, sample_source=source)
+
+    sink = QuantemSink(str(tmp_path), basename="tilt")
+    with run_context("tilt_series", sink=sink, snapshot=snapshot) as run:
+        for i in range(2):
+            frame = mic.acquire_haadf(3e-6, (16, 16))
+            sink.append(
+                i,
+                {
+                    "haadf_image": frame.image,
+                    "pixel_to_m": frame.pixel_size_m,
+                    "metadata": snapshot,
+                },
+            )
+            run.step_done()
+
+    assert len(sink.written) == 2
+    reloaded = load(sink.written[0])
+    assert reloaded.haadf.array.shape == (16, 16)
+
+    # The Phase 1 snapshot has to survive quantem's serializer, not just our
+    # own writer — this is where a nested metadata dict would silently flatten.
+    assert reloaded.metadata["sample"]["identifier_sample"] == SAMPLE
+    assert reloaded.metadata["conventions_version"] == "nimbus.conventions/v1"
+    assert reloaded.metadata["instrument_state"]["defocus"] is not None
+
+
+def test_the_nxem_store_is_a_separate_target_not_a_quantem_replacement():
+    """Two Zarr writers, deliberately different layouts.
+
+    datasave/save.py writes quantem's own AutoSerialize layout; nxem/ writes
+    the NXem group layout. Neither reads the other and neither should — bending
+    one into the other would break quantem compatibility to gain nothing, since
+    the validated artifact is the .nxs.
+    """
+    import pathlib
+
+    import nimbus.datasave.save as quantem_writer
+    import nimbus.nxem.zarr_store as nxem_writer
+
+    assert "AutoSerialize" in pathlib.Path(quantem_writer.__file__).read_text()
+    assert "AutoSerialize" not in pathlib.Path(nxem_writer.__file__).read_text()
+
+
 def test_passing_no_sink_changes_nothing():
     """The seam must be invisible to existing callers."""
     mic = MockMicroscope(rng=np.random.default_rng(0))
