@@ -15,6 +15,7 @@ def test_point_eds_returns_haadf_and_eds_by_default():
     mic = MockMicroscope(rng=np.random.default_rng(0))
     result = run_point_eds(
         mic,
+        sample_id="fkf-test-20260808-01",
         beam_position_m=(0.0, 0.0),
         shape=(32, 32),
         run_ed=False,
@@ -29,6 +30,7 @@ def test_point_eds_skips_eds_when_disabled():
     mic = MockMicroscope(rng=np.random.default_rng(0))
     result = run_point_eds(
         mic,
+        sample_id="fkf-test-20260808-01",
         beam_position_m=(1e-7, -1e-7),
         shape=(32, 32),
         run_eds=False,
@@ -73,6 +75,7 @@ def test_survey_for_particles_then_run_loop_two_step():
         # Step 2: subset and loop
         result = run_particle_loop(
             mic,
+            sample_id="fkf-test-20260808-01",
             survey=survey,
             particle_indices=[0, 2],   # only first and third blob
             run_eds=True,
@@ -127,6 +130,7 @@ def test_particle_loop_returns_one_acquisition_per_blob():
         mic = MockMicroscope(rng=np.random.default_rng(0))
         result = run_particle_loop(
             mic,
+            sample_id="fkf-test-20260808-01",
             shape=(64, 64),
             run_eds=True,
             run_ed=False,

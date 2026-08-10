@@ -14,6 +14,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from ...metadata.conventions import validate_sample_id
+from ...metadata.sample import SampleSource
+from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import (
     Diffractor,
     EDSSpectrometer,
@@ -38,6 +41,8 @@ class PointEDSResult:
 def run_point_eds(
     microscope: STEMImager,  # also requires EDSSpectrometer for run_eds, Diffractor for run_ed
     *,
+    sample_id: str,
+    sample_source: SampleSource | None = None,
     beam_position_m: tuple[float, float],
     haadf_dwell: float = 3e-5,
     shape: tuple[int, int] = (512, 512),
@@ -65,6 +70,10 @@ def run_point_eds(
     If ``save_dir`` is given, the result is written as a quantem Zarr
     archive at ``<save_dir>/<save_basename>.zip``.
     """
+    # Fail before the instrument is touched: a malformed join key found
+    # after an hour-long acquisition is an hour wasted.
+    validate_sample_id(sample_id)
+
     haadf = microscope.acquire_haadf(
         dwell=haadf_dwell,
         shape=shape,
@@ -94,16 +103,21 @@ def run_point_eds(
             spot_size=spot_size,
         )
 
-    metadata = {
-        "haadf_dwell_s": haadf_dwell,
-        "beam_position_m": beam_position_m,
-        "eds_dwell_s": eds_dwell if run_eds else None,
-        "dispersion_index": dispersion_index if run_eds else None,
-        "ed_exposure_s": ed_exposure if run_ed else None,
-        "ed_binning": ed_binning if run_ed else None,
-        "ed_image_size": ed_image_size if run_ed else None,
-        "spot_size": spot_size,
-    }
+    metadata = acquisition_metadata(
+        microscope,
+        sample_id=sample_id,
+        sample_source=sample_source,
+        parameters={
+            "haadf_dwell_s": haadf_dwell,
+            "beam_position_m": beam_position_m,
+            "eds_dwell_s": eds_dwell if run_eds else None,
+            "dispersion_index": dispersion_index if run_eds else None,
+            "ed_exposure_s": ed_exposure if run_ed else None,
+            "ed_binning": ed_binning if run_ed else None,
+            "ed_image_size": ed_image_size if run_ed else None,
+            "spot_size": spot_size,
+        },
+    )
 
     if save_dir is not None:
         from pathlib import Path

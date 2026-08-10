@@ -16,6 +16,9 @@ from __future__ import annotations
 
 from typing import Optional
 
+from ...metadata.conventions import validate_sample_id
+from ...metadata.sample import SampleSource
+from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import EDSMapper, STEMImager
 from ...microscopes.types import EDSMap
 from ...workflows.eds_map_scan import eds_map_scan
@@ -24,6 +27,8 @@ from ...workflows.eds_map_scan import eds_map_scan
 def run_eds_map(
     microscope: STEMImager,  # also EDSSpectrometer (rastered) or EDSMapper (native)
     *,
+    sample_id: str,
+    sample_source: SampleSource | None = None,
     method: str = "rastered",
     scan_shape: tuple[int, int] = (32, 32),
     eds_dwell: float = 1.0,
@@ -55,6 +60,10 @@ def run_eds_map(
     EDSMap with ``cube`` shaped ``(rows, cols, channels)`` and a companion
     HAADF.
     """
+    # Fail before the instrument is touched: a malformed join key found
+    # after an hour-long acquisition is an hour wasted.
+    validate_sample_id(sample_id)
+
     if method == "rastered":
         eds_map = eds_map_scan(
             microscope,
@@ -105,14 +114,19 @@ def run_eds_map(
             eds_cube=eds_map.cube,
             eds_cube_pixel_to_m=eds_map.haadf.pixel_size_m,
             eds_cube_dispersion_ev=eds_map.dispersion_ev,
-            metadata={
-                "method": method,
-                "scan_shape": eds_map.scan_shape,
-                "eds_dwell_s": eds_dwell,
-                "haadf_dwell_s": haadf_dwell,
-                "dispersion_index": dispersion_index,
-                "spot_size": spot_size,
-            },
+            metadata=acquisition_metadata(
+                microscope,
+                sample_id=sample_id,
+                sample_source=sample_source,
+                parameters={
+                    "method": method,
+                    "scan_shape": eds_map.scan_shape,
+                    "eds_dwell_s": eds_dwell,
+                    "haadf_dwell_s": haadf_dwell,
+                    "dispersion_index": dispersion_index,
+                    "spot_size": spot_size,
+                },
+            ),
             mode="o",
         )
 
