@@ -51,7 +51,7 @@ from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import LiveScannable, STEMImager, Tiltable
 from ...microscopes.types import HAADFFrame, StagePosition
-from ...runs import Sink, run_context
+from ...runs import Sink, run_context, with_retries
 from ...workflows.stage_alignment import AlignmentResult, align_to_reference
 
 
@@ -172,7 +172,15 @@ def run_tilt_series(
             if use_live_scan:
                 microscope.stop_live_scan()  # type: ignore[union-attr]
 
-            frame = microscope.acquire_haadf(haadf_dwell, shape, offset)
+            # Retried on a transient failure: losing step 40 of a 60-step
+            # series to a momentary detector dropout costs the whole series,
+            # since the tilt schedule cannot be resumed mid-flight yet.
+            # ``classify`` decides what counts as transient — a stage limiter
+            # is not retried, because retrying drives further into the limit.
+            frame = with_retries(
+                lambda: microscope.acquire_haadf(haadf_dwell, shape, offset),
+                on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
+            )
             cum_alpha = cumulative[i]
             run.log.step(i, alpha_rad=float(cum_alpha))
 

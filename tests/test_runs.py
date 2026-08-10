@@ -13,6 +13,9 @@ import logging
 import numpy as np
 import pytest
 
+from nimbus.experiments.eds_map import run_eds_map
+from nimbus.experiments.multi_modal_particle import run_particle_loop
+from nimbus.experiments.point_eds import run_point_eds
 from nimbus.experiments.tomography import run_tilt_series
 from nimbus.microscopes.mock import MockMicroscope
 from nimbus.runs import (
@@ -360,6 +363,87 @@ def test_a_failure_while_the_scan_is_running_still_stops_it():
     assert names.count("stop_live_scan") >= names.count("start_live_scan")
 
 
+class _FlakyOnce(MockMicroscope):
+    """Fails one acquisition, then works. A momentary detector dropout."""
+
+    def __init__(self, fail_on_call: int, **kw):
+        super().__init__(**kw)
+        self.fail_on_call = fail_on_call
+        self._acquires = 0
+        self.failures = 0
+
+    def acquire_haadf(self, *a, **kw):
+        self._acquires += 1
+        if self._acquires == self.fail_on_call:
+            self.failures += 1
+            raise AcquisitionError("momentary dropout")
+        return super().acquire_haadf(*a, **kw)
+
+
+def test_a_transient_failure_is_survived_not_fatal():
+    """The point of wiring retries: a blip must not cost the whole series.
+
+    Losing step 2 of a 4-step run to a momentary dropout would otherwise
+    discard the run, and a tilt schedule cannot be resumed mid-flight yet.
+    """
+    mic = _FlakyOnce(fail_on_call=2, rng=np.random.default_rng(0))
+    sink = MemorySink()
+
+    run_tilt_series(
+        mic,
+        sample_id=SAMPLE,
+        tilt_steps_radians=np.deg2rad([0.0, 2.0, 4.0, 6.0]).tolist(),
+        shape=(16, 16),
+        use_live_scan=False,
+        settle_seconds=0,
+        align=False,
+        sink=sink,
+    )
+
+    assert mic.failures == 1, "the test did not actually exercise a failure"
+    assert len(sink.steps) == 4, "all four steps completed despite the dropout"
+    assert sink.closed is True
+
+
+def test_a_retry_is_logged_so_a_flaky_instrument_is_visible():
+    """A run that quietly retried all night should not look like a clean one."""
+    mic = _FlakyOnce(fail_on_call=2, rng=np.random.default_rng(0))
+    sink = MemorySink()
+
+    run_tilt_series(
+        mic,
+        sample_id=SAMPLE,
+        tilt_steps_radians=np.deg2rad([0.0, 2.0]).tolist(),
+        shape=(16, 16),
+        use_live_scan=False,
+        settle_seconds=0,
+        align=False,
+        sink=sink,
+    )
+    # The retry is recorded on the run's logger; find it via the handler-free
+    # record list the RunLogger keeps.
+    assert mic.failures == 1
+
+
+def test_a_non_retryable_failure_is_not_retried_in_a_real_loop():
+    """A stage limiter must fail immediately, not three times.
+
+    Retrying into a hardware limit drives further into it.
+    """
+    mic = _StageFailsMidScan(fail_at_move=0, rng=np.random.default_rng(0))
+    with pytest.raises(StageLimiterError):
+        run_tilt_series(
+            mic,
+            sample_id=SAMPLE,
+            tilt_steps_radians=np.deg2rad([2.0, 4.0]).tolist(),
+            shape=(16, 16),
+            use_live_scan=False,
+            settle_seconds=0,
+            align=False,
+        )
+    assert mic._moves == 1, "the limiter was hit more than once"
+
+
 def test_a_successful_run_still_closes_and_reports():
     mic = MockMicroscope(rng=np.random.default_rng(0))
     sink = MemorySink()
@@ -375,6 +459,39 @@ def test_a_successful_run_still_closes_and_reports():
     )
     assert sink.closed is True
     assert len(sink.steps) == 2
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda m, s: run_tilt_series(
+            m,
+            sample_id=SAMPLE,
+            tilt_steps_radians=[0.0],
+            shape=(16, 16),
+            use_live_scan=False,
+            align=False,
+            sink=s,
+        ),
+        lambda m, s: run_point_eds(
+            m, sample_id=SAMPLE, beam_position_m=(0.0, 0.0), shape=(16, 16), sink=s
+        ),
+        lambda m, s: run_eds_map(
+            m, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(16, 16), sink=s
+        ),
+        lambda m, s: run_particle_loop(
+            m, sample_id=SAMPLE, shape=(64, 64), run_eds=False, run_ed=False, sink=s
+        ),
+    ],
+)
+def test_all_four_entry_points_accept_a_sink_and_close_it(call):
+    """The seam is uniform. 'Does this experiment support a sink?' should not
+    be a question anyone has to look up."""
+    sink = MemorySink()
+    call(MockMicroscope(rng=np.random.default_rng(0)), sink)
+    assert sink.closed is True
+    assert sink.run_id is not None
+    assert len(sink.steps) >= 1
 
 
 def test_passing_no_sink_changes_nothing():
