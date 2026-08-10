@@ -76,7 +76,10 @@ def eds_map_scan(
     # coordinates, then convert each to beam coordinates with the same
     # (rotation-aware) mapping the particle loop uses, so the cube lines up
     # with the survey on both Mock (rot90_k=0) and Themis (rot90_k=1).
-    rot90_k = int(getattr(microscope, "HAADF_ROT90_K", 0))
+    # Taken from the frame, not the instrument: the rotation is a property of
+    # the array we just acquired, and this stays correct for a frame that was
+    # saved and reloaded.
+    rot90_k = haadf.rot90_k
     h, w = haadf.image.shape
     row_px = np.linspace(0, h - 1, rows)
     col_px = np.linspace(0, w - 1, cols)

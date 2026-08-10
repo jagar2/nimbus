@@ -56,6 +56,35 @@ except ImportError:  # pragma: no cover — server is Windows-only
 import zmq
 
 
+# --- Instrument-state field set ------------------------------------------
+#
+# Duplicated from ``nimbus.metadata.fields.INSTRUMENT_STATE_FIELDS`` and it has
+# to be: this server runs standalone on the microscope PC and deliberately
+# imports nothing from the nimbus package, so it cannot share the constant.
+#
+# The duplication is made safe rather than tidy — ``test_themis.py`` asserts
+# the two lists are identical, so they cannot drift apart silently. If you add
+# a field in one place the test fails until you add it in the other.
+_INSTRUMENT_STATE_FIELDS = (
+    "defocus",
+    "magnification",
+    "camera_length",
+    "semi_convergence_angle",
+    "field_of_view",
+    "probe",
+    "probe_current",
+    "rotation",
+    "high_tension",
+    "screen_current",
+    "dwell_time",
+    "detector_gain",
+    "detector_offset",
+    "eds_dead_time",
+    "eds_input_count_rate",
+    "eds_output_count_rate",
+)
+
+
 # --- Stage axis mask constants (TEMScripting StageAxes enum) -------------
 AXIS_X = 1
 AXIS_Y = 2
@@ -210,6 +239,70 @@ class TIAControl:
         """Absolute defocus setter — used by the client-side autofocus loop."""
         self._proj.Defocus = float(df)
         return float(self._proj.Defocus)
+
+    def get_defocus(self) -> float:
+        """Current defocus, metres.
+
+        Same COM property the setters below already read to return their new
+        value, so this read is proven; only the RPC surface is new.
+        """
+        return float(self._proj.Defocus)
+
+    def get_instrument_state(self) -> dict:
+        """Every scalar in one COM sweep, read as close together as possible.
+
+        Per-field isolation is deliberate. These are COM property reads whose
+        availability varies with instrument configuration, mode and installed
+        options: camera length is meaningless outside diffraction/STEM mode,
+        EDS counters only exist while the detector is live. A single try block
+        would mean one unsupported property nulls the whole snapshot, which is
+        exactly the failure the null list is meant to prevent.
+
+        Each field therefore fails independently and records **why** in
+        ``_unavailable``, so a caller can distinguish "this instrument does not
+        have it" from "nobody looked" from "the property name is wrong".
+
+        UNVERIFIED: the property names below other than Defocus and
+        Magnification have not been exercised against the instrument. Run the
+        on-scope check before trusting any value, and expect some to move.
+        """
+        state = {name: None for name in _INSTRUMENT_STATE_FIELDS}
+        unavailable = {}
+
+        def read(field, getter):
+            try:
+                state[field] = getter()
+            except Exception as exc:  # COMError and friends
+                unavailable[field] = "%s: %s" % (type(exc).__name__, exc)
+
+        # Proven: already read by the existing setters.
+        read("defocus", lambda: float(self._proj.Defocus))
+        read("magnification", lambda: float(self._proj.Magnification))
+        # UNVERIFIED from here down.
+        read("camera_length", lambda: float(self._proj.CameraLength))
+        read("semi_convergence_angle", lambda: float(self._ill.ConvergenceAngle))
+        read("field_of_view", lambda: float(self._ill.StemFullScanFieldOfView))
+        read("probe", lambda: int(self._ill.SpotsizeIndex))
+        read("probe_current", lambda: float(self._ill.BeamCurrent))
+        read("high_tension", lambda: float(self._scope.Gun.HTValue))
+        read("screen_current", lambda: float(self._cam.ScreenCurrent))
+        read("rotation", lambda: float(self._scan.ScanRotation))
+        # Dwell time and detector gain/offset are TIA scan/detector settings
+        # rather than scope properties; the exact accessor is unconfirmed.
+        # EDS counters live on the XrayServer and are only meaningful while an
+        # acquisition is running. Left as explicit nulls rather than guessed.
+        for field in (
+            "dwell_time",
+            "detector_gain",
+            "detector_offset",
+            "eds_dead_time",
+            "eds_input_count_rate",
+            "eds_output_count_rate",
+        ):
+            unavailable[field] = "not yet mapped to a TIA accessor"
+
+        state["_unavailable"] = unavailable
+        return state
 
     def set_stem_magnification(self, mag: float) -> float:
         self._ill.StemMagnification = float(mag)
@@ -645,6 +738,11 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
     elif instruction == "set_defocus":
         df = microscope.set_defocus(msg["df"])
         return {"reply_message": "ok", "reply_data": df}
+    elif instruction == "get_defocus":
+        return {"reply_message": "ok", "reply_data": microscope.get_defocus()}
+    elif instruction == "get_instrument_state":
+        data = microscope.get_instrument_state()
+        return {"reply_message": "ok", "reply_data": data}
     elif instruction == "set_stem_magnification":
         mag = microscope.set_stem_magnification(msg["magIndex"])
         return {"reply_message": "ok", "reply_data": mag}

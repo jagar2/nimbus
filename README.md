@@ -71,6 +71,29 @@ pip install -e ".[dev,quantem]"   # add quantem support
 pip install -e ".[dev,hyperspy]"  # add HyperSpy support
 ```
 
+### Configure the site (once per installation)
+
+Two values in `src/nimbus/metadata/conventions.py`, under the
+`SITE CONFIGURATION` banner at the top of the file:
+
+| Value | What it is |
+|---|---|
+| `INSTITUTE_CODE` | Short code for the facility, e.g. `"fkf"`. Becomes the first field of every sample identifier. |
+| `MATERIAL_VOCABULARY` | The materials this lab works on. Validated at acquisition time, so a typo fails fast instead of silently minting a new material. |
+
+Both are checked when the module is imported, so a malformed edit raises
+immediately rather than after a run has produced identifiers the catalog will
+later refuse.
+
+Everything else in that module describes how the *code* behaves and is
+identical at every site. **Installing a new microscope changes neither** — that
+is a new client subclass (see `microscopes/tfs/themis.py` for the pattern),
+not an edit here.
+
+Sample identifiers are `<institute>-<material>-<yyyymmdd>-<nn>`, e.g.
+`fkf-tio2-20260808-01`, where the date is the sample's *preparation* date.
+Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
+
 ### Run the server (microscope PC)
 
 ```cmd

@@ -19,11 +19,21 @@ class StagePosition:
 
 @dataclass(slots=True)
 class HAADFFrame:
-    """Single HAADF acquisition."""
+    """Single HAADF acquisition.
+
+    ``rot90_k`` records the number of CCW 90-degree rotations **already applied
+    to** ``image`` at acquire time, so the frame is self-describing. Without it
+    a frame cannot state its own orientation, and any pixel -> beam conversion
+    has to interrogate the instrument instead — which silently returns wrong
+    coordinates for a frame that was saved, passed around, or acquired by a
+    differently-configured client. Pass it to
+    ``geometry.pixel_to_beam_position_m``.
+    """
 
     image: np.ndarray
     pixel_size_m: float
     unit: str
+    rot90_k: int = 0
 
 
 @dataclass(slots=True)
