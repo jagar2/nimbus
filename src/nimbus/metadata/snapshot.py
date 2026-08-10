@@ -1,0 +1,270 @@
+"""One honest description of the instrument at one moment.
+
+``acquisition_snapshot`` is called at acquisition time and returns everything
+needed to reconstruct what the instrument was doing: state, stage, conventions,
+sample identity, and — explicitly — a list of what could not be determined.
+
+Three rules shape it.
+
+**One moment, not a smear.** State comes from a single
+``get_instrument_state()`` round trip rather than a dozen getters, and the
+timestamp is taken once. The hard constraint is one full snapshot per
+acquisition, never reconciled from separate logs afterwards.
+
+**Nulls are explicit, and explained.** A field the instrument cannot supply is
+present with value ``None`` and, where known, a reason. Silently omitting it
+would make "unsupported" indistinguishable from "nobody looked", and the
+resulting null list is the direct input to the JEOL mapping work.
+
+**Nothing is fabricated.** Where a derived quantity needs an input we do not
+have — dose being the standing example — the snapshot records the inputs it
+does have and states in ``dose_management`` why the derivation was not made.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from ..microscopes.capabilities import InstrumentState, ScreenControl, Tiltable
+from .conventions import (
+    CONVENTIONS_VERSION,
+    NO_PARENT,
+    SAMPLE_ID_TYPE,
+    conventions_for,
+    parent_sample_id,
+    rot90_k_for,
+    unverified_fields,
+    validate_sample_id,
+)
+from .fields import INSTRUMENT_STATE_FIELDS, empty_state
+from .sample import NullSampleSource, REQUIRED_SAMPLE_FIELDS, SampleSource
+
+#: Electron charge, C. Only used to turn a beam current into a rate of
+#: electrons; no other physics happens in this module.
+_ELEMENTARY_CHARGE = 1.602_176_634e-19
+
+
+def _utc_now_iso() -> str:
+    """UTC, ISO-8601, timezone-explicit.
+
+    Timezone-naive timestamps are the classic archive defect: readable, and
+    wrong by an unknown offset once the machine that wrote them is gone.
+    """
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _electron_rate(probe_current_a: float | None) -> float | None:
+    """Electrons per second from beam current, or ``None``."""
+    if probe_current_a is None:
+        return None
+    return float(probe_current_a) / _ELEMENTARY_CHARGE
+
+
+def _dose_block(state: dict[str, Any]) -> dict[str, Any]:
+    """Dose, and — when it cannot be computed — why not.
+
+    NXem types ``dose_rate`` as 1/(angstrom^2 * s): a fluence rate, so it needs
+    a **beam area** as well as a current. The snapshot describes instrument
+    state and does not know the scanned area, which is an acquisition
+    parameter. Rather than invent an area or silently emit nothing, the honest
+    record is: the electron rate we can derive, and a ``dose_management``
+    string saying what is missing.
+
+    This is also where a permanently-unavailable current gets explained rather
+    than left as a bare null — the JEOL FEG case, where no beam-current getter
+    exists at all.
+    """
+    current = state.get("probe_current")
+    dwell = state.get("dwell_time")
+    rate = _electron_rate(current)
+
+    if current is None:
+        management = (
+            "dose not derived: beam current unavailable from this instrument"
+        )
+    elif dwell is None:
+        management = (
+            "dose not derived: beam current known but per-pixel dwell time "
+            "unavailable"
+        )
+    else:
+        management = (
+            "electron rate derived from probe_current; dose_rate requires a "
+            "beam area, which is an acquisition parameter and not instrument "
+            "state"
+        )
+
+    return {
+        "dose_rate": None,  # NXem 1/(angstrom^2 s) — needs an area, see above
+        "dose_management": management,
+        "electron_rate_per_s": rate,
+        "probe_current": current,
+        "dwell_time": dwell,
+    }
+
+
+def _stage_block(microscope: object) -> dict[str, Any]:
+    if not isinstance(microscope, Tiltable):
+        return {
+            "x": None, "y": None, "z": None, "alpha": None, "beta": None,
+            "_unavailable": "microscope does not implement Tiltable",
+        }
+    pos = microscope.get_stage_position()
+    return {
+        "x": pos.x, "y": pos.y, "z": pos.z, "alpha": pos.alpha, "beta": pos.beta,
+        "units": {"x": "m", "y": "m", "z": "m", "alpha": "rad", "beta": "rad"},
+    }
+
+
+def _sample_block(
+    sample_id: str, sample_source: SampleSource
+) -> dict[str, Any]:
+    fetched = sample_source.fetch(sample_id)
+    block: dict[str, Any] = {
+        "identifier_sample": sample_id,
+        "identifier_sample_type": SAMPLE_ID_TYPE,
+        "identifier_parent": parent_sample_id(sample_id),
+    }
+    for field in REQUIRED_SAMPLE_FIELDS:
+        block[field] = fetched.get(field)
+    return block
+
+
+def _collect_nulls(snapshot: dict[str, Any]) -> list[str]:
+    """Every ``None`` leaf, as a dotted path. Sorted, so diffs are readable."""
+    nulls: list[str] = []
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key.startswith("_") or key == "units":
+                    continue
+                walk(value, f"{path}.{key}" if path else str(key))
+        elif node is None:
+            nulls.append(path)
+
+    walk(snapshot, "")
+    return sorted(nulls)
+
+
+def acquisition_snapshot(
+    microscope: object,
+    *,
+    sample_id: str,
+    sample_source: SampleSource | None = None,
+    vendor: str = "tfs",
+) -> dict[str, Any]:
+    """Describe the instrument at this moment.
+
+    ``sample_id`` is validated before anything else, so a malformed identifier
+    fails before the instrument is touched rather than after an acquisition has
+    been paid for.
+
+    The returned dict is deliberately plain data — no numpy, no dataclasses —
+    so it serialises into any container Phase 2B chooses without a conversion
+    step.
+    """
+    validate_sample_id(sample_id)
+    source = sample_source if sample_source is not None else NullSampleSource()
+
+    # Timestamp first: it dates the reads that follow, and taking it after
+    # would date them optimistically.
+    timestamp = _utc_now_iso()
+
+    if isinstance(microscope, InstrumentState):
+        state = microscope.get_instrument_state()
+        unavailable = dict(state.pop("_unavailable", {}) or {})
+    else:
+        state = empty_state()
+        unavailable = {
+            field: "microscope does not implement InstrumentState"
+            for field in INSTRUMENT_STATE_FIELDS
+        }
+
+    screen = None
+    if isinstance(microscope, ScreenControl):
+        screen = str(microscope.get_screen_position())
+    else:
+        unavailable["screen_position"] = (
+            "microscope does not implement ScreenControl"
+        )
+
+    snapshot: dict[str, Any] = {
+        "timestamp_utc": timestamp,
+        "conventions_version": CONVENTIONS_VERSION,
+        "vendor": vendor,
+        "sample": _sample_block(sample_id, source),
+        "instrument_state": {name: state.get(name) for name in INSTRUMENT_STATE_FIELDS},
+        "stage_position": _stage_block(microscope),
+        "screen_position": screen,
+        # Read off the acquired array where one exists; this is the configured
+        # value, which is why acquire-time frames carry their own rot90_k.
+        "rot90_k": rot90_k_for(microscope),
+        "dose": _dose_block(state),
+        "conventions": conventions_for(vendor),
+    }
+
+    snapshot["unverified_conventions"] = unverified_fields(vendor)
+    snapshot["unavailable_reasons"] = unavailable
+    snapshot["nulls"] = _collect_nulls(snapshot)
+    return snapshot
+
+
+def acquisition_metadata(
+    microscope: object,
+    *,
+    sample_id: str,
+    parameters: dict[str, Any],
+    sample_source: SampleSource | None = None,
+    vendor: str = "tfs",
+) -> dict[str, Any]:
+    """A snapshot plus the parameters that produced it.
+
+    This is what the experiments write. The two halves stay separated on
+    purpose: ``parameters`` is what we *asked for*, everything else is what the
+    instrument *was actually doing*. Before Phase 1 the archives held only the
+    first half and called it metadata, which is why a dwell time was
+    recoverable from an archive but the defocus it was taken at was not.
+
+    Call it once per saved acquisition, not once per run: in a tilt series the
+    stage, focus and thermal state differ at every step, so a single snapshot
+    reused across steps would describe only the first one.
+    """
+    snapshot = acquisition_snapshot(
+        microscope,
+        sample_id=sample_id,
+        sample_source=sample_source,
+        vendor=vendor,
+    )
+    snapshot["parameters"] = parameters
+    return snapshot
+
+
+def null_report(snapshot: dict[str, Any]) -> str:
+    """Human-readable account of what this snapshot could not determine.
+
+    Phase 1's deliverable is not only the snapshot but the list of what is
+    still missing, because that list is what the JEOL mapping work has to
+    close. Printing it after a run is cheaper than reading a dict.
+    """
+    lines = [
+        f"snapshot {snapshot['timestamp_utc']}  "
+        f"({snapshot['conventions_version']}, vendor={snapshot['vendor']})",
+        "",
+        f"{len(snapshot['nulls'])} field(s) with no value:",
+    ]
+    reasons = snapshot.get("unavailable_reasons", {})
+    for path in snapshot["nulls"]:
+        leaf = path.rsplit(".", 1)[-1]
+        why = reasons.get(leaf)
+        lines.append(f"  {path}" + (f"  <- {why}" if why else ""))
+
+    unverified = snapshot.get("unverified_conventions", [])
+    if unverified:
+        lines += [
+            "",
+            f"{len(unverified)} convention(s) not yet validated on hardware:",
+        ]
+        lines += [f"  {path}" for path in unverified]
+    return "\n".join(lines)
