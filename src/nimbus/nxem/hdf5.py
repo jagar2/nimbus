@@ -25,6 +25,25 @@ def _write_attrs(target: Any, attrs: dict[str, Any]) -> None:
         target.attrs[key] = value
 
 
+def _h5_value(value: Any) -> Any:
+    """Convert a value into something ``h5py`` will accept.
+
+    Fixed-width unicode arrays — what numpy produces from a list of strings,
+    e.g. the null-field list in the nimbus collection — have no HDF5 type and
+    raise ``No conversion path for dtype``. They become variable-length UTF-8,
+    which is what NeXus uses for character data anyway.
+    """
+    import h5py
+    import numpy as np
+
+    array = value
+    if isinstance(value, (list, tuple)) and value and isinstance(value[0], str):
+        array = np.asarray(value)
+    if isinstance(array, np.ndarray) and array.dtype.kind in ("U", "O"):
+        return array.astype(h5py.string_dtype(encoding="utf-8"))
+    return value
+
+
 def _write_group(h5group: Any, group: Group) -> None:
     h5group.attrs["NX_class"] = group.nx_class
     _write_attrs(h5group, group.attrs)
@@ -33,7 +52,7 @@ def _write_group(h5group: Any, group: Group) -> None:
         if isinstance(node, Group):
             _write_group(h5group.create_group(name), node)
         elif isinstance(node, Field):
-            dataset = h5group.create_dataset(name, data=node.value)
+            dataset = h5group.create_dataset(name, data=_h5_value(node.value))
             _write_attrs(dataset, node.all_attrs())
 
 
@@ -56,7 +75,7 @@ def write_nxs(tree: Group, path: str | Path) -> Path:
             if isinstance(node, Group):
                 _write_group(handle.create_group(name), node)
             elif isinstance(node, Field):
-                dataset = handle.create_dataset(name, data=node.value)
+                dataset = handle.create_dataset(name, data=_h5_value(node.value))
                 _write_attrs(dataset, node.all_attrs())
     return destination
 

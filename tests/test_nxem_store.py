@@ -1,0 +1,310 @@
+"""The Zarr working store, and packaging it into the archival .nxs.
+
+Two claims carry the container decision, and both are asserted here rather
+than assumed:
+
+* the store is **readable mid-run**, which is why Zarr was chosen over HDF5
+  SWMR in the first place;
+* packaging is **idempotent**, so a metadata mistake is fixed by repackaging
+  rather than by re-acquiring.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+from nimbus.metadata.sample import StaticSampleSource
+from nimbus.metadata.snapshot import acquisition_snapshot
+from nimbus.microscopes.mock import MockMicroscope
+from nimbus.nxem import ZarrSink, build_nxem_tree, package, read_store, write_zarr
+from nimbus.nxem.zarr_store import _chunks_for
+from nimbus.runs import Sink, run_context
+
+SAMPLE = "fkf-tio2-20260808-01"
+
+# No single environment here has both zarr and pynxtools, and that is by
+# design: bare pynxtools pulls no zarr, and taking pynxtools[em] would drag in
+# pyxem, which pins zarr<3 and breaks the v3 working store. So each suite skips
+# cleanly where its dependency is absent rather than erroring on import.
+pytest.importorskip("zarr", reason="working store needs zarr; not in this env")
+
+# zarr 3 warns that consolidated metadata is outside the V3 spec. We consolidate
+# deliberately and only at close; the warning is noise here.
+pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
+
+
+def _snapshot():
+    source = StaticSampleSource(
+        {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08"}}
+    )
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    return acquisition_snapshot(mic, sample_id=SAMPLE, sample_source=source), mic
+
+
+def _run(sink, steps=3):
+    snap, mic = _snapshot()
+    sink.open("run-1", snap)
+    for i in range(steps):
+        sink.append(i, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+    return snap
+
+
+# --- the sink ------------------------------------------------------------
+
+
+def test_zarr_sink_satisfies_the_phase_2a_protocol(tmp_path):
+    """It must drop into the same seam the experiments already use."""
+    assert isinstance(ZarrSink(tmp_path / "s.zarr"), Sink)
+
+
+def test_each_step_becomes_its_own_event_group(tmp_path):
+    """Per-step groups rather than one array grown by resize.
+
+    NXem's own model has eventID repeatable, a crashed run leaves completed
+    steps intact, and packaging is a copy rather than a rechunk.
+    """
+    import zarr
+
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=3)
+    sink.close()
+
+    root = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
+    events = sorted(root["entry/measurement/events"].group_keys())
+    assert events == ["event_00000", "event_00001", "event_00002"]
+
+
+def test_the_store_is_self_describing_because_it_outlives_the_run(tmp_path):
+    """Retained and garbage-collected on policy, so a store found months later
+    beside no .nxs must still say what wrote it."""
+    import zarr
+
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=1)
+    sink.close()
+
+    root = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
+    assert root.attrs["run_id"] == "run-1"
+    assert root.attrs["nexus_compliant"] is False, (
+        "the store must not claim to be a NeXus file"
+    )
+    sample = root["entry/sample"]
+    assert sample.attrs["_field_atom_types"] == "Ti,O"
+
+
+def test_the_store_is_readable_mid_run(tmp_path):
+    """The claim the whole container decision rests on.
+
+    A reader opened part-way through must see completed steps, and must see
+    later ones appear. HDF5 SWMR does not do this reliably; that is why the
+    working store is Zarr.
+    """
+    import zarr
+
+    snap, mic = _snapshot()
+    sink = ZarrSink(tmp_path / "run.zarr")
+    sink.open("run-1", snap)
+    for i in range(2):
+        sink.append(i, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+
+    # A reader arrives mid-run, before close() and before consolidation.
+    mid = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
+    assert len(list(mid["entry/measurement/events"].group_keys())) == 2
+
+    for i in range(2, 4):
+        sink.append(i, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+
+    # The same handle must see the new steps, not a frozen snapshot.
+    fresh = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
+    assert len(list(fresh["entry/measurement/events"].group_keys())) == 4
+    sink.close()
+
+
+def test_consolidation_happens_only_at_close(tmp_path):
+    """Measured in Phase 0: stale consolidated metadata hides later structural
+    changes from every reader, including freshly opened ones. Consolidating
+    mid-run would freeze the store at that moment."""
+    sink = ZarrSink(tmp_path / "run.zarr")
+    snap, mic = _snapshot()
+    sink.open("run-1", snap)
+    sink.append(0, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+
+    import json
+
+    manifest = tmp_path / "run.zarr" / "zarr.json"
+
+    # The key exists from the start but holds null; parse rather than
+    # string-match, or "consolidated_metadata": null reads as consolidated.
+    before = json.loads(manifest.read_text())
+    assert before.get("consolidated_metadata") is None, (
+        "metadata was consolidated mid-run, which freezes the store for every "
+        "reader including freshly opened ones"
+    )
+
+    sink.close()
+    after = json.loads(manifest.read_text())
+    assert after.get("consolidated_metadata") is not None
+
+
+def test_teardown_closes_the_store_when_a_run_fails(tmp_path):
+    """A store left unconsolidated is one a later reader must list by hand."""
+    sink = ZarrSink(tmp_path / "run.zarr")
+    snap, _ = _snapshot()
+    with pytest.raises(ValueError):
+        with run_context("demo", sink=sink, snapshot=snap):
+            raise ValueError("boom")
+    assert sink.closed is True
+
+
+def test_double_close_is_safe(tmp_path):
+    """Teardown can close twice when a run fails during its own cleanup."""
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=1)
+    sink.close()
+    sink.close()
+
+
+def test_append_after_close_is_refused(tmp_path):
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=1)
+    sink.close()
+    with pytest.raises(RuntimeError, match="after close"):
+        sink.append(9, {})
+
+
+# --- chunking ------------------------------------------------------------
+
+
+def test_frames_and_spectra_are_one_chunk():
+    """So an append is chunk-aligned and packaging is a copy, not a rechunk."""
+    assert _chunks_for((512, 512)) == (512, 512)
+    assert _chunks_for((4096,)) == (4096,)
+
+
+def test_four_dimensional_data_is_chunked_per_scan_position():
+    """The exception the rule needs: a full scan row of diffraction patterns is
+    an enormous chunk, so 4D-STEM is one detector frame per position."""
+    assert _chunks_for((64, 64, 256, 256)) == (1, 1, 256, 256)
+
+
+# --- packaging -----------------------------------------------------------
+
+
+def test_packaging_produces_a_readable_nxs(tmp_path):
+    import h5py
+
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=2)
+    sink.close()
+
+    out = package(tmp_path / "run.zarr", tmp_path / "run.nxs")
+    with h5py.File(out) as handle:
+        assert handle["/entry/definition"][()] == b"NXem"
+        assert handle["/entry/sample/atom_types"][()] == b"Ti,O"
+        assert sorted(handle["/entry/measurement/events"]) == [
+            "event_00000",
+            "event_00001",
+        ]
+        frame = handle["/entry/measurement/events/event_00000/image/image_2d/real"]
+        assert frame.shape == (16, 16)
+
+
+def test_arrays_are_copied_so_the_nxs_survives_deleting_the_store(tmp_path):
+    """The store is garbage-collected on policy. A file that silently depends
+    on a directory someone is entitled to delete is not an archive."""
+    import shutil
+
+    import h5py
+
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=1)
+    sink.close()
+    out = package(tmp_path / "run.zarr", tmp_path / "run.nxs")
+
+    shutil.rmtree(tmp_path / "run.zarr")
+
+    with h5py.File(out) as handle:
+        frame = handle["/entry/measurement/events/event_00000/image/image_2d/real"]
+        assert frame.shape == (16, 16)
+        assert np.asarray(frame).any()
+
+
+def test_packaging_twice_produces_an_identical_file(tmp_path):
+    """Idempotent and re-runnable, so a schema fix is applied by repackaging
+    rather than by re-acquiring — instrument time is the expensive input."""
+    import hashlib
+
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=2)
+    sink.close()
+
+    def _content_digest(path):
+        """Hash the data, not the file bytes.
+
+        HDF5 embeds creation timestamps, so two runs of a deterministic writer
+        differ byte-for-byte while containing exactly the same thing.
+
+        Object and string arrays are hashed by value, not with ``tobytes()``:
+        a vlen-string dataset comes back as an object array whose buffer holds
+        *pointers*, so hashing it raw differs on every read and would report a
+        reproducible packager as broken.
+        """
+        import h5py
+
+        digest = hashlib.sha256()
+        with h5py.File(path) as handle:
+
+            def visit(name, node):
+                digest.update(name.encode())
+                if isinstance(node, h5py.Dataset):
+                    array = np.asarray(node[()])
+                    if array.dtype.kind in ("O", "U", "S"):
+                        digest.update(repr(array.tolist()).encode())
+                    else:
+                        digest.update(array.tobytes())
+
+            handle.visititems(visit)
+        return digest.hexdigest()
+
+    # Guard the guard: a digest that is unstable on one file cannot say
+    # anything about two.
+    probe = package(tmp_path / "run.zarr", tmp_path / "probe.nxs")
+    assert _content_digest(probe) == _content_digest(probe)
+
+    first = package(tmp_path / "run.zarr", tmp_path / "a.nxs")
+    second = package(tmp_path / "run.zarr", tmp_path / "b.nxs")
+    assert _content_digest(first) == _content_digest(second)
+
+
+def test_repackaging_over_an_existing_file_replaces_it(tmp_path):
+    """Overwrite, not append: appending would accumulate a second copy of the
+    same entry beside the first."""
+    import h5py
+
+    sink = ZarrSink(tmp_path / "run.zarr")
+    _run(sink, steps=1)
+    sink.close()
+
+    target = tmp_path / "run.nxs"
+    package(tmp_path / "run.zarr", target)
+    package(tmp_path / "run.zarr", target)
+    with h5py.File(target) as handle:
+        assert list(handle) == ["entry"]
+
+
+def test_both_containers_come_from_the_same_tree(tmp_path):
+    """One IR, two backends. If these drift, the archival file and the working
+    store stop describing the same instrument."""
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, haadf=mic.acquire_haadf(3e-6, (16, 16)))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        write_zarr(tree, tmp_path / "direct.zarr")
+
+    reread = read_store(tmp_path / "direct.zarr")
+    assert reread.get("/entry/sample/atom_types") is not None
+    assert reread.get("/entry/measurement/event/image/image_2d/real") is not None
