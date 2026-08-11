@@ -512,6 +512,81 @@ def test_10_eds_energy_calibration_is_absent():
         pytest.skip("EDS service unreachable — check the detector is enabled")
 
 
+# --- 11. FEMTUS calibration ----------------------------------------------
+
+
+def test_11_femtus_calibration_coefficients():
+    """Where the scale bar comes from — and possibly the EDS energy axis.
+
+    ``PyJEM.eds`` IS femtus: ``eds/__init__.py`` sets ``name = 'femtus'`` and
+    connects to 127.0.0.1:49326, the same service ``uri.json`` lists. So the
+    server already depends on it for EDS, and its worksheet API costs nothing
+    extra.
+
+    ``MeasurementInformation.CalibrationCoefficients`` is a list of
+    ``{Offset, Scale, Unit}``, one per axis. For an image that is nm/pixel —
+    literally what draws the scale bar. **For a spectrum it should be the
+    energy axis**, which would overturn the earlier "PyJEM exposes no EDS
+    energy calibration" finding.
+
+    Read-only, and defensive at every step: this walks a document tree that may
+    simply be empty if nothing has been acquired into a worksheet yet. An empty
+    result is a finding, not a failure.
+    """
+    from PyJEM import femtus
+
+    _report("11", "femtus worksheet calibration", "see detail below")
+
+    sheets = _try("11", "get_worksheets()", lambda: femtus.worksheet.get_worksheets())
+    if not sheets:
+        _detail("no worksheets — acquire something in FEMTUS first, then re-run")
+        return
+
+    # Walk the first worksheet down to whatever carries a calibration. Names
+    # differ by content type, so try each accessor rather than assuming.
+    for sheet in list(sheets)[:2]:
+        sheet_id = sheet.get("Id") if isinstance(sheet, dict) else sheet
+        _detail(f"worksheet {sheet_id!r}")
+        detail = _try("11", "  get_worksheet()",
+                      lambda: femtus.worksheet.get_worksheet(str(sheet_id)))
+        if not isinstance(detail, dict):
+            continue
+        for element in (detail.get("WorksheetElements") or [])[:3]:
+            element_id = element.get("Id") if isinstance(element, dict) else element
+            content = _try("11", f"  element {element_id!r}",
+                           lambda: femtus.worksheet.get_worksheet_element(str(element_id)))
+            if not isinstance(content, dict):
+                continue
+            # Report any calibration found, at whatever depth it sits.
+            found = _find_calibration(content)
+            if found:
+                for path, coeffs in found:
+                    _detail(f"  CALIBRATION at {path}: {coeffs!r}")
+            else:
+                _detail(f"  no CalibrationCoefficients; keys = {sorted(content)}")
+
+
+def _find_calibration(node, path=""):
+    """Every CalibrationCoefficients in a nested structure, with its path.
+
+    Searched rather than indexed: the key sits at a different depth for images,
+    graphs, datasets and clumps, and guessing one shape would find nothing on
+    the other four.
+    """
+    out = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            here = f"{path}.{key}" if path else key
+            if key == "CalibrationCoefficients":
+                out.append((here, value))
+            else:
+                out.extend(_find_calibration(value, here))
+    elif isinstance(node, list):
+        for i, value in enumerate(node[:4]):
+            out.extend(_find_calibration(value, f"{path}[{i}]"))
+    return out
+
+
 # --- 12. index-only fields -----------------------------------------------
 
 
