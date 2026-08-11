@@ -533,3 +533,134 @@ def test_real_bytes_still_decode():
     out = _decode(raw, width=4, height=4)
     assert out.shape == (4, 4)
     assert out[0, 0] == 0 and out[3, 3] == 15
+
+
+# --- pixel size from PixelsPerMeter --------------------------------------
+#
+# Source found 2026-08-11: OutputImageInformation.PixelsPerMeter, already in
+# the settings dict the server fetches. Read as an image-plane resolution and
+# divided by magnification it yields exactly-round fields of view; read as a
+# specimen scale it yields 390 um pixels, which the bounds check rejects.
+
+
+class _FakeOptics:
+    """Enough of the PyJEM surface for _pixel_size_m, and nothing more.
+
+    The bounds come from the real class rather than being restated, so a change
+    to them is exercised here instead of being shadowed by a stale copy.
+    """
+
+    @property
+    def _PIXEL_SIZE_BOUNDS_M(self):
+        from nimbus.servers.jeol.server import JEOLControl
+
+        return JEOLControl._PIXEL_SIZE_BOUNDS_M
+
+    def __init__(self, horizontal=2560.0, vertical=None, magnification=100000.0,
+                 settings=None):
+        self._horizontal = horizontal
+        self._vertical = horizontal if vertical is None else vertical
+        self._magnification = magnification
+        self._settings = settings
+
+    # stands in for _haadf()
+    def _haadf(self):
+        return self, "HAADF"
+
+    def get_detectorsetting(self):
+        if self._settings is not None:
+            return self._settings
+        return {
+            "ImagingArea": {"X": 0, "Y": 0, "Width": 512, "Height": 512},
+            "OutputImageInformation": {
+                "DataBits": 16,
+                "ImageSize": {"Width": 512, "Height": 512},
+                "PixelsPerMeter": {
+                    "Horizontal": self._horizontal,
+                    "Vertical": self._vertical,
+                },
+            },
+        }
+
+    @property
+    def _eos(self):
+        magnification = self._magnification
+
+        class _EOS:
+            @staticmethod
+            def GetMagValue():
+                return [magnification, "x", f"x{magnification:g}"]
+
+        return _EOS
+
+    def _pixel_size_m(self, shape):
+        """Delegates to the real implementation.
+
+        Present so _beam_m_to_scan_px can be driven against this fake without
+        stubbing the value it is supposed to be computing — the integration is
+        the thing worth testing.
+        """
+        from nimbus.servers.jeol.server import JEOLControl
+
+        return JEOLControl._pixel_size_m(self, shape)
+
+
+def _pixel_size(**kw):
+    from nimbus.servers.jeol.server import JEOLControl
+
+    return JEOLControl._pixel_size_m(_FakeOptics(**kw), (512, 512))
+
+
+def test_pixel_size_matches_the_round_field_of_view_the_model_predicts():
+    """2560 px/m at 100k x over 512 px is a 2.000 um field.
+
+    The exactness is the evidence the image-plane reading is right: a 0.200 m
+    reference is the plate dimension magnification is defined against.
+    """
+    pixel = _pixel_size(horizontal=2560.0, magnification=100000.0)
+    assert pixel == pytest.approx(3.90625e-9)
+    assert pixel * 512 == pytest.approx(2.0e-6)
+
+
+def test_the_field_of_view_stays_round_across_magnifications():
+    for magnification, expected_fov in ((5000.0, 40e-6), (25000.0, 8e-6),
+                                        (100000.0, 2e-6)):
+        pixel = _pixel_size(horizontal=2560.0, magnification=magnification)
+        assert pixel * 512 == pytest.approx(expected_fov), magnification
+
+
+def test_a_specimen_scale_reading_is_rejected_by_the_bounds():
+    """The misinterpretation this guards against.
+
+    If PixelsPerMeter were ever treated as a specimen scale, pixels would come
+    out at ~390 um. That must not reach an archive.
+    """
+    assert _pixel_size(horizontal=2560.0, magnification=1.0) is None
+
+
+def test_non_square_pixels_refuse_rather_than_using_the_horizontal():
+    """One scalar cannot express two axes, and silently taking the horizontal
+    would displace the beam along one axis only — the hardest error to see."""
+    assert _pixel_size(horizontal=2560.0, vertical=1280.0) is None
+    # A float-noise difference is not non-square.
+    assert _pixel_size(horizontal=2560.0, vertical=2560.0000001) is not None
+
+
+def test_absent_data_is_a_null_not_a_crash():
+    """Older firmware without the key must still return a usable HAADF frame;
+    the scale is simply unknown."""
+    assert _pixel_size(settings={"ImagingArea": {"Width": 512}}) is None
+    assert _pixel_size(settings={"OutputImageInformation": {}}) is None
+    assert _pixel_size(horizontal=0.0) is None
+
+
+def test_beam_parking_now_works_once_the_pixel_size_resolves():
+    """The whole point: point EDS on JEOL was blocked on this returning None."""
+    from nimbus.microscopes.geometry import pixel_to_beam_position_m
+    from nimbus.servers.jeol.server import JEOLControl
+
+    optics = _FakeOptics(horizontal=2560.0, magnification=100000.0)
+    pixel = JEOLControl._pixel_size_m(optics, (512, 512))
+    beam_m = pixel_to_beam_position_m((100, 300), (512, 512), pixel)
+    got = JEOLControl._beam_m_to_scan_px(optics, beam_m, (512, 512))
+    assert got == (100, 300)

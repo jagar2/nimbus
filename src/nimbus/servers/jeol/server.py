@@ -288,14 +288,76 @@ class JEOLControl:
             "no HAADF-like detector among attached detectors: %r" % (names,)
         )
 
+    #: Plausible bounds on a STEM scan pixel, in metres. Generous: 0.1 nm is
+    #: finer than any real probe step, and 0.1 mm across 512 pixels would be a
+    #: 5 cm field, i.e. a magnification below 5x. Anything outside this means
+    #: the model below is being applied to the wrong quantity — most likely
+    #: PixelsPerMeter read as a specimen scale rather than an image-plane one,
+    #: which lands at ~4e-4 m and is caught here.
+    _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
+
     def _pixel_size_m(self, shape):
         """Metres per scan pixel, or None if it cannot be established.
 
-        UNVERIFIED: the field-of-view accessor is not confirmed, so this
-        currently has no source and returns None. That is deliberate — see
-        _beam_m_to_scan_px, which refuses rather than guessing.
+        Derived from ``OutputImageInformation.PixelsPerMeter`` and the
+        magnification, both of which come from calls this server already makes:
+
+            pixel_m = 1 / (PixelsPerMeter x magnification)
+
+        **Which plane PixelsPerMeter describes is the whole question**, and the
+        image plane is the reading that survives arithmetic. Taken as a
+        *specimen* scale, a typical 2560 px/m would mean 390 um pixels, absurd
+        for STEM. Taken as the image plane and divided by magnification it
+        gives fields of view of exactly 2.000, 8.000 and 40.000 um at 100k,
+        25k and 5k across 512 pixels - a 0.200 m reference, which is the plate
+        dimension magnification is defined against. Numbers landing that
+        precisely on round micrometres are not a coincidence.
+
+        **[verify] Not yet confirmed against a scale bar.** The check to run is
+        in tests/test_instrument_discovery.py::test_06, which prints this value
+        beside the magnification; compare it against FEMTUS at the same
+        setting. Until then, treat archived pixel sizes from JEOL as
+        provisional.
+
+        Read live rather than cached, so it stays correct whether the driver
+        holds PixelsPerMeter fixed when the imaging area changes (smaller scan
+        = smaller field) or rescales it (same field, coarser pixels). Both
+        call sites configure the imaging area before asking.
+
+        Returns None rather than raising, on absent data or on a value outside
+        _PIXEL_SIZE_BOUNDS_M. A plain HAADF frame is still valid data when its
+        scale is unknown, so this records an honest null; it is
+        _beam_m_to_scan_px that refuses, because parking the beam on a guess
+        acquires from the wrong place while looking successful.
         """
-        return None
+        try:
+            det, _name = self._haadf()
+            settings = det.get_detectorsetting()
+            info = settings.get("OutputImageInformation") or {}
+            per_metre = info.get("PixelsPerMeter") or {}
+            horizontal = float(per_metre.get("Horizontal"))
+            vertical = float(per_metre.get("Vertical"))
+            magnification = float(self._eos.GetMagValue()[0])
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            return None
+        except Exception:
+            # A vendor transport error is a missing value here, not a crash.
+            return None
+
+        if horizontal <= 0 or magnification <= 0:
+            return None
+
+        # Non-square pixels cannot be expressed as one scalar, and quietly
+        # using the horizontal would put the beam in the wrong place along one
+        # axis only - the hardest kind of error to see in an image.
+        if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
+            return None
+
+        pixel_size = 1.0 / (horizontal * magnification)
+        low, high = self._PIXEL_SIZE_BOUNDS_M
+        if not (low < pixel_size < high):
+            return None
+        return pixel_size
 
     def _beam_m_to_scan_px(self, beam_m, shape):
         """Metres from the image centre -> scan pixel (row, col).
