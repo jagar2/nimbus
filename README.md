@@ -165,7 +165,7 @@ write subtly wrong metadata into every archive it produces.
 ```python
 from nimbus.microscopes.tfs.themis import ThemisMicroscope
 
-mic = ThemisMicroscope.connect('192.168.0.24', port=7001)
+mic = ThemisMicroscope.connect('tem-pc.your-lab.example', port=7001)
 
 # atomic ops
 pos = mic.get_stage_position()
@@ -179,7 +179,7 @@ experiments are unchanged:
 ```python
 from nimbus.microscopes.jeol.f200 import F200Microscope
 
-mic = F200Microscope.connect('192.168.0.31', port=7002)
+mic = F200Microscope.connect('jeol-pc.your-lab.example', port=7002)
 ```
 
 Units are SI at this boundary on both vendors — metres, radians, seconds. The

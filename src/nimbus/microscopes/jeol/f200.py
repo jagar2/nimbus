@@ -6,7 +6,7 @@ from ``JEOLMicroscopeBase``. Same shape as ``tfs/themis.py``.
 
 from __future__ import annotations
 
-from ..transport import Transport
+from ..transport import Transport, resolve_host
 from ..tfs.transport import ZMQTransport
 from .base import JEOLMicroscopeBase
 from .models import F200
@@ -30,14 +30,14 @@ class F200Microscope(JEOLMicroscopeBase):
     HAADF_ROT90_K: int = 0
 
     @classmethod
-    def connect(cls, host: str = "127.0.0.1", port: int = 7002) -> "F200Microscope":
+    def connect(cls, host: str | None = None, port: int = 7002) -> "F200Microscope":
         """Connect to a running JEOL server and verify it is an F200.
 
         Raises ``GunMismatchError`` if the server was started with a different
         ``--model``, or if the instrument reports a gun this model does not
         expect.
         """
-        return cls(ZMQTransport(host=host, port=port))
+        return cls(ZMQTransport(host=resolve_host(host), port=port))
 
     def __init__(self, transport: Transport, *, verify_gun: bool = True):
         super().__init__(transport, verify_gun=verify_gun)

@@ -279,3 +279,53 @@ def test_zmq_transport_times_out_with_no_server():
     port = _free_port()  # bound + freed; nobody is listening now
     with pytest.raises(ConnectionError):
         ZMQTransport("127.0.0.1", port, connect_timeout_ms=200)
+
+
+# --- no host is baked into the package -----------------------------------
+
+
+def test_connect_refuses_rather_than_guessing_a_host(monkeypatch):
+    """ThemisMicroscope.connect() used to default to a specific machine.
+
+    That address was correct at exactly one installation and wrong everywhere
+    else, and it published that lab's network layout to anyone reading the
+    source. Connecting to the wrong machine on a shared subnet fails in the
+    worst way: it looks like success until the data is inspected.
+    """
+    from nimbus.microscopes.transport import HOST_ENV_VAR
+    from nimbus.microscopes.tfs.themis import ThemisMicroscope
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError, match=HOST_ENV_VAR):
+        ThemisMicroscope.connect()
+
+
+def test_the_environment_supplies_the_host(monkeypatch):
+    from nimbus.microscopes.transport import HOST_ENV_VAR, resolve_host
+
+    monkeypatch.setenv(HOST_ENV_VAR, "tem-pc.example")
+    assert resolve_host() == "tem-pc.example"
+    assert resolve_host("explicit.example") == "explicit.example"
+
+
+def test_no_ip_literal_anywhere_in_the_shipped_package():
+    """A guard, not a one-off cleanup.
+
+    Checks the installed source tree rather than a curated list of files, so a
+    future default slipped into any module is caught. Loopback is allowed:
+    binding a local socket is not a site fact.
+    """
+    import pathlib
+    import re
+
+    import nimbus
+
+    pattern = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    offenders = []
+    for path in pathlib.Path(nimbus.__file__).parent.rglob("*.py"):
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            for found in pattern.findall(line):
+                if found.startswith("127.") or found == "0.0.0.0":
+                    continue
+                offenders.append(f"{path.name}:{lineno}: {found}")
+    assert not offenders, "IP literals in the package: " + "; ".join(offenders)

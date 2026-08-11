@@ -519,9 +519,9 @@ def test_11_femtus_calibration_coefficients():
     """Where the scale bar comes from — and possibly the EDS energy axis.
 
     ``PyJEM.eds`` IS femtus: ``eds/__init__.py`` sets ``name = 'femtus'`` and
-    connects to 127.0.0.1:49326, the same service ``uri.json`` lists. So the
+    connects to the same service ``uri.json`` registers under that name. So the
     server already depends on it for EDS, and its worksheet API costs nothing
-    extra.
+    extra. (Addresses come from PyJEM's own config, never from here.)
 
     ``MeasurementInformation.CalibrationCoefficients`` is a list of
     ``{Offset, Scale, Unit}``, one per axis. For an image that is nm/pixel —

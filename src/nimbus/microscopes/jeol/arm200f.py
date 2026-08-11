@@ -8,7 +8,7 @@ otherwise have been baked into the F200 path as assumptions.
 
 from __future__ import annotations
 
-from ..transport import Transport
+from ..transport import Transport, resolve_host
 from ..tfs.transport import ZMQTransport
 from .base import JEOLMicroscopeBase
 from .models import ARM200F
@@ -38,8 +38,8 @@ class ARM200FMicroscope(JEOLMicroscopeBase):
     HAADF_ROT90_K: int = 0
 
     @classmethod
-    def connect(cls, host: str = "127.0.0.1", port: int = 7002) -> "ARM200FMicroscope":
-        return cls(ZMQTransport(host=host, port=port))
+    def connect(cls, host: str | None = None, port: int = 7002) -> "ARM200FMicroscope":
+        return cls(ZMQTransport(host=resolve_host(host), port=port))
 
     def __init__(self, transport: Transport, *, verify_gun: bool = True):
         super().__init__(transport, verify_gun=verify_gun)
