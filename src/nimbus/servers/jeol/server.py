@@ -320,8 +320,27 @@ class JEOLControl:
 
         If the on-scope test shows this is wrong, fix it *here*, at the
         boundary, not in a workflow.
+
+        **``snapshot_rawdata`` does not always return bytes.** On the F200 it
+        returned ``{'status': 'Select Detector is not Active!'}`` when the
+        HAADF was not active (observed 2026-08-11, TEM mode). It reports the
+        failure in-band and does not raise, so without this check the caller
+        sees ``TypeError: a bytes-like object is required, not 'dict'`` from
+        somewhere inside numpy — which says nothing about the detector being
+        off. The vendor's own documented example has the same blind spot.
         """
         import numpy as np
+
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "detector returned a status instead of image data: "
+                f"{raw.get('status', raw)!r}. The detector is most likely not "
+                "active, or the instrument is in TEM rather than STEM mode."
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                f"snapshot_rawdata returned {type(raw).__name__}, expected bytes: {raw!r}"
+            )
 
         return np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((width, height))
 

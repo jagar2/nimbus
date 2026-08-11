@@ -480,3 +480,56 @@ def test_offline_stubs_if_a_licensed_install_is_present():
     assert TEM3.connect() is True
     gun = TEM3.GUN3()
     assert isinstance(gun.GetGunTypeEx(), int)
+
+
+# --- decoding a frame the detector refused to produce ---------------------
+#
+# Observed on the JEM-F200, 2026-08-11: snapshot_rawdata() returns
+# {'status': 'Select Detector is not Active!'} instead of bytes when the HAADF
+# is not active. It reports the failure in-band rather than raising, and the
+# vendor's own documented example calls np.frombuffer straight on the result.
+
+
+def _decode(raw, width=4, height=4):
+    import nimbus.servers.jeol.server as server
+
+    return server.JEOLControl._decode_frame(None, raw, width, height)
+
+
+def test_a_status_dict_becomes_a_readable_error_not_a_numpy_typeerror():
+    """The failure mode this actually has on hardware.
+
+    Without the check the caller gets "a bytes-like object is required, not
+    'dict'" from inside numpy, which says nothing about the detector being off
+    — and that is exactly the message the on-scope run produced.
+    """
+    import pytest
+
+    with pytest.raises(RuntimeError, match="not Active"):
+        _decode({"status": "Select Detector is not Active!"})
+
+
+def test_the_error_names_the_likely_cause():
+    """A server-side error is read by someone at the microscope, not a
+    debugger; it should say what to go and check."""
+    import pytest
+
+    with pytest.raises(RuntimeError, match="TEM rather than STEM"):
+        _decode({"status": "Select Detector is not Active!"})
+
+
+def test_an_unexpected_type_is_also_refused_rather_than_passed_to_numpy():
+    import pytest
+
+    with pytest.raises(RuntimeError, match="expected bytes"):
+        _decode(None)
+
+
+def test_real_bytes_still_decode():
+    """The check must not cost the normal path."""
+    import numpy as np
+
+    raw = np.arange(16, dtype="<i2").tobytes()
+    out = _decode(raw, width=4, height=4)
+    assert out.shape == (4, 4)
+    assert out[0, 0] == 0 and out[3, 3] == 15
