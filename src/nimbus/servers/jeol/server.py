@@ -221,12 +221,17 @@ class JEOLControl:
 
         # Mode, and why both halves are needed.
         #
-        # GetTemStemMode() returns 0 = TEM, 1 = STEM. GetFunctionMode() returns
-        # [index, name] where the INDEX IS AMBIGUOUS ACROSS MODES — 0 is MAG in
-        # TEM and Align in STEM — so the name is what gets recorded and the
-        # index is dropped. Without the mode, magnification and camera_length
-        # are ambiguous too: camera_length still reads in TEM, where it means
-        # nothing. Both confirmed readable on the F200, 2026-08-11.
+        # **Use GetTemStemMode, never GetProbeMode.** On the F200 in STEM,
+        # GetTemStemMode() returned 1 (STEM) while GetProbeMode() returned
+        # [0, 'TEM'] at the same instant — they answer different questions and
+        # only the former identifies the imaging mode. Observed 2026-08-11.
+        #
+        # GetFunctionMode() returns [index, name] and *neither half stands
+        # alone*: it gave [0, 'MAG'] in TEM and [2, 'MAG'] in STEM, so the
+        # index is mode-dependent and the name is not unique across modes. The
+        # name is recorded because it is the readable half; it is only
+        # interpretable next to imaging_mode, which is why both are read here
+        # and why a failure of either is worth noticing.
         read(
             "imaging_mode",
             lambda: ("TEM", "STEM")[int(self._eos.GetTemStemMode())],

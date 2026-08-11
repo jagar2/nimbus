@@ -39,14 +39,20 @@ INSTRUMENT_STATE_SCHEMA: Final[dict[str, tuple[str, str]]] = {
     # ``optics`` would be minted a term_iri pointing at a concept that does not
     # exist, and a dangling IRI is worse than admitting there is not one.
     #
-    # They are not optional detail. On JEOL, ``GetFunctionMode()`` returns an
-    # index whose *meaning depends on the mode*: 0 is MAG in TEM and Align in
-    # STEM. And ``camera_length`` is a STEM quantity that still reads in TEM,
-    # so a TEM acquisition without ``imaging_mode`` records a camera length
-    # that means nothing, with nothing saying so. Observed on the F200,
-    # 2026-08-11.
+    # They are not optional detail. ``camera_length`` is a STEM quantity that
+    # still reads in TEM, so a TEM acquisition without ``imaging_mode`` records
+    # a camera length that means nothing, with nothing saying so.
+    #
+    # ``function_mode`` is worse than first assumed. On the F200 (2026-08-11),
+    # ``GetFunctionMode()`` returned ``[0, 'MAG']`` in TEM and ``[2, 'MAG']``
+    # in STEM — the **same name at different indices**, and PyJEM's own
+    # documented STEM table calls index 2 ``SM-MAG``, not ``MAG``. So neither
+    # half identifies the mode on its own: the index is mode-dependent, and the
+    # name is not unique across modes *and* does not match the vendor's table.
+    # Only the pair ``imaging_mode`` + ``function_mode`` is unambiguous, which
+    # is why both are recorded and why neither is optional.
     "imaging_mode": ("", "TEM or STEM. Disambiguates function_mode, magnification and camera_length."),
-    "function_mode": ("", "Imaging function, by NAME not index: the index is mode-dependent."),
+    "function_mode": ("", "Imaging function by name. Meaningless without imaging_mode: 'MAG' occurs in both."),
     # --- beam / column ---
     "high_tension": ("V", "Accelerating voltage."),
     "screen_current": ("A", "Fluorescent screen current."),

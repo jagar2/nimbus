@@ -292,9 +292,13 @@ def test_06_pixel_size_inputs():
         _detail(f"{'attached detectors':28} -> {names!r}")
         det = detector.Detector(names[0])
         settings = det.get_detectorsetting()
-        _detail(f"{'detector settings keys':28} -> {sorted(settings)}")
-        for key in ("ImagingArea", "ScanRotation", "ExposureTimeValue"):
-            _detail(f"{key:28} -> {settings.get(key)!r}")
+        # EVERY value, not a hand-picked subset. Twice now a key has been named
+        # as the thing to check and then not actually dumped, because the list
+        # of interesting keys was decided before the settings were seen. The
+        # dump is ~36 lines; that is cheaper than another session.
+        _detail(f"{'detector settings (all)':28} ->")
+        for key in sorted(settings):
+            _detail(f"    {key:34} = {settings[key]!r}")
     except Exception as exc:
         _detail(f"{'detector settings':28} -> FAILED {type(exc).__name__}: {exc}")
 
