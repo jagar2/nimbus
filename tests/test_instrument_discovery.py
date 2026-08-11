@@ -531,6 +531,15 @@ def _main() -> int:
         print(f"\n--- {name}")
         try:
             func()
+        except (KeyboardInterrupt, SystemExit):
+            # Ctrl-C must ABORT, not advance to the next check. Catching
+            # BaseException here would swallow it and move on — and in active
+            # mode the next check may nudge focus or move the stage, so "stop"
+            # has to mean stop. The report is written before re-raising, so an
+            # interrupted run still yields everything gathered up to that point.
+            print("\n    !! interrupted — aborting remaining checks")
+            write_report()
+            raise
         except BaseException as exc:  # noqa: BLE001 - a failure is a finding
             print(f"    !! {type(exc).__name__}: {exc}")
             FINDINGS.append(
