@@ -299,6 +299,31 @@ def test_06_pixel_size_inputs():
         _detail(f"{'detector settings (all)':28} ->")
         for key in sorted(settings):
             _detail(f"    {key:34} = {settings[key]!r}")
+
+        # OutputImageInformation.PixelsPerMeter is the scale PyJEM does expose.
+        # The open question is WHICH PLANE it refers to. Taken as a specimen
+        # scale, 2560 px/m would mean 390 um pixels, which is absurd for STEM -
+        # so it is almost certainly the IMAGE-PLANE (print/display) resolution,
+        # and the specimen scale is that divided by the magnification:
+        #
+        #     specimen_pixel_m = 1 / (PixelsPerMeter * magnification)
+        #
+        # Both candidates are printed so one FEMTUS scale bar settles it.
+        try:
+            ppm = (settings.get("OutputImageInformation") or {}).get("PixelsPerMeter")
+            mag = float(eos.GetMagValue()[0])
+            if ppm:
+                horiz = float(ppm.get("Horizontal"))
+                naive = 1.0 / horiz
+                derived = naive / mag if mag else None
+                _detail(f"{'PixelsPerMeter.Horizontal':28} -> {horiz!r}")
+                _detail(f"{'if SPECIMEN scale':28} -> {naive:.3e} m/px  (sanity-check this)")
+                _detail(f"{'if IMAGE-PLANE scale':28} -> {derived:.3e} m/px at {mag:g}x")
+                if derived:
+                    _detail(f"{'=> FOV across 512 px':28} -> {derived * 512:.3e} m")
+                _detail("COMPARE AGAINST A FEMTUS SCALE BAR AT THIS MAGNIFICATION")
+        except Exception as exc:
+            _detail(f"PixelsPerMeter arithmetic failed: {type(exc).__name__}: {exc}")
     except Exception as exc:
         _detail(f"{'detector settings':28} -> FAILED {type(exc).__name__}: {exc}")
 
