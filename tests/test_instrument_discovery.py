@@ -259,7 +259,8 @@ def test_04b_defocus_unit_via_a_known_change():
     restored = eos.GetDefocus()
     _report("4b", "GetDefocus before / after SetObjFocus(10) / restored",
             (before, after, restored))
-    print(f"    delta per 10 knob steps: {after - before!r}")
+    _detail(f"{'delta per 10 knob steps':28} -> {after - before!r}")
+    _detail(f"{'restored exactly?':28} -> {restored == before}")
 
 
 # --- 6. pixel size -------------------------------------------------------
@@ -323,11 +324,24 @@ def test_07_frame_orientation():
     det.set_scanmode(0)
     raw = det.snapshot_rawdata()
 
+    # Documented to return bytes. On the F200 in TEM mode it returned a *dict*
+    # (recorded 2026-08-11), which is why this reports the type before assuming
+    # it. servers/jeol/server.py::_decode_frame has the same assumption and the
+    # same bug; the keys captured here are what it needs to be written against.
+    _report("7", f"snapshot_rawdata() returned {type(raw).__name__}",
+            sorted(raw) if isinstance(raw, dict) else f"{len(raw)} bytes")
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                _detail(f"  {key:24} -> {type(value).__name__}  {str(value)[:60]}")
+        _detail("not a buffer — the server's decode path must handle this shape")
+        return
+
     flat = np.frombuffer(raw, dtype=np.dtype("<i2"))
-    _report("7", "raw element count", flat.size)
-    print(f"    as (width=256, height=128): {flat.reshape((256, 128)).shape}")
-    print(f"    as (height=128, width=256): {flat.reshape((128, 256)).shape}")
-    print("    Save both and see which is upright; that sets HAADF_ROT90_K.")
+    _detail(f"{'raw element count':28} -> {flat.size}")
+    _detail(f"{'as (width=256, height=128)':28} -> {flat.reshape((256, 128)).shape}")
+    _detail(f"{'as (height=128, width=256)':28} -> {flat.reshape((128, 256)).shape}")
+    _detail("save both and see which is upright; that sets HAADF_ROT90_K")
 
 
 # --- 8. stage blocking ---------------------------------------------------
@@ -358,10 +372,15 @@ def test_08_do_stage_setters_block():
 
     _report("8", "GetStatus before / right after SetXRel / settled",
             (status_immediately_after, status_after_command, settled))
-    print(f"    position before: {before!r}")
-    print(f"    position after : {after!r}")
-    print("    A '1' right after the command means non-blocking, so the "
-          "server's poll loop is required.")
+    _detail(f"{'position before':28} -> {before!r}")
+    _detail(f"{'position after':28} -> {after!r}")
+    _detail(f"{'delta X':28} -> {after[0] - before[0]!r}")
+    # THE UNIT ANSWER. SetXRel(1000.0) is documented as 1000 nm = 1 um. If the
+    # delta is ~1000 the axis is in nm as documented; if it is ~1 the axis is
+    # in um and every stage coordinate nimbus writes is out by 1000x.
+    _detail("delta ~1000 => nm (as documented);  delta ~1 => um (conversion bug)")
+    _detail("a '1' right after the command means non-blocking, so the "
+            "server's poll loop is required")
 
     stage.SetXRel(-1000.0)  # put it back
 
@@ -402,7 +421,7 @@ def test_10_eds_energy_calibration_is_absent():
     try:
         settings = eds.acquisition.get_acquisition_settings()
         _report("10", "eds.acquisition.get_acquisition_settings()", settings)
-        print("    SpectrumEnergyRange is a CHANNEL COUNT, not a calibration.")
+        _detail("SpectrumEnergyRange is a CHANNEL COUNT, not a calibration")
     except Exception as exc:
         _report("10", "EDS settings FAILED", f"{type(exc).__name__}: {exc}")
         pytest.skip("EDS service unreachable — check the detector is enabled")
