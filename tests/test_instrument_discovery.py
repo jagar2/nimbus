@@ -236,8 +236,9 @@ def test_04_defocus_reads_and_its_relationship_to_the_lens_dacs():
     defocus = eos.GetDefocus()
     olc, olf = lens.GetOLc(), lens.GetOLf()
     _report("4", "EOS3.GetDefocus()", defocus)
-    print(f"    Lens3.GetOLc(): {olc!r}   Lens3.GetOLf(): {olf!r}")
-    print("    Change focus by a known amount and re-run to get the unit.")
+    _detail(f"{'Lens3.GetOLc()':28} -> {olc!r}")
+    _detail(f"{'Lens3.GetOLf()':28} -> {olf!r}")
+    _detail("unit still unknown; needs the active check 04b")
 
 
 @active_only
@@ -277,28 +278,24 @@ def test_06_pixel_size_inputs():
     from PyJEM import TEM3, detector
 
     eos = TEM3.EOS3()
-    print(f"\n[checklist 6] candidates for field of view / scan size")
+    _report("6", "candidates for field of view / scan size", "see detail below")
     for label, call in [
         ("EOS3.GetMagValue()", lambda: eos.GetMagValue()),
         ("EOS3.GetStemCamValue()", lambda: eos.GetStemCamValue()),
         ("EOS3.GetFunctionMode()", lambda: eos.GetFunctionMode()),
     ]:
-        try:
-            print(f"    {label:28} -> {call()!r}")
-        except Exception as exc:
-            print(f"    {label:28} -> FAILED {type(exc).__name__}: {exc}")
+        _try("6", label, call)
 
     try:
         names = detector.get_attached_detector()
-        print(f"    attached detectors           -> {names!r}")
+        _detail(f"{'attached detectors':28} -> {names!r}")
         det = detector.Detector(names[0])
         settings = det.get_detectorsetting()
-        print(f"    detector settings keys       -> {sorted(settings)}")
-        print(f"    ImagingArea                  -> {settings.get('ImagingArea')!r}")
-        print(f"    ScanRotation                 -> {settings.get('ScanRotation')!r}")
-        print(f"    ExposureTimeValue [us]       -> {settings.get('ExposureTimeValue')!r}")
+        _detail(f"{'detector settings keys':28} -> {sorted(settings)}")
+        for key in ("ImagingArea", "ScanRotation", "ExposureTimeValue"):
+            _detail(f"{key:28} -> {settings.get(key)!r}")
     except Exception as exc:
-        print(f"    detector settings            -> FAILED {type(exc).__name__}: {exc}")
+        _detail(f"{'detector settings':28} -> FAILED {type(exc).__name__}: {exc}")
 
 
 # --- 7. frame orientation ------------------------------------------------
@@ -382,9 +379,12 @@ def test_09_is_the_stage_five_or_six_axis():
     stage = TEM3.Stage3()
     _report("9", "Stage3.GetPos() [5-axis]", list(stage.GetPos()))
     try:
-        print(f"    GetPosEx() [6-axis] -> {list(stage.GetPosEx())!r}")
+        _detail(f"{'GetPosEx() [6-axis]':28} -> {list(stage.GetPosEx())!r}")
     except Exception as exc:
-        print(f"    GetPosEx() -> FAILED {type(exc).__name__}: {exc}  (expected on a 5-axis stage)")
+        _detail(
+            f"{'GetPosEx() [6-axis]':28} -> FAILED {type(exc).__name__}: {exc}"
+            "  (expected on a 5-axis stage)"
+        )
 
 
 # --- 10. EDS calibration -------------------------------------------------
@@ -420,15 +420,13 @@ def test_12_detector_gain_and_offset_are_indices():
     from PyJEM import TEM3
 
     det3 = TEM3.Detector3()
+    _report("12", "are contrast/brightness indices or physical values?", "see detail below")
     for label, call in [
         ("GetCont(0)", lambda: det3.GetCont(0)),
         ("GetBrt(0)", lambda: det3.GetBrt(0)),
         ("GetScreen()", lambda: det3.GetScreen()),
     ]:
-        try:
-            print(f"    Detector3.{label:14} -> {call()!r}")
-        except Exception as exc:
-            print(f"    Detector3.{label:14} -> FAILED {type(exc).__name__}: {exc}")
+        _try("12", f"Detector3.{label}", call)
 
 
 # --- the whole state sweep ----------------------------------------------
@@ -466,18 +464,19 @@ def test_99_full_instrument_state_sweep():
         ("detector brightness", lambda: det3.GetBrt(0)),
         ("screen position", lambda: det3.GetScreen()),
     ]
-    print("\n[checklist 99] full state sweep")
+    _report("99", "full instrument state sweep", "see detail below")
     working, failed = [], []
     for label, call in checks:
         try:
-            print(f"    {label:24} -> {call()!r}")
+            value = call()
+            _detail(f"{label:24} -> {value!r}")
             working.append(label)
         except Exception as exc:
-            print(f"    {label:24} -> FAILED {type(exc).__name__}: {exc}")
+            _detail(f"{label:24} -> FAILED {type(exc).__name__}: {exc}")
             failed.append(label)
-    print(f"\n    {len(working)} readable, {len(failed)} unavailable")
+    _detail(f"{len(working)} readable, {len(failed)} unavailable")
     if failed:
-        print(f"    unavailable: {failed}")
+        _detail(f"unavailable: {failed}")
 
 
 # --- writing the report --------------------------------------------------
