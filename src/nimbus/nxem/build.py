@@ -257,6 +257,18 @@ def build_nxem_tree(
         vendor=snapshot.get("vendor"),
         rot90_k=snapshot.get("rot90_k"),
         run_id=snapshot.get("run_id"),
+        # Mode lives here, not under `optics`, because NXem genuinely has no
+        # term for it — checked against the ratified definition and against
+        # NXem_optical_system's fifteen fields, none of which describe a mode.
+        # NXem expects TEM-vs-STEM to be inferred from which components are
+        # configured, and that inference is not available to a reader of this
+        # file. Writing it under `optics` would mint a term_iri pointing at a
+        # concept that does not exist, which is worse than having none.
+        #
+        # Without it, `optics/camera_length` is uninterpretable: it still reads
+        # in TEM mode, where it means nothing.
+        imaging_mode=state.get("imaging_mode"),
+        function_mode=state.get("function_mode"),
         # The honest-nulls record. Kept in the file, not only in the log,
         # because a reader years later needs to distinguish "not measured"
         # from "not recorded".

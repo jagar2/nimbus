@@ -99,6 +99,11 @@ class MockMicroscope:
                 "probe": 3,
                 "probe_current": 5.0e-11,
                 "rotation": 0.0,
+                # STEM, because that is what the mock's HAADF and EDS imply.
+                # A camera_length above without a mode beside it would be
+                # exactly the ambiguity these two fields exist to remove.
+                "imaging_mode": "STEM",
+                "function_mode": "SM-MAG",
                 "high_tension": 300_000.0,
                 "screen_current": 1.0e-9,
                 "dwell_time": 3e-6,

@@ -76,6 +76,8 @@ _INSTRUMENT_STATE_FIELDS = (
     "probe",
     "probe_current",
     "rotation",
+    "imaging_mode",
+    "function_mode",
     "high_tension",
     "screen_current",
     "dwell_time",
@@ -289,6 +291,23 @@ class TIAControl:
         read("high_tension", lambda: float(self._scope.Gun.HTValue))
         read("screen_current", lambda: float(self._cam.ScreenCurrent))
         read("rotation", lambda: float(self._scan.ScanRotation))
+
+        # Imaging mode. NXem has no term for this, so it is written into our
+        # own collection — but it is what makes magnification and camera_length
+        # interpretable, since camera_length still reads outside STEM where it
+        # means nothing.
+        #
+        # Reading InstrumentMode is safe. Only the *setter* is on the DO NOT
+        # TOUCH list (switching mode mid-acquisition), and nothing here writes.
+        # TEMScripting InstrumentMode: 0 = TEM, 1 = STEM.
+        read(
+            "imaging_mode",
+            lambda: ("TEM", "STEM")[int(self._scope.InstrumentModeControl.InstrumentMode)],
+        )
+        # TFS names the projection sub-mode differently from JEOL's function
+        # mode, but it answers the same question: imaging or diffraction.
+        # ProjectionSubMode: 1 = LM, 2 = Mi, 3 = SA, 4 = Mh, 5 = LAD, 6 = D.
+        read("function_mode", lambda: str(self._proj.SubModeString))
         # Dwell time and detector gain/offset are TIA scan/detector settings
         # rather than scope properties; the exact accessor is unconfirmed.
         # EDS counters live on the XrayServer and are only meaningful while an

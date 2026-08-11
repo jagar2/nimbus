@@ -250,3 +250,55 @@ def test_the_threshold_applies_once_configured():
     config = CatalogConfig(host="https://kadi.example", upload_max_bytes=1_000_000)
     assert config.is_external(999_999) is False
     assert config.is_external(1_000_000) is True
+
+
+# --- imaging mode: ours, because NXem has no term for it -----------------
+
+
+def test_imaging_mode_is_recorded_without_a_fabricated_concept_iri():
+    """NXem has no imaging-mode field.
+
+    Checked against the ratified definition and against NXem_optical_system's
+    fifteen fields: none describes a mode, because NXem expects TEM-vs-STEM to
+    be inferred from which components are configured. That inference is not
+    available to a reader of the file, so we record it — under our own
+    collection, where it correctly gets no term_iri.
+    """
+    extras = extras_from_tree(_tree())
+    assert "entry.nimbus.imaging_mode" in extras
+    assert "term_iri" not in extras["entry.nimbus.imaging_mode"]
+    assert term_iri_for("/entry/nimbus/imaging_mode") is None
+
+
+def test_mode_is_not_written_under_optics_where_it_would_get_a_dangling_iri():
+    """The tempting placement, and the wrong one.
+
+    Anything under `optics` is minted an NXem concept IRI. For a concept NXem
+    does not define, that IRI resolves to nothing — worse than admitting there
+    is not one.
+    """
+    extras = extras_from_tree(_tree())
+    optics_modes = [k for k in extras
+                    if k.endswith(("optics.imaging_mode", "optics.function_mode"))]
+    assert optics_modes == [], f"mode leaked into optics: {optics_modes}"
+
+
+def test_function_mode_is_stored_by_name_not_index():
+    """The index is mode-dependent and therefore meaningless alone.
+
+    On JEOL, GetFunctionMode() returns 0 for MAG in TEM and 0 for Align in
+    STEM. Storing the integer would record something no reader can decode.
+    """
+    extras = extras_from_tree(_tree())
+    value = extras["entry.nimbus.function_mode"]["value"]
+    assert isinstance(value, str), f"expected a name, got {value!r}"
+
+
+def test_camera_length_travels_with_the_mode_that_makes_it_meaningful():
+    """camera_length still reads in TEM, where it means nothing.
+
+    The pair is the point: neither field is useful without the other.
+    """
+    extras = extras_from_tree(_tree())
+    assert "entry.measurement.event.instrument.optics.camera_length" in extras
+    assert extras["entry.nimbus.imaging_mode"]["value"] in ("TEM", "STEM")

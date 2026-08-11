@@ -29,6 +29,24 @@ INSTRUMENT_STATE_SCHEMA: Final[dict[str, tuple[str, str]]] = {
     "probe": ("", "Spot size / probe setting. Often an index, not a physical value."),
     "probe_current": ("A", "Beam current. With dwell time this gives dose."),
     "rotation": ("rad", "Scan raster rotation. NOT rot90_k, NOT rotation_centre."),
+    # --- imaging mode ---
+    #
+    # NXem has NO term for either of these. Checked against the ratified
+    # definition and NXem_optical_system's fifteen fields: the TEM/STEM
+    # distinction is meant to be inferred from which components are configured.
+    # That inference is not available to us, so both are written into the
+    # ``nimbus`` NXcollection rather than into ``optics`` — a field under
+    # ``optics`` would be minted a term_iri pointing at a concept that does not
+    # exist, and a dangling IRI is worse than admitting there is not one.
+    #
+    # They are not optional detail. On JEOL, ``GetFunctionMode()`` returns an
+    # index whose *meaning depends on the mode*: 0 is MAG in TEM and Align in
+    # STEM. And ``camera_length`` is a STEM quantity that still reads in TEM,
+    # so a TEM acquisition without ``imaging_mode`` records a camera length
+    # that means nothing, with nothing saying so. Observed on the F200,
+    # 2026-08-11.
+    "imaging_mode": ("", "TEM or STEM. Disambiguates function_mode, magnification and camera_length."),
+    "function_mode": ("", "Imaging function, by NAME not index: the index is mode-dependent."),
     # --- beam / column ---
     "high_tension": ("V", "Accelerating voltage."),
     "screen_current": ("A", "Fluorescent screen current."),

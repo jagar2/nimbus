@@ -74,6 +74,8 @@ _INSTRUMENT_STATE_FIELDS = (
     "probe",
     "probe_current",
     "rotation",
+    "imaging_mode",
+    "function_mode",
     "high_tension",
     "screen_current",
     "dwell_time",
@@ -216,6 +218,20 @@ class JEOLControl:
         read("magnification", lambda: float(self._eos.GetMagValue()[0]))
         read("probe", lambda: int(self._eos.GetSpotSize()))
         read("high_tension", lambda: float(self._ht.GetHtValue()))
+
+        # Mode, and why both halves are needed.
+        #
+        # GetTemStemMode() returns 0 = TEM, 1 = STEM. GetFunctionMode() returns
+        # [index, name] where the INDEX IS AMBIGUOUS ACROSS MODES — 0 is MAG in
+        # TEM and Align in STEM — so the name is what gets recorded and the
+        # index is dropped. Without the mode, magnification and camera_length
+        # are ambiguous too: camera_length still reads in TEM, where it means
+        # nothing. Both confirmed readable on the F200, 2026-08-11.
+        read(
+            "imaging_mode",
+            lambda: ("TEM", "STEM")[int(self._eos.GetTemStemMode())],
+        )
+        read("function_mode", lambda: str(self._eos.GetFunctionMode()[1]))
 
         # Vendor units, converted client-side.
         read("camera_length_nm", lambda: float(self._eos.GetStemCamValue()[0]) * 1e6)
