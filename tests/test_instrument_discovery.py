@@ -339,9 +339,65 @@ def test_07_frame_orientation():
 
     flat = np.frombuffer(raw, dtype=np.dtype("<i2"))
     _detail(f"{'raw element count':28} -> {flat.size}")
-    _detail(f"{'as (width=256, height=128)':28} -> {flat.reshape((256, 128)).shape}")
-    _detail(f"{'as (height=128, width=256)':28} -> {flat.reshape((128, 256)).shape}")
-    _detail("save both and see which is upright; that sets HAADF_ROT90_K")
+
+    # Both reshapes are VALID for 256x128 - 32768 elements either way - so the
+    # shape proves nothing and this has to be decided on content.
+    #
+    # Score each candidate by ISOTROPY: real micrographs are roughly as rough
+    # across as down, while a mis-folded buffer is strongly anisotropic.
+    #
+    # **This is a screen, not a proof, and it is asymmetric.** Folding a
+    # (256,128) buffer into (128,256) merges *adjacent* scan lines, which stays
+    # locally smooth and scores almost as well as the truth (validated offline:
+    # ~19x separation in one direction, ~1.1x in the other). So a large ratio
+    # is trustworthy and a ratio near 1 is NOT an answer - that is what the
+    # saved images are for.
+    def roughness(arr, axis):
+        return float(np.abs(np.diff(arr.astype(np.float64), axis=axis)).mean())
+
+    def isotropy(arr):
+        vert, horiz = roughness(arr, 0), roughness(arr, 1)
+        return max(vert, horiz) / max(min(vert, horiz), 1e-9)
+
+    as_wh = flat.reshape((256, 128))   # width-first, JEOL's own convention
+    as_hw = flat.reshape((128, 256))   # height-first, row-major (rows, cols)
+    iso_wh, iso_hw = isotropy(as_wh), isotropy(as_hw)
+
+    _detail(f"{'isotropy (256,128) w-first':28} -> {iso_wh:.2f}  (1.0 = image-like)")
+    _detail(f"{'isotropy (128,256) h-first':28} -> {iso_hw:.2f}")
+
+    ratio = max(iso_wh, iso_hw) / max(min(iso_wh, iso_hw), 1e-9)
+    winner = "(width, height)" if iso_wh < iso_hw else "(height, width)"
+    if ratio >= 3.0:
+        _detail(f"VERDICT: {winner} - separation {ratio:.1f}x, trustworthy")
+        if winner == "(height, width)":
+            _detail("=> server _decode_frame's width-first reshape is WRONG")
+        else:
+            _detail("=> JEOL's width-first convention holds; server is correct")
+    else:
+        _detail(f"VERDICT: INCONCLUSIVE - separation only {ratio:.2f}x")
+        _detail("leans " + winner + ", but decide from the saved images, not this")
+
+    # Saved so the verdict can be checked by eye, and so the arrays can be
+    # looked at off-instrument if the measure is ambiguous.
+    for name, arr in (("frame_width_first", as_wh), ("frame_height_first", as_hw)):
+        try:
+            np.save(REPORT_PATH.parent / f"{name}.npy", arr)
+            _detail(f"saved {name}.npy")
+        except Exception as exc:
+            _detail(f"could not save {name}.npy: {type(exc).__name__}: {exc}")
+        try:
+            from PIL import Image
+
+            scaled = arr.astype(np.float64)
+            span = scaled.max() - scaled.min()
+            scaled = (scaled - scaled.min()) / (span if span else 1.0) * 255.0
+            Image.fromarray(scaled.astype(np.uint8)).save(
+                REPORT_PATH.parent / f"{name}.png"
+            )
+            _detail(f"saved {name}.png")
+        except Exception as exc:
+            _detail(f"no PNG ({type(exc).__name__}) - the .npy is the record")
 
 
 # --- 8. stage blocking ---------------------------------------------------
