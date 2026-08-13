@@ -135,11 +135,9 @@ def run_eds_map(
             sink.append(
                 0,
                 {
-                    "haadf_image": eds_map.haadf.image,
-                    "pixel_to_m": eds_map.haadf.pixel_size_m,
-                    "eds_cube": eds_map.cube,
-                    "eds_cube_pixel_to_m": eds_map.haadf.pixel_size_m,
-                    "eds_cube_dispersion_ev": eds_map.dispersion_ev,
+                    # The map carries its own survey frame and calibration, so
+                    # the cube and its scale cannot be paired up wrongly here.
+                    "eds_map": eds_map,
                     "metadata": map_metadata,
                     "_filename": save_basename,
                 },

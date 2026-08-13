@@ -48,7 +48,7 @@ def _run(sink, steps=3):
     snap, mic = _snapshot()
     sink.open("run-1", snap)
     for i in range(steps):
-        sink.append(i, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+        sink.append(i, {"metadata": snap, "haadf": mic.acquire_haadf(3e-6, (16, 16))})
     return snap
 
 
@@ -108,14 +108,14 @@ def test_the_store_is_readable_mid_run(tmp_path):
     sink = ZarrSink(tmp_path / "run.zarr")
     sink.open("run-1", snap)
     for i in range(2):
-        sink.append(i, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+        sink.append(i, {"metadata": snap, "haadf": mic.acquire_haadf(3e-6, (16, 16))})
 
     # A reader arrives mid-run, before close() and before consolidation.
     mid = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
     assert len(list(mid["entry/measurement/events"].group_keys())) == 2
 
     for i in range(2, 4):
-        sink.append(i, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+        sink.append(i, {"metadata": snap, "haadf": mic.acquire_haadf(3e-6, (16, 16))})
 
     # The same handle must see the new steps, not a frozen snapshot.
     fresh = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
@@ -130,7 +130,7 @@ def test_consolidation_happens_only_at_close(tmp_path):
     sink = ZarrSink(tmp_path / "run.zarr")
     snap, mic = _snapshot()
     sink.open("run-1", snap)
-    sink.append(0, {"metadata": snap, "_haadf": mic.acquire_haadf(3e-6, (16, 16))})
+    sink.append(0, {"metadata": snap, "haadf": mic.acquire_haadf(3e-6, (16, 16))})
 
     import json
 
@@ -308,3 +308,82 @@ def test_both_containers_come_from_the_same_tree(tmp_path):
     reread = read_store(tmp_path / "direct.zarr")
     assert reread.get("/entry/sample/atom_types") is not None
     assert reread.get("/entry/measurement/event/image/image_2d/real") is not None
+
+
+# --- the seam: a real experiment writing into a real store ---------------
+#
+# This is the gap that let a silent data-loss bug live in a green suite. The
+# hand-built payloads above are correct, and the experiments are correct
+# against QuantemSink — both sides right in isolation, with nothing exercising
+# the contract between them. Exactly the failure the server route-coverage test
+# exists to prevent, one layer up.
+
+
+def _image_arrays(store_dir):
+    """Every image array actually written to the store."""
+    import zarr
+
+    found = []
+
+    def walk(node, path=""):
+        for name, child in node.groups():
+            walk(child, f"{path}/{name}")
+        for name, _arr in node.arrays():
+            if name == "real":
+                found.append(f"{path}/{name}")
+
+    walk(zarr.open_group(str(store_dir), mode="r"))
+    return found
+
+
+def test_a_real_experiment_writes_image_data_into_the_store(tmp_path):
+    """A tilt series through ZarrSink must leave images in the store.
+
+    Before the payload contract was unified, ZarrSink read ``_haadf`` while
+    every experiment sent ``haadf_image``, so a real run wrote stage positions
+    and metadata and **no data at all** — silently, because close() still
+    consolidated, package() still succeeded, and the .nxs still validated
+    (NXem requires no modality, so an entry with no image is legitimately
+    valid).
+    """
+    from nimbus.experiments.tomography import run_tilt_series
+
+    store = tmp_path / "run.zarr"
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    steps = [0.0, 0.05, 0.05]
+
+    run_tilt_series(
+        mic,
+        tilt_steps_radians=steps,
+        haadf_dwell=3e-6,
+        shape=(16, 16),
+        align=False,
+        sample_id=SAMPLE,
+        sink=ZarrSink(store),
+    )
+
+    images = _image_arrays(store)
+    assert len(images) == len(steps), (
+        f"expected one image per tilt step, found {len(images)}: {images}"
+    )
+
+
+def test_the_packaged_archive_contains_the_acquisition(tmp_path):
+    """The end the user actually sees: data must survive into the .nxs."""
+    from nimbus.experiments.tomography import run_tilt_series
+
+    store = tmp_path / "run.zarr"
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    run_tilt_series(
+        mic,
+        tilt_steps_radians=[0.0, 0.05],
+        haadf_dwell=3e-6,
+        shape=(16, 16),
+        align=False,
+        sample_id=SAMPLE,
+        sink=ZarrSink(store),
+    )
+    tree = read_store(store)
+    real = tree.get("/entry/measurement/events/event_00000/image/image_2d/real")
+    assert real is not None, "packaged tree has no image data"
+    assert np.asarray(real.value).shape == (16, 16)

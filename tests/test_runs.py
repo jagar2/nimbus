@@ -524,8 +524,7 @@ def test_quantem_sink_round_trips_through_quantem(tmp_path):
             sink.append(
                 i,
                 {
-                    "haadf_image": frame.image,
-                    "pixel_to_m": frame.pixel_size_m,
+                    "haadf": frame,
                     "metadata": snapshot,
                 },
             )
@@ -572,3 +571,90 @@ def test_passing_no_sink_changes_nothing():
         align=False,
     )
     assert len(result.acquisitions) == 2
+
+
+# --- the quantem adapter -------------------------------------------------
+#
+# _quantem_kwargs is where typed acquisition objects meet save_quantem's older
+# flat signature. It is pure, so it is tested directly rather than behind the
+# optional quantem extra — the mapping is real logic and would otherwise have
+# no coverage in any environment without quantem installed.
+
+
+def _kwargs(payload):
+    from nimbus.runs.sink import _quantem_kwargs
+
+    return _quantem_kwargs(payload)
+
+
+def test_a_haadf_frame_is_unpacked_with_its_own_calibration():
+    """The frame carries its pixel size, so the two cannot be mismatched."""
+    from nimbus.microscopes.types import HAADFFrame
+
+    frame = HAADFFrame(
+        image=np.zeros((4, 4)), pixel_size_m=2.5e-9, unit="m", rot90_k=0
+    )
+    out = _kwargs({"haadf": frame})
+    assert out["haadf_image"] is frame.image
+    assert out["pixel_to_m"] == 2.5e-9
+
+
+def test_spectrum_and_diffraction_map_to_their_own_arguments():
+    from nimbus.microscopes.types import DiffractionFrame, EDSSpectrum
+
+    out = _kwargs(
+        {
+            "eds": EDSSpectrum(
+                counts=np.arange(8), dispersion_ev=10.0, offset_ev=0.0
+            ),
+            "diffraction": DiffractionFrame(
+                image=np.zeros((4, 4)), pixel_to_inv_nm=0.05, unit="1/nm"
+            ),
+        }
+    )
+    assert out["dispersion_ev"] == 10.0
+    assert out["pixel_to_inv_nm"] == 0.05
+    assert out["eds_spectrum"].shape == (8,)
+
+
+def test_an_eds_map_supplies_its_own_survey_frame():
+    """The cube's scale comes from the map's own haadf, never a sibling key.
+
+    Taking it from elsewhere in the payload is how a cube ends up labelled with
+    another acquisition's calibration.
+    """
+    from nimbus.microscopes.types import EDSMap, HAADFFrame
+
+    survey = HAADFFrame(
+        image=np.zeros((4, 4)), pixel_size_m=3e-9, unit="m", rot90_k=0
+    )
+    eds_map = EDSMap(
+        cube=np.zeros((4, 4, 8)),
+        dispersion_ev=10.0,
+        offset_ev=0.0,
+        haadf=survey,
+        beam_positions_m=np.zeros((4, 4, 2)),
+        scan_shape=(4, 4),
+    )
+    out = _kwargs({"eds_map": eds_map})
+    assert out["eds_cube"].shape == (4, 4, 8)
+    assert out["eds_cube_pixel_to_m"] == 3e-9
+    assert out["eds_cube_dispersion_ev"] == 10.0
+    assert out["haadf_image"] is survey.image, "the survey image must travel too"
+
+
+def test_absent_modalities_are_dropped_not_passed_as_none():
+    """point_eds and particle_loop pass eds=None when none was acquired.
+
+    save_quantem would otherwise be handed eds_spectrum=None plus a
+    dispersion, which is a spectrum that does not exist.
+    """
+    out = _kwargs({"haadf": None, "eds": None, "diffraction": None})
+    assert out == {}
+
+
+def test_unrecognised_keys_pass_through_untouched():
+    """`metadata` and `_filename` are sink control, not modalities — and a
+    future save_quantem argument must not need a change here."""
+    out = _kwargs({"metadata": {"a": 1}, "something_new": 7})
+    assert out == {"metadata": {"a": 1}, "something_new": 7}

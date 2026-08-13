@@ -134,14 +134,9 @@ def run_point_eds(
             sink.append(
                 0,
                 {
-                    "haadf_image": haadf.image,
-                    "pixel_to_m": haadf.pixel_size_m,
-                    "eds_spectrum": eds.counts if eds is not None else None,
-                    "dispersion_ev": eds.dispersion_ev if eds is not None else None,
-                    "ed_image": ed.image if ed is not None else None,
-                    "pixel_to_inv_nm": (
-                        ed.pixel_to_inv_nm if ed is not None else None
-                    ),
+                    "haadf": haadf,
+                    "eds": eds,
+                    "diffraction": ed,
                     "metadata": metadata,
                     "_filename": save_basename,
                 },

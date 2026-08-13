@@ -99,12 +99,25 @@ class ZarrSink:
         # Per-step snapshot when the caller supplied one, so an event group
         # describes the instrument at *its* moment rather than the run's start.
         step_snapshot = payload.get("metadata") or self.snapshot or {}
+
+        # Modalities are keyed by name and carry the **typed objects** from
+        # microscopes/types.py, which are self-describing: HAADFFrame knows its
+        # own pixel size, EDSSpectrum its own dispersion. Flat kwargs would
+        # split one acquisition into pieces that can drift apart — an image
+        # from one step with a calibration from another is a silent error that
+        # a typed object cannot express.
+        #
+        # No leading underscore: this is the public contract between an
+        # experiment and any sink, not sink-internal state. Underscores are
+        # reserved for genuine sink control (``_filename``). The underscored
+        # names this replaced were read here and set nowhere, so every real run
+        # wrote metadata and no data at all.
         step_tree = build_nxem_tree(
             step_snapshot,
-            haadf=payload.get("_haadf"),
-            eds_spectrum=payload.get("_eds"),
-            eds_cube=payload.get("_eds_map"),
-            diffraction=payload.get("_diffraction"),
+            haadf=payload.get("haadf"),
+            eds_spectrum=payload.get("eds"),
+            eds_cube=payload.get("eds_map"),
+            diffraction=payload.get("diffraction"),
         )
         event = step_tree.get("/entry/measurement/event")
         if not isinstance(event, Group):
