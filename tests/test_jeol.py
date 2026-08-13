@@ -556,6 +556,12 @@ class _FakeOptics:
 
         return JEOLControl._PIXEL_SIZE_BOUNDS_M
 
+    @property
+    def _REFERENCE_PLANES(self):
+        from nimbus.servers.jeol.server import JEOLControl
+
+        return JEOLControl._REFERENCE_PLANES
+
     def __init__(self, horizontal=2560.0, vertical=None, magnification=100000.0,
                  settings=None):
         self._horizontal = horizontal
@@ -611,22 +617,44 @@ def _pixel_size(**kw):
     return JEOLControl._pixel_size_m(_FakeOptics(**kw), (512, 512))
 
 
-def test_pixel_size_matches_the_round_field_of_view_the_model_predicts():
-    """2560 px/m at 100k x over 512 px is a 2.000 um field.
+def test_pixel_size_matches_the_measured_scale_bar():
+    """Anchored on the FEMTUS measurement, not on arithmetic that looks tidy.
 
-    The exactness is the evidence the image-plane reading is right: a 0.200 m
-    reference is the plate dimension magnification is defined against.
+    JEM-F200, 2026-08-13, 50 000x, PixelsPerMeter 2560: FEMTUS reports
+    511.46 px = 2 um, i.e. 3.910e-9 m/px. This is the only external check the
+    model has, so it is the one the test asserts.
     """
-    pixel = _pixel_size(horizontal=2560.0, magnification=100000.0)
-    assert pixel == pytest.approx(3.90625e-9)
-    assert pixel * 512 == pytest.approx(2.0e-6)
+    pixel = _pixel_size(horizontal=2560.0, magnification=50000.0)
+    measured = 2e-6 / 511.46
+    assert pixel == pytest.approx(measured, rel=2e-3), (
+        "must agree with the scale bar to better than 0.2%"
+    )
 
 
-def test_the_field_of_view_stays_round_across_magnifications():
-    for magnification, expected_fov in ((5000.0, 40e-6), (25000.0, 8e-6),
-                                        (100000.0, 2e-6)):
-        pixel = _pixel_size(horizontal=2560.0, magnification=magnification)
-        assert pixel * 512 == pytest.approx(expected_fov), magnification
+def test_the_unfactored_model_is_wrong_by_two():
+    """The regression this exists to prevent — and it was live for a day.
+
+    The first implementation used 1/(PixelsPerMeter x magnification) because it
+    produced round fields of view: 2.000, 8.000 and 40.000 um at 100k, 25k, 5k.
+    The roundness was a coincidence that made a wrong model look verified. The
+    reference plane is 0.100 m, not 0.200 m, so every pixel size was double.
+    """
+    pixel = _pixel_size(horizontal=2560.0, magnification=50000.0)
+    unfactored = 1.0 / (2560.0 * 50000.0)
+    assert pixel == pytest.approx(unfactored / 2.0)
+    assert pixel != pytest.approx(unfactored), "the factor of two is load-bearing"
+
+
+def test_pixel_size_scales_inversely_with_magnification():
+    """The *form* of the relation, independent of the constant.
+
+    Only one magnification has been measured, so this asserts what is
+    structural — doubling the magnification halves the pixel — rather than
+    pinning values that a second measurement might revise.
+    """
+    a = _pixel_size(horizontal=2560.0, magnification=25000.0)
+    b = _pixel_size(horizontal=2560.0, magnification=50000.0)
+    assert a == pytest.approx(2.0 * b)
 
 
 def test_a_specimen_scale_reading_is_rejected_by_the_bounds():

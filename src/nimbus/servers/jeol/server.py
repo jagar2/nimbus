@@ -296,28 +296,50 @@ class JEOLControl:
     #: which lands at ~4e-4 m and is caught here.
     _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
 
+    #: The measured discrepancy between what ``PixelsPerMeter`` implies and what
+    #: the instrument actually delivers. Reported 2560 px/m over a 512 px image
+    #: implies a 0.200 m reference plane; the FEMTUS scale bar says 0.100 m. So
+    #: ``PixelsPerMeter`` describes a plane at twice the true scale, and the
+    #: pixel size is half what the naive reading gives.
+    #:
+    #: Named rather than written as a bare 2.0 so that a future measurement
+    #: which finds this is not a constant — camera-length dependent, say — has
+    #: an obvious place to land, and so nobody deletes it as a stray factor.
+    #: Measured on the JEM-F200 at 50 000x on 2026-08-13; agrees to 0.11%.
+    _REFERENCE_PLANES = 2.0
+
     def _pixel_size_m(self, shape):
         """Metres per scan pixel, or None if it cannot be established.
 
         Derived from ``OutputImageInformation.PixelsPerMeter`` and the
         magnification, both of which come from calls this server already makes:
 
-            pixel_m = 1 / (PixelsPerMeter x magnification)
+            pixel_m = 1 / (REFERENCE_PLANES x PixelsPerMeter x magnification)
 
-        **Which plane PixelsPerMeter describes is the whole question**, and the
-        image plane is the reading that survives arithmetic. Taken as a
-        *specimen* scale, a typical 2560 px/m would mean 390 um pixels, absurd
-        for STEM. Taken as the image plane and divided by magnification it
-        gives fields of view of exactly 2.000, 8.000 and 40.000 um at 100k,
-        25k and 5k across 512 pixels - a 0.200 m reference, which is the plate
-        dimension magnification is defined against. Numbers landing that
-        precisely on round micrometres are not a coincidence.
+        **The factor of two is measured, not assumed, and it is the whole
+        point of this docstring.** An earlier version omitted it, reasoning
+        that ``PixelsPerMeter`` describes the image plane and that 512 px at
+        2560 px/m implies a 0.200 m reference — the plate dimension
+        magnification is nominally defined against. That produced satisfyingly
+        round fields of view (2.000, 8.000, 40.000 um at 100k, 25k, 5k) and was
+        **wrong by exactly a factor of two.**
 
-        **[verify] Not yet confirmed against a scale bar.** The check to run is
-        in tests/test_instrument_discovery.py::test_06, which prints this value
-        beside the magnification; compare it against FEMTUS at the same
-        setting. Until then, treat archived pixel sizes from JEOL as
-        provisional.
+        Measured on the JEM-F200, 2026-08-13, at 50 000x with
+        ``PixelsPerMeter = 2560``: FEMTUS reports 511.46 px = 2 um, i.e.
+        3.910e-9 m/px. The unfactored model gives 7.8125e-9. The implied
+        reference is therefore **0.100 m, not 0.200 m** — ``PixelsPerMeter``
+        describes a plane at twice the true scale. The correction agrees with
+        the scale bar to 0.11%.
+
+        The round numbers were the trap: they made a wrong model look verified.
+        Only the scale bar settled it, which is why the ``[verify]`` marker
+        existed at all.
+
+        **[verify] Confirmed at ONE magnification only** (50 000x, 512 px,
+        200 mm camera length). A second point at a different magnification
+        would confirm the *form* — that pixel size really does scale as
+        1/magnification — rather than just the constant. Until then, treat the
+        factor as empirical.
 
         Read live rather than cached, so it stays correct whether the driver
         holds PixelsPerMeter fixed when the imaging area changes (smaller scan
@@ -353,7 +375,7 @@ class JEOLControl:
         if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
             return None
 
-        pixel_size = 1.0 / (horizontal * magnification)
+        pixel_size = 1.0 / (self._REFERENCE_PLANES * horizontal * magnification)
         low, high = self._PIXEL_SIZE_BOUNDS_M
         if not (low < pixel_size < high):
             return None

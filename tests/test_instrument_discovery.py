@@ -551,19 +551,51 @@ def test_11_femtus_calibration_coefficients():
                       lambda: femtus.worksheet.get_worksheet(str(sheet_id)))
         if not isinstance(detail, dict):
             continue
-        for element in (detail.get("WorksheetElements") or [])[:3]:
-            element_id = element.get("Id") if isinstance(element, dict) else element
-            content = _try("11", f"  element {element_id!r}",
-                           lambda: femtus.worksheet.get_worksheet_element(str(element_id)))
-            if not isinstance(content, dict):
+        # The children key is ``Children``, not ``WorksheetElements`` — the
+        # first version guessed the latter, found nothing, and silently never
+        # reached a calibration on the 2026-08-13 run. Structure confirmed from
+        # that report:
+        #
+        #   get_worksheets() -> [{Id, Title, Children: [...]}]
+        #   child            -> {Id, Title, ContentSummary: {Id, ContentType}}
+        #   ContentSummary.Id -> get_image_content() / get_graph_content()
+        #
+        # The content id is what carries MeasurementInformation, so the child's
+        # own Id is the wrong thing to ask about.
+        for child in (detail.get("Children") or [])[:4]:
+            if not isinstance(child, dict):
                 continue
-            # Report any calibration found, at whatever depth it sits.
-            found = _find_calibration(content)
-            if found:
-                for path, coeffs in found:
-                    _detail(f"  CALIBRATION at {path}: {coeffs!r}")
-            else:
-                _detail(f"  no CalibrationCoefficients; keys = {sorted(content)}")
+            summary = child.get("ContentSummary") or {}
+            content_id = summary.get("Id")
+            content_type = summary.get("ContentType", "")
+            title = child.get("Title", "")
+            if not content_id:
+                _detail(f"  child {title!r} has no ContentSummary — skipped")
+                continue
+
+            # Images and graphs take different accessors; a spectrum is a
+            # graph, and the spectrum is where an ENERGY axis would appear.
+            getters = [("get_image_content", femtus.worksheet.get_image_content)]
+            if "Graph" in content_type or "Spectrum" in content_type:
+                getters.insert(
+                    0, ("get_graph_content", femtus.worksheet.get_graph_content)
+                )
+
+            for getter_name, getter in getters:
+                content = _try(
+                    "11",
+                    f"  {title!r} [{content_type}] {getter_name}",
+                    lambda g=getter, i=content_id: g(str(i)),
+                )
+                if not isinstance(content, dict):
+                    continue
+                found = _find_calibration(content)
+                if found:
+                    for path, coeffs in found:
+                        _detail(f"    CALIBRATION at {path}: {coeffs!r}")
+                else:
+                    _detail(f"    no CalibrationCoefficients; keys = {sorted(content)}")
+                break
 
 
 def _find_calibration(node, path=""):
