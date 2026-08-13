@@ -387,3 +387,120 @@ def test_the_packaged_archive_contains_the_acquisition(tmp_path):
     real = tree.get("/entry/measurement/events/event_00000/image/image_2d/real")
     assert real is not None, "packaged tree has no image data"
     assert np.asarray(real.value).shape == (16, 16)
+
+
+# --- the seam, for every experiment --------------------------------------
+#
+# The tilt-series test above caught the original bug, but three of four
+# experiments had no test pairing them with a ZarrSink at all. The same defect
+# could have recurred in point_eds, eds_map or particle_loop and nothing would
+# have noticed, because ZarrSink drops an unrecognised modality silently.
+#
+# Strict payload keys now make that loud. These assert the other half: that
+# what each experiment *sends* is what the sink actually *stores*.
+
+
+def _stored(store_dir, suffix):
+    """Paths of every array in the store whose name matches *suffix*."""
+    import zarr
+
+    found = []
+
+    def walk(node, path=""):
+        for name, child in node.groups():
+            walk(child, f"{path}/{name}")
+        for name, _arr in node.arrays():
+            if name == suffix:
+                found.append(f"{path}/{name}")
+
+    walk(zarr.open_group(str(store_dir), mode="r"))
+    return found
+
+
+def _drive(experiment, store):
+    from nimbus.experiments.eds_map import run_eds_map
+    from nimbus.experiments.multi_modal_particle import run_particle_loop
+    from nimbus.experiments.point_eds import run_point_eds
+    from nimbus.experiments.tomography import run_tilt_series
+
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    sink = ZarrSink(store)
+    common = dict(sample_id=SAMPLE, sink=sink)
+
+    if experiment == "tilt_series":
+        run_tilt_series(
+            mic, tilt_steps_radians=[0.0, 0.05], haadf_dwell=3e-6,
+            shape=(16, 16), align=False, **common
+        )
+    elif experiment == "point_eds":
+        run_point_eds(
+            mic, beam_position_m=(0.0, 0.0), shape=(16, 16), run_ed=False, **common
+        )
+    elif experiment == "eds_map":
+        run_eds_map(
+            mic, method="rastered", scan_shape=(3, 4), eds_dwell=1.0,
+            haadf_dwell=1e-5, haadf_shape=(16, 16), **common
+        )
+    elif experiment == "particle_loop":
+        run_particle_loop(
+            mic, shape=(64, 64), run_eds=False, run_ed=False, **common
+        )
+    else:  # pragma: no cover - guard against a typo in the parametrize list
+        raise AssertionError(experiment)
+
+
+#: What each experiment must leave in the store. Named per modality rather than
+#: "any array": an earlier version of this test asserted only that *something*
+#: was written, and passed when point_eds lost its image but kept its spectrum.
+_EXPECTED = {
+    "tilt_series": ["real"],                 # image per tilt step
+    "point_eds": ["real", "intensity"],      # image and spectrum
+    "eds_map": ["real", "intensity"],        # survey image and spectrum image
+    "particle_loop": ["real"],               # image per particle
+}
+
+
+@pytest.mark.parametrize("experiment", sorted(_EXPECTED))
+def test_every_experiment_writes_its_data_into_the_store(tmp_path, experiment):
+    """Each entry point must leave *its own* arrays behind, not just return.
+
+    Asserted per experiment and per modality, because the payload keys are
+    written independently at four call sites: a mismatch at one is invisible
+    from the others, and a partial loss is invisible from a bare "did anything
+    get written" check.
+    """
+    store = tmp_path / f"{experiment}.zarr"
+    _drive(experiment, store)
+
+    for signal in _EXPECTED[experiment]:
+        assert _stored(store, signal), (
+            f"{experiment} wrote no {signal!r} array into the store — the "
+            f"payload it sends is not reaching ZarrSink intact"
+        )
+
+
+@pytest.mark.parametrize("stale", ["_haadf", "haadf_image", "eds_spectrum"])
+def test_the_old_payload_keys_are_refused(tmp_path, stale):
+    """Both halves of the original bug, refused loudly rather than ignored.
+
+    ``_haadf`` is what ZarrSink used to read; ``haadf_image`` and
+    ``eds_spectrum`` are what the experiments used to send. Neither side can
+    drift back without failing.
+    """
+    snap, mic = _snapshot()
+    sink = ZarrSink(tmp_path / "s.zarr")
+    sink.open("run-1", snap)
+    with pytest.raises(ValueError, match="unknown payload key"):
+        sink.append(0, {stale: mic.acquire_haadf(3e-6, (8, 8))})
+
+
+def test_an_empty_payload_is_still_legal(tmp_path):
+    """A step that acquired nothing is a real case, not an error.
+
+    The strict check rejects *unknown* keys, never *absent* ones.
+    """
+    snap, _mic = _snapshot()
+    sink = ZarrSink(tmp_path / "s.zarr")
+    sink.open("run-1", snap)
+    sink.append(0, {})  # must not raise
+    sink.close()

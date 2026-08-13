@@ -138,6 +138,13 @@ def run_eds_map(
                     # The map carries its own survey frame and calibration, so
                     # the cube and its scale cannot be paired up wrongly here.
                     "eds_map": eds_map,
+                    # Sent explicitly as well: build_nxem_tree writes the cube
+                    # from ``eds_cube`` and the image from ``haadf``, and takes
+                    # only calibration from the map's frame. Without this the
+                    # survey image is used to scale the cube and then dropped,
+                    # so the archive has a spectrum image and no picture of
+                    # where it came from.
+                    "haadf": eds_map.haadf,
                     "metadata": map_metadata,
                     "_filename": save_basename,
                 },
