@@ -296,17 +296,6 @@ class JEOLControl:
     #: which lands at ~4e-4 m and is caught here.
     _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
 
-    #: The measured discrepancy between what ``PixelsPerMeter`` implies and what
-    #: the instrument actually delivers. Reported 2560 px/m over a 512 px image
-    #: implies a 0.200 m reference plane; the FEMTUS scale bar says 0.100 m. So
-    #: ``PixelsPerMeter`` describes a plane at twice the true scale, and the
-    #: pixel size is half what the naive reading gives.
-    #:
-    #: Named rather than written as a bare 2.0 so that a future measurement
-    #: which finds this is not a constant — camera-length dependent, say — has
-    #: an obvious place to land, and so nobody deletes it as a stray factor.
-    #: Measured on the JEM-F200 at 50 000x on 2026-08-13; agrees to 0.11%.
-    _REFERENCE_PLANES = 2.0
 
     def _pixel_size_m(self, shape):
         """Metres per scan pixel, or None if it cannot be established.
@@ -314,32 +303,39 @@ class JEOLControl:
         Derived from ``OutputImageInformation.PixelsPerMeter`` and the
         magnification, both of which come from calls this server already makes:
 
-            pixel_m = 1 / (REFERENCE_PLANES x PixelsPerMeter x magnification)
+            pixel_m = 1 / (PixelsPerMeter x magnification)
 
-        **The factor of two is measured, not assumed, and it is the whole
-        point of this docstring.** An earlier version omitted it, reasoning
-        that ``PixelsPerMeter`` describes the image plane and that 512 px at
-        2560 px/m implies a 0.200 m reference — the plate dimension
-        magnification is nominally defined against. That produced satisfyingly
-        round fields of view (2.000, 8.000, 40.000 um at 100k, 25k, 5k) and was
-        **wrong by exactly a factor of two.**
+        **Confirmed against a FEMTUS scale bar on the JEM-F200, 2026-08-13, at
+        50 000x with ``PixelsPerMeter = 2560``.** The two agree to 0.11% — but
+        only once the comparison is made correctly, and the way it can be made
+        incorrectly is worth writing down.
 
-        Measured on the JEM-F200, 2026-08-13, at 50 000x with
-        ``PixelsPerMeter = 2560``: FEMTUS reports 511.46 px = 2 um, i.e.
-        3.910e-9 m/px. The unfactored model gives 7.8125e-9. The implied
-        reference is therefore **0.100 m, not 0.200 m** — ``PixelsPerMeter``
-        describes a plane at twice the true scale. The correction agrees with
-        the scale bar to 0.11%.
+        **Compare fields of view, never pixel sizes.** A pixel size is
+        meaningless without the pixel count it belongs to. PyJEM was configured
+        at ``ImageSize`` 512 and reported 7.81e-9 m/px; FEMTUS measured
+        511.46 px = 2 um on a **1024** px image, i.e. 3.91e-9 m/px. Those differ
+        by exactly 1024/512 = 2, which is not a discrepancy at all — it is the
+        same field cut into twice as many pixels:
 
-        The round numbers were the trap: they made a wrong model look verified.
-        Only the scale bar settled it, which is why the ``[verify]`` marker
-        existed at all.
+            PyJEM  :  512 px x 7.81e-9 = 4.000 um field
+            FEMTUS : 1024 px x 3.91e-9 = 4.004 um field
 
-        **[verify] Confirmed at ONE magnification only** (50 000x, 512 px,
-        200 mm camera length). A second point at a different magnification
-        would confirm the *form* — that pixel size really does scale as
-        1/magnification — rather than just the constant. Until then, treat the
-        factor as empirical.
+        Both give a reference of ``FOV x mag`` = 0.200 m, the plate dimension
+        magnification is defined against.
+
+        Reading the factor of two as physics — and inventing a 0.100 m
+        reference plane to explain it — is a mistake that was actually made
+        here, and it survived because 1.998 looks like a real constant. It is
+        not: it is a sampling ratio.
+
+        This is also why ``PixelsPerMeter`` must be **read live** rather than
+        cached. It is reported alongside the ``ImageSize`` it describes, so the
+        formula yields the pixel size for *that* image size. Change the imaging
+        area and the reported value should change with it.
+
+        **[verify] Confirmed at ONE magnification** (50 000x, 200 mm camera
+        length). A second point would confirm the *form* — that pixel size
+        really does scale as 1/magnification.
 
         Read live rather than cached, so it stays correct whether the driver
         holds PixelsPerMeter fixed when the imaging area changes (smaller scan
@@ -375,7 +371,7 @@ class JEOLControl:
         if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
             return None
 
-        pixel_size = 1.0 / (self._REFERENCE_PLANES * horizontal * magnification)
+        pixel_size = 1.0 / (horizontal * magnification)
         low, high = self._PIXEL_SIZE_BOUNDS_M
         if not (low < pixel_size < high):
             return None
