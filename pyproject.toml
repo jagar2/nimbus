@@ -21,6 +21,20 @@ dependencies = [
 dev = ["pytest>=7"]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
+# NeXus/NXem writing and validation.
+#
+# Pinned exactly, and deliberately BARE. Do not change this to pynxtools[em]:
+# that extra pulls pyxem, which pins zarr<3.0.0, and zarr 2 has no sharding and
+# a different store format — it would silently break the v3 working store the
+# acquisition path writes. The `em` plugin is a reader for converting vendor EM
+# formats into NXem; we write NXem directly, so we are not its use case.
+#
+# Bare pynxtools supplies everything needed: the `pynx` CLI (validate,
+# inspect-appdef, generate-eln) and the ratified NXem application definition.
+nxem = ["pynxtools==0.15.0"]
+# Live working store. Note zarr>=3: v2 lacks sharding and uses a different
+# store format, and the append-during-read behaviour differs.
+zarr = ["zarr>=3", "h5py>=3"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nimbus"]

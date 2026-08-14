@@ -120,7 +120,10 @@ def test_tilt_series_snapshots_each_step():
         align=False,
     )
     reads = [n for n, _ in mic.calls if n == "get_instrument_state"]
-    assert len(reads) == 3, "expected one state read per tilt step"
+    # Three steps plus one opening snapshot: the sink writes the
+    # session-invariant half of the tree at open(), and without a snapshot
+    # there the store's entry would be an empty shell.
+    assert len(reads) == 4, "one state read per tilt step, plus the opening one"
 
 
 def test_particle_loop_snapshots_per_particle():

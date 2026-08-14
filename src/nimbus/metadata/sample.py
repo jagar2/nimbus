@@ -20,6 +20,17 @@ from typing import Protocol, runtime_checkable
 #: cannot produce a validating file, so they are named rather than implied.
 REQUIRED_SAMPLE_FIELDS: tuple[str, ...] = ("atom_types", "preparation_date")
 
+#: ``preparation_date`` must be **timezone-aware ISO-8601** — e.g.
+#: ``2026-08-08T09:00:00+00:00``. Found by validation, not by reading the
+#: schema: a bare ``2026-08-08`` is accepted by everything until the validator
+#: says "should be a timezone aware ISO8601 formatted str".
+#:
+#: This is a contract on whatever implements ``SampleSource``, including the
+#: Kadi backend in Phase 5. A date without an offset is wrong by an unknown
+#: amount once the machine that wrote it is gone, which is the same defect the
+#: acquisition timestamp already avoids.
+PREPARATION_DATE_FORMAT = "timezone-aware ISO-8601, e.g. 2026-08-08T09:00:00+00:00"
+
 
 @runtime_checkable
 class SampleSource(Protocol):

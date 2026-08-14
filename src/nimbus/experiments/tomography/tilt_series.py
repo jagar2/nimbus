@@ -49,9 +49,15 @@ from tqdm.auto import tqdm
 from ...metadata.conventions import validate_sample_id
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
-from ...microscopes.capabilities import LiveScannable, STEMImager, Tiltable
+from ...microscopes.capabilities import (
+    FocusControl,
+    LiveScannable,
+    STEMImager,
+    Tiltable,
+)
 from ...microscopes.types import HAADFFrame, StagePosition
 from ...runs import Sink, run_context, with_retries
+from ...runs.resume import discontinuity_record, read_resume_state
 from ...workflows.stage_alignment import AlignmentResult, align_to_reference
 
 
@@ -69,6 +75,59 @@ class TiltSeriesResult:
     tilt_steps_radians: tuple[float, ...]
     cumulative_alpha_radians: tuple[float, ...]
     acquisitions: list[TiltAcquisition] = field(default_factory=list)
+
+
+def _restore_for_resume(microscope, state, run, sink) -> None:
+    """Put the instrument back where the interrupted run left it.
+
+    Order matters. Position first, because alignment and focus are both
+    meaningless at the wrong coordinate; then focus, because alignment
+    cross-correlates images and a badly defocused one aligns poorly; then the
+    discontinuity record, which states what actually happened rather than what
+    was attempted.
+    """
+    restored_position = False
+    restored_focus = False
+
+    if state.stage_position:
+        # Absolute, never by replaying the tilt schedule: the deltas are
+        # relative, so replaying them from wherever the stage now sits
+        # compounds exactly the error that caused the crash.
+        current = microscope.get_stage_position()
+        target = state.stage_position
+        microscope.move_stage_by(
+            dx=target.get("x", current.x) - current.x,
+            dy=target.get("y", current.y) - current.y,
+            dz=target.get("z", current.z) - current.z,
+            da=target.get("alpha", current.alpha) - current.alpha,
+            db=target.get("beta", current.beta) - current.beta,
+        )
+        restored_position = True
+        run.log.resumed(state.completed_steps, restored_position=target)
+
+    if state.defocus is not None and isinstance(microscope, FocusControl):
+        try:
+            microscope.set_defocus(state.defocus)
+            restored_focus = True
+        except NotImplementedError:
+            # A vendor with only relative focus cannot be restored to an
+            # absolute defocus. Expected rather than exceptional — JEOL's
+            # GetDefocus returns an uncalibrated integer — so it is recorded
+            # as a fact about the run instead of failing it.
+            state.unrecoverable.append(
+                "instrument has no absolute defocus; focus not restored"
+            )
+
+    record = discontinuity_record(
+        state,
+        restored_position=restored_position,
+        restored_focus=restored_focus,
+        # Alignment happens per step in the loop below, against the sliding
+        # reference; the first resumed step realigns like any other.
+        realigned=True,
+    )
+    if sink is not None and hasattr(sink, "record_discontinuity"):
+        sink.record_discontinuity(record)
 
 
 def run_tilt_series(
@@ -93,6 +152,7 @@ def run_tilt_series(
     save_basename: str = "tilt",
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
+    resume_from: Optional[str] = None,
 ) -> TiltSeriesResult:
     """Walk a tilt schedule with optional live-scan + automated alignment.
 
@@ -141,9 +201,39 @@ def run_tilt_series(
     prev_frame: Optional[HAADFFrame] = None
     anchor_zero_frame: Optional[HAADFFrame] = None
 
+    # --- resume -----------------------------------------------------------
+    resume_state = None
+    start_step = 0
+    if resume_from is not None:
+        resume_state = read_resume_state(resume_from)
+        if not resume_state.resumable:
+            raise ValueError(
+                f"cannot resume from {resume_from}: "
+                + (
+                    "the run completed normally"
+                    if resume_state.complete
+                    else "no completed steps were found"
+                )
+                + ". Start a fresh run rather than resuming a store with "
+                "nothing to continue."
+            )
+        start_step = resume_state.completed_steps
+        run_id = run_id or resume_state.run_id
+
+    # Snapshot once up front for the store's static half. Per-step snapshots
+    # still happen in the loop; this is the session-invariant part the sink
+    # writes at open(), and without it the store's entry is a shell.
+    opening_snapshot = acquisition_metadata(
+        microscope,
+        sample_id=sample_id,
+        sample_source=sample_source,
+        parameters={"tilt_steps": len(tuple(tilt_steps_radians))},
+    )
+
     with run_context(
         "tilt_series",
         sink=sink,
+        snapshot=opening_snapshot,
         run_id=run_id,
         sample_id=sample_id,
         steps=len(tuple(tilt_steps_radians)),
@@ -159,7 +249,15 @@ def run_tilt_series(
                 lambda: microscope.stop_live_scan(),  # type: ignore[union-attr]
             )
 
+        if resume_state is not None:
+            _restore_for_resume(microscope, resume_state, run, sink)
+
         for i, delta_alpha in enumerate(tqdm(tilt_steps_radians, desc="tilt steps")):
+            # Steps already in the store are not re-acquired: the specimen has
+            # had that dose once already, and on a beam-sensitive sample doing
+            # it twice is a different experiment, not a slower one.
+            if i < start_step:
+                continue
             if use_live_scan:
                 microscope.start_live_scan(live_dwell, shape, offset)  # type: ignore[union-attr]
 

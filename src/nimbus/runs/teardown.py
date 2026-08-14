@@ -93,6 +93,11 @@ def run_context(
         yield ctx
     except BaseException as exc:
         log.failed(exc, step_index=ctx.steps_completed)
+        # Tell the sink the run did not finish, before teardown closes it.
+        # Teardown runs on both paths, so without this a crashed store is
+        # marked complete and nothing will offer to resume it.
+        if sink is not None and hasattr(sink, "mark_incomplete"):
+            sink.mark_incomplete()
         ctx._run_teardown()
         raise
     else:
