@@ -379,3 +379,23 @@ class JEOLMicroscopeBase:
         if index is None:
             return ScreenPosition.UNKNOWN
         return self.SCREEN_POSITIONS.get(int(index), ScreenPosition.UNKNOWN)
+
+    # --- detector mechanics ---------------------------------------------
+    #
+    # Pass-through: nothing to convert, and no policy. The server does the
+    # moving and the logging; the workflow decides when. Deliberately not
+    # called from ``acquire_haadf`` or ``acquire_ed`` — sequencing modalities
+    # is a workflow concern, and burying a physical motion inside an acquire
+    # call is how it stops being visible.
+
+    def get_detector_inserted(self) -> bool:
+        """Whether the HAADF is in the beam path."""
+        return bool(self._call("get_detector_inserted"))
+
+    def insert_detector(self) -> bool:
+        """Insert the HAADF. Returns the state afterwards, not the request status."""
+        return bool(self._call("insert_detector"))
+
+    def retract_detector(self) -> bool:
+        """Retract the HAADF, which the camera requires before diffraction."""
+        return bool(self._call("retract_detector"))

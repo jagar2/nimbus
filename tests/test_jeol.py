@@ -18,6 +18,7 @@ import pytest
 
 from nimbus.metadata.fields import INSTRUMENT_STATE_FIELDS
 from nimbus.microscopes.capabilities import (
+    DetectorMechanics,
     InstrumentState,
     ScreenControl,
     ScreenReadable,
@@ -391,6 +392,34 @@ def test_excluded_list_covers_the_calls_with_no_tfs_analogue():
     assert "detector.Detector.AutoZ" in EXCLUDED_CALLS
 
 
+def test_the_eds_detector_stays_excluded():
+    """The boundary that did NOT move when HAADF insert/retract was allowed.
+
+    Porting the TFS list brought both across together, but they are not the
+    same risk: the TFS entry is an EDS detector entering the column beside the
+    specimen, while a HAADF sits below it and moving it is routine. Asserted
+    positively so that "we allowed detector motion" cannot quietly grow to
+    include the EDS one.
+    """
+    assert "eds.acquisition.set_detector_status" in EXCLUDED_CALLS
+    assert "Detector3.SetPosition" in EXCLUDED_CALLS, (
+        "TEM3-level detector positioning is a different call and was not part "
+        "of the 2026-08-14 decision"
+    )
+
+
+def test_haadf_insert_and_retract_are_deliberately_allowed():
+    """Removed from the list on purpose, not lost in an edit.
+
+    The camera cannot see past an inserted HAADF, so diffraction requires
+    retracting it. Excluding the call never stopped that motion happening — it
+    only stopped it being automated, which is incompatible with unattended
+    operation.
+    """
+    assert "detector.Detector.insert" not in EXCLUDED_CALLS
+    assert "detector.Detector.retract" not in EXCLUDED_CALLS
+
+
 # --- the forced duplications stay in step --------------------------------
 
 
@@ -694,3 +723,85 @@ def test_beam_parking_now_works_once_the_pixel_size_resolves():
     beam_m = pixel_to_beam_position_m((100, 300), (512, 512), pixel)
     got = JEOLControl._beam_m_to_scan_px(optics, beam_m, (512, 512))
     assert got == (100, 300)
+
+
+# --- detector mechanics --------------------------------------------------
+#
+# Off the DO NOT TOUCH list as of 2026-08-14. Exposed as capability only: the
+# camera cannot see past an inserted HAADF, so diffraction requires retracting
+# it, and that sequencing belongs to the workflow rather than to acquire_*.
+
+
+def test_jeol_satisfies_detector_mechanics():
+    assert isinstance(_f200(), DetectorMechanics)
+
+
+def test_the_capability_is_genuinely_optional():
+    """A mock with no detector mechanics must not satisfy it.
+
+    If everything satisfied the protocol, `isinstance` would gate nothing and
+    a workflow could not tell whether moving the detector was possible.
+    """
+    from nimbus.microscopes.mock import MockMicroscope
+
+    assert not isinstance(MockMicroscope(), DetectorMechanics)
+
+
+def test_insert_and_retract_report_the_resulting_state():
+    """Not whether the request was accepted — what is true afterwards.
+
+    The service answers `{"status": "OK"}` to a request it has merely received.
+    A caller must not conclude the detector moved from that.
+    """
+    state = {"in": False}
+
+    def inserted(msg):
+        return state["in"]
+
+    def do_insert(msg):
+        state["in"] = True
+        return state["in"]
+
+    def do_retract(msg):
+        state["in"] = False
+        return state["in"]
+
+    mic = _f200(
+        get_detector_inserted=inserted,
+        insert_detector=do_insert,
+        retract_detector=do_retract,
+    )
+    assert mic.get_detector_inserted() is False
+    assert mic.insert_detector() is True
+    assert mic.get_detector_inserted() is True
+    assert mic.retract_detector() is False
+
+
+def test_acquisition_never_moves_the_detector_by_itself():
+    """The scope boundary, asserted rather than assumed.
+
+    Sequencing modalities is a workflow decision. Burying a physical motion
+    inside acquire_haadf or acquire_ed is exactly how it stops being visible,
+    and this test is what stops that drifting back in.
+    """
+    import ast
+    import pathlib
+
+    import nimbus.microscopes.jeol.base as base
+
+    tree = ast.parse(pathlib.Path(base.__file__).read_text())
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for fn in node.body:
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            if not fn.name.startswith("acquire_"):
+                continue
+            calls = {
+                n.func.attr
+                for n in ast.walk(fn)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            }
+            moved = calls & {"insert_detector", "retract_detector"}
+            assert not moved, f"{fn.name} moves the detector: {moved}"

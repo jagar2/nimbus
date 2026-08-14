@@ -267,6 +267,58 @@ class JEOLControl:
         """Screen angle index: 0 = 0 deg, 1 = 7 deg, 2 = 90 deg."""
         return int(self._det3.GetScreen())
 
+    # --- detector mechanics ---------------------------------------------
+    #
+    # Insert and retract were on the DO NOT TOUCH list until 2026-08-14. They
+    # arrived by porting the TFS list, where the equivalent call drives an EDS
+    # detector into the column beside the specimen; a HAADF sits below it and
+    # moving it is routine STEM operation. The EDS detector is still excluded.
+    #
+    # Exposed as capability only. **When** to move is a workflow decision, not
+    # this layer's: the camera cannot see past an inserted HAADF, so anything
+    # acquiring diffraction has to retract it first, and that sequencing
+    # belongs where the modalities are ordered.
+    #
+    # Every motion is logged. An uncommanded physical movement that leaves no
+    # trace is the reason these were excluded in the first place, and exposing
+    # them without a record would concede the point.
+
+    def get_detector_inserted(self):
+        """Whether the HAADF is in the beam path.
+
+        A read, and it was never made before: two on-scope sessions failed with
+        ``Select Detector is not Active!`` and the cause was assumed rather
+        than established. This is the call that settles it.
+        """
+        det, name = self._haadf()
+        state = det.get_insert_state()
+        inserted = bool(state.get("Inserted")) if isinstance(state, dict) else bool(state)
+        print("[INFO] detector %s inserted=%r (raw=%r)" % (name, inserted, state))
+        return inserted
+
+    def insert_detector(self):
+        """Insert the HAADF. Returns the resulting state, not the call's status.
+
+        Reports what is *true afterwards* rather than whether the request was
+        accepted, so a caller cannot conclude the detector moved because the
+        service said OK.
+        """
+        det, name = self._haadf()
+        print("[INFO] inserting detector %s" % (name,))
+        det.insert()
+        return self.get_detector_inserted()
+
+    def retract_detector(self):
+        """Retract the HAADF. Returns the resulting state.
+
+        Required before any camera acquisition: the detector is in the beam
+        path and diffraction cannot be recorded through it.
+        """
+        det, name = self._haadf()
+        print("[INFO] retracting detector %s" % (name,))
+        det.retract()
+        return self.get_detector_inserted()
+
     # --- imaging --------------------------------------------------------
     #
     # UNVERIFIED against an instrument. The call *names* below come from the
@@ -585,6 +637,21 @@ def _dispatch(microscope, msg, lock=None):
         return {
             "reply_message": "ok",
             "reply_data": microscope.get_screen_position(),
+        }
+    elif instruction == "get_detector_inserted":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_detector_inserted(),
+        }
+    elif instruction == "insert_detector":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.insert_detector(),
+        }
+    elif instruction == "retract_detector":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.retract_detector(),
         }
     elif instruction == "acquire_haadf":
         data = microscope.acquire_haadf(

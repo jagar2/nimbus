@@ -125,8 +125,19 @@ EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
         # screen and detector mechanics
         "Detector3.SetScreen",
         "Detector3.SetPosition",
-        "detector.Detector.insert",
-        "detector.Detector.retract",
+        # NOTE: ``detector.Detector.insert`` / ``.retract`` were here and were
+        # removed deliberately (2026-08-14). They arrived by porting the TFS
+        # list, where ``tia.XrayServer().Insert(...)`` is an *EDS* detector
+        # entering the column beside the specimen. A HAADF sits below the
+        # specimen and moving it is routine STEM operation — and it is not
+        # optional: the camera cannot see past an inserted HAADF, so
+        # diffraction requires retracting it. Excluding the call did not make
+        # that motion stop happening, only stop being automated, which is
+        # incompatible with unattended operation.
+        #
+        # The EDS detector stays excluded below. Insert and retract are exposed
+        # as a capability; *when* to move is a workflow decision, not this
+        # layer's.
         "eds.acquisition.set_detector_status",
         # vacuum and cryogen
         "VACUUM3.SetPegMonitorSw",

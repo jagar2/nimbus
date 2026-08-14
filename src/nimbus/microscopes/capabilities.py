@@ -169,3 +169,29 @@ class ScreenControl(ScreenReadable, Protocol):
     def screen_up(self) -> None: ...
 
     def screen_down(self) -> None: ...
+
+
+@runtime_checkable
+class DetectorMechanics(Protocol):
+    """Can move the HAADF detector in and out of the beam path.
+
+    Optional and vendor-specific: JEOL exposes it, TFS does not. Gate with
+    ``isinstance`` like every other optional capability here.
+
+    Separate from ``STEMImager`` on purpose. Acquiring a HAADF frame and moving
+    the detector that acquires it are different powers, and a vendor may have
+    the first without the second — the same reason ``ScreenReadable`` was split
+    from ``ScreenControl`` when JEOL arrived.
+
+    **This exists because the modalities conflict.** An inserted HAADF sits in
+    the beam path, so the camera cannot see past it and diffraction requires
+    retracting it first. Any workflow acquiring both has to sequence that, and
+    sequencing is the workflow's decision — this protocol only provides the
+    means.
+    """
+
+    def get_detector_inserted(self) -> bool: ...
+
+    def insert_detector(self) -> bool: ...
+
+    def retract_detector(self) -> bool: ...

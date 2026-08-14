@@ -266,6 +266,49 @@ def test_04b_defocus_unit_via_a_known_change():
 # --- 6. pixel size -------------------------------------------------------
 
 
+def test_05_detector_insertion_state():
+    """Is the HAADF actually in the beam path?
+
+    **The check that should have existed two sessions ago.** ``test_07`` has
+    failed twice with ``Select Detector is not Active!``, and the cause was
+    assumed to be a retracted detector — never established. That string admits
+    at least four readings: retracted; inserted but not selected; selected but
+    not enabled; or a scan-mode problem (the settings dump showed
+    ``scanMode = 1``, Spot).
+
+    This is a read. ``get_insert_state()`` was never called by anything, which
+    is why the question stayed open through two instrument sessions.
+
+    **If this reports Inserted: True, insertion was never the problem** and the
+    real cause is still unfound — which is the more valuable outcome, because
+    it falsifies the standing hypothesis instead of confirming it.
+    """
+    from PyJEM import detector
+
+    _report("5", "HAADF insertion state", "see detail below")
+
+    names = _try("5", "get_attached_detector()", detector.get_attached_detector)
+    if not names:
+        _detail("no detectors attached — nothing to check")
+        return
+
+    for wanted in ("HAADF", "ADF", "DF"):
+        if wanted in names:
+            det = detector.Detector(wanted)
+            state = _try("5", f"{wanted}.get_insert_state()", det.get_insert_state)
+            if isinstance(state, dict) and "Inserted" in state:
+                inserted = bool(state["Inserted"])
+                _detail(f"{'=> INSERTED' if inserted else '=> RETRACTED':28} ({wanted})")
+                if not inserted:
+                    _detail("test_07 will fail: insert it, or call insert_detector()")
+                else:
+                    _detail("insertion is NOT the cause of the test_07 failures —")
+                    _detail("look at detector SELECTION or scanMode instead")
+            break
+    else:
+        _detail(f"no HAADF-like detector among {names!r}")
+
+
 def test_06_pixel_size_inputs():
     """Metres per scan pixel. Currently the biggest blocker.
 
