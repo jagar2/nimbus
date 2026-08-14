@@ -29,6 +29,8 @@ import sys
 
 import zmq
 
+from ..runlock import RunLock
+
 # PyJEM imports are guarded so this module stays importable on a development
 # machine, exactly as the TFS server guards comtypes. Constructing JEOLControl
 # still fails without PyJEM, which is correct: only the TEM PC should.
@@ -406,8 +408,38 @@ class JEOLControl:
         det.livestop()
 
 
-def _dispatch(microscope, msg):
+#: Instructions that only read state. Everything else drives the instrument —
+#: including acquisitions, which move the beam and occupy the detector — and so
+#: requires ownership.
+_READ_ONLY = frozenset(
+    {
+        "ping",
+        "identify",
+        "get_stage_pos",
+        "get_instrument_state",
+        "get_screen_position",
+        "lock_status",
+    }
+)
+
+
+def _dispatch(microscope, msg, lock=None):
     instruction = msg.get("type")
+    client_id = msg.get("client_id")
+
+    if lock is not None:
+        if instruction == "acquire_lock":
+            return {
+                "reply_message": "ok",
+                "reply_data": lock.acquire(client_id, msg.get("info")),
+            }
+        if instruction == "release_lock":
+            return {"reply_message": "ok", "reply_data": lock.release(client_id)}
+        if instruction == "lock_status":
+            return {"reply_message": "ok", "reply_data": lock.status()}
+        if instruction not in _READ_ONLY:
+            lock.require(client_id)
+
     if instruction == "ping":
         return {"reply_message": "pinged", "reply_data": None}
     elif instruction == "identify":
@@ -472,6 +504,7 @@ def main(model, port=7002, offline=False):
         )
 
     microscope = JEOLControl(model, offline=offline)
+    lock = RunLock()
     info = microscope.identify()
     ctx = zmq.Context()
     socket = ctx.socket(zmq.REP)
@@ -505,7 +538,7 @@ def main(model, port=7002, offline=False):
     while True:
         message = pickle.loads(socket.recv())
         try:
-            reply = _dispatch(microscope, message)
+            reply = _dispatch(microscope, message, lock)
         except Exception as exc:
             reply = {
                 "reply_message": "error: %s: %s" % (type(exc).__name__, exc),

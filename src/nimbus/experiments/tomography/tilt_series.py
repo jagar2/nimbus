@@ -51,6 +51,7 @@ from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import LiveScannable, STEMImager, Tiltable
 from ...microscopes.types import HAADFFrame, StagePosition
+from ...runs import Sink, run_context, with_retries
 from ...workflows.stage_alignment import AlignmentResult, align_to_reference
 
 
@@ -90,6 +91,8 @@ def run_tilt_series(
     zero_anchor_tolerance_rad: float = 5e-3,   # ~0.3 degrees
     save_dir: Optional[str] = None,
     save_basename: str = "tilt",
+    sink: Optional[Sink] = None,
+    run_id: Optional[str] = None,
 ) -> TiltSeriesResult:
     """Walk a tilt schedule with optional live-scan + automated alignment.
 
@@ -138,100 +141,146 @@ def run_tilt_series(
     prev_frame: Optional[HAADFFrame] = None
     anchor_zero_frame: Optional[HAADFFrame] = None
 
-    for i, delta_alpha in enumerate(tqdm(tilt_steps_radians, desc="tilt steps")):
+    with run_context(
+        "tilt_series",
+        sink=sink,
+        run_id=run_id,
+        sample_id=sample_id,
+        steps=len(tuple(tilt_steps_radians)),
+    ) as run:
+        # Registered once, before the loop, rather than paired with each
+        # start_live_scan inside it. A stop registered inside the loop would
+        # only cover the iteration that registered it, and the failure this
+        # phase exists to prevent is precisely the one that happens at step 40
+        # of 60 with the scan running.
         if use_live_scan:
-            microscope.start_live_scan(live_dwell, shape, offset)  # type: ignore[union-attr]
+            run.on_teardown(
+                "stop_live_scan",
+                lambda: microscope.stop_live_scan(),  # type: ignore[union-attr]
+            )
 
-        if delta_alpha != 0.0:
-            microscope.move_stage_by(da=float(delta_alpha), speed=tilt_speed)
+        for i, delta_alpha in enumerate(tqdm(tilt_steps_radians, desc="tilt steps")):
+            if use_live_scan:
+                microscope.start_live_scan(live_dwell, shape, offset)  # type: ignore[union-attr]
 
-        if settle_seconds > 0:
-            time.sleep(settle_seconds)
+            if delta_alpha != 0.0:
+                microscope.move_stage_by(da=float(delta_alpha), speed=tilt_speed)
 
-        if use_live_scan:
-            microscope.stop_live_scan()  # type: ignore[union-attr]
+            if settle_seconds > 0:
+                time.sleep(settle_seconds)
 
-        frame = microscope.acquire_haadf(haadf_dwell, shape, offset)
-        cum_alpha = cumulative[i]
+            if use_live_scan:
+                microscope.stop_live_scan()  # type: ignore[union-attr]
 
-        alignment: Optional[AlignmentResult] = None
-        if align and prev_frame is not None:
-            # Pick reference: anchor-to-zero when cumulative α is back
-            # at zero and an anchor frame is available; sliding otherwise.
-            use_anchor = (
+            # Retried on a transient failure: losing step 40 of a 60-step
+            # series to a momentary detector dropout costs the whole series,
+            # since the tilt schedule cannot be resumed mid-flight yet.
+            # ``classify`` decides what counts as transient — a stage limiter
+            # is not retried, because retrying drives further into the limit.
+            frame = with_retries(
+                lambda: microscope.acquire_haadf(haadf_dwell, shape, offset),
+                on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
+            )
+            cum_alpha = cumulative[i]
+            run.log.step(i, alpha_rad=float(cum_alpha))
+
+            alignment: Optional[AlignmentResult] = None
+            if align and prev_frame is not None:
+                # Pick reference: anchor-to-zero when cumulative α is back
+                # at zero and an anchor frame is available; sliding otherwise.
+                use_anchor = (
+                    anchor_to_initial_zero
+                    and anchor_zero_frame is not None
+                    and abs(cum_alpha) < zero_anchor_tolerance_rad
+                )
+                reference = anchor_zero_frame if use_anchor else prev_frame
+                alignment = align_to_reference(
+                    microscope,
+                    reference=reference,  # type: ignore[arg-type]
+                    dwell=haadf_dwell,
+                    shape=shape,
+                    offset=offset,
+                    tolerance_m=alignment_tolerance_m,
+                    max_corrections=alignment_max_corrections,
+                    speed=tilt_speed,
+                )
+                frame = alignment.final_frame
+
+            # Cache the first frame at α≈0 as the anchor for later returns.
+            if (
                 anchor_to_initial_zero
-                and anchor_zero_frame is not None
+                and anchor_zero_frame is None
                 and abs(cum_alpha) < zero_anchor_tolerance_rad
-            )
-            reference = anchor_zero_frame if use_anchor else prev_frame
-            alignment = align_to_reference(
+            ):
+                anchor_zero_frame = frame
+
+            position = microscope.get_stage_position()
+
+            # Snapshot here, immediately after the frame is acquired — not inside
+            # the save block below. Saving happens after the acquisition, so a
+            # snapshot taken there describes the instrument slightly *after* the
+            # measurement it claims to document. Per step, because the stage,
+            # focus and thermal state all differ at every tilt.
+            step_metadata = acquisition_metadata(
                 microscope,
-                reference=reference,  # type: ignore[arg-type]
-                dwell=haadf_dwell,
-                shape=shape,
-                offset=offset,
-                tolerance_m=alignment_tolerance_m,
-                max_corrections=alignment_max_corrections,
-                speed=tilt_speed,
+                sample_id=sample_id,
+                sample_source=sample_source,
+                parameters={
+                    "tilt_index": i,
+                    "alpha_radians": float(position.alpha),
+                    "alpha_degrees": float(np.rad2deg(position.alpha)),
+                    "stage_x_m": float(position.x),
+                    "stage_y_m": float(position.y),
+                    "stage_z_m": float(position.z),
+                    "stage_beta_radians": float(position.beta),
+                    "haadf_dwell_s": haadf_dwell,
+                    "alignment_corrective_moves": (
+                        alignment.corrective_moves if alignment is not None else None
+                    ),
+                    "alignment_residual_m": (
+                        list(alignment.residual_shift_m) if alignment is not None else None
+                    ),
+                },
             )
-            frame = alignment.final_frame
 
-        # Cache the first frame at α≈0 as the anchor for later returns.
-        if (
-            anchor_to_initial_zero
-            and anchor_zero_frame is None
-            and abs(cum_alpha) < zero_anchor_tolerance_rad
-        ):
-            anchor_zero_frame = frame
-
-        position = microscope.get_stage_position()
-
-        # Snapshot here, immediately after the frame is acquired — not inside
-        # the save block below. Saving happens after the acquisition, so a
-        # snapshot taken there describes the instrument slightly *after* the
-        # measurement it claims to document. Per step, because the stage,
-        # focus and thermal state all differ at every tilt.
-        step_metadata = acquisition_metadata(
-            microscope,
-            sample_id=sample_id,
-            sample_source=sample_source,
-            parameters={
-                "tilt_index": i,
-                "alpha_radians": float(position.alpha),
-                "alpha_degrees": float(np.rad2deg(position.alpha)),
-                "stage_x_m": float(position.x),
-                "stage_y_m": float(position.y),
-                "stage_z_m": float(position.z),
-                "stage_beta_radians": float(position.beta),
-                "haadf_dwell_s": haadf_dwell,
-                "alignment_corrective_moves": (
-                    alignment.corrective_moves if alignment is not None else None
-                ),
-                "alignment_residual_m": (
-                    list(alignment.residual_shift_m) if alignment is not None else None
-                ),
-            },
-        )
-
-        acq = TiltAcquisition(
-            tilt_index=i,
-            alpha_radians=float(position.alpha),
-            stage_position=position,
-            haadf=frame,
-            alignment=alignment,
-        )
-        result.acquisitions.append(acq)
-        prev_frame = frame
-
-        if save_dir is not None:
-            from ...datasave.save import save_quantem
-
-            save_quantem(
-                str(Path(save_dir) / f"{save_basename}_{i:03d}_alpha{np.rad2deg(position.alpha):+06.2f}deg.zip"),
-                haadf_image=frame.image,
-                pixel_to_m=frame.pixel_size_m,
-                metadata=step_metadata,
-                mode="o",
+            acq = TiltAcquisition(
+                tilt_index=i,
+                alpha_radians=float(position.alpha),
+                stage_position=position,
+                haadf=frame,
+                alignment=alignment,
             )
+            result.acquisitions.append(acq)
+            prev_frame = frame
+
+            # The sink is offered every step. Callers who pass none get the
+            # inline save below exactly as before — the seam changes where
+            # data *can* go, not where it currently does.
+            if sink is not None:
+                sink.append(
+                    i,
+                    {
+                        "haadf_image": frame.image,
+                        "pixel_to_m": frame.pixel_size_m,
+                        "metadata": step_metadata,
+                        "_filename": (
+                            f"{save_basename}_{i:03d}"
+                            f"_alpha{np.rad2deg(position.alpha):+06.2f}deg"
+                        ),
+                    },
+                )
+
+            if save_dir is not None:
+                from ...datasave.save import save_quantem
+
+                save_quantem(
+                    str(Path(save_dir) / f"{save_basename}_{i:03d}_alpha{np.rad2deg(position.alpha):+06.2f}deg.zip"),
+                    haadf_image=frame.image,
+                    pixel_to_m=frame.pixel_size_m,
+                    metadata=step_metadata,
+                    mode="o",
+                )
+
+            run.step_done()
 
     return result

@@ -35,6 +35,7 @@ from ...microscopes.types import (
     HAADFFrame,
 )
 from ...processing.particle_finding import ParticleFinding
+from ...runs import Sink, run_context, with_retries
 
 
 @dataclass(slots=True)
@@ -224,6 +225,8 @@ def run_particle_loop(
     ed_binning: int = 2,
     save_dir: Optional[str] = None,
     save_basename: str = "particle",
+    sink: Optional[Sink] = None,
+    run_id: Optional[str] = None,
 ) -> ParticleLoopResult:
     """Survey HAADF → particle finding → per-particle multi-modal acquisition.
 
@@ -287,80 +290,116 @@ def run_particle_loop(
     # applied to that array at acquire time, so the array is what knows.
     rot90_k = survey.survey.rot90_k
 
-    for i, (y, x, _r) in enumerate(tqdm(blobs, desc="particles")):
-        beam_x_m, beam_y_m = _pixel_to_beam_position_m(
-            (y, x), shape, survey.survey.pixel_size_m, rot90_k=rot90_k
-        )
-
-        # HAADF re-acquire with beam parked at the particle.
-        haadf = microscope.acquire_haadf(
-            dwell=per_particle_haadf_dwell,
-            shape=shape,
-            offset=offset,
-            park_beam_at=(beam_x_m, beam_y_m),
-        )
-
-        eds: Optional[EDSSpectrum] = None
-        if run_eds:
-            eds = microscope.acquire_eds(  # type: ignore[union-attr]
-                beam_position=(beam_x_m, beam_y_m),
-                dwell=eds_dwell,
-                dispersion_index=dispersion_index,
-                spot_size=spot_size,
+    with run_context(
+        "particle_loop",
+        sink=sink,
+        run_id=run_id,
+        sample_id=sample_id,
+        particles=len(blobs),
+    ) as run:
+        for i, (y, x, _r) in enumerate(tqdm(blobs, desc="particles")):
+            beam_x_m, beam_y_m = _pixel_to_beam_position_m(
+                (y, x), shape, survey.survey.pixel_size_m, rot90_k=rot90_k
             )
 
-        ed: Optional[DiffractionFrame] = None
-        if run_ed:
-            ed = microscope.acquire_ed(  # type: ignore[union-attr]
-                exposure=ed_exposure,
-                image_size=ed_image_size,
-                binning=ed_binning,
-                spot_size=spot_size,
+            run.log.step(i, pixel=(int(y), int(x)))
+
+            # HAADF re-acquire with beam parked at the particle, retried on a
+            # transient failure. A detector dropout on particle 12 of 200
+            # should not discard the other 188, and ``classify`` decides what
+            # counts as transient rather than this loop guessing.
+            haadf = with_retries(
+                lambda: microscope.acquire_haadf(
+                    dwell=per_particle_haadf_dwell,
+                    shape=shape,
+                    offset=offset,
+                    park_beam_at=(beam_x_m, beam_y_m),
+                ),
+                on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
             )
 
-        acq = ParticleAcquisition(
-            particle_index=i,
-            beam_position_m=(beam_x_m, beam_y_m),
-            pixel_position=(y, x),
-            haadf=haadf,
-            eds=eds,
-            ed=ed,
-        )
-        result.acquisitions.append(acq)
+            eds: Optional[EDSSpectrum] = None
+            if run_eds:
+                eds = microscope.acquire_eds(  # type: ignore[union-attr]
+                    beam_position=(beam_x_m, beam_y_m),
+                    dwell=eds_dwell,
+                    dispersion_index=dispersion_index,
+                    spot_size=spot_size,
+                )
 
-        # Snapshot immediately after this particle's acquisition, before the
-        # beam moves to the next one — not inside the save block, which runs
-        # later and would describe a slightly different instant.
-        particle_metadata = acquisition_metadata(
-            microscope,
-            sample_id=sample_id,
-            sample_source=sample_source,
-            parameters={
-                "particle_index": i,
-                "beam_position_m": (beam_x_m, beam_y_m),
-                "pixel_position": (int(y), int(x)),
-                "survey_dwell_s": survey_dwell,
-                "haadf_dwell_s": per_particle_haadf_dwell,
-                "eds_dwell_s": eds_dwell if run_eds else None,
-                "dispersion_index": dispersion_index if run_eds else None,
-                "ed_exposure_s": ed_exposure if run_ed else None,
-                "spot_size": spot_size,
-            },
-        )
+            ed: Optional[DiffractionFrame] = None
+            if run_ed:
+                ed = microscope.acquire_ed(  # type: ignore[union-attr]
+                    exposure=ed_exposure,
+                    image_size=ed_image_size,
+                    binning=ed_binning,
+                    spot_size=spot_size,
+                )
 
-        if save_dir is not None:
-            from ...datasave.save import save_quantem
-
-            save_quantem(
-                str(Path(save_dir) / f"{save_basename}_{i:04d}.zip"),
-                haadf_image=haadf.image,
-                pixel_to_m=haadf.pixel_size_m,
-                eds_spectrum=eds.counts if eds is not None else None,
-                dispersion_ev=eds.dispersion_ev if eds is not None else None,
-                ed_image=ed.image if ed is not None else None,
-                pixel_to_inv_nm=ed.pixel_to_inv_nm if ed is not None else None,
-                metadata=particle_metadata,
-                mode="o",
+            acq = ParticleAcquisition(
+                particle_index=i,
+                beam_position_m=(beam_x_m, beam_y_m),
+                pixel_position=(y, x),
+                haadf=haadf,
+                eds=eds,
+                ed=ed,
             )
+            result.acquisitions.append(acq)
+
+            # Snapshot immediately after this particle's acquisition, before the
+            # beam moves to the next one — not inside the save block, which runs
+            # later and would describe a slightly different instant.
+            particle_metadata = acquisition_metadata(
+                microscope,
+                sample_id=sample_id,
+                sample_source=sample_source,
+                parameters={
+                    "particle_index": i,
+                    "beam_position_m": (beam_x_m, beam_y_m),
+                    "pixel_position": (int(y), int(x)),
+                    "survey_dwell_s": survey_dwell,
+                    "haadf_dwell_s": per_particle_haadf_dwell,
+                    "eds_dwell_s": eds_dwell if run_eds else None,
+                    "dispersion_index": dispersion_index if run_eds else None,
+                    "ed_exposure_s": ed_exposure if run_ed else None,
+                    "spot_size": spot_size,
+                },
+            )
+
+            if sink is not None:
+                sink.append(
+                    i,
+                    {
+                        "haadf_image": haadf.image,
+                        "pixel_to_m": haadf.pixel_size_m,
+                        "eds_spectrum": eds.counts if eds is not None else None,
+                        "dispersion_ev": (
+                            eds.dispersion_ev if eds is not None else None
+                        ),
+                        "ed_image": ed.image if ed is not None else None,
+                        "pixel_to_inv_nm": (
+                            ed.pixel_to_inv_nm if ed is not None else None
+                        ),
+                        "metadata": particle_metadata,
+                        "_filename": f"{save_basename}_{i:04d}",
+                    },
+                )
+
+            if save_dir is not None:
+                from ...datasave.save import save_quantem
+
+                save_quantem(
+                    str(Path(save_dir) / f"{save_basename}_{i:04d}.zip"),
+                    haadf_image=haadf.image,
+                    pixel_to_m=haadf.pixel_size_m,
+                    eds_spectrum=eds.counts if eds is not None else None,
+                    dispersion_ev=eds.dispersion_ev if eds is not None else None,
+                    ed_image=ed.image if ed is not None else None,
+                    pixel_to_inv_nm=ed.pixel_to_inv_nm if ed is not None else None,
+                    metadata=particle_metadata,
+                    mode="o",
+                )
+
+            run.step_done()
 
     return result

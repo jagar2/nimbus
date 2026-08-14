@@ -434,13 +434,15 @@ def test_every_route_the_client_calls_is_served():
     )
 
 
-def test_no_dead_routes_on_the_server():
-    """The other direction: a handler nobody calls is dead weight.
+#: Routes the transport issues directly rather than through the client's
+#: ``_call``: the connect handshake and the ownership protocol. They are not
+#: dead, they simply belong to a lower layer.
+_TRANSPORT_ROUTES = {"ping", "acquire_lock", "release_lock", "lock_status"}
 
-    'ping' is exempt — the transport's connect handshake uses it directly
-    rather than through _call.
-    """
-    unused = _server_routes() - _client_routes() - {"ping"}
+
+def test_no_dead_routes_on_the_server():
+    """The other direction: a handler nobody calls is dead weight."""
+    unused = _server_routes() - _client_routes() - _TRANSPORT_ROUTES
     assert not unused, f"server implements routes nothing calls: {sorted(unused)}"
 
 
