@@ -21,6 +21,16 @@ from .tree import Group
 from .zarr_store import STORE_ATTRS, consolidate, _write_group
 
 
+#: Every key a payload may carry. Four modalities, plus two sink-control keys.
+#:
+#: ``metadata`` is the per-step snapshot; ``_filename`` is ``QuantemSink``'s
+#: naming hint, which every experiment passes to whichever sink it has and this
+#: one ignores. Both are tolerated so a payload works unchanged across sinks.
+KNOWN_PAYLOAD_KEYS = frozenset(
+    {"haadf", "eds", "eds_map", "diffraction", "metadata", "_filename"}
+)
+
+
 class ZarrSink:
     """Writes an NXem-layout Zarr store, one event group per acquisition."""
 
@@ -96,15 +106,47 @@ class ZarrSink:
         if self._root is None:
             raise RuntimeError("append() before open()")
 
+        # Unknown keys are refused rather than ignored, and this is the whole
+        # point. A misspelled or stale modality key used to read as ``None``,
+        # so the event was written with no data, the store still consolidated,
+        # ``package()`` still succeeded and the ``.nxs`` still validated —
+        # because NXem requires no modality. Silence there cost an entire
+        # acquisition. QuantemSink already fails loudly on a bad key, since it
+        # splats into ``save_quantem``; this makes the two agree.
+        #
+        # Only *unknown* keys are rejected, never *absent* ones: a step that
+        # acquired nothing is legitimate, and ``append(i, {})`` stays valid.
+        unknown = set(payload) - KNOWN_PAYLOAD_KEYS
+        if unknown:
+            raise ValueError(
+                "unknown payload key(s) %s — a modality the sink does not know "
+                "would be silently dropped and the run would archive no data. "
+                "Accepted keys: %s"
+                % (sorted(unknown), sorted(KNOWN_PAYLOAD_KEYS))
+            )
+
         # Per-step snapshot when the caller supplied one, so an event group
         # describes the instrument at *its* moment rather than the run's start.
         step_snapshot = payload.get("metadata") or self.snapshot or {}
+
+        # Modalities are keyed by name and carry the **typed objects** from
+        # microscopes/types.py, which are self-describing: HAADFFrame knows its
+        # own pixel size, EDSSpectrum its own dispersion. Flat kwargs would
+        # split one acquisition into pieces that can drift apart — an image
+        # from one step with a calibration from another is a silent error that
+        # a typed object cannot express.
+        #
+        # No leading underscore: this is the public contract between an
+        # experiment and any sink, not sink-internal state. Underscores are
+        # reserved for genuine sink control (``_filename``). The underscored
+        # names this replaced were read here and set nowhere, so every real run
+        # wrote metadata and no data at all.
         step_tree = build_nxem_tree(
             step_snapshot,
-            haadf=payload.get("_haadf"),
-            eds_spectrum=payload.get("_eds"),
-            eds_cube=payload.get("_eds_map"),
-            diffraction=payload.get("_diffraction"),
+            haadf=payload.get("haadf"),
+            eds_spectrum=payload.get("eds"),
+            eds_cube=payload.get("eds_map"),
+            diffraction=payload.get("diffraction"),
         )
         event = step_tree.get("/entry/measurement/event")
         if not isinstance(event, Group):

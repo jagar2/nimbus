@@ -123,8 +123,52 @@ class QuantemSink:
 
         name = payload.pop("_filename", None) or f"{self.basename}_{step_index:04d}"
         path = str(Path(self.save_dir) / f"{name}.zip")
-        save_quantem(path, mode="o", **payload)
+        save_quantem(path, mode="o", **_quantem_kwargs(payload))
         self.written.append(path)
 
     def close(self) -> None:
         self.closed = True
+
+
+def _quantem_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+    """Typed acquisition objects -> ``save_quantem``'s flat signature.
+
+    The one place the impedance mismatch lives. Payloads carry self-describing
+    objects (``HAADFFrame`` knows its own pixel size); ``save_quantem`` predates
+    them and takes arrays plus loose calibration scalars. Unpacking here rather
+    than at each call site means four experiments no longer destructure their
+    own frames — and, more importantly, that adding a modality changes one
+    function instead of every sink.
+
+    Unrecognised keys pass through untouched, so ``metadata`` and any future
+    ``save_quantem`` argument keep working without a change here.
+    """
+    mapping = {
+        "haadf": (("haadf_image", "image"), ("pixel_to_m", "pixel_size_m")),
+        "eds": (("eds_spectrum", "counts"), ("dispersion_ev", "dispersion_ev")),
+        "diffraction": (("ed_image", "image"), ("pixel_to_inv_nm", "pixel_to_inv_nm")),
+        "eds_map": (("eds_cube", "cube"), ("eds_cube_dispersion_ev", "dispersion_ev")),
+    }
+
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        spec = mapping.get(key)
+        if spec is None:
+            out[key] = value
+            continue
+        if value is None:
+            continue
+        for kwarg, attribute in spec:
+            out[kwarg] = getattr(value, attribute)
+
+    # An EDSMap carries its own survey frame, and save_quantem wants that
+    # calibration as separate arguments. Taken from the map's own frame rather
+    # than a sibling payload key, so the cube and its scale cannot disagree.
+    eds_map = payload.get("eds_map")
+    haadf = getattr(eds_map, "haadf", None) if eds_map is not None else None
+    if haadf is not None:
+        out.setdefault("eds_cube_pixel_to_m", haadf.pixel_size_m)
+        out.setdefault("haadf_image", haadf.image)
+        out.setdefault("pixel_to_m", haadf.pixel_size_m)
+
+    return out

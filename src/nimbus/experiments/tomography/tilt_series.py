@@ -358,8 +358,7 @@ def run_tilt_series(
                 sink.append(
                     i,
                     {
-                        "haadf_image": frame.image,
-                        "pixel_to_m": frame.pixel_size_m,
+                        "haadf": frame,
                         "metadata": step_metadata,
                         "_filename": (
                             f"{save_basename}_{i:03d}"

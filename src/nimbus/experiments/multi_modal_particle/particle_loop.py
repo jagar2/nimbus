@@ -370,16 +370,9 @@ def run_particle_loop(
                 sink.append(
                     i,
                     {
-                        "haadf_image": haadf.image,
-                        "pixel_to_m": haadf.pixel_size_m,
-                        "eds_spectrum": eds.counts if eds is not None else None,
-                        "dispersion_ev": (
-                            eds.dispersion_ev if eds is not None else None
-                        ),
-                        "ed_image": ed.image if ed is not None else None,
-                        "pixel_to_inv_nm": (
-                            ed.pixel_to_inv_nm if ed is not None else None
-                        ),
+                        "haadf": haadf,
+                        "eds": eds,
+                        "diffraction": ed,
                         "metadata": particle_metadata,
                         "_filename": f"{save_basename}_{i:04d}",
                     },
