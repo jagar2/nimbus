@@ -20,6 +20,9 @@ from typing import Optional
 import numpy as np
 from tqdm.auto import tqdm
 
+from ...metadata.conventions import validate_sample_id
+from ...metadata.sample import SampleSource
+from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import (
     Diffractor,
     EDSSpectrometer,
@@ -198,6 +201,8 @@ _pixel_to_beam_position_m = pixel_to_beam_position_m
 def run_particle_loop(
     microscope: STEMImager,  # also EDSSpectrometer; Diffractor required only when run_ed=True
     *,
+    sample_id: str,
+    sample_source: SampleSource | None = None,
     survey: Optional[ParticleSurvey] = None,
     particle_indices: Optional[list[int]] = None,
     # Survey + detection params — used only when ``survey`` is None.
@@ -238,6 +243,10 @@ def run_particle_loop(
     If ``save_dir`` is provided, one quantem archive per particle is
     written as ``<save_dir>/<save_basename>_{i}.zip``.
     """
+    # Fail before the instrument is touched: a malformed join key found
+    # after an hour-long acquisition is an hour wasted.
+    validate_sample_id(sample_id)
+
     if run_eds and not isinstance(microscope, EDSSpectrometer):
         raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
     if run_ed and not isinstance(microscope, Diffractor):
@@ -274,7 +283,9 @@ def run_particle_loop(
     if save_dir is not None:
         Path(save_dir).mkdir(parents=True, exist_ok=True)
 
-    rot90_k = int(getattr(microscope, "HAADF_ROT90_K", 0))
+    # From the survey frame itself, not the instrument: the rotation was
+    # applied to that array at acquire time, so the array is what knows.
+    rot90_k = survey.survey.rot90_k
 
     for i, (y, x, _r) in enumerate(tqdm(blobs, desc="particles")):
         beam_x_m, beam_y_m = _pixel_to_beam_position_m(
@@ -317,6 +328,26 @@ def run_particle_loop(
         )
         result.acquisitions.append(acq)
 
+        # Snapshot immediately after this particle's acquisition, before the
+        # beam moves to the next one — not inside the save block, which runs
+        # later and would describe a slightly different instant.
+        particle_metadata = acquisition_metadata(
+            microscope,
+            sample_id=sample_id,
+            sample_source=sample_source,
+            parameters={
+                "particle_index": i,
+                "beam_position_m": (beam_x_m, beam_y_m),
+                "pixel_position": (int(y), int(x)),
+                "survey_dwell_s": survey_dwell,
+                "haadf_dwell_s": per_particle_haadf_dwell,
+                "eds_dwell_s": eds_dwell if run_eds else None,
+                "dispersion_index": dispersion_index if run_eds else None,
+                "ed_exposure_s": ed_exposure if run_ed else None,
+                "spot_size": spot_size,
+            },
+        )
+
         if save_dir is not None:
             from ...datasave.save import save_quantem
 
@@ -328,17 +359,7 @@ def run_particle_loop(
                 dispersion_ev=eds.dispersion_ev if eds is not None else None,
                 ed_image=ed.image if ed is not None else None,
                 pixel_to_inv_nm=ed.pixel_to_inv_nm if ed is not None else None,
-                metadata={
-                    "particle_index": i,
-                    "beam_position_m": (beam_x_m, beam_y_m),
-                    "pixel_position": (int(y), int(x)),
-                    "survey_dwell_s": survey_dwell,
-                    "haadf_dwell_s": per_particle_haadf_dwell,
-                    "eds_dwell_s": eds_dwell if run_eds else None,
-                    "dispersion_index": dispersion_index if run_eds else None,
-                    "ed_exposure_s": ed_exposure if run_ed else None,
-                    "spot_size": spot_size,
-                },
+                metadata=particle_metadata,
                 mode="o",
             )
 

@@ -4,6 +4,7 @@ from typing import Any
 
 import numpy as np
 
+from ...metadata.fields import empty_state
 from ..transport import Transport
 from ..types import (
     DiffractionFrame,
@@ -93,6 +94,29 @@ class TFSMicroscopeBase:
     def change_defocus(self, df_m: float) -> float:
         return float(self._call("change_defocus", df=df_m))
 
+    def get_defocus(self) -> float:
+        """Current defocus in metres.
+
+        Reads ``Projection.Defocus``, the same COM property the two setters
+        already read in order to return their new value — so this path is
+        proven against the instrument even though the getter is new.
+        """
+        return float(self._call("get_defocus"))
+
+    def get_instrument_state(self) -> dict[str, object]:
+        """Full scalar state in one round trip.
+
+        One call rather than a dozen: the snapshot must describe a single
+        moment, and each round trip is a different moment. The server fills
+        what it can read and returns ``None`` for the rest, so the reply always
+        carries every key in ``INSTRUMENT_STATE_FIELDS``.
+        """
+        state = empty_state()
+        reply = self._call("get_instrument_state")
+        if reply:
+            state.update(reply)
+        return state
+
     def set_stem_magnification(self, mag: float) -> float:
         if self.STEM_MAGNIFICATIONS and mag not in self.STEM_MAGNIFICATIONS:
             raise ValueError(
@@ -121,7 +145,15 @@ class TFSMicroscopeBase:
         image, cal_x, _cal_y, unit = data
         if self.HAADF_ROT90_K:
             image = np.rot90(image, k=self.HAADF_ROT90_K)
-        return HAADFFrame(image=image, pixel_size_m=float(cal_x), unit=str(unit))
+        # Record the rotation on the frame, not just in the class constant:
+        # the array has been rotated, so the frame must be able to say so
+        # without anyone having to ask this client afterwards.
+        return HAADFFrame(
+            image=image,
+            pixel_size_m=float(cal_x),
+            unit=str(unit),
+            rot90_k=int(self.HAADF_ROT90_K),
+        )
 
     def pixel_to_beam_position_m(
         self,

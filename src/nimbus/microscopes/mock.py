@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..metadata.fields import empty_state
 from .types import (
     DiffractionFrame,
     EDSMap,
@@ -72,6 +73,41 @@ class MockMicroscope:
         self._defocus += float(df_m)
         return self._defocus
 
+    def get_defocus(self) -> float:
+        self._record("get_defocus")
+        return self._defocus
+
+    def get_instrument_state(self) -> dict[str, object]:
+        """Every field in the canonical set, in one call.
+
+        The mock supplies plausible values for everything, which makes it the
+        *upper bound* on what a snapshot can contain — real instruments will
+        return ``None`` for some of these, and that difference is the point of
+        the Phase 1 null list. ``eds_*`` stay ``None`` here because the mock has
+        no EDS analyser state to report; that models a real partial case rather
+        than pretending completeness.
+        """
+        self._record("get_instrument_state")
+        state = empty_state()
+        state.update(
+            {
+                "defocus": self._defocus,
+                "magnification": self._mag,
+                "camera_length": 0.115,
+                "semi_convergence_angle": 0.0177,
+                "field_of_view": 1.2e-7,
+                "probe": 3,
+                "probe_current": 5.0e-11,
+                "rotation": 0.0,
+                "high_tension": 300_000.0,
+                "screen_current": 1.0e-9,
+                "dwell_time": 3e-6,
+                "detector_gain": 1000,
+                "detector_offset": 2000,
+            }
+        )
+        return state
+
     def set_stem_magnification(self, mag: float) -> float:
         self._record("set_stem_magnification", mag=mag)
         self._mag = float(mag)
@@ -102,7 +138,12 @@ class MockMicroscope:
             1.0
             + 0.5 * np.sqrt(q) * self._rng.standard_normal(shape).astype(np.float32)
         )
-        return HAADFFrame(image=image, pixel_size_m=1e-9, unit="m")
+        return HAADFFrame(
+            image=image,
+            pixel_size_m=1e-9,
+            unit="m",
+            rot90_k=int(getattr(self, "HAADF_ROT90_K", 0)),
+        )
 
     def start_live_scan(
         self,

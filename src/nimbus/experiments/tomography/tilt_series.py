@@ -46,6 +46,9 @@ from typing import Optional, Sequence
 import numpy as np
 from tqdm.auto import tqdm
 
+from ...metadata.conventions import validate_sample_id
+from ...metadata.sample import SampleSource
+from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import LiveScannable, STEMImager, Tiltable
 from ...microscopes.types import HAADFFrame, StagePosition
 from ...workflows.stage_alignment import AlignmentResult, align_to_reference
@@ -70,6 +73,8 @@ class TiltSeriesResult:
 def run_tilt_series(
     microscope: STEMImager,  # also Tiltable; also LiveScannable if use_live_scan=True
     *,
+    sample_id: str,
+    sample_source: SampleSource | None = None,
     tilt_steps_radians: Sequence[float],
     haadf_dwell: float = 3e-6,
     shape: tuple[int, int] = (512, 512),
@@ -112,6 +117,10 @@ def run_tilt_series(
     zero_anchor_tolerance_rad
         Angular tolerance for treating cumulative α as ≈0. ~0.3° default.
     """
+    # Fail before the instrument is touched: a malformed join key found
+    # after an hour-long acquisition is an hour wasted.
+    validate_sample_id(sample_id)
+
     if not isinstance(microscope, Tiltable):
         raise TypeError("run_tilt_series requires a Tiltable microscope.")
     if use_live_scan and not isinstance(microscope, LiveScannable):
@@ -176,6 +185,34 @@ def run_tilt_series(
             anchor_zero_frame = frame
 
         position = microscope.get_stage_position()
+
+        # Snapshot here, immediately after the frame is acquired — not inside
+        # the save block below. Saving happens after the acquisition, so a
+        # snapshot taken there describes the instrument slightly *after* the
+        # measurement it claims to document. Per step, because the stage,
+        # focus and thermal state all differ at every tilt.
+        step_metadata = acquisition_metadata(
+            microscope,
+            sample_id=sample_id,
+            sample_source=sample_source,
+            parameters={
+                "tilt_index": i,
+                "alpha_radians": float(position.alpha),
+                "alpha_degrees": float(np.rad2deg(position.alpha)),
+                "stage_x_m": float(position.x),
+                "stage_y_m": float(position.y),
+                "stage_z_m": float(position.z),
+                "stage_beta_radians": float(position.beta),
+                "haadf_dwell_s": haadf_dwell,
+                "alignment_corrective_moves": (
+                    alignment.corrective_moves if alignment is not None else None
+                ),
+                "alignment_residual_m": (
+                    list(alignment.residual_shift_m) if alignment is not None else None
+                ),
+            },
+        )
+
         acq = TiltAcquisition(
             tilt_index=i,
             alpha_radians=float(position.alpha),
@@ -193,22 +230,7 @@ def run_tilt_series(
                 str(Path(save_dir) / f"{save_basename}_{i:03d}_alpha{np.rad2deg(position.alpha):+06.2f}deg.zip"),
                 haadf_image=frame.image,
                 pixel_to_m=frame.pixel_size_m,
-                metadata={
-                    "tilt_index": i,
-                    "alpha_radians": float(position.alpha),
-                    "alpha_degrees": float(np.rad2deg(position.alpha)),
-                    "stage_x_m": float(position.x),
-                    "stage_y_m": float(position.y),
-                    "stage_z_m": float(position.z),
-                    "stage_beta_radians": float(position.beta),
-                    "haadf_dwell_s": haadf_dwell,
-                    "alignment_corrective_moves": (
-                        alignment.corrective_moves if alignment is not None else None
-                    ),
-                    "alignment_residual_m": (
-                        list(alignment.residual_shift_m) if alignment is not None else None
-                    ),
-                },
+                metadata=step_metadata,
                 mode="o",
             )
 

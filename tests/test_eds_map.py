@@ -153,6 +153,7 @@ def test_run_eds_map_dispatches_to_both_mechanisms():
     rastered_mic = MockMicroscope(rng=np.random.default_rng(0))
     m_a = run_eds_map(
         rastered_mic,
+        sample_id="fkf-test-20260808-01",
         method="rastered",
         scan_shape=(3, 4),
         eds_dwell=1.0,
@@ -165,6 +166,7 @@ def test_run_eds_map_dispatches_to_both_mechanisms():
     native_mic = MockMicroscope(rng=np.random.default_rng(0))
     m_b = run_eds_map(
         native_mic,
+        sample_id="fkf-test-20260808-01",
         method="native",
         scan_shape=(3, 4),
         eds_dwell=1.0,
@@ -180,4 +182,4 @@ def test_run_eds_map_rejects_bad_method():
 
     mic = MockMicroscope(rng=np.random.default_rng(0))
     with pytest.raises(ValueError):
-        run_eds_map(mic, method="bogus")
+        run_eds_map(mic, sample_id="fkf-test-20260808-01", method="bogus")
