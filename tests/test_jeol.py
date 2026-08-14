@@ -1,0 +1,480 @@
+"""JEOL adapter: units, model identity, and what is deliberately absent.
+
+Everything here runs against ``InProcessTransport`` with hand-written fakes —
+no PyJEM, no instrument. That is not a limitation to apologise for: it is the
+only way these tests run anywhere, since PyJEM is licensed, single-computer,
+and may not leave its Country of Installation.
+
+The one thing these cannot prove is that the *server's* PyJEM calls are right.
+Those need the instrument (Phase 3B).
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from nimbus.metadata.fields import INSTRUMENT_STATE_FIELDS
+from nimbus.microscopes.capabilities import (
+    InstrumentState,
+    ScreenControl,
+    ScreenReadable,
+    Tiltable,
+)
+from nimbus.microscopes.jeol import ARM200FMicroscope, F200Microscope
+from nimbus.microscopes.jeol.base import (
+    GunMismatchError,
+    JEOLMicroscopeBase,
+    deg_to_rad,
+    m_to_nm,
+    nm_to_m,
+    s_to_us,
+)
+from nimbus.microscopes.jeol.models import (
+    EXCLUDED_CALLS,
+    MODELS,
+    emitter_type_for,
+    model_spec,
+)
+from nimbus.microscopes.transport import InProcessTransport
+from nimbus.microscopes.types import ScreenPosition
+
+# gun 12 = CFEG (ARM200F type) — valid for both declared models
+_GUN_CFEG = 12
+_GUN_PLAIN_FEG = 3
+_GUN_ARM300F = 13
+
+
+def _handlers(*, model="f200", gun=_GUN_CFEG, **extra):
+    base = {
+        "identify": lambda msg: {"model": model, "gun_type": gun, "offline": True},
+    }
+    base.update(extra)
+    return base
+
+
+def _f200(**kw):
+    return F200Microscope(InProcessTransport(_handlers(**kw)))
+
+
+# --- identity ------------------------------------------------------------
+
+
+def test_connect_verifies_model_and_gun():
+    mic = _f200()
+    assert mic.gun_type == _GUN_CFEG
+    assert mic.emitter_type == "cold_field_emission"
+
+
+def test_wrong_server_model_refuses_to_connect():
+    """An F200 client pointed at an ARM200F server must not proceed."""
+    with pytest.raises(GunMismatchError, match="arm200f"):
+        _f200(model="arm200f")
+
+
+def test_unexpected_gun_refuses_to_connect():
+    """A gun this model never has means something is wrong. Stop."""
+    with pytest.raises(GunMismatchError, match="gun type"):
+        _f200(gun=_GUN_ARM300F)
+
+
+def test_mismatch_message_names_both_values():
+    """The error has to say what was declared AND what was found."""
+    with pytest.raises(GunMismatchError) as exc:
+        _f200(gun=_GUN_ARM300F)
+    text = str(exc.value)
+    assert "f200" in text
+    assert "13" in text or "ARM300F" in text
+
+
+def test_f200_accepts_either_feg_flavour_for_now():
+    """Which FEG the F200 reports is unknown until read on the instrument."""
+    for gun in (_GUN_PLAIN_FEG, _GUN_CFEG):
+        mic = _f200(gun=gun)
+        assert mic.gun_type == gun
+
+
+def test_arm200f_is_a_real_second_model():
+    """A model layer with one implementation is hardcoding with extra steps."""
+    mic = ARM200FMicroscope(
+        InProcessTransport(_handlers(model="arm200f", gun=_GUN_CFEG))
+    )
+    assert mic.MODEL.has_six_axis_stage is True
+    assert F200Microscope.MODEL.has_six_axis_stage is False
+    assert mic.MODEL is not F200Microscope.MODEL
+
+
+def test_arm200f_rejects_a_plain_feg():
+    """The ARM200F guns are enumerated; a generic FEG is not one of them."""
+    with pytest.raises(GunMismatchError):
+        ARM200FMicroscope(
+            InProcessTransport(_handlers(model="arm200f", gun=_GUN_PLAIN_FEG))
+        )
+
+
+def test_base_class_alone_is_not_usable():
+    with pytest.raises(TypeError, match="MODEL"):
+        JEOLMicroscopeBase(InProcessTransport(_handlers()))
+
+
+def test_gun_type_fills_the_required_nxem_emitter_type():
+    """NXem requires electron_source/emitter_type; this is where it comes from."""
+    assert emitter_type_for(11) == "thermionic_field_emission"
+    assert emitter_type_for(12) == "cold_field_emission"
+    assert emitter_type_for(3) == "field_emission"
+    assert emitter_type_for(999) is None, "unknown guns must not be guessed"
+
+
+# --- protocol conformance ------------------------------------------------
+
+
+def test_satisfies_the_acquisition_protocols():
+    mic = _f200()
+    assert isinstance(mic, Tiltable)
+    assert isinstance(mic, InstrumentState)
+    assert isinstance(mic, ScreenReadable)
+
+
+def test_can_read_the_screen_but_not_drive_it():
+    """The capability split that the second vendor forced.
+
+    ``Detector3.SetScreen`` is on the DO NOT TOUCH list, so JEOL must never
+    move the screen — but it can report where it is, and the snapshot needs
+    that. Before ScreenReadable was split out, JEOL failed a combined protocol
+    and the archive recorded 'cannot read the screen', which was untrue.
+    """
+    mic = _f200()
+    assert isinstance(mic, ScreenReadable)
+    assert not isinstance(mic, ScreenControl), (
+        "JEOL must not expose screen drive: SetScreen is excluded"
+    )
+
+
+def test_tfs_still_satisfies_the_stronger_protocol():
+    """The split must not weaken the vendor that could already do both."""
+    from nimbus.microscopes.mock import MockMicroscope
+
+    assert isinstance(MockMicroscope(), ScreenControl)
+    assert isinstance(MockMicroscope(), ScreenReadable)
+
+
+def test_the_snapshot_records_a_jeol_screen_rather_than_a_false_null():
+    """The bug the split fixes, asserted end to end."""
+    from nimbus.metadata.snapshot import acquisition_snapshot
+
+    mic = _f200(
+        get_screen_position=lambda msg: 2,
+        get_instrument_state=lambda msg: {"magnification": 91000.0},
+        get_stage_pos=lambda msg: [0.0, 0.0, 0.0, 0.0, 0.0],
+    )
+    snap = acquisition_snapshot(mic, sample_id="fkf-test-20260808-01")
+    assert snap["screen_position"] == str(ScreenPosition.UP)
+    assert "screen_position" not in snap.get("unavailable_reasons", {})
+
+
+# --- units at the boundary ----------------------------------------------
+
+
+def test_stage_position_is_converted_to_metres_and_radians():
+    """JEOL reports nm and degrees; nimbus is metres and radians."""
+    mic = _f200(get_stage_pos=lambda msg: [1000.0, -2000.0, 500.0, 15.0, -3.0])
+    pos = mic.get_stage_position()
+    assert pos.x == pytest.approx(1e-6)  # 1000 nm
+    assert pos.y == pytest.approx(-2e-6)
+    assert pos.z == pytest.approx(5e-7)
+    assert pos.alpha == pytest.approx(math.radians(15.0))
+    assert pos.beta == pytest.approx(math.radians(-3.0))
+
+
+def test_stage_move_sends_vendor_units_on_the_wire():
+    """The protocol takes metres/radians; the wire must carry nm/degrees."""
+    sent = {}
+
+    def move(msg):
+        sent.update(msg)
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+
+    mic = _f200(move_stage_delta=move)
+    mic.move_stage_by(dx=1e-6, da=math.radians(2.0))
+
+    assert sent["dX"] == pytest.approx(1000.0), "metres must become nanometres"
+    assert sent["dA"] == pytest.approx(2.0), "radians must become degrees"
+
+
+def test_dwell_is_seconds_at_the_protocol_and_microseconds_on_the_wire():
+    sent = {}
+
+    def acquire(msg):
+        sent.update(msg)
+        return (np.zeros((4, 4), dtype=np.int16), 1e-9)
+
+    mic = _f200(acquire_haadf=acquire)
+    mic.acquire_haadf(dwell=3e-6, shape=(4, 4))
+    assert sent["dwell_us"] == pytest.approx(3.0)
+
+
+def test_conversion_helpers_round_trip():
+    assert nm_to_m(m_to_nm(1.5e-7)) == pytest.approx(1.5e-7)
+    assert deg_to_rad(90.0) == pytest.approx(math.pi / 2)
+    assert s_to_us(1e-6) == pytest.approx(1.0)
+    assert nm_to_m(None) is None, "None must survive conversion, not become 0"
+
+
+def test_acquired_frame_records_its_rotation():
+    mic = _f200(acquire_haadf=lambda msg: (np.zeros((4, 4), dtype=np.int16), 2e-9))
+    frame = mic.acquire_haadf(dwell=1e-6, shape=(4, 4))
+    assert frame.rot90_k == F200Microscope.HAADF_ROT90_K
+    assert frame.pixel_size_m == pytest.approx(2e-9)
+    assert frame.unit == "m"
+
+
+# --- beam positioning ----------------------------------------------------
+
+
+def test_beam_position_crosses_the_wire_in_metres():
+    """The protocol is metres end to end; pixels are a server-side detail.
+
+    Only the server knows the live imaging area and pixel calibration, so it
+    resolves metres to scan pixels. The client must not send pixels, or the
+    two sides would each need the calibration and could disagree.
+    """
+    sent = {}
+
+    def acquire(msg):
+        sent.update(msg)
+        return (np.zeros((64, 64), dtype=np.int16), 1e-9)
+
+    mic = _f200(acquire_haadf=acquire)
+    mic.acquire_haadf(dwell=1e-6, shape=(64, 64), park_beam_at=(10e-9, 20e-9))
+
+    assert sent["beam_m"] == (10e-9, 20e-9)
+    assert "spot_xy" not in sent, "pixels are the server's business, not the wire's"
+
+
+class _FakeControl:
+    """Enough of JEOLControl to exercise its coordinate maths without PyJEM."""
+
+    def __init__(self, pixel_size):
+        self._pixel_size = pixel_size
+
+    def _pixel_size_m(self, shape):
+        return self._pixel_size
+
+
+def test_server_beam_conversion_inverts_the_geometry_helper():
+    """metres -> pixels on the server must undo pixel_to_beam_position_m.
+
+    Asserted rather than assumed: if these two drift apart, the beam parks
+    somewhere plausible and the spectrum comes from the wrong feature, which
+    no downstream check would catch.
+    """
+    from nimbus.microscopes.geometry import pixel_to_beam_position_m
+    from nimbus.servers.jeol.server import JEOLControl
+
+    shape, pixel_size = (128, 128), 1e-9
+    for original_px in [(30, 90), (0, 0), (64, 64), (127, 5)]:
+        beam_m = pixel_to_beam_position_m(original_px, shape, pixel_size)
+        got = JEOLControl._beam_m_to_scan_px(_FakeControl(pixel_size), beam_m, shape)
+        assert got == original_px, f"round trip failed for {original_px}"
+
+
+def test_server_refuses_to_park_the_beam_without_a_pixel_size():
+    """Refusing beats guessing: a guessed position acquires from the wrong place
+    and still looks like a successful acquisition."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="pixel size"):
+        JEOLControl._beam_m_to_scan_px(_FakeControl(None), (0.0, 0.0), (8, 8))
+
+
+# --- instrument state ----------------------------------------------------
+
+
+def test_state_returns_every_field_and_converts_vendor_units():
+    mic = _f200(
+        get_instrument_state=lambda msg: {
+            "magnification": 91000.0,
+            "high_tension": 200_000.0,
+            "camera_length_nm": 1.15e8,  # 115 mm
+            "rotation_deg": 90.0,
+            "probe_current_ua": 0.05,
+            "_unavailable": {"eds_dead_time": "no acquisition running"},
+        }
+    )
+    state = mic.get_instrument_state()
+
+    assert set(INSTRUMENT_STATE_FIELDS) <= set(state)
+    assert state["magnification"] == pytest.approx(91000.0)
+    assert state["camera_length"] == pytest.approx(0.115)
+    assert state["rotation"] == pytest.approx(math.pi / 2)
+    assert state["probe_current"] == pytest.approx(5e-8)  # 0.05 uA
+    assert state["_unavailable"]["eds_dead_time"] == "no acquisition running"
+
+
+def test_raw_defocus_is_not_written_into_a_metre_typed_field():
+    """NXem types defocus as NX_LENGTH. An uncalibrated integer is not one.
+
+    The value is preserved with a reason rather than silently converted by an
+    invented factor — which would put a plausible, wrong length in every
+    archive.
+    """
+    mic = _f200(get_instrument_state=lambda msg: {"defocus_raw": 32768})
+    state = mic.get_instrument_state()
+    assert state["defocus"] is None
+    reason = state["_unavailable"]["defocus"]
+    assert "32768" in reason and "NX_LENGTH" in reason
+
+
+def test_get_defocus_refuses_rather_than_inventing_metres():
+    mic = _f200()
+    with pytest.raises(NotImplementedError, match="not metres"):
+        mic.get_defocus()
+
+
+# --- screen --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "index, expected",
+    [
+        (0, ScreenPosition.DOWN),
+        (1, ScreenPosition.UNKNOWN),  # 7 degrees — no nimbus equivalent
+        (2, ScreenPosition.UP),
+        (99, ScreenPosition.UNKNOWN),
+    ],
+)
+def test_screen_positions_map_without_collapsing_the_middle_state(index, expected):
+    """JEOL has three screen angles; nimbus has two.
+
+    The 7-degree state maps to UNKNOWN rather than DOWN on purpose: it is a
+    real, distinguishable position and recording it as DOWN would be a false
+    statement in the archive.
+    """
+    mic = _f200(get_screen_position=lambda msg: index)
+    assert mic.get_screen_position() is expected
+
+
+# --- safety --------------------------------------------------------------
+
+
+def test_no_excluded_call_is_wired_into_the_client_or_server():
+    """Enforced, not merely omitted.
+
+    A client that happens not to call SetOrg today is one refactor away from
+    calling it, so the exclusion list is asserted against the source.
+    """
+    from pathlib import Path
+
+    import nimbus.microscopes.jeol as jeol_pkg
+    import nimbus.servers.jeol as jeol_server_pkg
+
+    sources = []
+    for pkg in (jeol_pkg, jeol_server_pkg):
+        for path in Path(pkg.__file__).parent.glob("*.py"):
+            sources.append((path.name, path.read_text()))
+
+    for excluded in EXCLUDED_CALLS:
+        method = excluded.rsplit(".", 1)[-1]
+        for name, text in sources:
+            if name == "models.py":
+                continue  # the list itself lives here
+            assert f".{method}(" not in text, (
+                f"{name} calls {excluded}, which is on the DO NOT TOUCH list"
+            )
+
+
+def test_excluded_list_covers_the_calls_with_no_tfs_analogue():
+    """Two entries would be missed by porting the TFS list across."""
+    assert "Stage3.SetOrg" in EXCLUDED_CALLS
+    assert "detector.Detector.AutoZ" in EXCLUDED_CALLS
+
+
+# --- the forced duplications stay in step --------------------------------
+
+
+def _client_routes() -> set[str]:
+    """Every RPC route name the JEOL client sends."""
+    import re
+    from pathlib import Path
+
+    import nimbus.microscopes.jeol as pkg
+
+    routes: set[str] = set()
+    for path in Path(pkg.__file__).parent.glob("*.py"):
+        routes |= set(re.findall(r'_call\(\s*"([a-z_]+)"', path.read_text()))
+    return routes
+
+
+def _server_routes() -> set[str]:
+    """Every RPC route name the JEOL server answers."""
+    import re
+    from pathlib import Path
+
+    import nimbus.servers.jeol.server as server
+
+    text = Path(server.__file__).read_text()
+    return set(re.findall(r'instruction == "([a-z_]+)"', text))
+
+
+def test_every_route_the_client_calls_is_served():
+    """Client and server must agree on the wire, and nothing enforces that.
+
+    The two halves live in different packages and cannot import each other —
+    the server deliberately imports nothing from nimbus so it can run on a
+    constrained Python. So a client route with no server handler is invisible
+    until someone connects to real hardware, which is the worst possible time
+    to discover it. This test is the only thing standing between those.
+    """
+    missing = _client_routes() - _server_routes()
+    assert not missing, (
+        f"the client calls routes the server does not implement: "
+        f"{sorted(missing)}. Add a handler in servers/jeol/server.py::_dispatch."
+    )
+
+
+def test_no_dead_routes_on_the_server():
+    """The other direction: a handler nobody calls is dead weight.
+
+    'ping' is exempt — the transport's connect handshake uses it directly
+    rather than through _call.
+    """
+    unused = _server_routes() - _client_routes() - {"ping"}
+    assert not unused, f"server implements routes nothing calls: {sorted(unused)}"
+
+
+def test_server_model_list_matches_the_client_registry():
+    """The server cannot import nimbus, so the list exists twice."""
+    from nimbus.servers.jeol.server import _MODELS
+
+    assert set(_MODELS) == set(MODELS)
+
+
+def test_server_state_fields_match_the_canonical_list():
+    from nimbus.servers.jeol.server import _INSTRUMENT_STATE_FIELDS
+
+    assert _INSTRUMENT_STATE_FIELDS == INSTRUMENT_STATE_FIELDS
+
+
+def test_unknown_model_names_the_declared_ones():
+    with pytest.raises(KeyError, match="declared models"):
+        model_spec("titan")
+
+
+# --- PyJEM, only where it exists -----------------------------------------
+
+
+def test_offline_stubs_if_a_licensed_install_is_present():
+    """Runs only where PyJEM is installed.
+
+    Skipped rather than vendored: the licence forbids reproducing any part of
+    it and forbids taking it out of the Country of Installation, so this can
+    never be a CI-guaranteed test.
+    """
+    TEM3 = pytest.importorskip(
+        "PyJEM.offline.TEM3", reason="no licensed PyJEM install on this machine"
+    )
+    assert TEM3.connect() is True
+    gun = TEM3.GUN3()
+    assert isinstance(gun.GetGunTypeEx(), int)

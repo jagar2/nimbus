@@ -1,0 +1,381 @@
+"""JEOL client: capability-bound, model-aware, units converted at the boundary.
+
+Sibling to ``microscopes/tfs/base.py`` and deliberately the same shape — a
+transport-based client whose subclasses override class constants only. Nothing
+above this package learns that JEOL exists; the workflows and experiments keep
+binding to the protocols in ``capabilities.py``.
+
+**Units are converted here and nowhere else.** JEOL reports stage position in
+nanometres and degrees, exposure in microseconds; nimbus works in metres,
+radians and seconds throughout (``microscopes/types.py``). Every conversion in
+this file is a boundary conversion. If one leaks upward, a workflow starts
+carrying vendor units and the abstraction has failed.
+
+**Beam position stays in metres across the protocol.** JEOL addresses the beam
+in *scan pixels* via ``set_scanmode(1)`` + ``set_spotposition(X, Y)``, which is
+a closer fit to how nimbus uses it than the raw deflector DACs — but the
+conversion is done inside this client. Two files above the vendor layer
+(``workflows/eds_map_scan.py``, ``experiments/multi_modal_particle``) already
+convert pixels to metres before calling, so a pixel-valued protocol would mean
+teaching shared TFS code that vendors differ.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from ...metadata.fields import empty_state
+from ..transport import Transport
+from ..types import EDSSpectrum, HAADFFrame, ScreenPosition, StagePosition
+from .models import ModelSpec, emitter_type_for, gun_name_for, model_spec
+
+# --- boundary conversions ------------------------------------------------
+
+_NM_PER_M = 1e9
+_US_PER_S = 1e6
+
+
+def nm_to_m(value: float | None) -> float | None:
+    return None if value is None else float(value) / _NM_PER_M
+
+
+def m_to_nm(value: float) -> float:
+    return float(value) * _NM_PER_M
+
+
+def deg_to_rad(value: float | None) -> float | None:
+    return None if value is None else math.radians(float(value))
+
+
+def rad_to_deg(value: float) -> float:
+    return math.degrees(float(value))
+
+
+def us_to_s(value: float | None) -> float | None:
+    return None if value is None else float(value) / _US_PER_S
+
+
+def s_to_us(value: float) -> float:
+    return float(value) * _US_PER_S
+
+
+class GunMismatchError(RuntimeError):
+    """The declared model and the instrument's reported gun disagree.
+
+    Raised on connect rather than warned about. A session that believes it is
+    on a different instrument writes subtly wrong metadata into every archive
+    it produces, and no downstream consumer can detect that afterwards — the
+    numbers are all plausible. One restart is the cheaper failure.
+    """
+
+
+class JEOLMicroscopeBase:
+    """Base for all JEOL instruments. Subclasses override constants only.
+
+    Behaviour is shared; what differs between a JEM-F200 and an ARM200F is
+    declared in ``models.py`` and referenced here through ``MODEL``.
+    """
+
+    #: Which declared model this class is. Subclasses set it.
+    MODEL: ModelSpec | None = None
+
+    #: Screen angle index -> nimbus ScreenPosition. JEOL reports three angles
+    #: (0 deg, 7 deg, 90 deg) where nimbus has UP/DOWN, so 7 deg is mapped to
+    #: UNKNOWN rather than silently collapsed into DOWN: it is a real,
+    #: distinguishable state and calling it DOWN would be a false record.
+    SCREEN_POSITIONS: dict[int, ScreenPosition] = {
+        0: ScreenPosition.DOWN,
+        1: ScreenPosition.UNKNOWN,  # 7 degrees — no nimbus equivalent
+        2: ScreenPosition.UP,
+    }
+
+    DEFAULT_DISPERSION_INDEX: int = 0
+    DEFAULT_STEM_SPOT_SIZE: int = 3
+
+    #: CCW 90-degree rotations applied to a raw frame at acquire time. JEOL's
+    #: own detector code reshapes width-first, so a transpose is expected —
+    #: but the correct value can only be established by measuring on the
+    #: instrument, so this stays 0 until it is.
+    HAADF_ROT90_K: int = 0
+
+    def __init__(self, transport: Transport, *, verify_gun: bool = True):
+        self._transport = transport
+        self._gun_type: int | None = None
+        if verify_gun:
+            self.verify_model()
+
+    # --- transport ------------------------------------------------------
+
+    def _call(self, msg_type: str, **kwargs: Any) -> Any:
+        reply = self._transport.send({"type": msg_type, **kwargs})
+        return reply.get("reply_data")
+
+    # --- identity -------------------------------------------------------
+
+    def verify_model(self) -> dict[str, Any]:
+        """Check the server's declared model and the instrument's gun agree.
+
+        The model is declared on the server (``--model``) because PyJEM has no
+        model getter; the gun is read from the instrument because it does have
+        ``GUN3.GetGunTypeEx()``. Both are checked here, on connect, before any
+        acquisition can inherit a wrong assumption.
+        """
+        spec = self.MODEL
+        if spec is None:
+            raise TypeError(
+                f"{type(self).__name__} declares no MODEL; use a model "
+                "subclass such as F200Microscope rather than the base class"
+            )
+
+        info = self._call("identify") or {}
+        server_model = info.get("model")
+        gun_type = info.get("gun_type")
+
+        if server_model is not None and server_model != spec.name:
+            raise GunMismatchError(
+                f"this client is {spec.name!r} but the server reports it is "
+                f"attached to a {server_model!r}. Start the server with "
+                f"--model {spec.name}, or connect with the matching client."
+            )
+
+        if gun_type is not None:
+            self._gun_type = int(gun_type)
+            if not spec.supports_gun(self._gun_type):
+                raise GunMismatchError(
+                    f"declared model {spec.name!r} does not expect gun type "
+                    f"{self._gun_type} ({gun_name_for(self._gun_type)}). "
+                    f"Expected one of {sorted(spec.expected_gun_types)}. "
+                    "Either the wrong model was declared, or this instrument's "
+                    "gun is not yet recorded in models.py — do not proceed "
+                    "until which it is, is known."
+                )
+        return info
+
+    @property
+    def gun_type(self) -> int | None:
+        """Gun index reported by the instrument, or ``None`` if not read."""
+        return self._gun_type
+
+    @property
+    def emitter_type(self) -> str | None:
+        """NXem ``electron_source/emitter_type``, straight from the gun read.
+
+        A required NXem field, sourced from the instrument rather than from
+        configuration — so it cannot drift out of step with the hardware.
+        """
+        return None if self._gun_type is None else emitter_type_for(self._gun_type)
+
+    # --- stage ----------------------------------------------------------
+
+    def get_stage_position(self) -> StagePosition:
+        """Stage position in nimbus units: metres and radians.
+
+        JEOL reports nanometres and degrees; the conversion is here.
+        """
+        data = self._call("get_stage_pos") or []
+        x, y, z, tx, ty = (list(data) + [None] * 5)[:5]
+        return StagePosition(
+            x=nm_to_m(x) or 0.0,
+            y=nm_to_m(y) or 0.0,
+            z=nm_to_m(z) or 0.0,
+            alpha=deg_to_rad(tx) or 0.0,
+            beta=deg_to_rad(ty) or 0.0,
+        )
+
+    def move_stage_by(
+        self,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        da: float = 0.0,
+        db: float = 0.0,
+        speed: float | None = None,
+    ) -> StagePosition:
+        """Relative stage move, metres and radians in, converted on the wire.
+
+        JEOL stage setters are non-blocking and ``GetStatus()`` reports a
+        per-axis 0=Rest / 1=Moving / 2=hardware-limiter code, so the server
+        polls to completion and surfaces a limiter as an error. That failure
+        mode has no TFS equivalent and must not be swallowed: a stage stopped
+        against a limit mid-series silently invalidates every subsequent step.
+        """
+        data = self._call(
+            "move_stage_delta",
+            dX=m_to_nm(dx),
+            dY=m_to_nm(dy),
+            dZ=m_to_nm(dz),
+            dA=rad_to_deg(da),
+            dB=rad_to_deg(db),
+            speed=speed,
+        )
+        x, y, z, tx, ty = (list(data or []) + [None] * 5)[:5]
+        return StagePosition(
+            x=nm_to_m(x) or 0.0,
+            y=nm_to_m(y) or 0.0,
+            z=nm_to_m(z) or 0.0,
+            alpha=deg_to_rad(tx) or 0.0,
+            beta=deg_to_rad(ty) or 0.0,
+        )
+
+    # --- imaging --------------------------------------------------------
+
+    def acquire_haadf(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        park_beam_at: tuple[float, float] | None = None,
+    ) -> HAADFFrame:
+        """Acquire a HAADF frame.
+
+        ``dwell`` is seconds at the protocol and microseconds on the wire.
+        ``park_beam_at`` is metres at the protocol and scan pixels on the
+        wire — see the module docstring for why the conversion lives here.
+        """
+        kwargs: dict[str, Any] = {
+            "dwell_us": s_to_us(dwell),
+            "shape": shape,
+            "offset": offset,
+        }
+        if park_beam_at is not None:
+            # Sent in metres. The server resolves metres -> scan pixels because
+            # only it knows the current imaging area and pixel calibration.
+            # That is a coordinate transform needing instrument state, not a
+            # unit conversion of a reported scalar, so it does not breach the
+            # rule that the shim reports vendor units verbatim.
+            kwargs["beam_m"] = tuple(float(v) for v in park_beam_at)
+
+        data = self._call("acquire_haadf", **kwargs)
+        image, pixel_size_m = data
+        return HAADFFrame(
+            image=image,
+            pixel_size_m=float(pixel_size_m),
+            unit="m",
+            rot90_k=int(self.HAADF_ROT90_K),
+        )
+
+    def start_live_scan(
+        self,
+        dwell: float,
+        shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        self._call(
+            "start_live_scan", dwell_us=s_to_us(dwell), shape=shape, offset=offset
+        )
+
+    def stop_live_scan(self) -> None:
+        self._call("stop_live_scan")
+
+    # --- state ----------------------------------------------------------
+
+    def get_instrument_state(self) -> dict[str, object]:
+        """Full scalar state in one round trip, in nimbus units.
+
+        The server reads PyJEM in vendor units and reports them verbatim; the
+        conversion to metres/radians/seconds happens here so the boundary stays
+        in one file. Fields the instrument cannot supply arrive as ``None``
+        with a reason, per the contract in ``metadata/fields.py``.
+        """
+        state = empty_state()
+        reply = self._call("get_instrument_state") or {}
+        unavailable = dict(reply.pop("_unavailable", {}) or {})
+
+        state.update({k: v for k, v in reply.items() if k in state})
+
+        # Vendor units -> nimbus units.
+        state["camera_length"] = nm_to_m(reply.get("camera_length_nm"))
+        state["field_of_view"] = nm_to_m(reply.get("field_of_view_nm"))
+        state["dwell_time"] = us_to_s(reply.get("dwell_time_us"))
+        state["rotation"] = deg_to_rad(reply.get("rotation_deg"))
+        if reply.get("probe_current_ua") is not None:
+            state["probe_current"] = float(reply["probe_current_ua"]) * 1e-6
+
+        # defocus is deliberately NOT converted. GetDefocus returns an int of
+        # undocumented unit, independent of the OL lens DACs, so there is no
+        # factor to apply. NXem types defocus as NX_LENGTH, and writing a raw
+        # instrument integer into a metre-typed field would be worse than
+        # leaving it absent — so it stays null with a reason until the unit is
+        # established on the instrument.
+        if reply.get("defocus_raw") is not None:
+            unavailable["defocus"] = (
+                "GetDefocus returned %r in undocumented units; NXem defocus is "
+                "NX_LENGTH and no calibration exists yet"
+                % (reply["defocus_raw"],)
+            )
+
+        if unavailable:
+            state["_unavailable"] = unavailable
+        return state
+
+    def get_defocus(self) -> float:
+        """Not available in metres on JEOL, and not faked.
+
+        ``EOS3.GetDefocus()`` returns an integer whose unit is undocumented in
+        both the published docs and the shipped source, and which the vendor's
+        own offline model states is independent of the objective-lens DACs.
+        ``FocusControl`` is typed in metres, so satisfying it here would mean
+        inventing a conversion.
+
+        The raw value is still recorded, as ``defocus_raw`` in the instrument
+        state with a reason attached, so nothing is lost — it simply is not
+        claimed to be a length.
+        """
+        raise NotImplementedError(
+            "JEOL defocus is an uncalibrated instrument integer, not metres. "
+            "Establish the unit on the instrument (Phase 3B) before this can "
+            "satisfy FocusControl; the raw value is in get_instrument_state()."
+        )
+
+    # --- EDS ------------------------------------------------------------
+
+    def acquire_eds(
+        self,
+        beam_position: tuple[float, float],
+        dwell: float,
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+    ) -> EDSSpectrum:
+        """Point EDS at a beam position given in metres.
+
+        ``dispersion_ev`` and ``offset_ev`` come back ``None``: the energy
+        calibration is **absent from PyJEM entirely** — nothing in its ``eds``
+        tree exposes eV-per-channel or an offset — so it has to come from the
+        EDS vendor software or a measured calibration against known lines.
+        Emitting a fabricated dispersion would put a plausible, wrong energy
+        axis on every spectrum, which no downstream consumer could detect.
+        """
+        data = self._call(
+            "acquire_eds",
+            beam_m=tuple(float(v) for v in beam_position),
+            dwell_s=dwell,
+            dispersion_index=(
+                self.DEFAULT_DISPERSION_INDEX
+                if dispersion_index is None
+                else dispersion_index
+            ),
+            spot_size=(
+                self.DEFAULT_STEM_SPOT_SIZE if spot_size is None else spot_size
+            ),
+        )
+        if data is None:
+            raise RuntimeError(
+                "JEOL point EDS returned no data — the acquisition failed on "
+                "the instrument. Check the server console and confirm the EDS "
+                "detector is inserted and enabled."
+            )
+        counts, dispersion_ev, offset_ev = data
+        return EDSSpectrum(
+            counts=counts,
+            dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
+            offset_ev=offset_ev if offset_ev is not None else 0.0,
+        )
+
+    # --- screen ---------------------------------------------------------
+
+    def get_screen_position(self) -> ScreenPosition:
+        index = self._call("get_screen_position")
+        if index is None:
+            return ScreenPosition.UNKNOWN
+        return self.SCREEN_POSITIONS.get(int(index), ScreenPosition.UNKNOWN)

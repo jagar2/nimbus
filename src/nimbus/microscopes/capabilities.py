@@ -142,9 +142,30 @@ class InstrumentState(Protocol):
 
 
 @runtime_checkable
-class ScreenControl(Protocol):
+class ScreenReadable(Protocol):
+    """Can report where the fluorescent screen is.
+
+    Split out from ``ScreenControl`` when JEOL arrived, because the two are
+    genuinely separate capabilities and bundling them made the metadata lie.
+    JEOL can read the screen position but must never move it —
+    ``Detector3.SetScreen`` is on the ``SAFETY.md`` DO NOT TOUCH list — so an
+    instrument that satisfied only half of a combined protocol was recorded by
+    ``acquisition_snapshot`` as unable to read it at all.
+
+    Read capability is what the snapshot needs; drive capability is a
+    different question and belongs to ``ScreenControl`` below.
+    """
+
+    def get_screen_position(self) -> ScreenPosition: ...
+
+
+@runtime_checkable
+class ScreenControl(ScreenReadable, Protocol):
+    """Can also drive the screen. Strictly stronger than ``ScreenReadable``.
+
+    TFS satisfies this; JEOL deliberately does not.
+    """
+
     def screen_up(self) -> None: ...
 
     def screen_down(self) -> None: ...
-
-    def get_screen_position(self) -> ScreenPosition: ...

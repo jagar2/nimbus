@@ -26,7 +26,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from ..microscopes.capabilities import InstrumentState, ScreenControl, Tiltable
+from ..microscopes.capabilities import InstrumentState, ScreenReadable, Tiltable
 from .conventions import (
     CONVENTIONS_VERSION,
     NO_PARENT,
@@ -182,12 +182,16 @@ def acquisition_snapshot(
             for field in INSTRUMENT_STATE_FIELDS
         }
 
+    # Gated on ScreenReadable, not ScreenControl: an instrument that can report
+    # the screen but must not move it (JEOL, where SetScreen is excluded on
+    # safety grounds) can still supply this, and recording it as unavailable
+    # would be a false statement in the archive.
     screen = None
-    if isinstance(microscope, ScreenControl):
+    if isinstance(microscope, ScreenReadable):
         screen = str(microscope.get_screen_position())
     else:
         unavailable["screen_position"] = (
-            "microscope does not implement ScreenControl"
+            "microscope does not implement ScreenReadable"
         )
 
     snapshot: dict[str, Any] = {
