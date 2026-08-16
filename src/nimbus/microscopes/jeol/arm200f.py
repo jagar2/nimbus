@@ -35,7 +35,8 @@ class ARM200FMicroscope(JEOLMicroscopeBase):
 
     MODEL = ARM200F
 
-    HAADF_ROT90_K: int = 0
+    # HAADF_ROT90_K is derived from ``ARM200F.haadf_rot90_k`` in models.py;
+    # setting it here raises. See JEOLMicroscopeBase.__init_subclass__.
 
     @classmethod
     def connect(cls, host: str | None = None, port: int = 7002) -> "ARM200FMicroscope":

@@ -24,10 +24,11 @@ class F200Microscope(JEOLMicroscopeBase):
 
     MODEL = F200
 
-    #: Unmeasured. JEOL's detector code reshapes width-first, so a transpose
-    #: is likely — but the value must be established by acquiring a frame with
-    #: a known feature, not guessed. Phase 3B.
-    HAADF_ROT90_K: int = 0
+    # HAADF_ROT90_K is deliberately absent: it is derived from
+    # ``F200.haadf_rot90_k`` in models.py, and setting it here raises. Still
+    # unmeasured — JEOL's detector code reshapes width-first, so a transpose is
+    # likely, but the value must be established by acquiring frames either side
+    # of a known stage shift, not guessed. Phase 3B.
 
     @classmethod
     def connect(cls, host: str | None = None, port: int = 7002) -> "F200Microscope":

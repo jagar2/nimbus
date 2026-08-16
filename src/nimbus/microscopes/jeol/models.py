@@ -176,6 +176,14 @@ class ModelSpec:
     has_six_axis_stage: bool
     #: CCW 90-degree rotations applied to a raw frame at acquire time.
     #: Unknown until measured on the instrument; 0 until then.
+    #:
+    #: **This is the only place the number is written.** The client classes
+    #: derive ``HAADF_ROT90_K`` from here in ``__init_subclass__``, and setting
+    #: it in a client class body is a ``TypeError`` rather than a silent
+    #: override. Until 2026-08-16 this field had *zero readers* while the
+    #: clients each carried their own copy — so the registry, which is the
+    #: obvious place to record an on-scope measurement, was inert. Tomorrow's
+    #: orientation measurement is exactly what would have been lost to that.
     haadf_rot90_k: int = 0
 
     def supports_gun(self, gun_type: int) -> bool:

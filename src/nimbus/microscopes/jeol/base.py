@@ -25,6 +25,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 from ...metadata.fields import empty_state
 from ..transport import Transport
 from ..types import EDSSpectrum, HAADFFrame, ScreenPosition, StagePosition
@@ -93,11 +95,37 @@ class JEOLMicroscopeBase:
     DEFAULT_DISPERSION_INDEX: int = 0
     DEFAULT_STEM_SPOT_SIZE: int = 3
 
-    #: CCW 90-degree rotations applied to a raw frame at acquire time. JEOL's
-    #: own detector code reshapes width-first, so a transpose is expected —
-    #: but the correct value can only be established by measuring on the
-    #: instrument, so this stays 0 until it is.
+    #: CCW 90-degree rotations applied to a raw frame at acquire time.
+    #:
+    #: **Derived, not declared.** ``__init_subclass__`` copies it from
+    #: ``MODEL.haadf_rot90_k``; writing it in a subclass body raises. The
+    #: default here only covers the base class, which has no MODEL.
     HAADF_ROT90_K: int = 0
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Derive ``HAADF_ROT90_K`` from the model registry, and refuse a copy.
+
+        The rotation is a per-model measurement, and it used to live in two
+        places: ``ModelSpec.haadf_rot90_k``, which nothing read, and a class
+        constant on every client, which is what ``acquire_haadf`` actually
+        used. Recording an on-scope measurement in the registry — the obvious
+        place, and where every other per-model fact lives — therefore did
+        nothing at all.
+
+        Rather than pick one and hope, the wrong home is now a loud import-time
+        error. A silent 90-degree error in beam placement is not something a
+        later reader could detect from the data.
+        """
+        super().__init_subclass__(**kwargs)
+        if "HAADF_ROT90_K" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} sets HAADF_ROT90_K in its class body. It is "
+                "derived from the model registry — set haadf_rot90_k on the "
+                "ModelSpec in models.py instead, so there is one place to "
+                "write an on-scope measurement."
+            )
+        if cls.MODEL is not None:
+            cls.HAADF_ROT90_K = int(cls.MODEL.haadf_rot90_k)
 
     def __init__(self, transport: Transport, *, verify_gun: bool = True):
         self._transport = transport
@@ -248,6 +276,25 @@ class JEOLMicroscopeBase:
 
         data = self._call("acquire_haadf", **kwargs)
         image, pixel_size_m = data
+
+        # Rotate the array, then say so. Doing only the second half is what
+        # this code did until 2026-08-16: the frame was *labelled* rotated
+        # while the pixels were untouched. Harmless only because the constant
+        # was 0 everywhere — and the whole purpose of the on-scope orientation
+        # measurement is to make it non-zero.
+        #
+        # It matters because ``geometry.pixel_to_beam_position_m`` *un-rotates*
+        # a displayed pixel to reach server coordinates, so it trusts the
+        # label. A label without the rotation parks the beam 90 or 180 degrees
+        # away from the feature that was picked, in every experiment that
+        # targets anything: particle_loop, point_eds, eds_map_scan.
+        #
+        # Same order as tfs/base.py::acquire_haadf, deliberately: two vendors
+        # disagreeing about whether rot90_k means "applied" or "should be
+        # applied" is the kind of difference that survives for years.
+        if self.HAADF_ROT90_K:
+            image = np.rot90(image, k=self.HAADF_ROT90_K)
+
         return HAADFFrame(
             image=image,
             pixel_size_m=float(pixel_size_m),

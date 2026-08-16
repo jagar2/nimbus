@@ -11,6 +11,7 @@ Those need the instrument (Phase 3B).
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
@@ -34,7 +35,9 @@ from nimbus.microscopes.jeol.base import (
     s_to_us,
 )
 from nimbus.microscopes.jeol.models import (
+    ARM200F,
     EXCLUDED_CALLS,
+    F200,
     MODELS,
     emitter_type_for,
     model_spec,
@@ -229,6 +232,138 @@ def test_acquired_frame_records_its_rotation():
     assert frame.rot90_k == F200Microscope.HAADF_ROT90_K
     assert frame.pixel_size_m == pytest.approx(2e-9)
     assert frame.unit == "m"
+
+
+# --- rotation: applied, not merely announced -----------------------------
+#
+# Until 2026-08-16 acquire_haadf set ``rot90_k`` on the frame and never
+# rotated the array. Every test passed, because the constant was 0 on both
+# declared models and ``np.rot90(a, k=0)`` is a no-op — so the bug was
+# invisible until the on-scope measurement made the constant non-zero, which
+# is precisely the measurement this phase exists to take.
+#
+# ``test_acquired_frame_records_its_rotation`` above is the test that should
+# have caught it and could not: it compares the label against the constant,
+# and both stay correct while the pixels go untouched. The image itself has
+# to be checked.
+
+
+def _rotating_f200(k, handler):
+    """An F200 client whose *model* declares ``k`` rotations.
+
+    Built through ``dataclasses.replace`` on the real ``ModelSpec`` rather
+    than by setting a class constant, because setting the constant is now a
+    ``TypeError`` — which is the point of the next test but makes this one
+    read oddly if you skip it.
+    """
+    spec = dataclasses.replace(F200, haadf_rot90_k=k)
+    cls = type("RotatingF200", (JEOLMicroscopeBase,), {"MODEL": spec})
+    return cls(InProcessTransport(_handlers(acquire_haadf=handler)))
+
+
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
+def test_a_declared_rotation_actually_moves_the_pixels(k):
+    """The array the caller receives is ``np.rot90(raw, k)`` — not raw.
+
+    Non-square and non-uniform on purpose: a square frame hides a transpose,
+    and a constant frame hides every rotation.
+    """
+    raw = np.arange(24, dtype=np.int16).reshape((4, 6))
+    mic = _rotating_f200(k, lambda msg: (raw, 1e-9))
+
+    frame = mic.acquire_haadf(dwell=1e-6, shape=(4, 6))
+
+    np.testing.assert_array_equal(frame.image, np.rot90(raw, k=k))
+    assert frame.rot90_k == k, "the label must describe what was applied"
+    if k % 2:
+        assert frame.image.shape == (6, 4), "an odd k transposes the frame"
+
+
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
+def test_a_targeted_pixel_round_trips_to_the_right_beam_position(k):
+    """The consequence, stated as the beam sees it.
+
+    This is why a label without a rotation is not cosmetic.
+    ``geometry.pixel_to_beam_position_m`` *un-rotates* a displayed pixel to
+    reach server coordinates, so it trusts the label completely. Pick a
+    feature in the displayed image, ask where the beam should go, and it must
+    land on that same feature's position in the un-rotated server frame.
+
+    With the array unrotated but labelled, this fails for every k except 0 —
+    the beam goes to the feature's mirror or its 90-degree neighbour, which
+    on a real specimen means EDS from the wrong particle with nothing in the
+    archive to say so.
+    """
+    from nimbus.microscopes.geometry import pixel_to_beam_position_m
+
+    rows_orig, cols_orig, px = 4, 6, 1e-9
+    marker_row, marker_col = 1, 2
+
+    raw = np.zeros((rows_orig, cols_orig), dtype=np.int16)
+    raw[marker_row, marker_col] = 99
+
+    mic = _rotating_f200(k, lambda msg: (raw, px))
+    frame = mic.acquire_haadf(dwell=1e-6, shape=(rows_orig, cols_orig))
+
+    # Where the feature appears to whoever is looking at the frame.
+    (found_row,), (found_col,) = np.nonzero(frame.image)
+
+    beam_x, beam_y = pixel_to_beam_position_m(
+        (int(found_row), int(found_col)),
+        frame.image.shape,
+        px,
+        rot90_k=frame.rot90_k,
+    )
+
+    assert beam_x == pytest.approx((marker_row - rows_orig / 2.0) * px)
+    assert beam_y == pytest.approx((marker_col - cols_orig / 2.0) * px)
+
+
+def test_the_rotation_has_exactly_one_home():
+    """Writing it in a client class body is an import-time error.
+
+    ``ModelSpec.haadf_rot90_k`` existed with **zero readers** while each client
+    carried its own copy, so recording an on-scope measurement in the model
+    registry — the obvious place, and where every other per-model fact lives —
+    silently did nothing. Two homes, one inert, and no way to tell them apart
+    by reading either one.
+    """
+    with pytest.raises(TypeError, match="models.py"):
+
+        class _WrongHome(JEOLMicroscopeBase):
+            MODEL = F200
+            HAADF_ROT90_K = 1
+
+
+def test_the_client_takes_its_rotation_from_the_registry():
+    """Change the spec, and the client changes with it."""
+    spec = dataclasses.replace(F200, haadf_rot90_k=2)
+    cls = type("SpecDriven", (JEOLMicroscopeBase,), {"MODEL": spec})
+
+    assert cls.HAADF_ROT90_K == 2
+    assert F200Microscope.HAADF_ROT90_K == F200.haadf_rot90_k
+    assert ARM200FMicroscope.HAADF_ROT90_K == ARM200F.haadf_rot90_k
+
+
+def test_both_vendors_mean_the_same_thing_by_rot90_k():
+    """``rot90_k`` is "already applied" on TFS and must mean that on JEOL too.
+
+    Themis declares k=1 and rotates; the JEOL clients declared a k and did
+    not. A field whose meaning depends on which vendor produced the frame is
+    unreadable years later, when the only thing left is the archive.
+    """
+    from nimbus.microscopes.tfs.themis import ThemisMicroscope
+
+    raw = np.arange(24, dtype=np.int16).reshape((4, 6))
+
+    jeol = _rotating_f200(1, lambda msg: (raw, 1e-9))
+    tfs = ThemisMicroscope(InProcessTransport({"HAADF": lambda msg: (raw, 1e-9, 1e-9, "m")}))
+
+    jeol_frame = jeol.acquire_haadf(dwell=1e-6, shape=(4, 6))
+    tfs_frame = tfs.acquire_haadf(dwell=1e-6, shape=(4, 6))
+
+    assert jeol_frame.rot90_k == tfs_frame.rot90_k == 1
+    np.testing.assert_array_equal(jeol_frame.image, tfs_frame.image)
 
 
 # --- beam positioning ----------------------------------------------------
