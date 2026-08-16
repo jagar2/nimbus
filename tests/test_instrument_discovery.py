@@ -158,10 +158,86 @@ def _try(item: str, label: str, call):
         return None
 
 
-active_only = pytest.mark.skipif(
+def _haadf_detector(item: str, *, insert: bool = False):
+    """The HAADF, chosen **by name**, optionally inserted first.
+
+    ``detector.get_attached_detector()[0]`` was used before, which is whatever
+    the service happens to list first — on this instrument that has never been
+    verified to be the HAADF, and acquiring through the wrong detector produces
+    a frame that looks entirely plausible and answers a different question.
+
+    ``insert`` moves the detector, so only pass it from an active check.
+    Returns ``(detector, name)`` or ``(None, None)``, having already reported
+    why if it could not.
+    """
+    from PyJEM import detector as detector_mod
+
+    names = detector_mod.get_attached_detector()
+    _detail(f"{'attached detectors':28} -> {names!r}")
+
+    name = next((n for n in ("HAADF", "ADF", "DF") if n in names), None)
+    if name is None:
+        _detail(f"no HAADF-like detector among {names!r} — cannot continue")
+        return None, None
+
+    det = detector_mod.Detector(name)
+    _detail(f"{'using detector':28} -> {name!r}")
+
+    if insert:
+        state = _try(item, f"{name}.get_insert_state()", det.get_insert_state)
+        inserted = bool(state.get("Inserted")) if isinstance(state, dict) else bool(state)
+        if not inserted:
+            _detail(f"{name} is retracted — inserting it")
+            _try(item, f"{name}.insert()", det.insert)
+        else:
+            _detail(f"{name} already inserted")
+
+    return det, name
+
+
+def _save_array(name, arr):
+    """Write an array as .npy, and a PNG beside it when PIL is available."""
+    import numpy as np
+
+    try:
+        np.save(REPORT_PATH.parent / f"{name}.npy", arr)
+        _detail(f"saved {name}.npy")
+    except Exception as exc:
+        _detail(f"could not save {name}.npy: {type(exc).__name__}: {exc}")
+    try:
+        from PIL import Image
+
+        scaled = arr.astype(np.float64)
+        span = scaled.max() - scaled.min()
+        scaled = (scaled - scaled.min()) / (span if span else 1.0) * 255.0
+        Image.fromarray(scaled.astype(np.uint8)).save(REPORT_PATH.parent / f"{name}.png")
+        _detail(f"saved {name}.png")
+    except Exception as exc:
+        _detail(f"no PNG ({type(exc).__name__}) - the .npy is the record")
+
+
+_active_skipif = pytest.mark.skipif(
     os.environ.get("NIMBUS_ONSCOPE_ACTIVE") != "1",
     reason="needs an acquisition or a stage move; set NIMBUS_ONSCOPE_ACTIVE=1",
 )
+
+
+def active_only(func):
+    """Mark a check that does more than read, and gate it under **both** runners.
+
+    The pytest mark alone is not enough. The plain-script path in ``_main`` is
+    the one actually used on the microscope PC — the vjem environment may have
+    no pytest — and it cannot see pytest marks, so it used to recognise active
+    checks by matching substrings of their names.
+
+    A new active check therefore ran **unguarded** as a script unless someone
+    remembered to extend that list. For a check that moves the stage, forgetting
+    means an uncommanded move on a machine holding someone's specimen. Setting
+    an attribute the runner reads makes the gate travel with the decorator,
+    which is the only version of this that stays true as checks are added.
+    """
+    func._onscope_active = True
+    return _active_skipif(func)
 
 
 # --- 1. the gun ----------------------------------------------------------
@@ -388,10 +464,17 @@ def test_07_frame_orientation():
     saved array, or the shape alone may already tell you.
     """
     import numpy as np
-    from PyJEM import detector
 
-    names = detector.get_attached_detector()
-    det = detector.Detector(names[0])
+    _report("7", "frame orientation: width-first or height-first", "see detail")
+
+    # By name, and inserted if it is not. Two sessions were lost to
+    # "Select Detector is not Active!" with the cause never established;
+    # inserting first removes one of the four candidate explanations before
+    # the acquisition rather than after it. Permitted since 4736d53.
+    det, _name = _haadf_detector("7", insert=True)
+    if det is None:
+        return
+
     det.set_imaging_area(Width=256, Height=128)
     det.set_scanmode(0)
     raw = det.snapshot_rawdata()
@@ -400,8 +483,10 @@ def test_07_frame_orientation():
     # (recorded 2026-08-11), which is why this reports the type before assuming
     # it. servers/jeol/server.py::_decode_frame has the same assumption and the
     # same bug; the keys captured here are what it needs to be written against.
-    _report("7", f"snapshot_rawdata() returned {type(raw).__name__}",
-            sorted(raw) if isinstance(raw, dict) else f"{len(raw)} bytes")
+    _detail(
+        f"snapshot_rawdata() returned {type(raw).__name__}: "
+        + (repr(sorted(raw)) if isinstance(raw, dict) else f"{len(raw)} bytes")
+    )
     if not isinstance(raw, (bytes, bytearray, memoryview)):
         if isinstance(raw, dict):
             for key, value in raw.items():
@@ -452,24 +537,215 @@ def test_07_frame_orientation():
 
     # Saved so the verdict can be checked by eye, and so the arrays can be
     # looked at off-instrument if the measure is ambiguous.
-    for name, arr in (("frame_width_first", as_wh), ("frame_height_first", as_hw)):
-        try:
-            np.save(REPORT_PATH.parent / f"{name}.npy", arr)
-            _detail(f"saved {name}.npy")
-        except Exception as exc:
-            _detail(f"could not save {name}.npy: {type(exc).__name__}: {exc}")
-        try:
-            from PIL import Image
+    _save_array("frame_width_first", as_wh)
+    _save_array("frame_height_first", as_hw)
 
-            scaled = arr.astype(np.float64)
-            span = scaled.max() - scaled.min()
-            scaled = (scaled - scaled.min()) / (span if span else 1.0) * 255.0
-            Image.fromarray(scaled.astype(np.uint8)).save(
-                REPORT_PATH.parent / f"{name}.png"
-            )
-            _detail(f"saved {name}.png")
-        except Exception as exc:
-            _detail(f"no PNG ({type(exc).__name__}) - the .npy is the record")
+
+def test_06b_pixel_size_scales_with_magnification():
+    """Read-only. Does the pixel size vary as **1/magnification**?
+
+    ``1/(PixelsPerMeter x magnification)`` was confirmed against a FEMTUS scale
+    bar to 0.11% — at **one** magnification, 50 000x. Agreement at a single
+    point confirms the constant, not the *form*: any model of the shape
+    ``C/mag**n`` can be made to fit one measurement by choosing C.
+
+    That distinction is not academic here. The last pixel-size error came from
+    reading a ratio of 1.998 as a physical factor of two, inventing a 0.100 m
+    reference plane to explain it, and "correcting" a model that was right. The
+    missing information was the image size. A second magnification is the
+    cheapest possible guard against repeating that: this is a read, it needs no
+    beam, and if PixelsPerMeter is constant across magnifications then the
+    1/mag form holds and no scale bar is needed to check it.
+
+    Purely a read of reported values — it changes no instrument setting. To
+    sample a second magnification, change it **by hand** and run this again;
+    the two reports can then be compared.
+    """
+    from PyJEM import TEM3
+
+    eos = TEM3.EOS3()
+    _report("6b", "pixel-size scaling with magnification", "see detail below")
+
+    mag = _try("6b", "EOS3.GetMagValue()", eos.GetMagValue)
+    det, _name = _haadf_detector("6b")
+    if det is None:
+        return
+
+    settings = _try("6b", "get_detectorsetting()", det.get_detectorsetting) or {}
+    info = settings.get("OutputImageInformation") or {}
+    ppm = info.get("PixelsPerMeter") or {}
+
+    _detail(f"{'magnification':28} -> {mag!r}")
+    _detail(f"{'PixelsPerMeter':28} -> {ppm!r}")
+    _detail(f"{'ImagingArea':28} -> {settings.get('ImagingArea')!r}")
+
+    try:
+        horizontal = float(ppm.get("Horizontal"))
+        magnitude = float(mag[0]) if isinstance(mag, (list, tuple)) else float(mag)
+        pixel_m = 1.0 / (horizontal * magnitude)
+        _detail(f"{'=> pixel size':28} -> {pixel_m:.4e} m/px at {magnitude:g}x")
+        _detail(f"{'=> FOV across 512 px':28} -> {pixel_m * 512:.4e} m")
+        _detail("")
+        _detail("RUN THIS AT TWO MAGNIFICATIONS (e.g. 50k and 100k).")
+        _detail("If PixelsPerMeter is IDENTICAL at both, the 1/mag form holds")
+        _detail("and the model is confirmed as a form, not only at a point.")
+        _detail("If it CHANGES with magnification, the form is wrong and the")
+        _detail("single-point agreement at 50k was a coincidence of fitting.")
+    except (TypeError, ValueError, KeyError, ZeroDivisionError) as exc:
+        _detail(f"could not compute: {type(exc).__name__}: {exc}")
+
+
+# --- 7b. which way is up -------------------------------------------------
+
+
+def _peak_shift(first, second):
+    """Displacement of ``second`` relative to ``first``, in pixels.
+
+    Plain-numpy phase correlation. ``skimage.registration`` does this better,
+    but nothing outside PyJEM and numpy may be assumed on the microscope PC,
+    and adding an install to a locked-down instrument machine in order to run
+    one measurement is how a session gets spent on packaging.
+
+    Whole-pixel precision only, which is ample: the shift is deliberately made
+    tens of pixels wide.
+    """
+    import numpy as np
+
+    a = first.astype(np.float64)
+    b = second.astype(np.float64)
+    a -= a.mean()
+    b -= b.mean()
+
+    spectrum = np.fft.fft2(a) * np.conj(np.fft.fft2(b))
+    magnitude = np.abs(spectrum)
+    correlation = np.fft.ifft2(spectrum / np.where(magnitude == 0, 1.0, magnitude))
+    peak = np.unravel_index(np.argmax(np.abs(correlation)), correlation.shape)
+
+    # Wrap to a signed shift: a peak near the far edge is a small negative one.
+    rows, cols = a.shape
+    row = peak[0] - rows if peak[0] > rows // 2 else peak[0]
+    col = peak[1] - cols if peak[1] > cols // 2 else peak[1]
+    return int(row), int(col), float(np.abs(correlation).max())
+
+
+@active_only
+def test_07b_orientation_by_stage_shift():
+    """ACTIVE: two acquisitions and a stage move. **Which image axis is stage X?**
+
+    This is the measurement that produces ``ModelSpec.haadf_rot90_k``, and it
+    is the last thing blocking automated targeting: every experiment that picks
+    a feature and points the beam at it — particle_loop, point_eds,
+    eds_map_scan — converts image pixels to beam coordinates through
+    ``geometry.pixel_to_beam_position_m``, which needs to know how the frame is
+    oriented relative to the instrument.
+
+    Method: acquire, move the stage a known distance in +X, acquire again, and
+    phase-correlate. The feature moves by a known amount in a known direction,
+    so the axis it moves along and the sign it moves in are read straight off
+    the result.
+
+    Why not the asymmetric-feature method the brief proposed: that needs a
+    specimen which happens to have an unambiguous asymmetric feature, it is
+    judged by eye, and it answers "which way does this look" rather than "where
+    will the beam go". This answers the second question, which is the one the
+    code asks. It also works on a featureless-looking region, provided there is
+    enough texture to correlate.
+
+    **Interpretation** (stage +X, so the image content moves by -X):
+
+    * shift mostly in **rows** -> stage X runs down the image
+    * shift mostly in **cols** -> stage X runs across the image
+    * the **sign** distinguishes k=0 from k=2, and k=1 from k=3
+
+    Needs a region with visible texture. A blank area correlates to nothing and
+    the confidence figure will say so.
+    """
+    import time
+
+    import numpy as np
+    from PyJEM import TEM3
+
+    _report("7b", "which image axis does stage +X move along", "see detail below")
+
+    det, _name = _haadf_detector("7b", insert=True)
+    if det is None:
+        return
+
+    # Square here on purpose. test_07 settles the reshape with a non-square
+    # frame; mixing both questions into one acquisition means neither answer
+    # is clean if the reshape turns out to be wrong.
+    size = 256
+    det.set_imaging_area(Width=size, Height=size)
+    det.set_scanmode(0)
+
+    def grab(label):
+        raw = det.snapshot_rawdata()
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            _detail(f"{label}: snapshot_rawdata returned {type(raw).__name__}: {raw!r}")
+            return None
+        return np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((size, size))
+
+    before = grab("before")
+    if before is None:
+        _detail("no frame — resolve test_07 first, this check depends on it")
+        return
+
+    # 1 micron, in nanometres. Large enough to be unambiguous against
+    # correlation noise, small enough to keep most of the field in common.
+    shift_nm = 1000.0
+    stage = TEM3.Stage3()
+    start = list(stage.GetPos())
+    stage.SetXRel(shift_nm)
+    time.sleep(3.0)
+    moved = list(stage.GetPos())
+    actual_nm = moved[0] - start[0]
+    _detail(f"{'commanded dX':28} -> {shift_nm} nm")
+    _detail(f"{'actual dX (GetPos)':28} -> {actual_nm} nm")
+
+    after = grab("after")
+
+    # Move back before anything else can fail, so the stage is left where it
+    # was found even if the analysis below raises.
+    stage.SetXRel(-shift_nm)
+    time.sleep(3.0)
+    _detail(f"{'returned to':28} -> {list(stage.GetPos())!r}")
+
+    if after is None:
+        return
+
+    _save_array("orientation_before", before)
+    _save_array("orientation_after", after)
+
+    row, col, confidence = _peak_shift(before, after)
+    _detail(f"{'image shift (row, col)':28} -> ({row}, {col}) px")
+    _detail(f"{'correlation confidence':28} -> {confidence:.4f}  (>0.05 is usable)")
+
+    if confidence < 0.05:
+        _detail("TOO WEAK — featureless region? Move to somewhere with texture")
+        _detail("and re-run. Do not read the axis result below.")
+        return
+
+    if abs(row) < 3 and abs(col) < 3:
+        _detail("no detectable shift: was the stage move too small, or blocked?")
+        return
+
+    axis = "ROWS (down the image)" if abs(row) > abs(col) else "COLS (across the image)"
+    magnitude = abs(row) if abs(row) > abs(col) else abs(col)
+    sign = "+" if (row if abs(row) > abs(col) else col) > 0 else "-"
+    _detail(f"=> stage +X moves image content along {axis}, sign {sign}")
+
+    # A pixel size falls out for free, and it is an independent check on
+    # test_06's PixelsPerMeter arithmetic — a different route to the same
+    # number, from a physical displacement rather than a reported constant.
+    if magnitude:
+        implied_m = (abs(actual_nm) * 1e-9) / magnitude
+        _detail(f"{'implied pixel size':28} -> {implied_m:.3e} m/px over {magnitude} px")
+        _detail("CROSS-CHECK this against check 6's value; they are independent")
+
+    _detail("")
+    _detail("To turn this into haadf_rot90_k, report the axis and sign above.")
+    _detail("The number goes in ONE place: ModelSpec.haadf_rot90_k in")
+    _detail("microscopes/jeol/models.py. Setting it on the client class raises.")
 
 
 # --- 8. stage blocking ---------------------------------------------------
@@ -733,6 +1009,126 @@ def test_99_full_instrument_state_sweep():
         _detail(f"unavailable: {failed}")
 
 
+# --- 98. the capture, for archiving off-instrument ------------------------
+
+#: Where the capture lands. The importer on the analysis machine reads this.
+CAPTURE_PATH = pathlib.Path(
+    os.environ.get("NIMBUS_ONSCOPE_CAPTURE", "nimbus_onscope_capture.json")
+)
+
+
+@active_only
+def test_98_capture_for_offline_archiving():
+    """ACTIVE: one acquisition, recorded so it can be archived elsewhere.
+
+    **This is how a first real acquisition happens on a PC that cannot have
+    nimbus installed.** Rather than running the package here, this records
+    exactly what the nimbus JEOL *server* would have replied — same field
+    names, same vendor units — and saves the frame beside it. On the analysis
+    machine, ``tools/import_capture.py`` replays those replies through the real
+    client, the real snapshot builder, the real Zarr sink and the real NXem
+    packager. Every layer is genuine except the socket.
+
+    So the acquisition is real, the metadata is real, and the resulting `.nxs`
+    is a real JEOL archive — without installing anything here beyond what PyJEM
+    already needs.
+
+    Two files are written: ``nimbus_onscope_capture.json`` and
+    ``capture_haadf.npy``. Send back both, along with the report.
+    """
+    import numpy as np
+    from PyJEM import TEM3
+
+    _report("98", "capture for offline archiving", "see detail below")
+
+    eos, ht, gun = TEM3.EOS3(), TEM3.HT3(), TEM3.GUN3()
+    scan, det3 = TEM3.Scan3(), TEM3.Detector3()
+
+    # Field names and units are the JEOL server's wire contract, NOT nimbus
+    # units — magnification unitless, camera length nm, rotation degrees,
+    # defocus raw, emission current microamps. Deviating here would mean the
+    # importer converts differently from the real client, so the archive would
+    # not be the one a live run produces, which is the entire point.
+    state, unavailable = {}, {}
+
+    def read(field, getter):
+        try:
+            state[field] = getter()
+        except Exception as exc:
+            unavailable[field] = f"{type(exc).__name__}: {exc}"
+
+    read("magnification", lambda: float(eos.GetMagValue()[0]))
+    read("probe", lambda: int(eos.GetSpotSize()))
+    read("high_tension", lambda: float(ht.GetHtValue()))
+    read("imaging_mode", lambda: ("TEM", "STEM")[int(eos.GetTemStemMode())])
+    read("function_mode", lambda: str(eos.GetFunctionMode()[1]))
+    read("camera_length_nm", lambda: float(eos.GetStemCamValue()[0]) * 1e6)
+    read("rotation_deg", lambda: float(scan.GetRotationAngleEx()))
+    read("defocus_raw", lambda: int(eos.GetDefocus()))
+    read("probe_current_ua", lambda: float(gun.GetEmissionCurrentValue()))
+    read("detector_gain", lambda: int(det3.GetCont(0)))
+    read("detector_offset", lambda: int(det3.GetBrt(0)))
+
+    for field, value in sorted(state.items()):
+        _detail(f"{field:28} -> {value!r}")
+    if unavailable:
+        _detail(f"{'unavailable':28} -> {sorted(unavailable)}")
+
+    capture = {
+        "captured_at": datetime.datetime.now().astimezone().isoformat(),
+        "note": "replies as the nimbus JEOL server would send them (vendor units)",
+        "identify": {},
+        "get_instrument_state": dict(state, _unavailable=unavailable),
+        "stage": None,
+        "haadf": None,
+    }
+
+    read_gun = _try("98", "GUN3.GetGunTypeEx()", gun.GetGunTypeEx)
+    capture["identify"] = {"model": "f200", "gun_type": read_gun, "offline": False}
+
+    stage = _try("98", "Stage3.GetPos()", TEM3.Stage3().GetPos)
+    if stage is not None:
+        capture["stage"] = [float(v) for v in stage]
+
+    # The frame.
+    det, name = _haadf_detector("98", insert=True)
+    if det is not None:
+        size = 512
+        det.set_imaging_area(Width=size, Height=size)
+        det.set_scanmode(0)
+        raw = det.snapshot_rawdata()
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            image = np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((size, size))
+            _save_array("capture_haadf", image)
+
+            pixel_size_m = None
+            try:
+                settings = det.get_detectorsetting()
+                ppm = (settings.get("OutputImageInformation") or {}).get(
+                    "PixelsPerMeter"
+                )
+                horizontal = float(ppm["Horizontal"])
+                pixel_size_m = 1.0 / (horizontal * float(state["magnification"]))
+            except Exception as exc:
+                _detail(f"pixel size unavailable: {type(exc).__name__}: {exc}")
+
+            capture["haadf"] = {
+                "array_file": "capture_haadf.npy",
+                "shape": [size, size],
+                "dtype": "<i2",
+                "pixel_size_m": pixel_size_m,
+                "detector": name,
+            }
+            _detail(f"{'captured frame':28} -> {size}x{size}, {pixel_size_m!r} m/px")
+        else:
+            _detail(f"no frame: snapshot_rawdata returned {type(raw).__name__}")
+            _detail(f"  {raw!r}")
+
+    CAPTURE_PATH.write_text(json.dumps(capture, indent=2, default=str), encoding="utf-8")
+    _detail(f"wrote {CAPTURE_PATH.resolve()}")
+    _detail("SEND BACK: this JSON, capture_haadf.npy, and the report")
+
+
 # --- writing the report --------------------------------------------------
 
 
@@ -778,7 +1174,8 @@ def _main() -> int:
     ]
 
     for name, func in checks:
-        is_active = getattr(func, "_onscope_active", False) or "04b" in name or "07_" in name or "08_" in name
+        # The decorator sets this; no name matching. See ``active_only``.
+        is_active = getattr(func, "_onscope_active", False)
         if is_active and not active:
             print(f"\n--- {name}: SKIPPED (needs NIMBUS_ONSCOPE_ACTIVE=1)")
             continue
