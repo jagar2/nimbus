@@ -5,20 +5,35 @@ build-backend = "hatchling.build"
 [project]
 name = "nimbus"
 version = "0.1.0"
-description = "Multi-modal acquisition and analysis for TFS electron microscopes."
+description = "Multi-modal acquisition and analysis for TFS and JEOL electron microscopes."
 requires-python = ">=3.10"
+# Core is what ACQUISITION needs, and nothing else: client, transport,
+# snapshot, Zarr sink. Verified by AST walk over src/ — no module on that path
+# imports cv2, sklearn, skimage or scipy.
+#
+# This is a deployment constraint, not tidiness. A microscope PC is a machine
+# you often cannot pip-install onto freely: it may be offline, locked down, or
+# simply not yours to change. Making opencv and the sklearn stack mandatory to
+# move one HAADF frame put the whole package out of reach of exactly the
+# machines it exists to talk to.
 dependencies = [
     "numpy>=1.24",
-    "scikit-learn>=1.3",
-    "scipy>=1.10",
-    "scikit-image>=0.22",
-    "opencv-python>=4.8",
     "pyzmq>=25",
     "tqdm>=4.65",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
+# Image analysis: particle finding, autofocus fitting, cross-correlation
+# alignment. Needed to *decide where to point the beam*, never to acquire.
+# Install with `pip install nimbus[analysis]` on the machine doing the
+# analysis, which need not be the one attached to the instrument.
+analysis = [
+    "scikit-learn>=1.3",
+    "scipy>=1.10",
+    "scikit-image>=0.22",
+    "opencv-python>=4.8",
+]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
 # NeXus/NXem writing and validation.
