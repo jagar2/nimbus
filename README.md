@@ -143,6 +143,71 @@ Sample identifiers are `<institute>-<material>-<yyyymmdd>-<nn>`, e.g.
 `fkf-tio2-20260808-01`, where the date is the sample's *preparation* date.
 Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
 
+### Deployment: two machines, one isolated link
+
+The reference deployment is a **control PC** bridging an air-gapped microscope
+PC to the institute network:
+
+```
+  JEOL PC  (Windows)                       control PC  (Linux)
+  ┌────────────────────────┐               ┌─────────────────────────────┐
+  │ PyJEM, TEM Center      │               │ nimbus (full install)       │
+  │ FEMTUS  :49326         │   private     │ experiments, NXem, catalog  │
+  │                        │   ethernet    │                             │
+  │ server.py + runlock.py │◄──────────────┤ NIC 1  static, no gateway   │
+  │ pyzmq, numpy           │   :7002       │                             │
+  │                        │               │ NIC 2 ──► institute network │
+  │ NO route to the        │               │          Kadi, MinIO        │
+  │ institute network      │               └─────────────────────────────┘
+  └────────────────────────┘
+```
+
+Why this shape: the microscope PC keeps a vendor-supported, unpatched software
+stack and never sees the institute network, while the control PC — which can be
+updated, backed up and reinstalled freely — does the archiving and deposition.
+Only the control PC needs a full nimbus install.
+
+**On the microscope PC — two files, one dependency.** `servers/jeol/server.py`
+imports exactly one internal module (`servers/runlock.py`, stdlib-only), so
+copy those two preserving the directory layout and:
+
+```cmd
+pip install pyzmq
+python -m nimbus.servers.jeol.server --model f200 --port 7002
+```
+
+numpy is already present — PyJEM requires it. A test asserts the server gains
+no further internal imports, because one convenience import would end this
+property and it would be discovered at the next deployment.
+
+**Network.** An isolated segment has no DHCP and no DNS, so give both ends
+static addresses on the same subnet and use the **IP address**, not a name.
+Windows Firewall blocks inbound 7002 by default; add a rule scoped to the
+private adapter. Leave the private NIC without a default gateway so the
+control PC's default route stays on the institute side.
+
+**Do not enable IP forwarding on the control PC.** With forwarding off it is a
+dual-homed host, not a router, and the microscope stays unreachable from the
+institute network — which is the entire reason for the arrangement.
+
+**Check the link before anything else:**
+
+```bash
+export NIMBUS_MICROSCOPE_HOST=<microscope PC address on the private link>
+python -m nimbus.tools.check_link
+```
+
+It walks resolve → TCP → RPC ping → identify → run lock → state sweep and
+stops at the first failure, naming which layer broke and who fixes it. Five
+different faults produce "it didn't connect" — wrong NIC, firewall, server not
+running, PyJEM not responding, instrument already held — and they need
+different people. It is read-only and safe to run mid-experiment.
+
+Rehearse without the column: `--offline` uses PyJEM's own stubs, so the whole
+server can be exercised on the microscope PC with the beam off. `identify`
+reports `offline: True` and the link check says so, since a full row of ticks
+against stub values would otherwise read as a working instrument.
+
 ### Run the server (microscope PC)
 
 ```cmd
