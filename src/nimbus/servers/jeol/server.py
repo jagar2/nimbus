@@ -244,10 +244,29 @@ class JEOLControl:
         read("defocus_raw", lambda: int(self._eos.GetDefocus()))
         read("probe_current_ua", lambda: float(self._gun.GetEmissionCurrentValue()))
 
-        # Detector contrast/brightness are indices, not physical gain/offset;
-        # recorded as-is rather than relabelled into units they do not have.
-        read("detector_gain", lambda: int(self._det3.GetCont(0)))
-        read("detector_offset", lambda: int(self._det3.GetBrt(0)))
+        # Detector gain/offset are indices, not physical values; recorded
+        # as-is rather than relabelled into units they do not have.
+        #
+        # Read from the DETECTOR SERVICE, not from Detector3.GetCont/GetBrt.
+        # Those returned 0 in every on-scope run (2026-08-11 through -08-17)
+        # while the HAADF's real gain was 49168 and later 64259, so this field
+        # was being archived as zero on every acquisition. They appear to
+        # address a different detector channel; whichever it is, it is not the
+        # HAADF the frame came from.
+        #
+        # Confirmed against FEMTUS, which reports the same quantity as a
+        # percentage: 49168/65535 = 75.0255588617%, and FEMTUS said
+        # 75.0255588617. Two independent readings of one number, so the source
+        # is settled rather than assumed.
+        def _detector_setting(key):
+            det, _name = self._haadf()
+            value = det.get_detectorsetting().get(key)
+            if value is None:
+                raise KeyError("%s absent from get_detectorsetting()" % (key,))
+            return int(value)
+
+        read("detector_gain", lambda: _detector_setting("GainIndex"))
+        read("detector_offset", lambda: _detector_setting("OffsetIndex"))
 
         for field in (
             "semi_convergence_angle",

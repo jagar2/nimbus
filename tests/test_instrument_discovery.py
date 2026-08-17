@@ -681,6 +681,53 @@ def _peak_shift(first, second):
     return int(row), int(col), float(np.abs(correlation).max())
 
 
+def _correlatable(image, floor=0.30):
+    """Does this frame carry **structure**, or only amplified noise?
+
+    Measured as the correlation between horizontally adjacent pixels. A real
+    micrograph is smooth on the scale of a pixel, so neighbours are strongly
+    correlated; noise has no spatial correlation at all, so neighbours are
+    independent and the coefficient sits near zero.
+
+    Returns ``(usable, neighbour_correlation)``.
+
+    **The obvious version of this check is worthless, and was written first.**
+    It rolled the frame by a known amount and confirmed the correlation
+    recovered it — but phase-correlating an image against an *exact* copy of
+    itself succeeds perfectly whatever the content, because it is literally the
+    same data. Pure noise scored 1.0000. Two real acquisitions differ by
+    independent noise on top of shared structure, which a rolled copy does not
+    reproduce, so the test proved nothing it was written to prove.
+
+    This version cannot pass on noise, because it measures the one property
+    that distinguishes the two.
+    """
+    import numpy as np
+
+    a = image[:, :-1].astype(np.float64).ravel()
+    b = image[:, 1:].astype(np.float64).ravel()
+    if a.std() == 0 or b.std() == 0:
+        return False, 0.0
+    neighbour = float(np.corrcoef(a, b)[0, 1])
+    return neighbour >= floor, neighbour
+
+
+def _gain_offset(det):
+    """Current detector gain and offset indices, or ``(None, None)``.
+
+    Read from ``get_detectorsetting()``. **Not** from ``Detector3.GetCont(0)``,
+    which returned 0 in every run on this instrument while the real gain was
+    49168 and then 64259 — the server reads the wrong source and records zero
+    gain in every archive. Cross-checked against FEMTUS, which reports the same
+    number as a percentage: 49168/65535 = 75.0256%, and FEMTUS said 75.0256.
+    """
+    try:
+        settings = det.get_detectorsetting()
+        return settings.get("GainIndex"), settings.get("OffsetIndex")
+    except Exception:
+        return None, None
+
+
 @active_only
 def test_07b_orientation_by_stage_shift():
     """ACTIVE: two acquisitions and a stage move. **Which image axis is stage X?**
@@ -775,13 +822,60 @@ def test_07b_orientation_by_stage_shift():
         _detail("no frame — resolve check 7 first, this depends on it")
         return
 
-    # Saturation ruins correlation, and it is invisible in a display that
-    # autoscales. Say so before the answer, not after.
     clipped = float(np.mean((before <= -32767) | (before >= 32767)))
     _detail(f"{'saturated pixels':28} -> {clipped * 100:.1f}%")
-    if clipped > 0.30:
-        _detail("HEAVILY CLIPPED — reduce contrast/brightness and re-run.")
-        _detail("A clipped frame has little structure left to correlate.")
+
+    # Is the image usable, before the stage is touched?
+    #
+    # Gain sat at 98% of maximum through runs 5 and 6, which amplifies noise
+    # rather than contrast: the frames looked rough and detailed and correlated
+    # like static. set_gainindex is the only way to change what PyJEM actually
+    # captures — the GUI contrast controls affect the displayed micrograph, not
+    # the buffer.
+    gain, offset = _gain_offset(det)
+    _detail(f"{'gain / offset index':28} -> {gain!r} / {offset!r}  (max 65535)")
+    if isinstance(gain, (int, float)) and gain > 0:
+        _detail(f"{'gain as fraction of max':28} -> {gain / 65535 * 100:.1f}%")
+
+    ok, neighbour = _correlatable(before)
+    _detail(f"{'neighbour correlation':28} -> {neighbour:.3f}  (>0.30 = has structure)")
+
+    restore_gain = None
+    if not ok:
+        _detail("This frame is NOISE, not structure: adjacent pixels are")
+        _detail("uncorrelated. That is a picture problem, not a stage problem,")
+        _detail("and no amount of moving would help.")
+        _detail("Trying lower gains before giving up:")
+
+        for fraction in (0.60, 0.40, 0.25):
+            candidate = int(65535 * fraction)
+            result = _try("7b", f"set_gainindex({candidate})", 
+                          lambda c=candidate: det.set_gainindex(c))
+            if result is None:
+                _detail("set_gainindex unavailable — adjust gain by hand and re-run")
+                break
+            if restore_gain is None:
+                restore_gain = gain
+            time.sleep(1.0)
+            trial = grab(f"gain {candidate}")
+            if trial is None:
+                break
+            ok, neighbour = _correlatable(trial)
+            _detail(f"  gain {candidate} ({fraction * 100:.0f}%) -> "
+                    f"neighbour {neighbour:.3f}, {'USABLE' if ok else 'still noise'}")
+            if ok:
+                before = trial
+                break
+
+        if not ok:
+            if restore_gain is not None:
+                _try("7b", f"restore set_gainindex({restore_gain})",
+                     lambda: det.set_gainindex(int(restore_gain)))
+            _detail("")
+            _detail("VERDICT WITHHELD: no gain setting produced a correlatable")
+            _detail("image. Check focus, and move to a region with real")
+            _detail("structure — then re-run. Nothing was moved.")
+            return
 
     stage = TEM3.Stage3()
     start = list(stage.GetPos())
@@ -793,10 +887,13 @@ def test_07b_orientation_by_stage_shift():
 
     after = grab("after")
 
-    # Return the stage before anything below can fail.
+    # Return the stage — and the gain — before anything below can fail.
     stage.SetXRel(-shift_nm)
     time.sleep(3.0)
     _detail(f"{'returned to':28} -> {list(stage.GetPos())!r}")
+    if restore_gain is not None:
+        _try("7b", f"restore set_gainindex({restore_gain})",
+             lambda: det.set_gainindex(int(restore_gain)))
 
     if after is None:
         return
