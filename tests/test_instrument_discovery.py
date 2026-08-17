@@ -1079,35 +1079,89 @@ def test_07c_backlash_or_calibration():
     _detail(f"{'returned to':28} -> {list(stage.GetPos())!r}")
 
     good = [m for m in measurements if m[1] >= 0.15 and m[2] >= 1.15]
-    if len(good) < 3:
+    if len(good) < 4:
         _detail("too few clean steps to judge — needs more texture")
         return
 
     expected_px = step_nm * 1e-9 / pixel_m
-    first = good[0][0]
-    rest = [m[0] for m in good[1:]]
-    mean_rest = sum(rest) / len(rest)
+    sizes = [m[0] for m in good]
     _detail("")
     _detail(f"{'expected per step':28} -> {expected_px:.1f} px")
-    _detail(f"{'first step':28} -> {first:.1f} px")
-    _detail(f"{'mean of later steps':28} -> {mean_rest:.1f} px")
+    _detail(f"{'measured':28} -> {[round(s, 1) for s in sizes]}")
 
-    if mean_rest >= 0.85 * expected_px:
-        _detail("=> BACKLASH. Later steps are full size; only the first fell")
-        _detail("   short. The pixel-size model is correct and stage moves need")
-        _detail("   slack taken up first — which is what stage_alignment.py is")
-        _detail("   for. 7b's factor of 2.2 was mechanical, not a calibration.")
-    elif first > 0 and abs(mean_rest - first) < 0.20 * expected_px:
-        _detail(f"=> CALIBRATION. Every step falls short by the same factor "
-                f"({mean_rest / expected_px:.2f}), so this is not slack.")
-        _detail(f"   Stage-derived pixel size: {step_nm / mean_rest:.4f} nm/px")
-        _detail(f"   vs model                : {pixel_m * 1e9:.4f} nm/px")
-        _detail("   1/(PixelsPerMeter x magnification) does NOT give the")
-        _detail("   specimen-plane scale. Report this — it changes every")
-        _detail("   spatial number nimbus writes.")
-    else:
-        _detail("=> INCONCLUSIVE: steps are neither uniform nor first-step-only.")
-        _detail("   Report the per-step numbers above.")
+    # The settled plateau: the longest run of trailing steps agreeing within
+    # 15%. Backlash and a scale error are NOT exclusive, and the 2026-08-17 run
+    # showed both — 7, 14, 16, 16, 16 — which the first version of this verdict
+    # called inconclusive because it tested only for one or the other. The
+    # steady state is what the plateau says; the slack is however far the early
+    # steps fell short of it.
+    plateau = [sizes[-1]]
+    for size in reversed(sizes[:-1]):
+        reference = sum(plateau) / len(plateau)
+        if abs(size - reference) <= 0.15 * max(reference, 1e-9):
+            plateau.insert(0, size)
+        else:
+            break
+
+    if len(plateau) < 2:
+        _detail("=> NO PLATEAU: the steps never settled. Report the numbers")
+        _detail("   above; the stage may still have been moving when each frame")
+        _detail("   was taken, which a settle longer than 3 s would test.")
+        return
+
+    settled = sum(plateau) / len(plateau)
+    slack_steps = len(sizes) - len(plateau)
+    ratio = settled / expected_px if expected_px else float("nan")
+    implied_nm = step_nm / settled if settled else float("nan")
+
+    _detail(f"{'settled plateau':28} -> {len(plateau)} steps at {settled:.1f} px")
+    _detail(f"{'steps before settling':28} -> {slack_steps}")
+    _detail("")
+
+    if slack_steps:
+        missing = sum(settled - s for s in sizes[:slack_steps])
+        _detail(f"=> BACKLASH CONFIRMED: the first {slack_steps} step(s) fell")
+        _detail(f"   short by {missing * implied_nm:.0f} nm of take-up in total.")
+        _detail("   Any move after a direction change needs slack absorbed —")
+        _detail("   which is what workflows/stage_alignment.py exists for.")
+        _detail("")
+
+    if 0.85 <= ratio <= 1.18:
+        _detail("=> SCALE OK: once settled, steps are full size. The pixel-size")
+        _detail("   model now has a physical confirmation, not just an")
+        _detail("   internally consistent one.")
+        return
+
+    _detail(f"=> SCALE DISCREPANCY, SURVIVING SETTLING: ratio {ratio:.3f}")
+    _detail(f"   stage-derived pixel {implied_nm:.4f} nm/px")
+    _detail(f"   model pixel         {pixel_m * 1e9:.4f} nm/px")
+    _detail(f"   factor              {1 / ratio:.3f}x")
+    _detail("")
+    _detail("   **This does not say the pixel size is wrong.** Two hypotheses")
+    _detail("   fit these data identically, because this check measures only")
+    _detail("   their ratio:")
+    _detail(f"     (a) the pixel size is {1 / ratio:.2f}x larger than the model;")
+    _detail(f"     (b) the stage travels {1 / ratio:.2f}x less than commanded.")
+    _detail("")
+    _detail("   Under (a) every scale bar this instrument draws would be wrong")
+    _detail("   by that factor, which daily use would surely have surfaced, so")
+    _detail("   (b) is the better prior. A prior is not a measurement.")
+    _detail("")
+    _detail("   TO SETTLE IT: image a specimen of KNOWN periodicity — a cross")
+    _detail("   grating, or lattice fringes. That yields the pixel size from")
+    _detail("   the specimen itself, independent of both the stage and the")
+    _detail("   model, and it is the only measurement involving neither.")
+    _detail("")
+    try:
+        mag = float(eos.GetMagValue()[0])
+        _detail(f"   reference (FOV x mag): model {pixel_m * 512 * mag:.3f} m, "
+                f"stage {implied_nm * 1e-9 * 512 * mag:.3f} m.")
+        _detail("   Both round, so a TEM-vs-STEM reference-plane difference is a")
+        _detail("   live candidate worth checking against JEOL's own docs.")
+    except Exception:
+        pass
+
+
 
 
 # --- 8. stage blocking ---------------------------------------------------
