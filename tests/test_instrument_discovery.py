@@ -1482,8 +1482,24 @@ def test_98_capture_for_offline_archiving():
     read("rotation_deg", lambda: float(scan.GetRotationAngleEx()))
     read("defocus_raw", lambda: int(eos.GetDefocus()))
     read("probe_current_ua", lambda: float(gun.GetEmissionCurrentValue()))
-    read("detector_gain", lambda: int(det3.GetCont(0)))
-    read("detector_offset", lambda: int(det3.GetBrt(0)))
+    # From the detector service, NOT Detector3.GetCont/GetBrt — those returned
+    # 0 in every run on this instrument while the HAADF's real gain was 49168
+    # and later 64259, so the previous captures archived both fields as zero.
+    # Confirmed against FEMTUS, which reports the same quantity as a
+    # percentage: 49168/65535 = 75.0255588617, and FEMTUS said 75.0255588617.
+    # The server was fixed on 2026-08-17; this is the capture side of the same
+    # bug, and it would have written zeros into the next archive.
+    def _setting(key):
+        det_for_gain, _ = _haadf_detector("98")
+        if det_for_gain is None:
+            raise RuntimeError("no HAADF to read %s from" % (key,))
+        value = det_for_gain.get_detectorsetting().get(key)
+        if value is None:
+            raise KeyError("%s absent from get_detectorsetting()" % (key,))
+        return int(value)
+
+    read("detector_gain", lambda: _setting("GainIndex"))
+    read("detector_offset", lambda: _setting("OffsetIndex"))
 
     for field, value in sorted(state.items()):
         _detail(f"{field:28} -> {value!r}")
