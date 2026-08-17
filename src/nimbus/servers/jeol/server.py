@@ -283,6 +283,32 @@ class JEOLControl:
     # trace is the reason these were excluded in the first place, and exposing
     # them without a record would concede the point.
 
+    @staticmethod
+    def _coerce_inserted(state):
+        """Interpret ``get_insert_state()``, whatever shape it arrives in.
+
+        **Measured on the F200, 2026-08-17: it returns the STRING ``'True'``
+        or ``'False'``.** Not a bool, and not the ``{'Inserted': ...}`` dict
+        this code originally assumed. Both values were captured back to back
+        with the detector physically in and then physically out, so the shape
+        is established rather than inferred.
+
+        The obvious version — ``bool(state)`` — is wrong in the dangerous
+        direction: ``bool('False')`` is ``True``, because a non-empty string is
+        truthy. So a retracted detector read as inserted, confidently, and
+        ``retract_detector()`` returned ``True`` immediately after retracting.
+        Any caller trusting that would acquire a diffraction pattern through a
+        detector it had been told was out of the way.
+
+        Every shape is handled rather than only the observed one, since the
+        cost of guessing wrong here is silent and physical.
+        """
+        if isinstance(state, dict):
+            state = state.get("Inserted", state.get("inserted"))
+        if isinstance(state, str):
+            return state.strip().lower() in {"true", "1", "yes", "inserted", "in"}
+        return bool(state)
+
     def get_detector_inserted(self):
         """Whether the HAADF is in the beam path.
 
@@ -292,7 +318,7 @@ class JEOLControl:
         """
         det, name = self._haadf()
         state = det.get_insert_state()
-        inserted = bool(state.get("Inserted")) if isinstance(state, dict) else bool(state)
+        inserted = self._coerce_inserted(state)
         print("[INFO] detector %s inserted=%r (raw=%r)" % (name, inserted, state))
         return inserted
 

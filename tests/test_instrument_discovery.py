@@ -158,6 +158,31 @@ def _try(item: str, label: str, call):
         return None
 
 
+def _is_inserted(state):
+    """Interpret whatever ``get_insert_state()`` returned as a boolean.
+
+    **Measured on the F200, 2026-08-17: it returns the STRING ``'True'`` or
+    ``'False'``.** Not a bool, not the ``{'Inserted': ...}`` dict this code
+    originally assumed. Both readings were captured back to back, with the
+    detector physically in and then physically out, so this is not inference.
+
+    That matters because ``bool('False')`` is ``True`` — a non-empty string is
+    truthy — so the obvious version of this reports a retracted detector as
+    inserted, and reports it confidently. It would have said INSERTED in both
+    reports, and the run that inserts before acquiring would have skipped the
+    insert and failed exactly as the last two sessions did.
+
+    Every shape is handled rather than only the observed one: the vendor is
+    free to change this, and the failure is silent in the direction that
+    matters.
+    """
+    if isinstance(state, dict):
+        state = state.get("Inserted", state.get("inserted"))
+    if isinstance(state, str):
+        return state.strip().lower() in {"true", "1", "yes", "inserted", "in"}
+    return bool(state)
+
+
 def _haadf_detector(item: str, *, insert: bool = False):
     """The HAADF, chosen **by name**, optionally inserted first.
 
@@ -185,7 +210,7 @@ def _haadf_detector(item: str, *, insert: bool = False):
 
     if insert:
         state = _try(item, f"{name}.get_insert_state()", det.get_insert_state)
-        inserted = bool(state.get("Inserted")) if isinstance(state, dict) else bool(state)
+        inserted = _is_inserted(state)
         if not inserted:
             _detail(f"{name} is retracted — inserting it")
             _try(item, f"{name}.insert()", det.insert)
@@ -372,14 +397,21 @@ def test_05_detector_insertion_state():
         if wanted in names:
             det = detector.Detector(wanted)
             state = _try("5", f"{wanted}.get_insert_state()", det.get_insert_state)
-            if isinstance(state, dict) and "Inserted" in state:
-                inserted = bool(state["Inserted"])
-                _detail(f"{'=> INSERTED' if inserted else '=> RETRACTED':28} ({wanted})")
-                if not inserted:
-                    _detail("test_07 will fail: insert it, or call insert_detector()")
-                else:
-                    _detail("insertion is NOT the cause of the test_07 failures —")
-                    _detail("look at detector SELECTION or scanMode instead")
+
+            # Guarded on the dict shape alone until 2026-08-17, so on the real
+            # instrument — which returns the string 'True' or 'False' — this
+            # branch never ran and the check produced no verdict at all. The
+            # raw value from _try above is the only reason the run was still
+            # useful. Interpret every shape, and say which one arrived.
+            _detail(f"{'returned type':28} -> {type(state).__name__}")
+            inserted = _is_inserted(state)
+            _detail(f"{'=> INSERTED' if inserted else '=> RETRACTED':28} ({wanted})")
+            if not inserted:
+                _detail("test_07 will fail unless this is inserted; the active")
+                _detail("checks now insert it themselves before acquiring.")
+            else:
+                _detail("insertion is NOT the cause of the test_07 failures —")
+                _detail("look at detector SELECTION or scanMode instead")
             break
     else:
         _detail(f"no HAADF-like detector among {names!r}")

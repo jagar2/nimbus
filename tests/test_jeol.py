@@ -871,6 +871,44 @@ def test_jeol_satisfies_detector_mechanics():
     assert isinstance(_f200(), DetectorMechanics)
 
 
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # MEASURED on the F200, 2026-08-17, detector physically in then out.
+        ("True", True),
+        ("False", False),
+        # bool('False') is True, which is what the original code returned.
+        ("false", False),
+        ("TRUE", True),
+        (" true ", True),
+        # Shapes not seen but cheap to survive.
+        (True, True),
+        (False, False),
+        (1, True),
+        (0, False),
+        ({"Inserted": True}, True),
+        ({"Inserted": False}, False),
+        ({"Inserted": "False"}, False),
+        (None, False),
+    ],
+)
+def test_insert_state_strings_are_read_as_booleans(raw, expected):
+    """``get_insert_state()`` returns the STRING 'True' or 'False' on the F200.
+
+    Measured, not assumed — both values were captured back to back with the
+    detector physically in and then physically out.
+
+    The obvious reading is wrong in the dangerous direction: ``bool('False')``
+    is ``True``, since a non-empty string is truthy. So a retracted detector
+    reported as inserted, and ``retract_detector()`` returned True immediately
+    after retracting it. A caller trusting that would take a diffraction
+    pattern through a detector it had been told was out of the beam.
+    """
+    from nimbus.servers.jeol.server import JEOLControl
+
+    assert JEOLControl._coerce_inserted(raw) is expected
+
+
 def test_the_capability_is_genuinely_optional():
     """A mock with no detector mechanics must not satisfy it.
 
