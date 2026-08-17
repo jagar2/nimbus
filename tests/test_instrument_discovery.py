@@ -1080,6 +1080,10 @@ def test_98_capture_for_offline_archiving():
         "identify": {},
         "get_instrument_state": dict(state, _unavailable=unavailable),
         "stage": None,
+        # Raw angle index (0 = 0 deg, 1 = 7 deg, 2 = 90 deg), converted by the
+        # client exactly as the server's route would be. Left null if it cannot
+        # be read, which the client maps to UNKNOWN rather than to a position.
+        "screen_position": None,
         "haadf": None,
     }
 
@@ -1089,6 +1093,10 @@ def test_98_capture_for_offline_archiving():
     stage = _try("98", "Stage3.GetPos()", TEM3.Stage3().GetPos)
     if stage is not None:
         capture["stage"] = [float(v) for v in stage]
+
+    screen = _try("98", "Detector3.GetScreen()", det3.GetScreen)
+    if screen is not None:
+        capture["screen_position"] = int(screen)
 
     # The frame.
     det, name = _haadf_detector("98", insert=True)
