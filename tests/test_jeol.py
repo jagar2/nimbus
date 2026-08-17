@@ -76,6 +76,7 @@ class JEOLControlForTest:
 
     acquire_haadf = _real.acquire_haadf
     _decode_frame = _real._decode_frame
+    _require_ok = staticmethod(_real._require_ok)
     _coerce_inserted = staticmethod(_real._coerce_inserted)
 
 
@@ -989,6 +990,77 @@ def test_square_scans_are_allowed(shape):
     image, pixel = _Control().acquire_haadf(dwell_us=5.0, shape=shape)
     assert image.shape == shape
     assert calls["area"] == (shape[1], shape[0])
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"status": "FAILED"},
+        {"status": "failed"},
+        {"status": "Select Detector is not Active!"},
+    ],
+)
+def test_a_refused_setter_raises_instead_of_hanging(reply):
+    """PyJEM setters report refusal in band and do not raise.
+
+    Measured on the F200, 2026-08-17: ``set_imaging_area`` returns
+    ``{'status': 'FAILED'}`` when the scan is in Ronchigram mode, and succeeds
+    on identical arguments once switched to Scan.
+
+    Dropping that return turned a refused setting into an apparent hang — the
+    area was never applied, and ``snapshot_rawdata()`` waited on a raster that
+    was never configured. Two on-scope sessions went into diagnosing that,
+    blamed first on the scan shape and then on the dwell time.
+    """
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="Ronchigram"):
+        JEOLControl._require_ok(reply, "set_imaging_area(512, 512)")
+
+
+@pytest.mark.parametrize(
+    "reply", [{"status": "OK"}, {"ScanRotation": 90.0}, {}, None, 0, "anything"]
+)
+def test_a_successful_setter_passes_through(reply):
+    """Only a non-OK status is a failure.
+
+    ``set_scanrotation`` replies ``{'ScanRotation': 90.0}`` with no status key
+    at all, so treating every dict as suspect would break working calls.
+    """
+    from nimbus.servers.jeol.server import JEOLControl
+
+    assert JEOLControl._require_ok(reply, "call") is reply
+
+
+def test_the_imaging_area_refusal_stops_the_acquisition():
+    """End to end: a refused area must not reach snapshot_rawdata."""
+    reached = []
+
+    class _Detector:
+        def set_exposuretime_value(self, value):
+            pass
+
+        def set_imaging_area(self, Width, Height):
+            return {"status": "FAILED"}
+
+        def set_scanmode(self, mode):
+            reached.append("set_scanmode")
+
+        def snapshot_rawdata(self):
+            reached.append("snapshot_rawdata")
+            return b""
+
+    class _Control(JEOLControlForTest):
+        def _haadf(self):
+            return _Detector(), "HAADF"
+
+    with pytest.raises(RuntimeError, match="Ronchigram"):
+        _Control().acquire_haadf(dwell_us=5.0, shape=(512, 512))
+
+    assert "snapshot_rawdata" not in reached, (
+        "the acquisition continued after the imaging area was refused — this "
+        "is the hang, not a clean failure"
+    )
 
 
 def test_the_capability_is_genuinely_optional():

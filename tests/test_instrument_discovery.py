@@ -158,6 +158,34 @@ def _try(item: str, label: str, call):
         return None
 
 
+def _ok(item, label, result):
+    """Did a detector setter actually work? **They report failure in band.**
+
+    ``set_imaging_area`` returns ``{'status': 'FAILED'}`` rather than raising —
+    measured on the F200, 2026-08-17. The known trigger is the scan being in
+    **Ronchigram mode**, where the imaging area cannot be set at all; switching
+    to full Scan makes the identical call succeed.
+
+    This return value used to be discarded. So the area was never set, the
+    following ``snapshot_rawdata()`` had no raster to read, and the routine sat
+    there looking like a hung acquisition. Two sessions were spent on that,
+    once blamed on a non-square shape and once on dwell time; the cause was a
+    setter whose refusal nobody read.
+
+    Same class of defect as ``snapshot_rawdata`` returning
+    ``{'status': 'Select Detector is not Active!'}``: this API reports failure
+    as data, so any return value that is dropped is an error that is dropped.
+    """
+    if isinstance(result, dict) and str(result.get("status", "")).upper() == "FAILED":
+        _detail(f"{label:28} -> FAILED  {result!r}")
+        _detail("  ** The scan is most likely in RONCHIGRAM mode. **")
+        _detail("  Switch it to Scan (full) in TEM Center, then re-run.")
+        _detail("  Continuing would hang on snapshot_rawdata with no raster.")
+        return False
+    _detail(f"{label:28} -> {result!r}")
+    return True
+
+
 def _is_inserted(state):
     """Interpret whatever ``get_insert_state()`` returned as a boolean.
 
@@ -517,8 +545,10 @@ def test_07_square_frame_decodes():
     # inside a set_imaging_area call with unequal sides; nothing here asks for
     # one again.
     size = 512
-    det.set_imaging_area(Width=size, Height=size)
-    det.set_scanmode(0)
+    if not _ok("7", "set_imaging_area", det.set_imaging_area(Width=size, Height=size)):
+        return
+    if not _ok("7", "set_scanmode(0)", det.set_scanmode(0)):
+        return
     raw = det.snapshot_rawdata()
 
     # Documented to return bytes. On the F200 in TEM mode it returned a *dict*
@@ -655,33 +685,41 @@ def _peak_shift(first, second):
 def test_07b_orientation_by_stage_shift():
     """ACTIVE: two acquisitions and a stage move. **Which image axis is stage X?**
 
-    This is the measurement that produces ``ModelSpec.haadf_rot90_k``, and it
-    is the last thing blocking automated targeting: every experiment that picks
-    a feature and points the beam at it — particle_loop, point_eds,
-    eds_map_scan — converts image pixels to beam coordinates through
-    ``geometry.pixel_to_beam_position_m``, which needs to know how the frame is
-    oriented relative to the instrument.
+    This produces ``ModelSpec.haadf_rot90_k``, the last thing blocking
+    automated targeting: every experiment that picks a feature and points the
+    beam at it converts pixels to beam coordinates through
+    ``geometry.pixel_to_beam_position_m``, which needs the frame's orientation
+    relative to the instrument.
 
-    Method: acquire, move the stage a known distance in +X, acquire again, and
-    phase-correlate. The feature moves by a known amount in a known direction,
-    so the axis it moves along and the sign it moves in are read straight off
-    the result.
+    Acquire, move the stage a known distance in +X, acquire again,
+    phase-correlate. The axis the content moves along and the sign it moves in
+    are read off the result.
 
-    Why not the asymmetric-feature method the brief proposed: that needs a
-    specimen which happens to have an unambiguous asymmetric feature, it is
-    judged by eye, and it answers "which way does this look" rather than "where
-    will the beam go". This answers the second question, which is the one the
-    code asks. It also works on a featureless-looking region, provided there is
-    enough texture to correlate.
+    **The 2026-08-17 run is why this now checks its own answer.** It reported
+    24 px of shift for a 1000 nm move at 40 000x. The pixel size is known
+    independently — 1/(PixelsPerMeter x magnification) — so the shift should
+    have been 51 px on a rescaled 256 frame or 102 px on a cropped one.
+    Neither is 24, and the correlation confidence was 0.0953, barely over the
+    floor. The peak was spurious and the axis verdict was worthless, but it was
+    printed as a verdict all the same.
 
-    **Interpretation** (stage +X, so the image content moves by -X):
+    Three changes follow from that:
 
-    * shift mostly in **rows** -> stage X runs down the image
-    * shift mostly in **cols** -> stage X runs across the image
-    * the **sign** distinguishes k=0 from k=2, and k=1 from k=3
+    * the **full 512 raster**, not a 256 sub-area, so the two frames overlap
+      almost completely;
+    * the move is sized as a **fraction of the measured field of view** rather
+      than fixed at 1 um, targeting a shift near 60 px — big enough to beat
+      correlation noise, small enough to keep ~88% overlap;
+    * the measured shift is compared against the **expected** one, and a
+      disagreement refuses the verdict instead of reporting it.
 
-    Needs a region with visible texture. A blank area correlates to nothing and
-    the confidence figure will say so.
+    A wrong orientation is not a visible failure. It sends the beam to the
+    wrong feature and records the result as though nothing were amiss, so this
+    must decline to answer rather than answer badly.
+
+    Needs a region with visible texture, and one that is **not saturated** —
+    check 7 reports the intensity range, and a frame clipped at +/-32767
+    correlates poorly.
     """
     import time
 
@@ -694,12 +732,36 @@ def test_07b_orientation_by_stage_shift():
     if det is None:
         return
 
-    # Square here on purpose. test_07 settles the reshape with a non-square
-    # frame; mixing both questions into one acquisition means neither answer
-    # is clean if the reshape turns out to be wrong.
-    size = 256
-    det.set_imaging_area(Width=size, Height=size)
-    det.set_scanmode(0)
+    # The pixel size, from the same arithmetic check 6 confirmed against two
+    # independent FEMTUS calibrations. Needed BEFORE the move, to size it.
+    eos = TEM3.EOS3()
+    size = 512
+    try:
+        settings = det.get_detectorsetting()
+        ppm = (settings.get("OutputImageInformation") or {}).get("PixelsPerMeter")
+        horizontal = float(ppm["Horizontal"])
+        magnification = float(eos.GetMagValue()[0])
+        pixel_m = 1.0 / (horizontal * magnification)
+    except Exception as exc:
+        _detail(f"cannot read the pixel size ({type(exc).__name__}: {exc})")
+        _detail("without it the shift cannot be checked, so this would be a guess")
+        return
+
+    field_m = pixel_m * size
+    _detail(f"{'magnification':28} -> {magnification:g}x")
+    _detail(f"{'pixel size':28} -> {pixel_m * 1e9:.4f} nm/px")
+    _detail(f"{'field across 512 px':28} -> {field_m * 1e6:.3f} um")
+
+    # Aim for ~60 px of shift: clear of correlation noise, ~88% overlap kept.
+    target_px = 60.0
+    shift_nm = round(target_px * pixel_m * 1e9, 1)
+    expected_px = shift_nm * 1e-9 / pixel_m
+    _detail(f"{'commanded move':28} -> {shift_nm} nm  (~{expected_px:.0f} px expected)")
+
+    if not _ok("7b", "set_imaging_area", det.set_imaging_area(Width=size, Height=size)):
+        return
+    if not _ok("7b", "set_scanmode(0)", det.set_scanmode(0)):
+        return
 
     def grab(label):
         raw = det.snapshot_rawdata()
@@ -710,25 +772,28 @@ def test_07b_orientation_by_stage_shift():
 
     before = grab("before")
     if before is None:
-        _detail("no frame — resolve test_07 first, this check depends on it")
+        _detail("no frame — resolve check 7 first, this depends on it")
         return
 
-    # 1 micron, in nanometres. Large enough to be unambiguous against
-    # correlation noise, small enough to keep most of the field in common.
-    shift_nm = 1000.0
+    # Saturation ruins correlation, and it is invisible in a display that
+    # autoscales. Say so before the answer, not after.
+    clipped = float(np.mean((before <= -32767) | (before >= 32767)))
+    _detail(f"{'saturated pixels':28} -> {clipped * 100:.1f}%")
+    if clipped > 0.30:
+        _detail("HEAVILY CLIPPED — reduce contrast/brightness and re-run.")
+        _detail("A clipped frame has little structure left to correlate.")
+
     stage = TEM3.Stage3()
     start = list(stage.GetPos())
     stage.SetXRel(shift_nm)
     time.sleep(3.0)
     moved = list(stage.GetPos())
     actual_nm = moved[0] - start[0]
-    _detail(f"{'commanded dX':28} -> {shift_nm} nm")
     _detail(f"{'actual dX (GetPos)':28} -> {actual_nm} nm")
 
     after = grab("after")
 
-    # Move back before anything else can fail, so the stage is left where it
-    # was found even if the analysis below raises.
+    # Return the stage before anything below can fail.
     stage.SetXRel(-shift_nm)
     time.sleep(3.0)
     _detail(f"{'returned to':28} -> {list(stage.GetPos())!r}")
@@ -740,35 +805,44 @@ def test_07b_orientation_by_stage_shift():
     _save_array("orientation_after", after)
 
     row, col, confidence = _peak_shift(before, after)
-    _detail(f"{'image shift (row, col)':28} -> ({row}, {col}) px")
-    _detail(f"{'correlation confidence':28} -> {confidence:.4f}  (>0.05 is usable)")
+    measured_px = (row * row + col * col) ** 0.5
+    expected_px = abs(actual_nm) * 1e-9 / pixel_m
 
-    if confidence < 0.05:
-        _detail("TOO WEAK — featureless region? Move to somewhere with texture")
-        _detail("and re-run. Do not read the axis result below.")
+    _detail(f"{'image shift (row, col)':28} -> ({row}, {col}) px")
+    _detail(f"{'shift magnitude':28} -> {measured_px:.1f} px")
+    _detail(f"{'expected from pixel size':28} -> {expected_px:.1f} px")
+    _detail(f"{'correlation confidence':28} -> {confidence:.4f}")
+
+    # --- refuse rather than report a bad answer --------------------------
+    if confidence < 0.10:
+        _detail("VERDICT WITHHELD: correlation too weak.")
+        _detail("Move to a region with more texture, check the frame is not")
+        _detail("saturated, and re-run.")
         return
 
-    if abs(row) < 3 and abs(col) < 3:
-        _detail("no detectable shift: was the stage move too small, or blocked?")
+    if expected_px < 1.0:
+        _detail("VERDICT WITHHELD: the stage did not move.")
+        return
+
+    agreement = measured_px / expected_px
+    _detail(f"{'measured / expected':28} -> {agreement:.2f}  (1.0 = agree)")
+    if not 0.7 <= agreement <= 1.4:
+        _detail("VERDICT WITHHELD: the shift disagrees with the known pixel")
+        _detail("size, so the correlation peak is not the real displacement.")
+        _detail("This is exactly what happened on 2026-08-17 (24 px measured,")
+        _detail("51-102 px expected) — and a verdict was printed anyway.")
+        _detail("Re-run on a textured, unsaturated region.")
         return
 
     axis = "ROWS (down the image)" if abs(row) > abs(col) else "COLS (across the image)"
-    magnitude = abs(row) if abs(row) > abs(col) else abs(col)
-    sign = "+" if (row if abs(row) > abs(col) else col) > 0 else "-"
-    _detail(f"=> stage +X moves image content along {axis}, sign {sign}")
-
-    # A pixel size falls out for free, and it is an independent check on
-    # test_06's PixelsPerMeter arithmetic — a different route to the same
-    # number, from a physical displacement rather than a reported constant.
-    if magnitude:
-        implied_m = (abs(actual_nm) * 1e-9) / magnitude
-        _detail(f"{'implied pixel size':28} -> {implied_m:.3e} m/px over {magnitude} px")
-        _detail("CROSS-CHECK this against check 6's value; they are independent")
-
+    dominant = row if abs(row) > abs(col) else col
+    sign = "+" if dominant > 0 else "-"
     _detail("")
-    _detail("To turn this into haadf_rot90_k, report the axis and sign above.")
-    _detail("The number goes in ONE place: ModelSpec.haadf_rot90_k in")
-    _detail("microscopes/jeol/models.py. Setting it on the client class raises.")
+    _detail(f"=> stage +X moves image content along {axis}, sign {sign}")
+    _detail(f"   (cross-axis component {min(abs(row), abs(col))} px — should be small)")
+    _detail("")
+    _detail("Report the axis and sign. The number goes in ONE place:")
+    _detail("ModelSpec.haadf_rot90_k in microscopes/jeol/models.py.")
 
 
 # --- 8. stage blocking ---------------------------------------------------
@@ -1125,9 +1199,9 @@ def test_98_capture_for_offline_archiving():
     det, name = _haadf_detector("98", insert=True)
     if det is not None:
         size = 512
-        det.set_imaging_area(Width=size, Height=size)
-        det.set_scanmode(0)
-        raw = det.snapshot_rawdata()
+        ok = _ok("98", "set_imaging_area", det.set_imaging_area(Width=size, Height=size))
+        ok = _ok("98", "set_scanmode(0)", det.set_scanmode(0)) and ok
+        raw = det.snapshot_rawdata() if ok else {"status": "not attempted"}
         if isinstance(raw, (bytes, bytearray, memoryview)):
             image = np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((size, size))
             _save_array("capture_haadf", image)

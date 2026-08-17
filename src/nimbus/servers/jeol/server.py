@@ -284,6 +284,37 @@ class JEOLControl:
     # them without a record would concede the point.
 
     @staticmethod
+    def _require_ok(result, call):
+        """Raise unless a detector setter actually applied.
+
+        PyJEM's detector setters report refusal **in band**: they return
+        ``{'status': 'FAILED'}`` and do not raise. Measured on the F200,
+        2026-08-17 — ``set_imaging_area`` fails this way whenever the scan is
+        in Ronchigram mode, and succeeds on the identical arguments once the
+        scan is switched to full Scan.
+
+        Discarding that return value is what turned a refused setting into an
+        apparent hang: the imaging area was never applied, and the
+        ``snapshot_rawdata()`` several lines later waited on a raster that was
+        never configured. Two on-scope sessions went into that, first blamed on
+        the scan shape and then on dwell time.
+
+        The mode cannot be changed from here — PyJEM documents no setter for it
+        — so the only useful thing this can do is fail immediately and name the
+        likely cause, rather than continue and stall.
+        """
+        if isinstance(result, dict):
+            status = str(result.get("status", "")).upper()
+            if status and status != "OK":
+                raise RuntimeError(
+                    "%s was refused by the instrument: %r. The scan is most "
+                    "likely in Ronchigram mode, where the imaging area cannot "
+                    "be set; switch it to Scan. Continuing would block on "
+                    "snapshot_rawdata with no raster configured." % (call, result)
+                )
+        return result
+
+    @staticmethod
     def _coerce_inserted(state):
         """Interpret ``get_insert_state()``, whatever shape it arrives in.
 
@@ -533,33 +564,48 @@ class JEOLControl:
         det, _name = self._haadf()
         rows, cols = int(shape[0]), int(shape[1])
 
-        # SQUARE ONLY, refused before anything is set.
+        # SQUARE ONLY, by operational decision (2026-08-17).
         #
-        # Requesting a non-square imaging area **froze the detector service on
-        # the F200** (2026-08-17, 256x128, observed directly). Not diagnosed,
-        # and deliberately not chased: square scans are what this instrument is
-        # used for.
+        # **Correcting an earlier claim in this file:** the apparent freeze at
+        # 256x128 was first attributed to the non-square shape. It was not.
+        # ``set_imaging_area`` returns ``{'status': 'FAILED'}`` when the scan
+        # is in **Ronchigram mode**, and that return value was being discarded
+        # (see below) — so the area was never set, the following
+        # ``snapshot_rawdata()`` had no raster, and it looked like a hang. The
+        # same 256x128 call succeeds once the scan is in full Scan mode.
         #
-        # Refusing also closes a question rather than deferring it. JEOL's own
-        # detector code reshapes width-first, which for a non-square buffer is
-        # a transpose relative to the (rows, cols) nimbus assumes everywhere
-        # else, and nothing on the instrument has ever settled which is right.
-        # While every frame is square the two readings are the same array and
-        # the ambiguity cannot bite. A non-square frame would resurrect it
-        # *and* risk the freeze, so it stops here — loudly, rather than as a
-        # silent transpose that puts the beam on the wrong feature.
+        # The restriction stays anyway, for a reason that does not depend on
+        # the freeze: JEOL's detector code reshapes width-first, which for an
+        # unequal buffer is a transpose relative to the (rows, cols) nimbus
+        # assumes everywhere else, and nothing has ever settled which is right.
+        # While frames are square the two readings are the same array and the
+        # ambiguity cannot bite. Square scans are what this instrument is used
+        # for, so refusing costs nothing and retires the question.
         if rows != cols:
             raise ValueError(
                 "non-square scans are not supported on JEOL: asked for "
-                "%dx%d (rows x cols). Requesting an unequal imaging area froze "
-                "the detector service on the F200, and the width-first reshape "
-                "in _decode_frame has never been verified against a non-square "
-                "buffer — so a frame that did come back could be transposed "
-                "with nothing to reveal it. Use a square shape." % (rows, cols)
+                "%dx%d (rows x cols). The width-first reshape in _decode_frame "
+                "has never been verified against a non-square buffer, so a "
+                "frame that came back could be transposed with nothing to "
+                "reveal it — and a transposed frame puts the beam on the wrong "
+                "feature. Use a square shape." % (rows, cols)
             )
 
         det.set_exposuretime_value(float(dwell_us))
-        det.set_imaging_area(Width=cols, Height=rows)
+
+        # Detector setters report failure IN BAND, as {'status': 'FAILED'},
+        # rather than raising — measured on the F200, 2026-08-17, with the
+        # scan in Ronchigram mode. Dropping the return value turns a refused
+        # setting into a hung acquisition several calls later, which is
+        # precisely how two on-scope sessions were spent.
+        #
+        # Same defect class as snapshot_rawdata's error envelope, and the same
+        # remedy: this API reports failure as data, so a return value that is
+        # ignored is an error that is ignored.
+        self._require_ok(
+            det.set_imaging_area(Width=cols, Height=rows),
+            "set_imaging_area(%d, %d)" % (cols, rows),
+        )
 
         if beam_m is None:
             det.set_scanmode(0)  # 0 = Scan
