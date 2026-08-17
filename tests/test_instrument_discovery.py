@@ -652,15 +652,27 @@ def test_06b_pixel_size_scales_with_magnification():
 
 
 def _peak_shift(first, second):
-    """Displacement of ``second`` relative to ``first``, in pixels.
+    """Displacement of ``second`` relative to ``first``, by **normalised
+    cross-correlation**, with a prominence figure.
 
-    Plain-numpy phase correlation. ``skimage.registration`` does this better,
-    but nothing outside PyJEM and numpy may be assumed on the microscope PC,
-    and adding an install to a locked-down instrument machine in order to run
-    one measurement is how a session gets spent on packaging.
+    Returns ``(row, col, ncc, prominence)``.
 
-    Whole-pixel precision only, which is ample: the shift is deliberately made
-    tens of pixels wide.
+    **Phase correlation was used here first, and its confidence figure was
+    misleading.** On the 2026-08-17 run it scored 0.0618 for a displacement
+    that is unambiguously real: plain NCC put the peak at (0, 27) with 0.513,
+    the next distinct candidate at 0.435, and ``skimage`` independently
+    returned (0.00, 27.35). The measurement was sound and the *metric*
+    rejected it, so a good answer was withheld three times.
+
+    NCC is used instead because its value is interpretable — it is a
+    correlation coefficient, so 0.5 means what 0.5 usually means — whereas the
+    normalised phase-correlation peak height is not comparable between images
+    and has no natural threshold.
+
+    ``prominence`` is the best peak over the best *distinct* rival, at least 6
+    px away. That is what actually distinguishes a real displacement from the
+    strongest bump in a noise field: a true peak stands clear of its
+    neighbours, a spurious one does not.
     """
     import numpy as np
 
@@ -668,17 +680,26 @@ def _peak_shift(first, second):
     b = second.astype(np.float64)
     a -= a.mean()
     b -= b.mean()
+    if a.std() == 0 or b.std() == 0:
+        return 0, 0, 0.0, 0.0
 
-    spectrum = np.fft.fft2(a) * np.conj(np.fft.fft2(b))
-    magnitude = np.abs(spectrum)
-    correlation = np.fft.ifft2(spectrum / np.where(magnitude == 0, 1.0, magnitude))
-    peak = np.unravel_index(np.argmax(np.abs(correlation)), correlation.shape)
+    correlation = np.real(np.fft.ifft2(np.fft.fft2(a) * np.conj(np.fft.fft2(b))))
+    correlation /= a.std() * b.std() * a.size
+    correlation = np.fft.fftshift(correlation)
 
-    # Wrap to a signed shift: a peak near the far edge is a small negative one.
-    rows, cols = a.shape
-    row = peak[0] - rows if peak[0] > rows // 2 else peak[0]
-    col = peak[1] - cols if peak[1] > cols // 2 else peak[1]
-    return int(row), int(col), float(np.abs(correlation).max())
+    centre = np.array(correlation.shape) // 2
+    peak = np.unravel_index(np.argmax(correlation), correlation.shape)
+    row = int(peak[0] - centre[0])
+    col = int(peak[1] - centre[1])
+    best = float(correlation[peak])
+
+    # Best rival at least 6 px away from the winner.
+    rows, cols = np.indices(correlation.shape)
+    far = (np.abs(rows - peak[0]) > 6) | (np.abs(cols - peak[1]) > 6)
+    rival = float(correlation[far].max()) if far.any() else 0.0
+    prominence = best / rival if rival > 1e-9 else float("inf")
+
+    return row, col, best, prominence
 
 
 def _correlatable(image, floor=0.30):
@@ -901,45 +922,185 @@ def test_07b_orientation_by_stage_shift():
     _save_array("orientation_before", before)
     _save_array("orientation_after", after)
 
-    row, col, confidence = _peak_shift(before, after)
+    row, col, ncc, prominence = _peak_shift(before, after)
     measured_px = (row * row + col * col) ** 0.5
     expected_px = abs(actual_nm) * 1e-9 / pixel_m
 
     _detail(f"{'image shift (row, col)':28} -> ({row}, {col}) px")
     _detail(f"{'shift magnitude':28} -> {measured_px:.1f} px")
     _detail(f"{'expected from pixel size':28} -> {expected_px:.1f} px")
-    _detail(f"{'correlation confidence':28} -> {confidence:.4f}")
+    _detail(f"{'NCC at peak':28} -> {ncc:.4f}")
+    _detail(f"{'peak prominence':28} -> {prominence:.2f}x over the next rival")
 
-    # --- refuse rather than report a bad answer --------------------------
-    if confidence < 0.10:
-        _detail("VERDICT WITHHELD: correlation too weak.")
-        _detail("Move to a region with more texture, check the frame is not")
-        _detail("saturated, and re-run.")
+    if ncc < 0.15 or prominence < 1.15:
+        _detail("VERDICT WITHHELD: no clear correlation peak. Move to a region")
+        _detail("with more texture and re-run.")
         return
 
-    if expected_px < 1.0:
-        _detail("VERDICT WITHHELD: the stage did not move.")
-        return
-
-    agreement = measured_px / expected_px
-    _detail(f"{'measured / expected':28} -> {agreement:.2f}  (1.0 = agree)")
-    if not 0.7 <= agreement <= 1.4:
-        _detail("VERDICT WITHHELD: the shift disagrees with the known pixel")
-        _detail("size, so the correlation peak is not the real displacement.")
-        _detail("This is exactly what happened on 2026-08-17 (24 px measured,")
-        _detail("51-102 px expected) — and a verdict was printed anyway.")
-        _detail("Re-run on a textured, unsaturated region.")
-        return
-
+    # --- the AXIS, which is the answer this check exists for -------------
+    #
+    # Reported whenever the peak is clean, INDEPENDENTLY of whether the
+    # magnitude matches. Those are two different results with two different
+    # failure modes, and conflating them threw away three good measurements:
+    # the direction was correct every time while the scale disagreed, and
+    # withholding on scale withheld the direction too.
     axis = "ROWS (down the image)" if abs(row) > abs(col) else "COLS (across the image)"
     dominant = row if abs(row) > abs(col) else col
+    cross = min(abs(row), abs(col))
     sign = "+" if dominant > 0 else "-"
+
     _detail("")
-    _detail(f"=> stage +X moves image content along {axis}, sign {sign}")
-    _detail(f"   (cross-axis component {min(abs(row), abs(col))} px — should be small)")
+    _detail(f"=> AXIS: stage +X moves image content along {axis}, sign {sign}")
+    _detail(f"   cross-axis component {cross} px "
+            f"({'clean' if cross <= 3 else 'LARGE — axes may not be aligned'})")
+
+    # --- the SCALE, reported separately ----------------------------------
+    if expected_px >= 1.0:
+        agreement = measured_px / expected_px
+        implied_nm = abs(actual_nm) / measured_px if measured_px else float("nan")
+        _detail("")
+        _detail(f"=> SCALE: measured/expected = {agreement:.2f}")
+        _detail(f"   stage-derived pixel size {implied_nm:.4f} nm/px")
+        _detail(f"   model  pixel size        {pixel_m * 1e9:.4f} nm/px")
+        if not 0.85 <= agreement <= 1.18:
+            _detail("   ** THESE DISAGREE. **")
+            _detail("   The stage is the first PHYSICAL check on the pixel size:")
+            _detail("   FEMTUS 'Scale' and PyJEM PixelsPerMeter are not")
+            _detail("   independent of each other — both are 1/(ppm x mag) — so")
+            _detail("   their agreement never tested the specimen-plane scale.")
+            _detail("   Likely candidates, in order: stage backlash at this step")
+            _detail("   size; reported magnification not being the scan")
+            _detail("   magnification; PixelsPerMeter referring to another plane.")
+            _detail("   Check 7c separates backlash from calibration.")
+
     _detail("")
-    _detail("Report the axis and sign. The number goes in ONE place:")
+    _detail("Report the AXIS line. The number goes in ONE place:")
     _detail("ModelSpec.haadf_rot90_k in microscopes/jeol/models.py.")
+
+
+@active_only
+def test_07c_backlash_or_calibration():
+    """ACTIVE: a staircase of equal stage steps. **Which is wrong, the stage or
+    the pixel size?**
+
+    Check 7b found a real displacement of 27 px where the pixel size predicted
+    60 — a factor of 2.2 — with the direction clean and unambiguous. One
+    measurement cannot say whether the stage under-travelled or the scale is
+    wrong, and the two demand opposite responses.
+
+    A staircase separates them. Take several equal steps in the same
+    direction and measure each. **Backlash is a first-step effect**: the first
+    move takes up mechanical slack and falls short, and every step after it is
+    full size. **A calibration error is uniform**: every step falls short by
+    the same factor.
+
+    Backlash is already known on this class of stage — a 100 nm out-and-back
+    move left a measurable residual during the PR 2 smoke test, which is why
+    ``workflows/stage_alignment.py`` exists — and 7b's 195 nm step is squarely
+    in that range.
+
+    All steps run in **one direction**, with no reversal, so slack is taken up
+    once. The stage returns in a single move at the end.
+    """
+    import time
+
+    import numpy as np
+    from PyJEM import TEM3
+
+    _report("7c", "is the shortfall backlash or calibration", "see detail below")
+
+    det, _name = _haadf_detector("7c", insert=True)
+    if det is None:
+        return
+
+    eos = TEM3.EOS3()
+    size = 512
+    try:
+        settings = det.get_detectorsetting()
+        ppm = (settings.get("OutputImageInformation") or {}).get("PixelsPerMeter")
+        pixel_m = 1.0 / (float(ppm["Horizontal"]) * float(eos.GetMagValue()[0]))
+    except Exception as exc:
+        _detail(f"cannot read the pixel size: {type(exc).__name__}: {exc}")
+        return
+
+    if not _ok("7c", "set_imaging_area", det.set_imaging_area(Width=size, Height=size)):
+        return
+    if not _ok("7c", "set_scanmode(0)", det.set_scanmode(0)):
+        return
+
+    step_nm = round(40.0 * pixel_m * 1e9, 1)  # ~40 px per step, 5 steps
+    steps = 5
+    _detail(f"{'model pixel size':28} -> {pixel_m * 1e9:.4f} nm/px")
+    _detail(f"{'step':28} -> {step_nm} nm  (~40 px expected, {steps} steps)")
+
+    def grab():
+        raw = det.snapshot_rawdata()
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            return None
+        return np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((size, size))
+
+    stage = TEM3.Stage3()
+    frame = grab()
+    if frame is None:
+        _detail("no frame — resolve check 7 first")
+        return
+
+    usable, neighbour = _correlatable(frame)
+    _detail(f"{'neighbour correlation':28} -> {neighbour:.3f}")
+    if not usable:
+        _detail("frame is noise — see check 7b's gain search. Nothing moved.")
+        return
+
+    measurements = []
+    for index in range(steps):
+        stage.SetXRel(step_nm)
+        time.sleep(3.0)
+        nxt = grab()
+        if nxt is None:
+            _detail(f"step {index + 1}: no frame")
+            break
+        row, col, ncc, prominence = _peak_shift(frame, nxt)
+        shifted = (row * row + col * col) ** 0.5
+        measurements.append((shifted, ncc, prominence))
+        _detail(f"  step {index + 1}: ({row}, {col}) = {shifted:5.1f} px   "
+                f"NCC {ncc:.3f}  prom {prominence:.2f}")
+        frame = nxt
+
+    # One move back, so slack is taken up once rather than per step.
+    stage.SetXRel(-step_nm * len(measurements))
+    time.sleep(4.0)
+    _detail(f"{'returned to':28} -> {list(stage.GetPos())!r}")
+
+    good = [m for m in measurements if m[1] >= 0.15 and m[2] >= 1.15]
+    if len(good) < 3:
+        _detail("too few clean steps to judge — needs more texture")
+        return
+
+    expected_px = step_nm * 1e-9 / pixel_m
+    first = good[0][0]
+    rest = [m[0] for m in good[1:]]
+    mean_rest = sum(rest) / len(rest)
+    _detail("")
+    _detail(f"{'expected per step':28} -> {expected_px:.1f} px")
+    _detail(f"{'first step':28} -> {first:.1f} px")
+    _detail(f"{'mean of later steps':28} -> {mean_rest:.1f} px")
+
+    if mean_rest >= 0.85 * expected_px:
+        _detail("=> BACKLASH. Later steps are full size; only the first fell")
+        _detail("   short. The pixel-size model is correct and stage moves need")
+        _detail("   slack taken up first — which is what stage_alignment.py is")
+        _detail("   for. 7b's factor of 2.2 was mechanical, not a calibration.")
+    elif first > 0 and abs(mean_rest - first) < 0.20 * expected_px:
+        _detail(f"=> CALIBRATION. Every step falls short by the same factor "
+                f"({mean_rest / expected_px:.2f}), so this is not slack.")
+        _detail(f"   Stage-derived pixel size: {step_nm / mean_rest:.4f} nm/px")
+        _detail(f"   vs model                : {pixel_m * 1e9:.4f} nm/px")
+        _detail("   1/(PixelsPerMeter x magnification) does NOT give the")
+        _detail("   specimen-plane scale. Report this — it changes every")
+        _detail("   spatial number nimbus writes.")
+    else:
+        _detail("=> INCONCLUSIVE: steps are neither uniform nor first-step-only.")
+        _detail("   Report the per-step numbers above.")
 
 
 # --- 8. stage blocking ---------------------------------------------------
