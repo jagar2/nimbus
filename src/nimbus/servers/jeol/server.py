@@ -433,28 +433,43 @@ class JEOLControl:
 
             pixel_m = 1 / (PixelsPerMeter x magnification)
 
-        **Confirmed against a FEMTUS scale bar on the JEM-F200, 2026-08-13, at
-        50 000x with ``PixelsPerMeter = 2560``.** The two agree to 0.11% — but
-        only once the comparison is made correctly, and the way it can be made
-        incorrectly is worth writing down.
+        **Agrees EXACTLY with the calibration FEMTUS reports** for the same
+        acquisition (JEM-F200, 2026-08-17):
+
+            HAADF  @  50 000x, ppm 5120    -> 3.90625 nm      FEMTUS: 3.90625
+            camera @ 600 000x, ppm 188583  -> 0.008837839 nm  FEMTUS: 0.008837839
+
+        Exact to every digit reported, at two magnifications an order of
+        magnitude apart, on two different detectors. An earlier note here cited
+        0.11% agreement against a **hand-measured** FEMTUS scale bar; that
+        figure is superseded. The 0.11% was the error of measuring a bar by eye,
+        not a property of the instrument, and quoting it gave a machine-reported
+        constant the precision of a manual reading. Prefer the value the
+        instrument reports.
+
+        **But exact agreement here is weaker evidence than it appears**, and
+        this is the thing to keep hold of. FEMTUS's ``Scale`` and PyJEM's
+        ``PixelsPerMeter`` are not independent sources: both are
+        ``1/(ppm x mag)``. Their agreement establishes that the two programs
+        implement one convention consistently. It does not establish that the
+        convention gives the distance on the **specimen**.
+
+        The first physical test of that was a stage displacement (2026-08-17):
+        a commanded 195.3 nm move at 120 000x produced 27 px of image shift
+        where this formula predicts 60 — a factor of 2.2. Whether that is stage
+        backlash at a small step or a genuine scale error is what check 7c in
+        ``tests/test_instrument_discovery.py`` separates. **Until it is
+        settled, treat this pixel size as the instrument's declared scale
+        rather than as a verified specimen-plane distance.**
 
         **Compare fields of view, never pixel sizes.** A pixel size is
-        meaningless without the pixel count it belongs to. PyJEM was configured
-        at ``ImageSize`` 512 and reported 7.81e-9 m/px; FEMTUS measured
-        511.46 px = 2 um on a **1024** px image, i.e. 3.91e-9 m/px. Those differ
-        by exactly 1024/512 = 2, which is not a discrepancy at all — it is the
-        same field cut into twice as many pixels:
-
-            PyJEM  :  512 px x 7.81e-9 = 4.000 um field
-            FEMTUS : 1024 px x 3.91e-9 = 4.004 um field
-
-        Both give a reference of ``FOV x mag`` = 0.200 m, the plate dimension
-        magnification is defined against.
-
-        Reading the factor of two as physics — and inventing a 0.100 m
-        reference plane to explain it — is a mistake that was actually made
-        here, and it survived because 1.998 looks like a real constant. It is
-        not: it is a sampling ratio.
+        meaningless without the pixel count it belongs to. At 50 000x PyJEM
+        reports 2560 px/m at ``ImageSize`` 512 and FEMTUS 5120 px/m at 1024 —
+        differing by exactly 1024/512 = 2, which is not a discrepancy but the
+        same 4.000 um field cut into twice as many pixels. Reading that factor
+        of two as physics, and inventing a 0.100 m reference plane to explain
+        it, is a mistake that was actually made here; it survived because 1.998
+        looks like a real constant. It is a sampling ratio.
 
         This is also why ``PixelsPerMeter`` must be **read live** rather than
         cached. It is reported alongside the ``ImageSize`` it describes, so the

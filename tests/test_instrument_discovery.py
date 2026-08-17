@@ -597,10 +597,17 @@ def test_07_square_frame_decodes():
 def test_06b_pixel_size_scales_with_magnification():
     """Read-only. Does the pixel size vary as **1/magnification**?
 
-    ``1/(PixelsPerMeter x magnification)`` was confirmed against a FEMTUS scale
-    bar to 0.11% — at **one** magnification, 50 000x. Agreement at a single
-    point confirms the constant, not the *form*: any model of the shape
-    ``C/mag**n`` can be made to fit one measurement by choosing C.
+    ``1/(PixelsPerMeter x magnification)`` reproduces the calibration FEMTUS
+    reports **exactly**, at 50 000x and again at 600 000x. Prefer those figures
+    to the earlier 0.11% comparison against a hand-measured scale bar: that
+    tolerance was the error of reading a bar by eye, not a property of the
+    instrument.
+
+    But both sources evaluate the same expression, so their agreement shows one
+    convention applied consistently — not that it gives the distance on the
+    specimen. The stage displacement in check 7b is the first evidence of a
+    different kind, and it disagrees by a factor of 2.2. Check 7c settles
+    whether that is backlash or calibration.
 
     That distinction is not academic here. The last pixel-size error came from
     reading a ratio of 1.998 as a physical factor of two, inventing a 0.100 m

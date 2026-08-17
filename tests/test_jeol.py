@@ -792,26 +792,67 @@ def _pixel_size(**kw):
     return JEOLControl._pixel_size_m(_FakeOptics(**kw), (512, 512))
 
 
-def test_pixel_size_matches_the_femtus_field_of_view():
-    """Anchored on the measurement — comparing FIELDS OF VIEW, not pixel sizes.
+def test_pixel_size_matches_the_calibration_femtus_reports():
+    """Anchored on FEMTUS's **reported** calibration, not a hand-measured bar.
 
-    JEM-F200, 2026-08-13, 50 000x, PixelsPerMeter 2560. PyJEM was configured at
-    ImageSize 512; FEMTUS measured 511.46 px = 2 um on a **1024** px image. The
-    pixel sizes differ by 1024/512 = 2, which is sampling, not disagreement —
-    both describe a 4.00 um field.
+    ``CalibrationCoefficients.Scale`` from the JEM-F200 worksheet, 2026-08-17.
+    These are exact to every digit the instrument prints, at two magnifications
+    an order of magnitude apart and on two different detectors.
+
+    This replaces an earlier anchor of 0.11% against a scale bar measured by
+    eye. That tolerance described the error of reading a bar off a screen, not
+    anything about the instrument, and carrying it here gave a machine-reported
+    constant the precision of a manual measurement.
     """
-    pixel = _pixel_size(horizontal=2560.0, magnification=50000.0)
-    pyjem_fov = pixel * 512
-    femtus_fov = (2e-6 / 511.46) * 1024
-    assert pyjem_fov == pytest.approx(femtus_fov, rel=2e-3), (
-        "fields of view must agree to better than 0.2%"
+    # HAADF, 50 000x, 1024 px image
+    assert _pixel_size(horizontal=5120.0, magnification=50000.0) == pytest.approx(
+        3.90625e-9, rel=1e-12
     )
+    # SKYFiberBottom camera, 600 000x, 2048 px image
+    assert _pixel_size(horizontal=188583.05272953512, magnification=600000.0) == (
+        pytest.approx(0.008837839045149998e-9, rel=1e-12)
+    )
+
+
+def test_the_two_sources_are_not_independent():
+    """**The limit of the agreement above, asserted so it is not forgotten.**
+
+    FEMTUS's ``Scale`` and PyJEM's ``PixelsPerMeter`` both evaluate
+    ``1/(ppm x mag)``. Their agreement shows the two programs share one
+    convention; it cannot show the convention gives the distance on the
+    specimen, because neither source measures the specimen.
+
+    That distinction was glossed over once already — exact agreement was
+    reported as the pixel size being "closed" — and the first physical check,
+    a stage displacement, disagreed by a factor of 2.2. This test exists so the
+    next reader meets the caveat next to the confirmation.
+    """
+    ppm, mag, pixels = 5120.0, 50000.0, 1024
+    model = _pixel_size(horizontal=ppm, magnification=mag)
+
+    # FEMTUS's number is derived the same way, so it cannot fail to agree.
+    femtus_reported = 1.0 / (ppm * mag)
+    assert model == femtus_reported
+
+    # A physical displacement is a different kind of evidence, and on
+    # 2026-08-17 it did not match: 195.3125 nm of commanded stage motion at
+    # 120 000x moved the image 27 px where this model predicts 60.
+    stage_nm, observed_px = 195.3125, 27.0
+    model_120k = _pixel_size(horizontal=2560.0, magnification=120000.0)
+    predicted_px = stage_nm * 1e-9 / model_120k
+    assert predicted_px == pytest.approx(60.0, rel=0.01)
+    assert observed_px / predicted_px == pytest.approx(0.45, rel=0.05), (
+        "the recorded stage-vs-model discrepancy; check 7c separates backlash "
+        "from a calibration error"
+    )
+
+    assert model * pixels == pytest.approx(4.0e-6, rel=1e-9), "4 um field"
 
 
 def test_the_reference_plane_is_200_mm():
     """FOV x magnification recovers the plate dimension, from either source."""
     pixel = _pixel_size(horizontal=2560.0, magnification=50000.0)
-    assert pixel * 512 * 50000 == pytest.approx(0.200, rel=2e-3)
+    assert pixel * 512 * 50000 == pytest.approx(0.200, rel=1e-9)
 
 
 def test_a_pixel_size_is_meaningless_without_its_pixel_count():
@@ -819,13 +860,18 @@ def test_a_pixel_size_is_meaningless_without_its_pixel_count():
 
     Reading the 1024-vs-512 sampling ratio as a physical factor of two — and
     inventing a 0.100 m reference plane to explain it — is an error that was
-    actually made here. 1.998 looks like a real constant; it is a pixel-count
+    actually made here. It looks like a real constant; it is a pixel-count
     ratio. Same field, different sampling, same physics.
+
+    Stated in exact reported values: 2560 px/m at 512 px and 5120 px/m at
+    1024 px, both 4.000 um.
     """
-    pixel = _pixel_size(horizontal=2560.0, magnification=50000.0)
-    femtus_1024 = 2e-6 / 511.46
-    assert pixel / femtus_1024 == pytest.approx(2.0, rel=5e-3)
-    assert pixel * 512 == pytest.approx(femtus_1024 * 1024, rel=2e-3)
+    at_512 = _pixel_size(horizontal=2560.0, magnification=50000.0)
+    at_1024 = _pixel_size(horizontal=5120.0, magnification=50000.0)
+
+    assert at_512 / at_1024 == pytest.approx(2.0, rel=1e-12), "exactly 2, not 1.998"
+    assert at_512 * 512 == pytest.approx(at_1024 * 1024, rel=1e-12)
+    assert at_512 * 512 == pytest.approx(4.0e-6, rel=1e-9)
 
 
 def test_pixel_size_scales_inversely_with_magnification():
