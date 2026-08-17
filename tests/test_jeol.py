@@ -63,6 +63,22 @@ def _f200(**kw):
     return F200Microscope(InProcessTransport(_handlers(**kw)))
 
 
+class JEOLControlForTest:
+    """``JEOLControl`` without its PyJEM constructor.
+
+    The class is instantiable only on a machine with a licensed PyJEM install,
+    so the methods under test are borrowed onto a bare object instead. Methods
+    are taken from the real class rather than reimplemented, so a change there
+    is seen here.
+    """
+
+    from nimbus.servers.jeol.server import JEOLControl as _real
+
+    acquire_haadf = _real.acquire_haadf
+    _decode_frame = _real._decode_frame
+    _coerce_inserted = staticmethod(_real._coerce_inserted)
+
+
 # --- identity ------------------------------------------------------------
 
 
@@ -907,6 +923,72 @@ def test_insert_state_strings_are_read_as_booleans(raw, expected):
     from nimbus.servers.jeol.server import JEOLControl
 
     assert JEOLControl._coerce_inserted(raw) is expected
+
+
+def test_non_square_scans_are_refused_before_the_instrument_is_touched():
+    """A non-square imaging area froze the detector service on the F200.
+
+    Observed directly on 2026-08-17 at 256x128. Undiagnosed, and not being
+    chased — this instrument is used with square scans.
+
+    Refusing also retires an open question instead of deferring it. JEOL's
+    detector code reshapes width-first, a transpose relative to the
+    (rows, cols) nimbus uses everywhere else, and nothing has ever settled
+    which is correct for a non-square buffer. While frames are square the two
+    readings are the same array. A non-square frame would revive that ambiguity
+    *and* risk the freeze, and a silently transposed frame puts the beam on the
+    wrong feature with nothing in the archive to show it.
+
+    Refused **before** any setter runs: the freeze happened inside
+    set_imaging_area, so validating afterwards would be validating too late.
+    """
+    touched = []
+
+    class _Detector:
+        def __getattr__(self, name):
+            def record(*args, **kwargs):
+                touched.append(name)
+            return record
+
+    class _Control(JEOLControlForTest):
+        def _haadf(self):
+            return _Detector(), "HAADF"
+
+    control = _Control()
+    with pytest.raises(ValueError, match="non-square"):
+        control.acquire_haadf(dwell_us=5.0, shape=(128, 256))
+
+    assert not touched, f"the instrument was touched before refusing: {touched}"
+
+
+@pytest.mark.parametrize("shape", [(512, 512), (256, 256), (8, 8)])
+def test_square_scans_are_allowed(shape):
+    """The refusal must be about inequality, not about size."""
+    calls = {}
+
+    class _Detector:
+        def set_exposuretime_value(self, value):
+            calls["exposure"] = value
+
+        def set_imaging_area(self, Width, Height):
+            calls["area"] = (Width, Height)
+
+        def set_scanmode(self, mode):
+            calls["scanmode"] = mode
+
+        def snapshot_rawdata(self):
+            return np.zeros(shape, dtype="<i2").tobytes()
+
+    class _Control(JEOLControlForTest):
+        def _haadf(self):
+            return _Detector(), "HAADF"
+
+        def _pixel_size_m(self, shape):
+            return 1e-9
+
+    image, pixel = _Control().acquire_haadf(dwell_us=5.0, shape=shape)
+    assert image.shape == shape
+    assert calls["area"] == (shape[1], shape[0])
 
 
 def test_the_capability_is_genuinely_optional():

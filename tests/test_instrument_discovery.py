@@ -483,38 +483,48 @@ def test_06_pixel_size_inputs():
 
 
 @active_only
-def test_07_frame_orientation():
-    """ACTIVE: one acquisition. Is the width-first reshape a transpose?
+def test_07_square_frame_decodes():
+    """ACTIVE: one square acquisition. Does a frame decode into a sane image?
 
-    JEOL's own shipped detector code reshapes (width, height). For a
-    NON-SQUARE scan that is a transpose relative to the (rows, cols) nimbus
-    assumes everywhere else, and it decides whether the beam lands on the
-    feature you picked or its neighbour.
+    **This check used to request a NON-SQUARE 256x128 scan, and that froze the
+    routine on the F200 (2026-08-17).** The freeze is not diagnosed and is not
+    being chased: square scans are what this instrument is used for, so the
+    non-square path is now refused at the server rather than explored here.
 
-    Deliberately non-square (256x128) — a square scan cannot answer this.
-    Use a specimen with an ASYMMETRIC recognisable feature and look at the
-    saved array, or the shape alone may already tell you.
+    Losing the non-square scan costs nothing, because the question it answered
+    **stops existing** when scans are square. JEOL's detector code reshapes
+    width-first, which for a non-square buffer is a transpose relative to the
+    (rows, cols) nimbus assumes everywhere else. At 512x512 the two reshapes
+    are the same array, so the ambiguity is unobservable and harmless.
+
+    What remains worth checking, and is checked here: that ``snapshot_rawdata``
+    returns a buffer at all, that its element count matches the requested area,
+    and that it decodes into something with the statistics of an image rather
+    than of noise.
+
+    Orientation is measured by ``test_07b`` instead, from a known stage shift.
+    That method never needed a non-square frame.
     """
     import numpy as np
 
-    _report("7", "frame orientation: width-first or height-first", "see detail")
+    _report("7", "does a square frame decode into an image", "see detail")
 
-    # By name, and inserted if it is not. Two sessions were lost to
-    # "Select Detector is not Active!" with the cause never established;
-    # inserting first removes one of the four candidate explanations before
-    # the acquisition rather than after it. Permitted since 4736d53.
     det, _name = _haadf_detector("7", insert=True)
     if det is None:
         return
 
-    det.set_imaging_area(Width=256, Height=128)
+    # Square, and the size the detector already reports. The freeze happened
+    # inside a set_imaging_area call with unequal sides; nothing here asks for
+    # one again.
+    size = 512
+    det.set_imaging_area(Width=size, Height=size)
     det.set_scanmode(0)
     raw = det.snapshot_rawdata()
 
     # Documented to return bytes. On the F200 in TEM mode it returned a *dict*
     # (recorded 2026-08-11), which is why this reports the type before assuming
-    # it. servers/jeol/server.py::_decode_frame has the same assumption and the
-    # same bug; the keys captured here are what it needs to be written against.
+    # it. servers/jeol/server.py::_decode_frame raises a named error on that
+    # shape rather than handing a dict to numpy.
     _detail(
         f"snapshot_rawdata() returned {type(raw).__name__}: "
         + (repr(sorted(raw)) if isinstance(raw, dict) else f"{len(raw)} bytes")
@@ -527,50 +537,31 @@ def test_07_frame_orientation():
         return
 
     flat = np.frombuffer(raw, dtype=np.dtype("<i2"))
-    _detail(f"{'raw element count':28} -> {flat.size}")
+    _detail(f"{'raw element count':28} -> {flat.size}  (expected {size * size})")
+    if flat.size != size * size:
+        _detail("ELEMENT COUNT MISMATCH — the buffer is not the area requested.")
+        _detail("Report this; the server's decode assumes it is.")
+        return
 
-    # Both reshapes are VALID for 256x128 - 32768 elements either way - so the
-    # shape proves nothing and this has to be decided on content.
-    #
-    # Score each candidate by ISOTROPY: real micrographs are roughly as rough
-    # across as down, while a mis-folded buffer is strongly anisotropic.
-    #
-    # **This is a screen, not a proof, and it is asymmetric.** Folding a
-    # (256,128) buffer into (128,256) merges *adjacent* scan lines, which stays
-    # locally smooth and scores almost as well as the truth (validated offline:
-    # ~19x separation in one direction, ~1.1x in the other). So a large ratio
-    # is trustworthy and a ratio near 1 is NOT an answer - that is what the
-    # saved images are for.
+    image = flat.reshape((size, size))
+    _save_array("frame_square", image)
+
+    # Roughness across vs down. A real micrograph is roughly as rough in both
+    # directions; a mis-folded buffer is strongly anisotropic. This cannot
+    # distinguish the two reshapes on a square frame - they are identical - so
+    # it is reporting image sanity, not orientation.
     def roughness(arr, axis):
         return float(np.abs(np.diff(arr.astype(np.float64), axis=axis)).mean())
 
-    def isotropy(arr):
-        vert, horiz = roughness(arr, 0), roughness(arr, 1)
-        return max(vert, horiz) / max(min(vert, horiz), 1e-9)
-
-    as_wh = flat.reshape((256, 128))   # width-first, JEOL's own convention
-    as_hw = flat.reshape((128, 256))   # height-first, row-major (rows, cols)
-    iso_wh, iso_hw = isotropy(as_wh), isotropy(as_hw)
-
-    _detail(f"{'isotropy (256,128) w-first':28} -> {iso_wh:.2f}  (1.0 = image-like)")
-    _detail(f"{'isotropy (128,256) h-first':28} -> {iso_hw:.2f}")
-
-    ratio = max(iso_wh, iso_hw) / max(min(iso_wh, iso_hw), 1e-9)
-    winner = "(width, height)" if iso_wh < iso_hw else "(height, width)"
-    if ratio >= 3.0:
-        _detail(f"VERDICT: {winner} - separation {ratio:.1f}x, trustworthy")
-        if winner == "(height, width)":
-            _detail("=> server _decode_frame's width-first reshape is WRONG")
-        else:
-            _detail("=> JEOL's width-first convention holds; server is correct")
-    else:
-        _detail(f"VERDICT: INCONCLUSIVE - separation only {ratio:.2f}x")
-        _detail("leans " + winner + ", but decide from the saved images, not this")
-
-    # Saved so the verdict can be checked by eye, and so the arrays can be
-    # looked at off-instrument if the measure is ambiguous.
-    _save_array("frame_width_first", as_wh)
-    _save_array("frame_height_first", as_hw)
+    vertical, horizontal = roughness(image, 0), roughness(image, 1)
+    ratio = max(vertical, horizontal) / max(min(vertical, horizontal), 1e-9)
+    _detail(f"{'roughness down / across':28} -> {vertical:.1f} / {horizontal:.1f}")
+    _detail(f"{'anisotropy':28} -> {ratio:.2f}  (near 1.0 = image-like)")
+    _detail(f"{'intensity min / max':28} -> {int(image.min())} / {int(image.max())}")
+    if image.min() == image.max():
+        _detail("FLAT FRAME — no signal. Beam off, or detector not selected.")
+    elif ratio > 3.0:
+        _detail("strongly anisotropic — check the saved PNG before trusting it")
 
 
 def test_06b_pixel_size_scales_with_magnification():

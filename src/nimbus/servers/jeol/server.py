@@ -533,6 +533,31 @@ class JEOLControl:
         det, _name = self._haadf()
         rows, cols = int(shape[0]), int(shape[1])
 
+        # SQUARE ONLY, refused before anything is set.
+        #
+        # Requesting a non-square imaging area **froze the detector service on
+        # the F200** (2026-08-17, 256x128, observed directly). Not diagnosed,
+        # and deliberately not chased: square scans are what this instrument is
+        # used for.
+        #
+        # Refusing also closes a question rather than deferring it. JEOL's own
+        # detector code reshapes width-first, which for a non-square buffer is
+        # a transpose relative to the (rows, cols) nimbus assumes everywhere
+        # else, and nothing on the instrument has ever settled which is right.
+        # While every frame is square the two readings are the same array and
+        # the ambiguity cannot bite. A non-square frame would resurrect it
+        # *and* risk the freeze, so it stops here — loudly, rather than as a
+        # silent transpose that puts the beam on the wrong feature.
+        if rows != cols:
+            raise ValueError(
+                "non-square scans are not supported on JEOL: asked for "
+                "%dx%d (rows x cols). Requesting an unequal imaging area froze "
+                "the detector service on the F200, and the width-first reshape "
+                "in _decode_frame has never been verified against a non-square "
+                "buffer — so a frame that did come back could be transposed "
+                "with nothing to reveal it. Use a square shape." % (rows, cols)
+            )
+
         det.set_exposuretime_value(float(dwell_us))
         det.set_imaging_area(Width=cols, Height=rows)
 
