@@ -63,12 +63,22 @@ def read_resume_state(store_dir: str | Path) -> ResumeState:
     """
     import zarr
 
+    from ..nxem.sink import EVENT_PREFIX
+
     root = zarr.open_group(str(store_dir), mode="r")
     attrs = dict(root.attrs)
 
     try:
-        events = root["entry/measurement/events"]
-        names = sorted(events.group_keys())
+        # Filtered by prefix, not "everything under measurement": that group
+        # also holds ``instrument`` and the static ``event`` template written
+        # at open(). Counting those as completed steps would report a resumable
+        # run as further along than it is, and resume would skip real work.
+        parent = root["entry/measurement"]
+        names = sorted(
+            name
+            for name in parent.group_keys()
+            if name.startswith(EVENT_PREFIX)
+        )
     except (KeyError, AttributeError):
         names = []
 
@@ -82,7 +92,7 @@ def read_resume_state(store_dir: str | Path) -> ResumeState:
         state.unrecoverable.append("no completed steps in the store")
         return state
 
-    last = events[names[-1]]
+    last = parent[names[-1]]
 
     # Absolute stage position from the last completed step. NXmanipulator
     # stores these as `position` (x, y, z) and `rotation` (alpha, beta)

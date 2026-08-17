@@ -19,9 +19,29 @@ from .tree import Field, Group
 
 
 def _write_attrs(target: Any, attrs: dict[str, Any]) -> None:
+    import numpy as np
+
     for key, value in attrs.items():
         if value is None:
             continue
+        # ``@AXISNAME_indices`` is NX_UINT, and the validator checks the stored
+        # dtype rather than the value — a Python int lands as int64 and is
+        # rejected.
+        #
+        # The tree already builds these as np.uint32, so the direct
+        # build -> write_nxs path was always correct and every test of it
+        # passed. **The Zarr round trip is what loses it**: Zarr attributes are
+        # JSON, so uint32 serialises to a plain number and reads back as int.
+        # Every archive produced through the sink — which is every real
+        # acquisition — therefore failed validation on a field the unit tests
+        # proved correct.
+        #
+        # Coerced here rather than on the way out of Zarr because this is the
+        # writer that has to satisfy the NXDL, so no future path can bypass it.
+        if key.endswith("_indices"):
+            value = np.uint32(value) if np.isscalar(value) else np.asarray(
+                value, dtype=np.uint32
+            )
         target.attrs[key] = value
 
 

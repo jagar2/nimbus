@@ -48,7 +48,7 @@ The only site-scoped values here are ``INSTITUTE_CODE`` and
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Final
 
 # =========================================================================
@@ -232,6 +232,65 @@ def make_sample_id(
         parts = f"{parts}-{suffix}"
     validate_sample_id(parts)
     return parts
+
+
+#: Element symbols for each material token, where the token is an unambiguous
+#: chemical formula. NXem **requires** ``sample/atom_types``, and the sample id
+#: already carries the material — so leaving the field null while the answer sat
+#: in the identifier made every archive fail validation for want of information
+#: it already had.
+#:
+#: Deliberately partial. ``steel`` is an alloy whose composition varies by grade
+#: and ``test`` is not a material at all; neither has an honest expansion, so
+#: neither gets one. A wrong composition in an archive is worse than an absent
+#: one, because nothing downstream can tell it is wrong. Those come from the
+#: sample source or from the operator.
+MATERIAL_ATOM_TYPES: Final[dict[str, tuple[str, ...]]] = {
+    "tio2": ("Ti", "O"),
+    "au": ("Au",),
+    "aupd": ("Au", "Pd"),
+    "si": ("Si",),
+    "sio2": ("Si", "O"),
+}
+
+
+def atom_types_for_sample_id(sample_id: str) -> list[str] | None:
+    """Element symbols implied by the material token, or ``None``.
+
+    ``None`` where the token is not an unambiguous formula — see
+    ``MATERIAL_ATOM_TYPES``. The caller then has to supply it or leave the
+    required field empty, which is the honest pair of options.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if not match:
+        return None
+    symbols = MATERIAL_ATOM_TYPES.get(match.group("material"))
+    return list(symbols) if symbols else None
+
+
+def preparation_date_for_sample_id(sample_id: str) -> str | None:
+    """ISO-8601 preparation date, read out of the sample id.
+
+    The identifier format *defines* its date field as the sample's preparation
+    date — "a sample is measured many times but prepared once" — so this is
+    reading a value that is already there, not inferring one. NXem requires
+    ``sample/preparation_date``, and it was being written as null while the
+    date sat in the identifier three fields away.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if not match:
+        return None
+    raw = match.group("date")
+    try:
+        # Timezone-aware, which NXem requires of every date field: a bare
+        # "2026-08-17" is rejected. The identifier carries a calendar date with
+        # no time, so midnight UTC is the only defensible reading of it - and
+        # it is stated explicitly rather than left to whoever parses the file.
+        return datetime(
+            int(raw[:4]), int(raw[4:6]), int(raw[6:8]), tzinfo=timezone.utc
+        ).isoformat()
+    except ValueError:
+        return None
 
 
 def parent_sample_id(sample_id: str) -> str:

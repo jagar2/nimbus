@@ -33,7 +33,9 @@ from .conventions import (
     SAMPLE_ID_TYPE,
     conventions_for,
     parent_sample_id,
+    atom_types_for_sample_id,
     model_for,
+    preparation_date_for_sample_id,
     rot90_k_for,
     vendor_for,
     unverified_fields,
@@ -130,6 +132,16 @@ def _sample_block(
     }
     for field in REQUIRED_SAMPLE_FIELDS:
         block[field] = fetched.get(field)
+
+    # Fall back to what the identifier already states. The sample source is the
+    # authority and is never overridden; this only fills a field it left empty.
+    # Both are NXem-required, and both were being written as null while the
+    # answer sat inside the sample id — which is why every archive produced so
+    # far failed validation on two counts.
+    if block.get("preparation_date") is None:
+        block["preparation_date"] = preparation_date_for_sample_id(sample_id)
+    if block.get("atom_types") is None:
+        block["atom_types"] = atom_types_for_sample_id(sample_id)
     return block
 
 

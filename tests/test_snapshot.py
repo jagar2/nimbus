@@ -93,11 +93,33 @@ def test_nulls_are_listed_not_omitted():
         assert f"instrument_state.{field}" in s["nulls"]
 
 
-def test_nxem_required_sample_fields_appear_in_the_null_list_by_default():
-    """The gap that stops a file validating must be loud from run one."""
-    s = snap()
+def test_the_sample_id_supplies_what_it_already_states():
+    """Both NXem-required sample fields, read out of the identifier.
+
+    The id format *defines* its date field as the preparation date, and its
+    material token is often an unambiguous formula. Both were being written as
+    null anyway, so every archive failed validation on two counts for want of
+    information sitting three fields away in its own sample id.
+    """
+    s = snap()  # fkf-tio2-20260808-01
+    assert s["sample"]["preparation_date"] == "2026-08-08T00:00:00+00:00"
+    assert s["sample"]["atom_types"] == ["Ti", "O"]
     for field in REQUIRED_SAMPLE_FIELDS:
-        assert f"sample.{field}" in s["nulls"]
+        assert f"sample.{field}" not in s["nulls"]
+
+
+def test_an_ambiguous_material_is_left_for_the_sample_source():
+    """The gap that remains, and must stay loud.
+
+    ``steel`` is an alloy whose composition varies by grade, so it gets no
+    expansion — a wrong composition is worse than an absent one, because
+    nothing downstream can tell it is wrong. The date is structural, so it is
+    still available.
+    """
+    s = snap(sample_id="fkf-steel-20260808-01")
+    assert s["sample"]["atom_types"] is None
+    assert "sample.atom_types" in s["nulls"]
+    assert s["sample"]["preparation_date"] == "2026-08-08T00:00:00+00:00"
 
 
 def test_a_sample_source_closes_that_gap():
@@ -112,8 +134,10 @@ def test_a_sample_source_closes_that_gap():
 
 def test_unknown_sample_still_yields_the_full_shape():
     source = StaticSampleSource({"fkf-au-20260101-01": {"atom_types": "Au"}})
-    block = snap(sample_source=source)["sample"]
+    block = snap(sample_id="fkf-steel-20260808-01", sample_source=source)["sample"]
     assert set(REQUIRED_SAMPLE_FIELDS) <= set(block)
+    # The source has no entry for this id, and steel has no derivable
+    # composition, so the field stays absent rather than being invented.
     assert block["atom_types"] is None
 
 
@@ -214,4 +238,4 @@ def test_null_report_renders_both_lists():
     text = null_report(snap())
     assert "field(s) with no value" in text
     assert "convention(s) not yet validated on hardware" in text
-    assert "sample.atom_types" in text
+    assert "instrument_state.eds_dead_time" in text
