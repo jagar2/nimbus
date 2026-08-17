@@ -44,6 +44,9 @@ class TFSMicroscopeBase:
     # in the README ("apply np.rot90 where needed"); we apply it
     # uniformly here so downstream code (particle finding, plotting,
     # pixel→beam mapping) doesn't have to think about it.
+    #: Convention block for archives from this vendor.
+    VENDOR: str = "tfs"
+
     HAADF_ROT90_K: int = 0
 
     def __init__(self, transport: Transport):

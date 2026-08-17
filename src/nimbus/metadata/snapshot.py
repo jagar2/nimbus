@@ -33,7 +33,9 @@ from .conventions import (
     SAMPLE_ID_TYPE,
     conventions_for,
     parent_sample_id,
+    model_for,
     rot90_k_for,
+    vendor_for,
     unverified_fields,
     validate_sample_id,
 )
@@ -153,9 +155,16 @@ def acquisition_snapshot(
     *,
     sample_id: str,
     sample_source: SampleSource | None = None,
-    vendor: str = "tfs",
+    vendor: str | None = None,
 ) -> dict[str, Any]:
     """Describe the instrument at this moment.
+
+    ``vendor`` selects the frozen convention block. It is **derived from the
+    microscope** when not given: the default used to be the literal ``"tfs"``,
+    and no experiment ever passed anything else, so a JEOL acquisition would
+    have been archived under the TFS conventions — with sign conventions that
+    were never measured on it, and nothing downstream able to detect the
+    mismatch.
 
     ``sample_id`` is validated before anything else, so a malformed identifier
     fails before the instrument is touched rather than after an acquisition has
@@ -166,6 +175,7 @@ def acquisition_snapshot(
     step.
     """
     validate_sample_id(sample_id)
+    vendor = vendor if vendor is not None else vendor_for(microscope)
     source = sample_source if sample_source is not None else NullSampleSource()
 
     # Timestamp first: it dates the reads that follow, and taking it after
@@ -198,6 +208,9 @@ def acquisition_snapshot(
         "timestamp_utc": timestamp,
         "conventions_version": CONVENTIONS_VERSION,
         "vendor": vendor,
+        # NXem requires fabrication/model. Nothing set this before, so every
+        # archive declared its instrument "unknown".
+        "instrument_model": model_for(microscope),
         "sample": _sample_block(sample_id, source),
         "instrument_state": {name: state.get(name) for name in INSTRUMENT_STATE_FIELDS},
         "stage_position": _stage_block(microscope),
@@ -221,7 +234,7 @@ def acquisition_metadata(
     sample_id: str,
     parameters: dict[str, Any],
     sample_source: SampleSource | None = None,
-    vendor: str = "tfs",
+    vendor: str | None = None,
     elements: list[str] | str | None = None,
 ) -> dict[str, Any]:
     """A snapshot plus the parameters that produced it.

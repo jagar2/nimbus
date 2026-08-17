@@ -28,6 +28,9 @@ class ThemisMicroscope(TFSMicroscopeBase):
     # "apply np.rot90 where needed"). Rotate +90° CCW (k=1) so that
     # plt.imshow shows it the right way up and pixel→beam mapping is
     # correct for particle-loop EDS parking.
+    #: NXem fabrication/model. Required by the application definition.
+    MODEL_NAME: str = "themis"
+
     HAADF_ROT90_K: int = 1
 
     @classmethod

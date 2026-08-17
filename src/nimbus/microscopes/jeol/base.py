@@ -82,6 +82,12 @@ class JEOLMicroscopeBase:
     #: Which declared model this class is. Subclasses set it.
     MODEL: ModelSpec | None = None
 
+    #: Convention block this instrument's archives are written under. Without
+    #: it every JEOL acquisition took the ``vendor="tfs"`` default and recorded
+    #: TFS sign conventions — measured on a different instrument, in a field no
+    #: downstream reader could check.
+    VENDOR: str = "jeol"
+
     #: Screen angle index -> nimbus ScreenPosition. JEOL reports three angles
     #: (0 deg, 7 deg, 90 deg) where nimbus has UP/DOWN, so 7 deg is mapped to
     #: UNKNOWN rather than silently collapsed into DOWN: it is a real,

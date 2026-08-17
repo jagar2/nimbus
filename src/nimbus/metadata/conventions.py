@@ -308,12 +308,88 @@ TFS_BEAM_FRAME: Final[dict[str, object]] = {
     # silently becomes wrong.
 }
 
+JEOL_BEAM_FRAME: Final[dict[str, object]] = {
+    # Structurally identical to TFS, and not by assumption: both vendors reach
+    # beam coordinates through the same helper, geometry.pixel_to_beam_position_m,
+    # so origin and axis assignment are properties of that function rather than
+    # of either instrument. Restating them per vendor keeps the archive
+    # self-describing without implying they were measured separately.
+    "type": "cartesian",
+    "origin": "image_centre",
+    "x": "row",
+    "x_direction": UNVERIFIED,
+    "y": "col",
+    "y_direction": UNVERIFIED,
+    "z": "beam",
+    "z_direction": UNVERIFIED,
+    # MEASURED on the JEM-F200, 2026-08-17, and recorded because it is the one
+    # spatial relation that has been established on this instrument rather than
+    # inherited from the code. Two acquisitions either side of a commanded
+    # stage move, correlated: the image content shifted purely along columns
+    # with a row component of exactly zero, repeated at two step sizes.
+    #
+    # This constrains the STAGE-to-image relation. It does NOT settle
+    # x_direction/y_direction above, which describe the BEAM-to-image relation
+    # used for parking — a different mapping, through the scan generator rather
+    # than the specimen holder, and not measurable by moving the stage. Keeping
+    # them UNVERIFIED while this is known is the honest position, not an
+    # oversight.
+    "stage_x_axis_in_image": "col",
+    "stage_x_sign_in_image": "+",
+    "stage_axis_measured": "2026-08-17, phase/NCC correlation across a "
+                           "commanded stage displacement",
+}
+
 VENDOR_FRAMES: Final[dict[str, dict[str, object]]] = {
     "tfs": {
         "beam_frame": TFS_BEAM_FRAME,
         "rotation_conventions": ROTATION_CONVENTIONS,
     },
+    "jeol": {
+        "beam_frame": JEOL_BEAM_FRAME,
+        "rotation_conventions": ROTATION_CONVENTIONS,
+    },
 }
+
+#: Microscope class attribute naming its vendor, and the fallback.
+#:
+#: Before this existed every experiment took the ``vendor="tfs"`` default, so a
+#: JEOL acquisition would have been archived under the TFS convention block —
+#: recording sign conventions that were never measured on it, in a field
+#: nothing downstream could check. The clients now declare what they are.
+VENDOR_ATTRIBUTE: Final[str] = "VENDOR"
+DEFAULT_VENDOR: Final[str] = "tfs"
+
+
+def model_for(microscope: object) -> str:
+    """Which instrument model this is, for NXem ``fabrication/model``.
+
+    NXem **requires** the field, and until 2026-08-17 nothing populated it:
+    ``build.py`` read ``snapshot["instrument_model"]`` and no snapshot ever set
+    it, so every archive this package has produced — both vendors — declared
+    its instrument as ``"unknown"``. A required identity field, filled with a
+    placeholder, in files whose whole purpose is to stay interpretable.
+
+    JEOL carries the answer already, in the ``ModelSpec`` the client is
+    verified against on connect; others declare ``MODEL_NAME``. Anything that
+    declares neither stays ``"unknown"`` rather than being guessed, since a
+    wrong model in an archive is worse than an absent one.
+    """
+    spec = getattr(microscope, "MODEL", None)
+    name = getattr(spec, "name", None)
+    if name:
+        return str(name)
+    return str(getattr(microscope, "MODEL_NAME", "unknown"))
+
+
+def vendor_for(microscope: object) -> str:
+    """Which convention block describes this microscope.
+
+    Falls back to ``tfs`` for anything that does not declare itself — the mock
+    included, since it emulates a TFS-shaped instrument and every existing
+    archive was written under that block.
+    """
+    return str(getattr(microscope, VENDOR_ATTRIBUTE, DEFAULT_VENDOR))
 
 #: Where a pixel-size calibration came from. This is *not* a frozen constant —
 #: it is per-instrument state recorded at acquisition time, because a

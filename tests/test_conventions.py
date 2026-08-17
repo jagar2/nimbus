@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 
 from nimbus.metadata.conventions import (
+    UNVERIFIED,
     CONVENTIONS_VERSION,
     INSTITUTE_CODE,
     KADI_IDENTIFIER_MAX_LEN,
@@ -139,8 +140,61 @@ def test_conventions_carry_their_version():
 
 
 def test_unknown_vendor_raises_rather_than_defaulting():
+    """An unrecorded vendor must stop the run, not silently take TFS's block.
+
+    This used ``"jeol"`` as its example of an unknown vendor, which was true
+    when written and stopped being true once JEOL got a block. The assertion
+    was always about the *behaviour*; only the example needed replacing.
+    """
     with pytest.raises(KeyError, match="known vendors"):
-        conventions_for("jeol")
+        conventions_for("hitachi")
+
+
+def test_jeol_has_its_own_block():
+    """A JEOL run must not be archived under the TFS conventions.
+
+    Until 2026-08-17 there was no JEOL block at all and every experiment took
+    the ``vendor="tfs"`` default, so a JEOL acquisition would have recorded
+    sign conventions measured on a different vendor's instrument — in a field
+    no downstream reader could check against the data.
+    """
+    block = conventions_for("jeol")
+    assert block["vendor"] == "jeol"
+    assert block["conventions_version"] == CONVENTIONS_VERSION
+    assert block["beam_frame"] is not conventions_for("tfs")["beam_frame"]
+
+
+def test_the_measured_stage_relation_is_recorded_but_not_confused_with_the_beam():
+    """The one spatial fact measured on the F200, and its limit.
+
+    Stage +X moves image content along +columns, with a zero row component,
+    repeated at two step sizes on 2026-08-17. That is recorded.
+
+    It constrains the STAGE-to-image mapping. It does not settle the
+    BEAM-to-image mapping that parking uses — a different path, through the
+    scan generator rather than the specimen holder — so the beam directions
+    stay UNVERIFIED. Asserted here because "we measured the orientation" is
+    exactly the kind of shorthand that would quietly promote one into the
+    other.
+    """
+    frame = conventions_for("jeol")["beam_frame"]
+    assert frame["stage_x_axis_in_image"] == "col"
+    assert frame["stage_x_sign_in_image"] == "+"
+    assert frame["x_direction"] == UNVERIFIED
+    assert frame["y_direction"] == UNVERIFIED
+
+
+def test_the_vendor_comes_from_the_microscope():
+    """Each client declares its own block; unknown objects fall back to TFS."""
+    from nimbus.metadata.conventions import vendor_for
+    from nimbus.microscopes.jeol import F200Microscope
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.microscopes.tfs.themis import ThemisMicroscope
+
+    assert vendor_for(F200Microscope) == "jeol"
+    assert vendor_for(ThemisMicroscope) == "tfs"
+    assert vendor_for(MockMicroscope()) == "tfs", "the mock emulates a TFS shape"
+    assert vendor_for(object()) == "tfs", "unchanged default for anything else"
 
 
 def test_rotation_conventions_name_all_five_nxem_fields():
@@ -420,3 +474,37 @@ def test_a_flipped_sign_in_geometry_would_fail_these_tests():
     x, y = pixel_to_beam_position_m((SHAPE[0] - 1, 0), SHAPE, PIXEL_SIZE)
     assert x > 0, "bottom row must map to positive beam_x"
     assert y < 0, "leftmost column must map to negative beam_y"
+
+
+def test_the_instrument_model_reaches_the_required_nxem_field():
+    """NXem requires fabrication/model, and nothing was filling it.
+
+    ``build.py`` reads ``snapshot["instrument_model"]`` and no snapshot set it,
+    so every archive this package has produced — both vendors — declared its
+    instrument as "unknown". A required identity field carrying a placeholder,
+    in files whose whole purpose is to stay interpretable without the person
+    who made them.
+    """
+    from nimbus.metadata.conventions import model_for
+    from nimbus.microscopes.jeol import ARM200FMicroscope, F200Microscope
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.microscopes.tfs.themis import ThemisMicroscope
+
+    assert model_for(F200Microscope) == "f200"
+    assert model_for(ARM200FMicroscope) == "arm200f"
+    assert model_for(ThemisMicroscope) == "themis"
+    assert model_for(MockMicroscope()) == "mock"
+
+    # Never guessed: a wrong model in an archive is worse than an absent one,
+    # because nothing downstream can tell it is wrong.
+    assert model_for(object()) == "unknown"
+
+
+def test_the_model_reaches_the_archive_end_to_end():
+    """Through the snapshot into the tree, not just through the helper."""
+    from nimbus.metadata.snapshot import acquisition_snapshot
+    from nimbus.microscopes.mock import MockMicroscope
+
+    snapshot = acquisition_snapshot(MockMicroscope(), sample_id="fkf-test-20260817-01")
+    assert snapshot["instrument_model"] == "mock"
+    assert snapshot["vendor"] == "tfs"

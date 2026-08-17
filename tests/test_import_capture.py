@@ -113,16 +113,19 @@ def test_the_archive_actually_contains_the_frame(tmp_path):
         capture_path, sample_id=SAMPLE_ID, out_dir=tmp_path / "out"
     )
 
-    arrays = []
-    with h5py.File(result["nxs"], "r") as handle:
-        handle.visititems(
-            lambda _name, obj: arrays.append(obj)
-            if isinstance(obj, h5py.Dataset) and obj.ndim == 2 and obj.size > 1000
-            else None
-        )
+    found = {}
 
-    assert arrays, "the .nxs holds no 2D image dataset — the frame was lost"
-    stored = np.asarray(arrays[0])
+    def collect(name, obj):
+        if isinstance(obj, h5py.Dataset) and getattr(obj, "shape", None):
+            if len(obj.shape) == 2:
+                found[name] = obj[...]
+
+    with h5py.File(result["nxs"], "r") as handle:
+        handle.visititems(collect)
+        assert found, "the .nxs holds no 2D image dataset — the frame was lost"
+        path, stored = next(iter(found.items()))
+
+    assert "image" in path, f"the frame landed somewhere unexpected: {path}"
     assert stored.shape == (512, 512)
     np.testing.assert_array_equal(stored, image)
 
@@ -144,7 +147,9 @@ def test_the_recorded_instrument_state_reaches_the_snapshot(tmp_path):
     flat = json.dumps(snapshot, default=str)
 
     assert "50000" in flat, "magnification did not reach the snapshot"
-    assert snapshot["sample"]["sample_id"] == SAMPLE_ID
+    # NXem field name, not the nimbus argument name: the sample block is
+    # written in the application definition's vocabulary.
+    assert snapshot["sample"]["identifier_sample"] == SAMPLE_ID
 
     def find(node, key):
         if isinstance(node, dict):

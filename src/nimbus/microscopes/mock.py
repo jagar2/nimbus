@@ -26,7 +26,14 @@ class MockMicroscope:
     to ``FOCUS_OPTIMUM`` under any reasonable optimiser.
 
     Every call appends ``(name, kwargs)`` to ``self.calls`` for inspection.
+
+    Declares itself as a ``mock`` model so an archive produced in testing says
+    so. NXem requires ``fabrication/model``, and a test file that claimed to
+    come from a real instrument would be worse than one that admits what it is.
     """
+
+    #: NXem fabrication/model.
+    MODEL_NAME: str = "mock"
 
     FOCUS_OPTIMUM: float = 0.0
     FOCUS_SIGMA: float = 2e-7
