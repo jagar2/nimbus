@@ -815,7 +815,17 @@ def _dispatch(microscope, msg, lock=None):
         }
 
 
-def main(model, port=7002, offline=False):
+def main(model, port=7002, offline=False, bind="*"):
+    """Serve one instrument.
+
+    ``bind`` is the interface to listen on. It defaults to ``*`` (every
+    interface) for compatibility, but on a real microscope PC that is rarely
+    what you want: the JEM-F200's FEMTUS machine sits on four networks at once
+    — a VME bus, a camera fibre link, a control leg and the general switch —
+    and binding to all of them exposes the server on buses that have no reason
+    to reach it. Passing the switch-facing address makes the exposure a
+    decision rather than a default.
+    """
     if model not in _MODELS:
         raise SystemExit(
             "unknown --model %r; declared models: %s" % (model, ", ".join(_MODELS))
@@ -827,10 +837,19 @@ def main(model, port=7002, offline=False):
     ctx = zmq.Context()
     socket = ctx.socket(zmq.REP)
     socket.setsockopt(zmq.LINGER, 0)
-    address = "tcp://*:%d" % (port,)
+    address = "tcp://%s:%d" % (bind, port)
     try:
         socket.bind(address)
     except zmq.ZMQError as exc:
+        if getattr(exc, "errno", None) in (zmq.EADDRNOTAVAIL, 99, 10049):
+            print(
+                "[ERROR] Cannot bind %s — this machine has no interface with "
+                "that address. Check ipconfig; --bind takes an address this "
+                "PC holds, not the address of the client." % (address,)
+            )
+            socket.close(0)
+            ctx.term()
+            sys.exit(1)
         if getattr(exc, "errno", None) in (zmq.EADDRINUSE, 98, 10048):
             print("[ERROR] Port %d is still in use." % (port,))
             socket.close(0)
@@ -878,9 +897,18 @@ if __name__ == "__main__":
     )
     parser.add_argument("--port", type=int, default=7002, help="ZMQ REP port")
     parser.add_argument(
+        "--bind",
+        default="*",
+        help=(
+            "interface address to listen on. Default '*' is every interface; "
+            "on a multi-homed microscope PC give the address facing the "
+            "control network so the server is not offered on instrument buses."
+        ),
+    )
+    parser.add_argument(
         "--offline",
         action="store_true",
         help="use PyJEM.offline stubs instead of the instrument",
     )
     args = parser.parse_args()
-    main(args.model, port=args.port, offline=args.offline)
+    main(args.model, port=args.port, offline=args.offline, bind=args.bind)

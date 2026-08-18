@@ -1256,3 +1256,60 @@ def test_acquisition_never_moves_the_detector_by_itself():
             }
             moved = calls & {"insert_detector", "retract_detector"}
             assert not moved, f"{fn.name} moves the detector: {moved}"
+
+
+
+def test_the_server_can_bind_one_interface_rather_than_all():
+    """``--bind`` exists, defaults to every interface, and reaches the socket.
+
+    The FEMTUS machine sits on four networks at once — a VME bus, a camera
+    fibre link, a control leg and the general switch. Binding to ``*`` offers
+    the server on buses that have no reason to reach it, so the address is a
+    decision worth being able to make.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    from nimbus.servers.jeol import server as module
+
+    signature = inspect.signature(module.main)
+    assert "bind" in signature.parameters
+    assert signature.parameters["bind"].default == "*", (
+        "the default must stay every-interface; changing it would break "
+        "existing single-homed deployments on upgrade"
+    )
+
+    source = inspect.getsource(module.main)
+    assert 'tcp://%s:%d' in source, "the bind address must reach the socket"
+    assert 'tcp://*:%d' not in source, "the interface is no longer hard-coded"
+
+    # The CLI must expose it, or the option is unreachable in deployment.
+    tree = ast.parse(pathlib.Path(module.__file__).read_text())
+    flags = {
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    }
+    assert "--bind" in flags
+
+
+def test_an_unavailable_bind_address_is_not_reported_as_a_port_clash():
+    """Two different mistakes, two different messages.
+
+    Binding an address the machine does not hold is the likely error when
+    someone passes the *client's* address by mistake. Reporting that as "port
+    in use" sends them to hunt a process that does not exist.
+    """
+    import inspect
+
+    from nimbus.servers.jeol import server as module
+
+    source = inspect.getsource(module.main)
+    assert "EADDRNOTAVAIL" in source
+    assert "no interface with" in source
+    assert "not the address of the client" in source
