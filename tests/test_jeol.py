@@ -51,9 +51,14 @@ _GUN_PLAIN_FEG = 3
 _GUN_ARM300F = 13
 
 
-def _handlers(*, model="f200", gun=_GUN_CFEG, **extra):
+def _handlers(*, model="f200", gun=_GUN_CFEG, offline=False, **extra):
+    # offline=False by default: these fakes stand in for a real instrument, and
+    # the gun check is deliberately skipped when a server reports offline. The
+    # fixture used to declare offline=True for everything, which was harmless
+    # only while nothing read the flag — the moment the client honoured it, the
+    # gun check silently stopped running across the whole suite.
     base = {
-        "identify": lambda msg: {"model": model, "gun_type": gun, "offline": True},
+        "identify": lambda msg: {"model": model, "gun_type": gun, "offline": offline},
     }
     base.update(extra)
     return base
@@ -133,6 +138,79 @@ def test_arm200f_rejects_a_plain_feg():
         ARM200FMicroscope(
             InProcessTransport(_handlers(model="arm200f", gun=_GUN_PLAIN_FEG))
         )
+
+
+def test_an_offline_server_does_not_fail_the_gun_check():
+    """Offline mode must not be blocked by verifying a canned value.
+
+    PyJEM's stubs report gun 14 (ARM300F CFEG); the F200 accepts 3, 11, 12, 19
+    and 20. Checking the stub against the model therefore refused **every**
+    offline connection — blocking exactly the rehearsal offline mode exists
+    for, on a machine where the alternative is spending beam time. Seen on the
+    JEM-F200 deployment 2026-08-18, whose real gun reads 3.
+    """
+    mic = F200Microscope(
+        InProcessTransport(
+            {"identify": lambda msg: {"model": "f200", "gun_type": 14, "offline": True}}
+        )
+    )
+    assert mic.offline is True
+
+
+def test_an_offline_session_claims_no_emitter_type():
+    """A stub's gun is not this instrument's gun, and must not be archived.
+
+    ``emitter_type`` is NXem-required and comes from the gun index. Recording
+    "cold_field_emission" because a stub said so would put an unmeasured claim
+    into an archive, which is worse than leaving it absent — nothing
+    downstream could tell it was invented.
+    """
+    mic = F200Microscope(
+        InProcessTransport(
+            {"identify": lambda msg: {"model": "f200", "gun_type": 14, "offline": True}}
+        )
+    )
+    assert mic.gun_type is None
+    assert mic.emitter_type is None
+
+
+def test_the_model_check_still_applies_offline():
+    """Only the gun comparison is meaningless offline.
+
+    ``--model`` is the operator's declaration, not a stub's reading, so
+    pointing an F200 client at an arm200f server is a real mistake either way.
+    """
+    with pytest.raises(GunMismatchError, match="arm200f"):
+        F200Microscope(
+            InProcessTransport(
+                {
+                    "identify": lambda msg: {
+                        "model": "arm200f", "gun_type": 14, "offline": True
+                    }
+                }
+            )
+        )
+
+
+def test_a_live_session_still_verifies_the_gun():
+    """The guard must not be weakened for real sessions.
+
+    A mislabelled live session writes subtly wrong metadata into every archive
+    it produces, and nothing downstream can detect it.
+    """
+    with pytest.raises(GunMismatchError, match="gun type"):
+        F200Microscope(
+            InProcessTransport(
+                {
+                    "identify": lambda msg: {
+                        "model": "f200", "gun_type": 14, "offline": False
+                    }
+                }
+            )
+        )
+    # And absent means live, not offline.
+    with pytest.raises(GunMismatchError):
+        _f200(gun=_GUN_ARM300F)
 
 
 def test_base_class_alone_is_not_usable():

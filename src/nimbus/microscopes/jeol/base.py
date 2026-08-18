@@ -136,6 +136,10 @@ class JEOLMicroscopeBase:
     def __init__(self, transport: Transport, *, verify_gun: bool = True):
         self._transport = transport
         self._gun_type: int | None = None
+        #: True when the server is running on PyJEM's offline stubs. Recorded
+        #: rather than inferred, so anything downstream can tell a rehearsal
+        #: from a session on the instrument.
+        self.offline = False
         if verify_gun:
             self.verify_model()
 
@@ -165,13 +169,32 @@ class JEOLMicroscopeBase:
         info = self._call("identify") or {}
         server_model = info.get("model")
         gun_type = info.get("gun_type")
+        self.offline = bool(info.get("offline"))
 
+        # The model check applies whether or not an instrument is attached:
+        # pointing an F200 client at a server started `--model arm200f` is a
+        # real mistake either way, and it is the operator's declaration being
+        # compared, not a stub's reading.
         if server_model is not None and server_model != spec.name:
             raise GunMismatchError(
                 f"this client is {spec.name!r} but the server reports it is "
                 f"attached to a {server_model!r}. Start the server with "
                 f"--model {spec.name}, or connect with the matching client."
             )
+
+        # The GUN check does not. An offline server's gun is a canned constant,
+        # not a reading: PyJEM's stubs report gun 14 (ARM300F CFEG), which no
+        # F200 accepts — so verifying against it refused every offline
+        # connection and blocked the rehearsal that offline mode exists for.
+        # Observed on the JEM-F200 deployment 2026-08-18, whose real gun reads 3.
+        #
+        # ``_gun_type`` is deliberately left None rather than set to the stub
+        # value. It feeds NXem's required ``emitter_type``, and recording
+        # "cold_field_emission" because a stub said so would put an unmeasured
+        # claim into an archive — the same class of error as a default that
+        # reads like a measurement.
+        if self.offline:
+            return info
 
         if gun_type is not None:
             self._gun_type = int(gun_type)
