@@ -167,18 +167,75 @@ stack and never sees the institute network, while the control PC — which can b
 updated, backed up and reinstalled freely — does the archiving and deposition.
 Only the control PC needs a full nimbus install.
 
-**On the microscope PC — two files, one dependency.** `servers/jeol/server.py`
-imports exactly one internal module (`servers/runlock.py`, stdlib-only), so
-copy those two preserving the directory layout and:
+#### Installing on the microscope PC
 
-```cmd
-pip install pyzmq
-python -m nimbus.servers.jeol.server --model f200 --port 7002
+Nothing is installed there — not nimbus, not into the conda environment. The
+server travels as files and runs off `PYTHONPATH`, so the machine is left
+exactly as it was and there is nothing to roll back.
+
+**1. Build the bundle** (on any machine with nimbus):
+
+```bash
+python -m nimbus.tools.stage_server --dest /media/usb --model f200
 ```
 
-numpy is already present — PyJEM requires it. A test asserts the server gains
-no further internal imports, because one convenience import would end this
-property and it would be discovered at the next deployment.
+It copies from the **installed package**, so the bundle can never be older than
+the code. A checked-in `deploy/` copy would be a second source of truth and go
+stale the first time someone fixed the real file and forgot it.
+
+```
+nimbus/
+├── deps/                              <- extract the pyzmq wheel here
+├── server/
+│   └── nimbus/
+│       ├── __init__.py
+│       ├── servers/
+│       │   ├── __init__.py
+│       │   ├── runlock.py             <- stdlib only
+│       │   └── jeol/
+│       │       ├── __init__.py
+│       │       └── server.py          <- the only real module
+├── start-jeol-server.cmd
+└── README.txt
+```
+
+Five Python files; two are code and three are package markers that import
+nothing. `server.py` has exactly one internal import (`..runlock`), and a test
+asserts it stays that way — one convenience import would end this property and
+it would surface at the next deployment.
+
+**2. Fetch the pyzmq wheel** matching the microscope PC's interpreter. It has
+no internet, so download elsewhere and carry it:
+
+```bash
+pip download pyzmq --only-binary=:all: \
+  --implementation cp --python-version 312 --abi cp312 \
+  --platform win_amd64 --dest ./wheels
+```
+
+For CPython 3.12 on 64-bit Windows you want `cp312` — an `abi3` wheel is also
+correct and is built against the stable ABI for 3.12 and later. pyzmq has no
+runtime dependencies on CPython, so this is a single file.
+
+**3. Copy the `nimbus` folder to `D:\nimbus`** and extract the wheel:
+
+```cmd
+conda activate vjem312
+python -m zipfile -e D:\wheels\pyzmq-...-cp312-abi3-win_amd64.whl D:\nimbus\deps\
+```
+
+**4. Start it from the Miniconda Prompt** — not plain `cmd.exe`, and not by
+double-clicking, since `conda activate` only works in a shell conda has
+initialised:
+
+```cmd
+D:\nimbus\start-jeol-server.cmd --offline
+```
+
+The launcher activates the environment, sets `PYTHONPATH` for that window only,
+and runs three import checks — `zmq`, `PyJEM`, the server module — separately
+before starting anything. One traceback from the server could be any of the
+three, and each is fixed by a different person. Drop `--offline` once they pass.
 
 **Network.** An isolated segment has no DHCP and no DNS, so give both ends
 static addresses on the same subnet and use the **IP address**, not a name.

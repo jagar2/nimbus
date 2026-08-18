@@ -1,0 +1,148 @@
+"""The bundle that gets copied onto a microscope PC.
+
+Its whole purpose is to be correct on a machine nobody can debug remotely, so
+the things worth asserting are the ones that fail *there*: a missing file, a
+stale copy, bytecode from the wrong platform, or a tree that does not import.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+from nimbus.tools.stage_server import LAUNCHER_NAME, SERVER_FILES, stage
+
+
+def test_the_bundle_has_exactly_the_files_the_server_needs(tmp_path):
+    stage(tmp_path)
+    bundle = tmp_path / "nimbus"
+
+    assert sorted(p.name for p in (bundle / "server" / "nimbus").rglob("*.py")) == [
+        "__init__.py",
+        "__init__.py",
+        "__init__.py",
+        "runlock.py",
+        "server.py",
+    ]
+    assert (bundle / LAUNCHER_NAME).exists()
+    assert (bundle / "deps").is_dir()
+
+
+def test_the_staged_tree_imports_on_its_own(tmp_path):
+    """The check that matters: does it work with only PYTHONPATH set?
+
+    Run in a subprocess from an unrelated working directory, so the repo's own
+    ``src/`` cannot satisfy the import and make a broken bundle look fine.
+    """
+    stage(tmp_path)
+    server_root = tmp_path / "nimbus" / "server"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import nimbus.servers.jeol.server as s; print(s._MODELS)",
+        ],
+        cwd=tmp_path,
+        env={"PYTHONPATH": str(server_root), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "f200" in result.stdout
+
+
+def test_the_bundle_is_copied_from_the_installed_package_not_a_checked_in_copy(tmp_path):
+    """No second source of truth.
+
+    A ``deploy/`` folder with its own ``server.py`` goes stale the first time
+    someone fixes the real one and forgets it — and the USB stick then carries
+    a version that is quietly behind with nothing to say so. The bundle is
+    generated, so it cannot be older than the code it came from.
+    """
+    import nimbus.servers.jeol.server as installed
+
+    stage(tmp_path)
+    staged = tmp_path / "nimbus" / "server" / "nimbus" / "servers" / "jeol" / "server.py"
+
+    assert staged.read_bytes() == Path(installed.__file__).read_bytes()
+
+    # And there is no committed duplicate anywhere in the repo.
+    repo = Path(__file__).resolve().parent.parent
+    copies = [
+        p
+        for p in repo.rglob("server.py")
+        if "jeol" in p.parts and ".git" not in p.parts and "scratchpad" not in str(p)
+    ]
+    assert len(copies) == 1, f"more than one jeol/server.py in the repo: {copies}"
+
+
+def test_no_bytecode_or_platform_junk_travels(tmp_path):
+    """``__pycache__`` from the build machine is useless on the target.
+
+    It happened while staging this by hand: macOS-compiled ``.pyc`` files were
+    copied into a bundle bound for Windows. Harmless, but it is noise in a
+    place where the person reading it cannot ask anyone what it is for.
+    """
+    stage(tmp_path)
+    bundle = tmp_path / "nimbus"
+
+    assert not list(bundle.rglob("__pycache__"))
+    assert not list(bundle.rglob("*.pyc"))
+    assert not list(bundle.rglob(".DS_Store"))
+
+
+def test_the_launcher_carries_the_declared_model_and_paths(tmp_path):
+    stage(tmp_path, model="arm200f", port=7005, env="vjem311", root=r"E:\scope")
+    launcher = (tmp_path / "nimbus" / LAUNCHER_NAME).read_text(encoding="utf-8")
+
+    assert "--model arm200f" in launcher
+    assert "--port 7005" in launcher
+    assert "conda activate vjem311" in launcher
+    assert r"set PYTHONPATH=E:\scope\deps;E:\scope\server" in launcher
+
+
+def test_the_launcher_checks_each_layer_separately(tmp_path):
+    """Three imports, three messages.
+
+    One traceback from the server could be pyzmq, PyJEM or the file layout, and
+    each is fixed by a different person. Separating them is the difference
+    between a diagnosis and a guess.
+    """
+    stage(tmp_path)
+    launcher = (tmp_path / "nimbus" / LAUNCHER_NAME).read_text(encoding="utf-8")
+
+    assert launcher.count("|| (") >= 3
+    assert "import zmq" in launcher
+    assert "import PyJEM" in launcher
+    assert "import nimbus.servers.jeol.server" in launcher
+    # And it must say where to run it: `conda activate` fails in a plain cmd,
+    # which is what double-clicking from Explorer gives you.
+    assert "MINICONDA PROMPT" in launcher.upper()
+
+
+def test_the_launcher_uses_windows_line_endings(tmp_path):
+    """A .cmd with bare LF endings misbehaves on older Windows shells."""
+    stage(tmp_path)
+    raw = (tmp_path / "nimbus" / LAUNCHER_NAME).read_bytes()
+    assert b"\r\n" in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+
+
+def test_restaging_replaces_rather_than_accumulates(tmp_path):
+    """A stale file left behind is exactly the drift this tool exists to avoid."""
+    stage(tmp_path)
+    stray = tmp_path / "nimbus" / "server" / "nimbus" / "servers" / "leftover.py"
+    stray.write_text("# from an older bundle\n")
+
+    stage(tmp_path)
+    assert not stray.exists()
+
+
+def test_every_listed_file_actually_exists_in_the_package():
+    """Guards the manifest against a rename in the package it copies from."""
+    package_root = Path(__import__("nimbus").__file__).parent
+    for relative in SERVER_FILES:
+        assert (package_root / relative).exists(), f"{relative} moved or was renamed"
