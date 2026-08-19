@@ -73,6 +73,7 @@ _INSTRUMENT_STATE_FIELDS = (
     "field_of_view",
     "probe",
     "probe_current",
+    "emission_current",
     "rotation",
     "imaging_mode",
     "function_mode",
@@ -242,7 +243,23 @@ class JEOLControl:
         read("camera_length_nm", lambda: float(self._eos.GetStemCamValue()[0]) * 1e6)
         read("rotation_deg", lambda: float(self._scan.GetRotationAngleEx()))
         read("defocus_raw", lambda: int(self._eos.GetDefocus()))
-        read("probe_current_ua", lambda: float(self._gun.GetEmissionCurrentValue()))
+        # EMISSION current, and named as such.
+        #
+        # This filled ``probe_current`` until 2026-08-19, which was wrong by
+        # several orders of magnitude: GetEmissionCurrentValue reports what
+        # leaves the gun, and the condenser apertures, spot-size selection and
+        # objective aperture all sit between there and the specimen. ~120 uA
+        # emitted against a probe current in the tens of picoamps.
+        #
+        # It is still worth recording - it tracks gun health and stability -
+        # but it is not a beam current and cannot carry a dose calculation.
+        # Caught by the microscopist, not by the code: 119.7 uA is a perfectly
+        # plausible number for a current, which is exactly why nothing
+        # downstream flagged it.
+        read(
+            "emission_current_ua",
+            lambda: float(self._gun.GetEmissionCurrentValue()),
+        )
 
         # Detector gain/offset are indices, not physical values; recorded
         # as-is rather than relabelled into units they do not have.
@@ -281,6 +298,19 @@ class JEOLControl:
         # claiming a measurement nobody made; this is the instrument's own
         # answer, which is what an archive should carry.
         read("dwell_time_us", lambda: _detector_setting("ExposureTimeValue", float))
+
+        # probe_current has no accessor: it is a measurement, not a readout.
+        # The usual route is screen current with the beam in a hole, so the
+        # screen acts as a Faraday cup. Whether PyJEM exposes that at all is
+        # an open on-scope question (checklist 13).
+        unavailable.setdefault(
+            "probe_current",
+            "no PyJEM accessor for beam current at the specimen. "
+            "GetEmissionCurrentValue reports GUN EMISSION, which apertures and "
+            "spot-size selection reduce by orders of magnitude, and is "
+            "recorded separately as emission_current. Measure via screen "
+            "current or a Faraday cup.",
+        )
 
         for field in (
             "semi_convergence_angle",

@@ -75,6 +75,7 @@ _INSTRUMENT_STATE_FIELDS = (
     "field_of_view",
     "probe",
     "probe_current",
+    "emission_current",
     "rotation",
     "imaging_mode",
     "function_mode",
@@ -287,6 +288,12 @@ class TIAControl:
         read("semi_convergence_angle", lambda: float(self._ill.ConvergenceAngle))
         read("field_of_view", lambda: float(self._ill.StemFullScanFieldOfView))
         read("probe", lambda: int(self._ill.SpotsizeIndex))
+        # TFS exposes a real beam current at the specimen, so probe_current
+        # here means what the schema says it means. The JEOL side does not:
+        # its only current reading is gun emission, which is a different
+        # quantity by orders of magnitude and is recorded as emission_current.
+        # The asymmetry is real — dose is derivable on Themis and not yet on
+        # the F200 — and worth not papering over.
         read("probe_current", lambda: float(self._ill.BeamCurrent))
         read("high_tension", lambda: float(self._scope.Gun.HTValue))
         read("screen_current", lambda: float(self._cam.ScreenCurrent))

@@ -1378,6 +1378,66 @@ def test_12_detector_gain_and_offset_are_indices():
 # --- the whole state sweep ----------------------------------------------
 
 
+def test_13_is_beam_current_readable_at_all():
+    """Read-only. **The blocker on dose.** Can we measure current at the specimen?
+
+    ``GUN3.GetEmissionCurrentValue()`` reads 119.7 uA and filled
+    ``probe_current`` until 2026-08-19, which was wrong: that is what leaves
+    the gun, and the condenser apertures, spot-size selection and objective
+    aperture all sit between there and the specimen. Emission exceeds probe
+    current by orders of magnitude. It went unnoticed because 119.7 uA is a
+    perfectly plausible number for a current — a field present, correctly
+    typed, and meaningless for the purpose the schema gives it.
+
+    Dose needs the beam current at the specimen. The usual route is the
+    fluorescent screen acting as a Faraday cup with the beam in a hole. So:
+    does PyJEM expose it anywhere?
+
+    This **enumerates rather than guesses names**. Every accessor tried by name
+    in this file so far has been a guess, and roughly half were wrong; listing
+    what an object actually offers costs one call and settles it. Report the
+    whole dump — a promising name here closes the last gap in the dose path.
+    """
+    from PyJEM import TEM3
+
+    _report("13", "is beam current readable at the specimen", "see detail below")
+
+    for label, factory in (
+        ("Detector3", TEM3.Detector3),
+        ("GUN3", TEM3.GUN3),
+        ("FEG3", getattr(TEM3, "FEG3", None)),
+        ("EOS3", TEM3.EOS3),
+    ):
+        if factory is None:
+            _detail(f"{label:12} -> not present in this PyJEM")
+            continue
+        try:
+            obj = factory()
+        except Exception as exc:
+            _detail(f"{label:12} -> could not construct: {type(exc).__name__}: {exc}")
+            continue
+
+        names = [n for n in dir(obj) if not n.startswith("_")]
+        interesting = [
+            n for n in names
+            if any(word in n.lower() for word in ("current", "screen", "faraday", "dose"))
+        ]
+        _detail(f"{label:12} -> {len(names)} methods; current/screen-related: {interesting!r}")
+
+        # Call the read-only-looking ones. A Get* that takes no argument is
+        # safe; anything else is left alone.
+        for name in interesting:
+            if not name.lower().startswith("get"):
+                continue
+            _try("13", f"{label}.{name}()", getattr(obj, name))
+
+    _detail("")
+    _detail("If nothing here reports a current at the specimen, probe_current")
+    _detail("stays an explicit null and dose must come from an operator-supplied")
+    _detail("calibration — screen current measured in a hole, entered once per")
+    _detail("session. That is a real answer too; record which it is.")
+
+
 def test_99_full_instrument_state_sweep():
     """Every accessor the JEOL server tries, each isolated.
 
@@ -1481,7 +1541,11 @@ def test_98_capture_for_offline_archiving():
     read("camera_length_nm", lambda: float(eos.GetStemCamValue()[0]) * 1e6)
     read("rotation_deg", lambda: float(scan.GetRotationAngleEx()))
     read("defocus_raw", lambda: int(eos.GetDefocus()))
-    read("probe_current_ua", lambda: float(gun.GetEmissionCurrentValue()))
+    # EMISSION current, named as such. It is not the beam current at the
+    # specimen — apertures and spot-size selection sit between them — and it
+    # filled probe_current until 2026-08-19, which was wrong by orders of
+    # magnitude. Recorded because it tracks gun health, not for dose.
+    read("emission_current_ua", lambda: float(gun.GetEmissionCurrentValue()))
     # From the detector service, NOT Detector3.GetCont/GetBrt — those returned
     # 0 in every run on this instrument while the HAADF's real gain was 49168
     # and later 64259, so the previous captures archived both fields as zero.

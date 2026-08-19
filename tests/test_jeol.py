@@ -530,7 +530,7 @@ def test_state_returns_every_field_and_converts_vendor_units():
             "high_tension": 200_000.0,
             "camera_length_nm": 1.15e8,  # 115 mm
             "rotation_deg": 90.0,
-            "probe_current_ua": 0.05,
+            "emission_current_ua": 0.05,
             "_unavailable": {"eds_dead_time": "no acquisition running"},
         }
     )
@@ -540,7 +540,7 @@ def test_state_returns_every_field_and_converts_vendor_units():
     assert state["magnification"] == pytest.approx(91000.0)
     assert state["camera_length"] == pytest.approx(0.115)
     assert state["rotation"] == pytest.approx(math.pi / 2)
-    assert state["probe_current"] == pytest.approx(5e-8)  # 0.05 uA
+    assert state["emission_current"] == pytest.approx(5e-8)  # 0.05 uA
     assert state["_unavailable"]["eds_dead_time"] == "no acquisition running"
 
 

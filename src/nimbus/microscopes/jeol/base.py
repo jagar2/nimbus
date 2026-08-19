@@ -366,8 +366,11 @@ class JEOLMicroscopeBase:
         state["field_of_view"] = nm_to_m(reply.get("field_of_view_nm"))
         state["dwell_time"] = us_to_s(reply.get("dwell_time_us"))
         state["rotation"] = deg_to_rad(reply.get("rotation_deg"))
-        if reply.get("probe_current_ua") is not None:
-            state["probe_current"] = float(reply["probe_current_ua"]) * 1e-6
+        # Emission, not probe. See the server for why these are different
+        # quantities and why conflating them put a number six orders of
+        # magnitude out into every archive written before 2026-08-19.
+        if reply.get("emission_current_ua") is not None:
+            state["emission_current"] = float(reply["emission_current_ua"]) * 1e-6
 
         # Defocus, converted only where the model carries a calibration.
         #

@@ -43,7 +43,7 @@ CAPTURE = {
         "camera_length_nm": 200000000.0,  # 200 mm
         "rotation_deg": 0.0,
         "defocus_raw": 0,
-        "probe_current_ua": 119.8,
+        "emission_current_ua": 119.8,
         "detector_gain": 12,
         "detector_offset": 8,
         "_unavailable": {
@@ -162,25 +162,32 @@ def test_the_recorded_instrument_state_reaches_the_snapshot(tmp_path):
         return None
 
     assert find(snapshot, "camera_length") == pytest.approx(0.2), "nm -> m failed"
-    assert find(snapshot, "probe_current") == pytest.approx(119.8e-6), "uA -> A failed"
+    assert find(snapshot, "emission_current") == pytest.approx(119.8e-6), "uA -> A"
+    # probe_current stays absent: emission is not beam current at the specimen.
+    assert find(snapshot, "probe_current") is None
 
 
-def test_the_dose_the_instrument_reported_survives(tmp_path):
-    """Emission current reads on this F200, so dose exists — keep it that way.
+def test_emission_current_survives_but_is_not_called_probe_current(tmp_path):
+    """The correction of 2026-08-19, asserted so it cannot regress.
 
-    Confirmed on-scope 2026-08-11 at 119.8 uA, against a doc note suggesting it
-    might not work on a non-ARM200F gun. It is the strongest example of what
-    acquisition-time capture gets that no post-hoc converter could: the number
-    is never written into any vendor file.
+    Emission current reads on this F200 (119.8 uA) and is worth recording — it
+    tracks gun health. It is **not** the beam current at the specimen:
+    condenser apertures, spot-size selection and the objective aperture sit in
+    between, so emission exceeds probe current by orders of magnitude.
+
+    It filled ``probe_current`` for months, in a field the schema documents as
+    "with dwell time this gives dose". Nothing flagged it because 119.8 uA is a
+    perfectly plausible current — a field present, correctly typed, and wrong.
     """
     capture_path = _write_capture(tmp_path)
     result = import_capture(
         capture_path, sample_id=SAMPLE_ID, out_dir=tmp_path / "out"
     )
 
-    assert "probe_current" not in result["nulls"], (
-        "probe_current is reported as unavailable even though the capture "
-        "carries it — the dose path has broken"
+    assert "emission_current" not in result["nulls"]
+    assert "probe_current" in result["nulls"], (
+        "probe_current must stay an explicit null until it is measured from "
+        "screen current or a Faraday cup"
     )
 
 
@@ -323,7 +330,12 @@ def test_the_importer_and_the_onscope_check_agree_on_the_keys():
 
     # And the vendor-unit field names the client converts. Renaming one on the
     # checklist side without renaming it here yields a silently emptier archive.
-    for field in ("camera_length_nm", "rotation_deg", "probe_current_ua", "defocus_raw"):
+    for field in (
+        "camera_length_nm",
+        "rotation_deg",
+        "emission_current_ua",
+        "defocus_raw",
+    ):
         assert field in written, f"the capture no longer records {field!r}"
         assert field in CAPTURE["get_instrument_state"], (
             f"this test's synthetic capture is missing {field!r}, so it is no "

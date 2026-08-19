@@ -27,7 +27,20 @@ INSTRUMENT_STATE_SCHEMA: Final[dict[str, tuple[str, str]]] = {
     "semi_convergence_angle": ("rad", "Probe semi-convergence angle."),
     "field_of_view": ("m", "Scanned field of view."),
     "probe": ("", "Spot size / probe setting. Often an index, not a physical value."),
-    "probe_current": ("A", "Beam current. With dwell time this gives dose."),
+    "probe_current": (
+        "A",
+        "Beam current AT THE SPECIMEN. With dwell time and pixel area this "
+        "gives dose. NOT the gun emission current: apertures and spot-size "
+        "selection sit between them, so emission exceeds probe current by "
+        "several orders of magnitude. Measured from screen current or a "
+        "Faraday cup, never inferred from emission.",
+    ),
+    "emission_current": (
+        "A",
+        "Gun emission current, off the tip. A real quantity - it tracks gun "
+        "health and stability - but not the beam current at the specimen, and "
+        "useless for dose on its own.",
+    ),
     "rotation": ("rad", "Scan raster rotation. NOT rot90_k, NOT rotation_centre."),
     # --- imaging mode ---
     #
@@ -55,7 +68,12 @@ INSTRUMENT_STATE_SCHEMA: Final[dict[str, tuple[str, str]]] = {
     "function_mode": ("", "Imaging function by name. Meaningless without imaging_mode: 'MAG' occurs in both."),
     # --- beam / column ---
     "high_tension": ("V", "Accelerating voltage."),
-    "screen_current": ("A", "Fluorescent screen current."),
+    "screen_current": (
+        "A",
+        "Fluorescent screen current. The usual route to probe current: with "
+        "the beam in a hole the screen acts as a Faraday cup, so this is what "
+        "a dose calculation should rest on.",
+    ),
     # --- scan / detector ---
     "dwell_time": ("s", "Per-pixel dwell. With probe current this gives dose."),
     "detector_gain": ("", "HAADF detector gain; often an index."),
