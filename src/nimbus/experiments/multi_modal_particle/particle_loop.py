@@ -204,6 +204,7 @@ def run_particle_loop(
     microscope: STEMImager,  # also EDSSpectrometer; Diffractor required only when run_ed=True
     *,
     sample_id: str,
+    note: str | None = None,
     sample_source: SampleSource | None = None,
     survey: Optional[ParticleSurvey] = None,
     particle_indices: Optional[list[int]] = None,
@@ -370,6 +371,7 @@ def run_particle_loop(
                 particle_metadata = acquisition_metadata(
                     microscope,
                     sample_id=sample_id,
+                    note=note,
                     sample_source=sample_source,
                     parameters={
                         "particle_index": i,

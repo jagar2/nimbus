@@ -321,6 +321,7 @@ def acquisition_metadata(
     sample_source: SampleSource | None = None,
     vendor: str | None = None,
     elements: list[str] | str | None = None,
+    note: str | None = None,
 ) -> dict[str, Any]:
     """A snapshot plus the parameters that produced it.
 
@@ -329,6 +330,12 @@ def acquisition_metadata(
     instrument *was actually doing*. Before Phase 1 the archives held only the
     first half and called it metadata, which is why a dwell time was
     recoverable from an archive but the defocus it was taken at was not.
+
+    ``note`` is a **third** category and is kept out of both: an operator's
+    assertion about the run, which nothing in the package measured or requested.
+    It is free text and must never be parsed — "focused, 4.0M" in a note does
+    not make the magnification readable, and the moment anything reads it back
+    as data the distinction the other two halves exist to preserve is gone.
 
     Call it once per saved acquisition, not once per run: in a tilt series the
     stage, focus and thermal state differ at every step, so a single snapshot
@@ -341,6 +348,11 @@ def acquisition_metadata(
         vendor=vendor,
     )
     snapshot["parameters"] = parameters
+    # Normalised here rather than at each entry point, so every caller agrees
+    # on what an empty note means. Whitespace-only is absence: a key holding ""
+    # would claim the operator wrote something down when they did not.
+    if note is not None and note.strip():
+        snapshot["note"] = note.strip()
     # Which elements this acquisition was configured to look for. Distinct from
     # the sample's composition: EDS cannot find an element nobody set it to
     # seek, so "absent" and "unsought" must stay distinguishable. Defaults to

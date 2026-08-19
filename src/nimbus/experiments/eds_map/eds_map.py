@@ -30,6 +30,7 @@ def run_eds_map(
     microscope: STEMImager,  # also EDSSpectrometer (rastered) or EDSMapper (native)
     *,
     sample_id: str,
+    note: str | None = None,
     sample_source: SampleSource | None = None,
     method: str = "rastered",
     scan_shape: tuple[int, int] = (32, 32),
@@ -128,6 +129,7 @@ def run_eds_map(
             map_metadata = acquisition_metadata(
                 microscope,
                 sample_id=sample_id,
+                note=note,
                 sample_source=sample_source,
                 elements=elements,
                 parameters={

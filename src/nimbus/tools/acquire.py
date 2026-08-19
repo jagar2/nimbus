@@ -35,6 +35,16 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="the sample this acquisition belongs to; validated, not invented",
     )
+    parser.add_argument(
+        "--note",
+        default=None,
+        help=(
+            "free text describing this run, e.g. 'focused, 4.0M, -116 nm'. "
+            "Stored verbatim and never parsed. A sample accumulates one "
+            "directory per acquisition, and which of forty was the good one is "
+            "not reconstructable later"
+        ),
+    )
     parser.add_argument("--model", default="f200", choices=MODELS)
     parser.add_argument("--host", default=None, help=f"defaults to ${HOST_ENV_VAR}")
     parser.add_argument("--port", type=int, default=7002)
@@ -88,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
             result = run_single_frame(
                 microscope,
                 sample_id=args.sample_id,
+                note=args.note,
                 dwell=args.dwell,
                 shape=(args.shape, args.shape),
                 insert_detector=not args.no_insert,

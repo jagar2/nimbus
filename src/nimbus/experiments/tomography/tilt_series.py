@@ -135,6 +135,7 @@ def run_tilt_series(
     microscope: STEMImager,  # also Tiltable; also LiveScannable if use_live_scan=True
     *,
     sample_id: str,
+    note: str | None = None,
     sample_source: SampleSource | None = None,
     tilt_steps_radians: Sequence[float],
     haadf_dwell: float = 3e-6,
@@ -231,6 +232,7 @@ def run_tilt_series(
     opening_snapshot = acquisition_metadata(
         microscope,
         sample_id=sample_id,
+        note=note,
         sample_source=sample_source,
         parameters={"tilt_steps": len(tuple(tilt_steps_radians))},
     )
@@ -336,6 +338,7 @@ def run_tilt_series(
                 step_metadata = acquisition_metadata(
                     microscope,
                     sample_id=sample_id,
+                    note=note,
                     sample_source=sample_source,
                     parameters={
                         "tilt_index": i,

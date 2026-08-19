@@ -220,6 +220,13 @@ def build_nxem_tree(
     entry.field("definition", "NXem")
     entry.field("start_time", snapshot.get("timestamp_utc"))
 
+    # The operator's own words, in the NXentry slot NeXus already defines for
+    # them. Written only when there is one: an empty experiment_description
+    # reads as "the operator had nothing to say", which is a different claim
+    # from "nobody was asked".
+    if snapshot.get("note"):
+        entry.field("experiment_description", snapshot["note"])
+
     _sample_group(entry, snapshot)
 
     measurement = entry.group("measurement", "NXem_measurement")
