@@ -40,6 +40,9 @@ SERVER_FILES = (
     "__init__.py",
     "servers/__init__.py",
     "servers/runlock.py",
+    # Beam positions for the MDP lookup-table scan. Ships with the bundle
+    # because the server uses it and imports nothing from the rest of nimbus.
+    "servers/lutscan.py",
     "servers/jeol/__init__.py",
     "servers/jeol/server.py",
 )

@@ -145,6 +145,21 @@ class JEOLMicroscopeBase:
 
     # --- transport ------------------------------------------------------
 
+    def release_mdp(self) -> bool:
+        """Give the scan back to TEM Center.
+
+        The MDP scan controller and the TEM raster cannot both drive the beam.
+        An acquisition that exits without releasing the MDP leaves the next
+        TEM-side acquisition blocking forever on an instrument that looks
+        healthy — so this exists as a recovery that does not need a server
+        restart.
+
+        Normal runs never need it: ``_mdp_session`` releases on every path.
+        This is for the state that predates the fix, or a server killed
+        mid-acquisition.
+        """
+        return bool(self._call("release_mdp"))
+
     def discover_currents(self) -> dict[str, Any]:
         """Which current-like readings PyJEM exposes on this instrument.
 

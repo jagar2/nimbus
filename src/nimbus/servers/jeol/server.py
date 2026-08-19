@@ -44,6 +44,17 @@ except ImportError:  # pragma: no cover
     detector = None
     _HAS_PYJEM = False
 
+# detectorext is the MDP-capable module: set_mdp_enable, set_LUTscansetting,
+# get_selectdata. Imported separately because it is absent on some installs and
+# the TEM raster path must keep working without it.
+try:  # pragma: no cover
+    from PyJEM import detectorext
+
+    _HAS_DETECTOREXT = True
+except ImportError:  # pragma: no cover
+    detectorext = None
+    _HAS_DETECTOREXT = False
+
 # Offline stubs, for development without an instrument. Same API surface,
 # canned values. Selected with --offline.
 try:  # pragma: no cover
@@ -112,6 +123,7 @@ class JEOLControl:
         self.offline = offline
         self._tem3 = tem3
         self._detector_mod = det
+        self._detectorext_mod = None if offline else detectorext
 
         self._stage = tem3.Stage3()
         self._eos = tem3.EOS3()
@@ -434,6 +446,102 @@ class JEOLControl:
         """Whether the beam is currently blanked."""
         blanked = self._coerce_bool(self._def3.GetBeamBlank())
         return blanked
+
+    # --- MDP beam control -----------------------------------------------
+    #
+    # The MDP scan controller and the TEM raster CANNOT run at the same time.
+    # EDS is scanned by the MDP, so anything that positions the beam for a
+    # spectrum runs here and nothing in it may touch Detector3 — two
+    # controllers driving one beam is the state that hung an acquisition on
+    # 2026-08-19, mid-session, at a call that had worked all day.
+
+    #: Mains-locked. 0 = Power, 1 = Inside, 4-7 = External. External means the
+    #: scan waits on a trigger that nothing here sends, so it would hang.
+    _MDP_SYNCMODE = 0
+
+    #: 4 is free-form scanning, which is what a lookup table is. The documented
+    #: values are 0 Scan, 1 Spot, 3 Area; 4 is undocumented and is what the
+    #: vendor's own LUT example uses.
+    _MDP_SCANMODE_LUT = 4
+
+    @contextlib.contextmanager
+    def _mdp_session(self, channel=1, detector_name="HAADF"):
+        """Hand the beam to the MDP for the duration, then hand it back.
+
+        **Restoring is not hygiene here.** ``set_mdp_enable(1)`` takes the scan
+        away from TEM Center; a run that exits without clearing it leaves the
+        next TEM-side ``snapshot_rawdata()`` blocking forever, on an instrument
+        that looks fine. That is not a lost acquisition, it is a microscope
+        somebody has to go and rescue. So the teardown runs on every path and
+        each step is independent — a failure to stop the live scan must not
+        prevent the MDP being released.
+
+        Same shape as ``_beam_unblanked``: take control, do the work, put back
+        what was there.
+        """
+        ext = self._detectorext()
+        ext.assign_channel(detector_name, channel)
+        assigned = ext.get_assignChannels()
+        name = assigned.get(str(channel)) or assigned.get(channel)
+        if not name:
+            raise RuntimeError(
+                "no detector on MDP channel %r after assigning %r; "
+                "get_assignChannels() returned %r"
+                % (channel, detector_name, assigned)
+            )
+
+        ext.set_mdp_enable(1)
+        try:
+            det = ext.Detector(name)
+            det.set_syncmode(self._MDP_SYNCMODE)
+            det.set_scanmode(self._MDP_SCANMODE_LUT)
+            yield det
+        finally:
+            # Independent, and in this order: stop the beam moving, put the
+            # scan mode back, then release the controller. Each in its own
+            # try so an early failure cannot strand the later ones.
+            for label, action in (
+                ("livestop", lambda: ext.Detector(name).livestop()),
+                ("set_scanmode(0)", lambda: ext.Detector(name).set_scanmode(0)),
+                ("set_mdp_enable(0)", lambda: ext.set_mdp_enable(0)),
+            ):
+                try:
+                    action()
+                except Exception as exc:
+                    print(
+                        "[ERROR] MDP teardown step %s failed: %s: %s — the TEM "
+                        "raster may be unusable until the server is restarted"
+                        % (label, type(exc).__name__, exc)
+                    )
+
+    def _detectorext(self):
+        """The MDP-capable detector module.
+
+        Separate from ``PyJEM.detector``: ``detectorext`` is what carries
+        ``set_mdp_enable``, ``set_LUTscansetting`` and ``get_selectdata``, and
+        the two modules address different controllers.
+        """
+        if self._detectorext_mod is None:
+            raise RuntimeError(
+                "PyJEM.detectorext is unavailable, so the MDP scan controller "
+                "cannot be reached. EDS and any beam-positioned acquisition "
+                "run through the MDP, not the TEM raster."
+            )
+        return self._detectorext_mod
+
+    def release_mdp(self):
+        """Give the scan back to TEM Center, whatever state it is in.
+
+        The recovery an operator actually reaches for. Called at startup so
+        restarting the server clears a stranded MDP, and exposed as an
+        instruction so it can be done without a restart.
+        """
+        try:
+            self._detectorext().set_mdp_enable(0)
+            return True
+        except Exception as exc:
+            print("[WARN] could not release MDP: %s: %s" % (type(exc).__name__, exc))
+            return False
 
     # --- discovery ------------------------------------------------------
     #
@@ -1193,6 +1301,8 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok", "reply_data": microscope.identify()}
     elif instruction == "discover_currents":
         return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
+    elif instruction == "release_mdp":
+        return {"reply_message": "ok", "reply_data": microscope.release_mdp()}
     elif instruction == "get_stage_pos":
         return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
     elif instruction == "move_stage_delta":
@@ -1288,6 +1398,14 @@ def main(model, port=7002, offline=False, bind="*"):
         )
 
     microscope = JEOLControl(model, offline=offline)
+
+    # Clear a stranded MDP before serving anything. If a previous run exited
+    # without releasing it, the scan still belongs to the MDP and the first
+    # TEM-side acquisition blocks forever on an instrument that looks fine.
+    # Restarting the server is what an operator does when something hangs, so
+    # it is the right place for the recovery to live.
+    if not offline:
+        microscope.release_mdp()
     lock = RunLock()
     info = microscope.identify()
     ctx = zmq.Context()
