@@ -254,7 +254,12 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
     if archive.directory is None:
         return None
 
-    snapshot = snapshot or {}
+    # Falls back to what the sink actually wrote. An experiment may set
+    # ``archive.snapshot`` explicitly, but only one of five ever did, and the
+    # silent result was a manifest whose vendor, model and start time were all
+    # null — readable as "an instrument nobody identified". Deriving it from
+    # the store removes the step somebody has to remember.
+    snapshot = snapshot or getattr(archive.sink, "first_snapshot", None) or {}
     files = {"store": STORE_NAME, "archive": ARCHIVE_NAME}
     if archive.preview is not None:
         files["preview"] = archive.preview.name
@@ -266,6 +271,11 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
         "started_utc": snapshot.get("timestamp_utc"),
         "vendor": snapshot.get("vendor"),
         "instrument_model": snapshot.get("instrument_model"),
+        # Mirrored from the snapshot, like vendor and model above — the
+        # authoritative copy is entry/experiment_description in the .nxs. It is
+        # here because "which of these forty runs was the good one" is a
+        # question asked against a directory listing, not against HDF5.
+        "note": snapshot.get("note"),
         "files": files,
         # Mirrors the store's own flag, so an interrupted run is visible from a
         # directory listing rather than only from inside the Zarr attributes.

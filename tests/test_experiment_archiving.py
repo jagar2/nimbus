@@ -231,3 +231,49 @@ def test_the_deprecation_warning_names_its_replacement():
     assert "point_eds" in message
     assert "NIMBUS_DATA_ROOT" in message and "NXem" in message
     assert "data_root=" in message, "must name the replacement, not just the removal"
+
+
+# --- what the archive must be able to identify ---------------------------
+#
+# Both found on 2026-08-19, both shipped: the manifest read a field only
+# single_frame set, and three experiments opened their sink before taking a
+# snapshot so the static half of the NXem tree was built from nothing.
+
+
+@pytest.mark.parametrize("name", sorted(EXPERIMENTS))
+def test_the_archive_knows_which_sample_it_came_from(name, tmp_path):
+    """``entry/sample/identifier_sample``, in the file itself.
+
+    Three of five wrote it nowhere: they passed no snapshot to ``run_context``,
+    so the entry was built from ``{}``. The frames were real and the file
+    validated — NXem requires no sample identifier — but nothing could tie the
+    archive to the sample it came from, which is the whole basis of depositing
+    it in a catalog.
+    """
+    import h5py
+
+    EXPERIMENTS[name](_mock(), data_root=tmp_path)
+
+    with h5py.File(_only_run(tmp_path) / ARCHIVE_NAME, "r") as handle:
+        assert "entry/sample/identifier_sample" in handle, (
+            f"{name} archived a frame that names no sample"
+        )
+        stored = handle["entry/sample/identifier_sample"][()]
+        assert (stored.decode() if isinstance(stored, bytes) else stored) == SAMPLE
+        assert "entry/start_time" in handle, f"{name} archived no start time"
+
+
+@pytest.mark.parametrize("name", sorted(EXPERIMENTS))
+def test_the_manifest_identifies_the_instrument(name, tmp_path):
+    """Null vendor and model read as "an instrument nobody identified".
+
+    ``write_manifest`` took these from a field each experiment had to remember
+    to assign, and only one did. It now derives them from what the sink wrote,
+    so forgetting is no longer possible.
+    """
+    EXPERIMENTS[name](_mock(), data_root=tmp_path)
+    manifest = json.loads((_only_run(tmp_path) / MANIFEST_NAME).read_text())
+
+    assert manifest["instrument_model"] == "mock"
+    assert manifest["vendor"], f"{name} archived under no vendor conventions"
+    assert manifest["started_utc"], "a run with no start time cannot be ordered"

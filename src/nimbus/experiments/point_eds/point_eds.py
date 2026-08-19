@@ -44,6 +44,7 @@ def run_point_eds(
     microscope: STEMImager,  # also requires EDSSpectrometer for run_eds, Diffractor for run_ed
     *,
     sample_id: str,
+    note: str | None = None,
     sample_source: SampleSource | None = None,
     beam_position_m: tuple[float, float],
     haadf_dwell: float = 3e-5,
@@ -130,6 +131,7 @@ def run_point_eds(
             metadata = acquisition_metadata(
                 microscope,
                 sample_id=sample_id,
+                note=note,
                 sample_source=sample_source,
                 elements=elements,
                 parameters={

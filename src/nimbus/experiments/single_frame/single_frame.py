@@ -48,6 +48,7 @@ def run_single_frame(
     microscope: STEMImager,
     *,
     sample_id: str,
+    note: str | None = None,
     sample_source: SampleSource | None = None,
     dwell: float = 7e-6,
     shape: tuple[int, int] = (512, 512),
@@ -112,6 +113,7 @@ def run_single_frame(
     metadata = acquisition_metadata(
         microscope,
         sample_id=sample_id,
+        note=note,
         sample_source=sample_source,
         parameters=parameters,
     )

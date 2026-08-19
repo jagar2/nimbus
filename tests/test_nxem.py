@@ -248,12 +248,18 @@ def test_validates_apart_from_known_validator_artifacts(tmp_path):
     from nimbus.nxem import validate, validation_findings, write_nxs
 
     snap, mic = _snapshot()
+    # With an operator note, so entry/experiment_description is covered here
+    # rather than only where somebody happens to pass --note. A new field in
+    # the entry is exactly the kind of addition the unit tests wave through and
+    # the validator does not.
+    snap["note"] = "focused, 4.0M, -116 nm"
     tree = build_nxem_tree(
         snap,
         haadf=mic.acquire_haadf(3e-6, (16, 16)),
         eds_spectrum=mic.acquire_eds((0.0, 0.0), 1.0),
     )
     path = write_nxs(tree, tmp_path / "mock.nxs")
+    assert "experiment_description" in tree.children["entry"].children
 
     _valid, report = validate(path)
     unexplained = [
