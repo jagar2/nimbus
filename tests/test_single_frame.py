@@ -1,0 +1,272 @@
+"""The smallest complete acquisition, end to end against the mock.
+
+What is worth asserting here is not that it runs — that is easy — but the
+three things that have actually gone wrong in this package: an archive that
+contains metadata and no data, a failed run that reports itself as finished,
+and a physical motion that leaves no trace.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from nimbus.experiments.single_frame import run_single_frame
+from nimbus.microscopes.mock import MockMicroscope
+from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME, STORE_NAME
+
+pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+pytest.importorskip("h5py")
+
+SAMPLE = "fkf-au-20260819-01"
+
+
+def _manifest(directory):
+    return json.loads((directory / MANIFEST_NAME).read_text())
+
+
+# --- the happy path -------------------------------------------------------
+
+
+def test_a_run_produces_all_three_artifacts(tmp_path):
+    result = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(64, 64), data_root=tmp_path
+    )
+
+    assert result.directory == tmp_path / SAMPLE / result.run_id
+    assert (result.directory / STORE_NAME).is_dir()
+    assert (result.directory / ARCHIVE_NAME).is_file()
+    assert (result.directory / MANIFEST_NAME).is_file()
+    assert result.archive == result.directory / ARCHIVE_NAME
+
+
+def test_the_archive_contains_the_frame_that_was_acquired(tmp_path):
+    """**The defect this package has actually shipped.**
+
+    An experiment wrote one payload key and the sink read another, so every
+    real run archived metadata and no data — and the ``.nxs`` still validated,
+    because NXem requires no modality. Asserting the file exists would not
+    have caught it. Asserting the pixels match does.
+    """
+    import h5py
+
+    result = run_single_frame(
+        MockMicroscope(rng=np.random.default_rng(0)),
+        sample_id=SAMPLE,
+        shape=(64, 64),
+        data_root=tmp_path,
+    )
+
+    found = {}
+    with h5py.File(result.archive, "r") as handle:
+        handle.visititems(
+            lambda name, obj: found.__setitem__(name, obj[...])
+            if isinstance(obj, h5py.Dataset) and len(getattr(obj, "shape", ())) == 2
+            else None
+        )
+
+    assert found, "no 2D dataset in the archive — the frame was lost"
+    path, stored = next(iter(found.items()))
+    assert "image" in path
+    np.testing.assert_array_equal(stored, result.haadf.image)
+
+
+def test_the_manifest_describes_the_run_without_opening_hdf5(tmp_path):
+    """Its whole purpose: let a catalog sweep enumerate runs cheaply."""
+    result = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(64, 64), data_root=tmp_path
+    )
+    manifest = _manifest(result.directory)
+
+    assert manifest["run_id"] == result.run_id
+    assert manifest["sample_id"] == SAMPLE
+    assert manifest["experiment"] == "single_frame"
+    assert manifest["complete"] is True
+    assert manifest["files"] == {"store": STORE_NAME, "archive": ARCHIVE_NAME}
+    assert manifest["instrument_model"] == "mock"
+    assert manifest["started_utc"]
+
+
+def test_runs_on_one_sample_gather_under_it(tmp_path):
+    """Sample-first layout, and two runs must not collide."""
+    first = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+    )
+    second = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+    )
+
+    assert first.run_id != second.run_id
+    assert first.directory.parent == second.directory.parent == tmp_path / SAMPLE
+    assert len(list((tmp_path / SAMPLE).iterdir())) == 2
+
+
+# --- what it refuses ------------------------------------------------------
+
+
+def test_a_bad_sample_id_fails_before_the_instrument_is_touched(tmp_path):
+    """An identifier found bad after an acquisition is an acquisition wasted."""
+    mic = MockMicroscope()
+    with pytest.raises(ValueError):
+        run_single_frame(mic, sample_id="Not A Sample", data_root=tmp_path)
+    assert mic.calls == [], "the instrument was touched before validating"
+
+
+def test_a_non_square_shape_is_refused_for_every_vendor(tmp_path):
+    """JEOL refuses non-square; this refuses it everywhere on purpose.
+
+    A script written against the mock and then pointed at the F200 should not
+    fail only on the instrument, where the cost of finding out is a session.
+    """
+    mic = MockMicroscope()
+    with pytest.raises(ValueError, match="non-square"):
+        run_single_frame(mic, sample_id=SAMPLE, shape=(256, 128), data_root=tmp_path)
+    assert mic.calls == []
+
+
+def test_an_unset_data_root_refuses(tmp_path, monkeypatch):
+    from nimbus.runs.storage import DATA_ROOT_ENV_VAR
+
+    monkeypatch.delenv(DATA_ROOT_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError, match=DATA_ROOT_ENV_VAR):
+        run_single_frame(MockMicroscope(), sample_id=SAMPLE, shape=(32, 32))
+
+
+# --- the failure path -----------------------------------------------------
+
+
+def test_a_failed_acquisition_still_closes_and_marks_the_store(tmp_path):
+    """A crashed run must not be recorded as one that finished.
+
+    ``run_context`` guarantees teardown; the ad-hoc script this experiment
+    replaces did not, so a failure mid-acquisition left the sink open and the
+    store unconsolidated — and a store that claims it completed is one nothing
+    will offer to resume.
+    """
+    import zarr
+
+    class _Failing(MockMicroscope):
+        def acquire_haadf(self, *a, **kw):
+            raise RuntimeError("detector not active")
+
+    with pytest.raises(RuntimeError, match="detector not active"):
+        run_single_frame(
+            _Failing(), sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+        )
+
+    runs = list((tmp_path / SAMPLE).iterdir())
+    assert len(runs) == 1, "the run directory should still exist for diagnosis"
+
+    root = zarr.open_group(str(runs[0] / STORE_NAME), mode="r")
+    assert root.attrs.get("complete") is False, (
+        "the store claims it completed after a failed acquisition"
+    )
+    # No archive: packaging is deliberately after the context, so a run that
+    # failed does not leave a .nxs implying it succeeded.
+    assert not (runs[0] / ARCHIVE_NAME).exists()
+
+
+# --- the detector ---------------------------------------------------------
+
+
+class _WithDetector(MockMicroscope):
+    """A mock that can report and move its detector."""
+
+    def __init__(self, inserted=False, **kw):
+        super().__init__(**kw)
+        self._inserted = inserted
+
+    def get_detector_inserted(self) -> bool:
+        self._record("get_detector_inserted")
+        return self._inserted
+
+    def insert_detector(self) -> bool:
+        self._record("insert_detector")
+        self._inserted = True
+        return True
+
+    def retract_detector(self) -> bool:
+        self._record("retract_detector")
+        self._inserted = False
+        return True
+
+
+def test_a_retracted_detector_is_inserted_and_the_archive_says_so(tmp_path):
+    """The one experiment where inserting automatically is right.
+
+    Elsewhere the workflow decides, because sequencing modalities is its
+    concern. Here there is one modality and nothing after it, so the ambiguity
+    that reasoning protects against does not arise — but the motion is still
+    recorded, because an insertion that leaves no trace is what the exclusion
+    list existed to prevent.
+    """
+    mic = _WithDetector(inserted=False)
+    result = run_single_frame(
+        mic, sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+    )
+
+    assert "insert_detector" in [name for name, _ in mic.calls]
+    assert result.metadata["parameters"]["detector_inserted_by_run"] is True
+    assert result.metadata["parameters"]["detector_inserted"] is True
+
+
+def test_an_already_inserted_detector_is_left_alone(tmp_path):
+    mic = _WithDetector(inserted=True)
+    result = run_single_frame(
+        mic, sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+    )
+
+    assert "insert_detector" not in [name for name, _ in mic.calls]
+    assert result.metadata["parameters"]["detector_inserted_by_run"] is False
+    assert result.metadata["parameters"]["detector_inserted"] is True
+
+
+def test_insertion_can_be_declined(tmp_path):
+    mic = _WithDetector(inserted=False)
+    result = run_single_frame(
+        mic,
+        sample_id=SAMPLE,
+        shape=(32, 32),
+        data_root=tmp_path,
+        insert_detector=False,
+    )
+    assert "insert_detector" not in [name for name, _ in mic.calls]
+    assert result.metadata["parameters"]["detector_inserted"] is False
+
+
+def test_an_instrument_without_the_capability_still_acquires(tmp_path):
+    """No detector control is not an error — the acquisition may still work.
+
+    TFS does not implement ``DetectorMechanics``; refusing there would make
+    this experiment JEOL-only for no reason.
+    """
+    mic = MockMicroscope()
+    result = run_single_frame(
+        mic, sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+    )
+    assert result.metadata["parameters"]["detector_inserted"] is None
+    assert result.archive.exists()
+
+
+# --- the caller's own sink -----------------------------------------------
+
+
+def test_a_supplied_sink_takes_over_and_nothing_hits_the_data_root(tmp_path):
+    """Passing a sink means the caller is archiving; do not also write."""
+    from nimbus.nxem.sink import ZarrSink
+
+    store = tmp_path / "elsewhere.zarr"
+    result = run_single_frame(
+        MockMicroscope(),
+        sample_id=SAMPLE,
+        shape=(32, 32),
+        sink=ZarrSink(store),
+        data_root=tmp_path / "unused",
+    )
+
+    assert result.directory is None
+    assert result.archive is None
+    assert store.is_dir()
+    assert not (tmp_path / "unused").exists()

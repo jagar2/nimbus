@@ -68,6 +68,11 @@ def test_the_jeol_client_imports_without_the_analysis_stack(without_analysis):
         "nimbus.nxem.build",
         "nimbus.runs.sink",
         "nimbus.catalog.record",
+        # The single-frame experiment is what a bring-up session runs, so it
+        # must import on the acquisition-only stack like everything else.
+        "nimbus.runs.storage",
+        "nimbus.experiments.single_frame",
+        "nimbus.tools.acquire",
     ):
         importlib.import_module(module)
 
