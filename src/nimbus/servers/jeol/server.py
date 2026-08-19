@@ -435,6 +435,80 @@ class JEOLControl:
         blanked = self._coerce_bool(self._def3.GetBeamBlank())
         return blanked
 
+    # --- discovery ------------------------------------------------------
+    #
+    # probe_current is the one field dose depends on and the one nimbus cannot
+    # read. It is currently an operator-supplied 0.04 nA at a 40 um condenser
+    # aperture, marked PROVISIONAL, and screen_current is declared "not yet
+    # mapped to a PyJEM accessor" further down. Whether PyJEM exposes either is
+    # an open question and guessing at method names would be the wrong way to
+    # answer it.
+
+    #: What a current-like reading might be called. Matched against names that
+    #: actually exist on the live objects, never used to construct a call.
+    _CURRENT_WORDS = ("current", "screen", "faraday", "dose")
+
+    def discover_currents(self):
+        """Report which current-like readings this PyJEM actually exposes.
+
+        **Discovery, not invention.** This enumerates ``dir()`` on the live
+        TEM3 objects and calls what is genuinely there. No PyJEM method name is
+        written down anywhere in nimbus on the strength of a guess — a name
+        invented and then reported as fact is worse than an unanswered
+        question, because it looks like evidence.
+
+        Only zero-argument methods whose names begin with ``Get`` are called.
+        That is JEOL's own convention for a readout, and it is what keeps this
+        inside the no-touch rule: nothing named ``Set`` is ever reached, so
+        discovery cannot move a lens, a stage or an aperture.
+
+        A method that raises is recorded with its exception rather than
+        skipped. "Present but refuses in this mode" is a different and more
+        useful answer than "absent", and it is exactly the distinction that
+        made ``set_imaging_area`` look like a hang.
+        """
+        objects = {
+            "Stage3": self._stage,
+            "EOS3": self._eos,
+            "Lens3": self._lens,
+            "HT3": self._ht,
+            "GUN3": self._gun,
+            "Scan3": self._scan,
+            "Detector3": self._det3,
+            "Def3": self._def3,
+        }
+
+        findings = []
+        for owner, obj in objects.items():
+            for name in sorted(dir(obj)):
+                if not name.startswith("Get"):
+                    continue
+                lowered = name.lower()
+                if not any(word in lowered for word in self._CURRENT_WORDS):
+                    continue
+
+                entry = {"owner": owner, "name": name, "value": None, "error": None}
+                try:
+                    method = getattr(obj, name)
+                    if not callable(method):
+                        entry["error"] = "attribute is not callable"
+                    else:
+                        entry["value"] = repr(method())
+                except TypeError as exc:
+                    # Almost certainly needs arguments. Recorded rather than
+                    # guessed at: calling it with invented arguments is how a
+                    # read-only sweep stops being read-only.
+                    entry["error"] = "needs arguments? %s: %s" % (
+                        type(exc).__name__,
+                        exc,
+                    )
+                except Exception as exc:
+                    entry["error"] = "%s: %s" % (type(exc).__name__, exc)
+                findings.append(entry)
+
+        print("[INFO] discover_currents: %d candidate(s)" % len(findings))
+        return {"findings": findings, "matched_on": list(self._CURRENT_WORDS)}
+
     def set_beam_blanked(self, blanked):
         """Blank or unblank, and report the state afterwards.
 
@@ -858,6 +932,7 @@ _READ_ONLY = frozenset(
         "get_instrument_state",
         "get_screen_position",
         "get_beam_blanked",
+        "discover_currents",
         "lock_status",
     }
 )
@@ -884,6 +959,8 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "pinged", "reply_data": None}
     elif instruction == "identify":
         return {"reply_message": "ok", "reply_data": microscope.identify()}
+    elif instruction == "discover_currents":
+        return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
     elif instruction == "get_stage_pos":
         return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
     elif instruction == "move_stage_delta":

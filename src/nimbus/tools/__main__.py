@@ -49,6 +49,14 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.import_capture",
         "replay an on-scope capture into an archive",
     ),
+    "verify-targeting": (
+        "nimbus.tools.verify_targeting",
+        "check the beam lands where the image says",
+    ),
+    "probe-currents": (
+        "nimbus.tools.probe_currents",
+        "report which current readings PyJEM exposes",
+    ),
 }
 
 
@@ -71,7 +79,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="\n".join(
-            [""] + [f"  {name:<16}{help_}" for name, (_m, help_) in COMMANDS.items()]
+            # Column width from the longest name, so adding a command can never
+            # butt its help text against it.
+            [""]
+            + [
+                f"  {name:<{max(len(n) for n in COMMANDS) + 2}}{help_}"
+                for name, (_m, help_) in COMMANDS.items()
+            ]
         ),
         add_help=False,
     )

@@ -145,6 +145,17 @@ class JEOLMicroscopeBase:
 
     # --- transport ------------------------------------------------------
 
+    def discover_currents(self) -> dict[str, Any]:
+        """Which current-like readings PyJEM exposes on this instrument.
+
+        Deliberately not a capability and not part of any snapshot: it answers
+        a question *about* the instrument's API rather than reporting the
+        instrument's state, and it exists only until ``probe_current`` can be
+        read for real. Wiring it into the metadata path would make a diagnostic
+        into a permanent field.
+        """
+        return self._call("discover_currents") or {}
+
     def _call(self, msg_type: str, **kwargs: Any) -> Any:
         reply = self._transport.send({"type": msg_type, **kwargs})
         return reply.get("reply_data")
