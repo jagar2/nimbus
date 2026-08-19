@@ -99,13 +99,76 @@ def _dose_block(state: dict[str, Any]) -> dict[str, Any]:
             "state"
         )
 
+    # Where the current came from, carried beside the number it qualifies.
+    #
+    # On JEOL there is no accessor for beam current at the specimen, so the
+    # value is a constant stated by the operator under named conditions. A
+    # reader must be able to tell that from a measurement — the emission-current
+    # mistake was exactly a plausible number in the right field with nothing
+    # saying where it came from, and it survived for months.
+    provenance = state.get("probe_current_provenance")
+    if provenance:
+        management = "%s  [probe_current provenance: %s]" % (management, provenance)
+
     return {
         "dose_rate": None,  # NXem 1/(angstrom^2 s) — needs an area, see above
         "dose_management": management,
         "electron_rate_per_s": rate,
         "probe_current": current,
+        "probe_current_provenance": provenance,
         "dwell_time": dwell,
     }
+
+
+def add_fluence(snapshot: dict[str, Any], pixel_size_m: float | None) -> dict[str, Any]:
+    """Fill the dose block's area-dependent terms, in place, once one is known.
+
+    ``_dose_block`` runs at snapshot time and deliberately leaves these empty:
+    it describes *instrument state*, and the scanned area is an acquisition
+    parameter the instrument does not report. The pixel size only exists once a
+    frame comes back, carrying its own calibration.
+
+    Two quantities, and they are not interchangeable:
+
+    * ``dose_rate`` — NXem's field, typed 1/(angstrom^2 s). A *rate*: how fast
+      the specimen is being irradiated while the beam sits on a pixel.
+    * ``fluence_per_pixel`` — the accumulated electrons per unit area a pixel
+      actually received, i.e. the rate times the dwell. This is what damage
+      arguments are usually made in, and what was asked for.
+
+    Both are only as good as ``probe_current``, which on JEOL is currently an
+    operator-supplied constant. The provenance string travels with them.
+    """
+    dose = snapshot.get("dose") or {}
+    rate = dose.get("electron_rate_per_s")
+    dwell = dose.get("dwell_time")
+
+    if not pixel_size_m or rate is None:
+        return snapshot
+
+    # Angstroms, because that is the unit NXem types dose_rate in. Converting
+    # here rather than at the point of use keeps the stored number and its
+    # declared unit together.
+    pixel_area_a2 = (float(pixel_size_m) * 1e10) ** 2
+    if pixel_area_a2 <= 0:
+        return snapshot
+
+    dose["pixel_area_angstrom2"] = pixel_area_a2
+    dose["dose_rate"] = rate / pixel_area_a2
+    if dwell:
+        dose["fluence_per_pixel_per_angstrom2"] = (rate * float(dwell)) / pixel_area_a2
+
+    dose["dose_management"] = (
+        "dose_rate and per-pixel fluence derived from probe_current, dwell "
+        "time and the acquired pixel size"
+        + (
+            "  [probe_current provenance: %s]" % dose["probe_current_provenance"]
+            if dose.get("probe_current_provenance")
+            else ""
+        )
+    )
+    snapshot["dose"] = dose
+    return snapshot
 
 
 def _stage_block(microscope: object) -> dict[str, Any]:

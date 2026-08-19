@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 from ...metadata.conventions import validate_sample_id
 from ...metadata.sample import SampleSource
-from ...metadata.snapshot import acquisition_metadata
+from ...metadata.snapshot import acquisition_metadata, add_fluence
 from ...microscopes.capabilities import DetectorMechanics, STEMImager
 from ...microscopes.types import HAADFFrame
 from ...runs import Sink, run_context
@@ -160,6 +160,11 @@ def run_single_frame(
         sample_id=sample_id,
     ) as run:
         frame = microscope.acquire_haadf(dwell=dwell, shape=(rows, cols), offset=offset)
+
+        # Dose needs an area, and the area only exists once the frame reports
+        # its own pixel size. Filled in place before the payload is written, so
+        # the archive carries it rather than a null the reader has to complete.
+        add_fluence(metadata, frame.pixel_size_m)
         # The payload keys are the sink's contract; an unknown one is refused
         # rather than silently dropped, which is what once made real runs
         # archive metadata and no data at all.

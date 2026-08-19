@@ -174,6 +174,27 @@ class ModelSpec:
     expected_gun_types: frozenset[int]
     #: GetPosEx / GetStatusEx / SetRotation — "ARM200F or later" in the docs.
     has_six_axis_stage: bool
+    #: Beam current at the specimen, in amps, **supplied by the operator** —
+    #: not read from the instrument, which exposes no accessor for it.
+    #:
+    #: PROVISIONAL (2026-08-19). 0.04 nA with a 40 um condenser aperture
+    #: inserted, stated by the microscopist. It is a stand-in so the dose path
+    #: can be built and tested; it is not a calibration this package performed,
+    #: it is not traceable, and it is only valid under the conditions named in
+    #: ``probe_current_conditions``.
+    #:
+    #: **Every archive carrying it also carries that provenance string**, so a
+    #: reader can tell a stated value from a measurement. That distinction is
+    #: the whole lesson of the emission-current mistake this replaces: a
+    #: plausible number in the right field with no indication of where it came
+    #: from is worse than an absent one.
+    #:
+    #: Replace with a real measurement — screen current in a hole, or a Faraday
+    #: cup — once the infrastructure exists. Until then treat any dose derived
+    #: from it as indicative.
+    probe_current_a: float | None = None
+    probe_current_conditions: str | None = None
+
     #: Metres per unit of ``EOS3.GetDefocus()``, or ``None`` while unknown.
     #:
     #: PyJEM documents no unit for GetDefocus and the release notes do not
@@ -233,6 +254,14 @@ F200 = ModelSpec(
     has_six_axis_stage=False,
     #: 1 raw unit = 1 angstrom, from the UI comparison above.
     defocus_raw_to_m=1e-10,
+    #: PROVISIONAL, operator-supplied. See the field docs above.
+    probe_current_a=0.04e-9,
+    probe_current_conditions=(
+        "PROVISIONAL, operator-supplied 2026-08-19: 0.04 nA with a 40 um "
+        "condenser aperture inserted. Not measured by this package and not "
+        "traceable; valid only under those conditions. Replace with a screen-"
+        "current or Faraday-cup measurement."
+    ),
 )
 
 #: ARM200F: 6-axis stage, thermal or cold FEG. One class covers both because

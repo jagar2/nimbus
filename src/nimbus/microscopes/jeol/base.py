@@ -372,6 +372,23 @@ class JEOLMicroscopeBase:
         if reply.get("emission_current_ua") is not None:
             state["emission_current"] = float(reply["emission_current_ua"]) * 1e-6
 
+        # Probe current: the model's stated value, when it has one and the
+        # instrument did not supply one.
+        #
+        # The instrument never does on JEOL — there is no accessor — so this is
+        # an operator-supplied constant, and it is recorded **with its
+        # conditions attached** rather than as a bare number. A reader must be
+        # able to tell a stated value from a measurement, which is precisely
+        # what the emission-current mistake did not allow.
+        if state.get("probe_current") is None and spec is not None:
+            stated = getattr(spec, "probe_current_a", None)
+            if stated:
+                state["probe_current"] = float(stated)
+                unavailable.pop("probe_current", None)
+                state["probe_current_provenance"] = getattr(
+                    spec, "probe_current_conditions", "operator-supplied"
+                )
+
         # Defocus, converted only where the model carries a calibration.
         #
         # PyJEM documents no unit for GetDefocus, so this stayed null with a

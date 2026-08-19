@@ -338,3 +338,66 @@ def test_a_missing_pillow_does_not_fail_the_acquisition(tmp_path, monkeypatch):
     assert result.preview is None
     assert result.archive.exists(), "the archive must still be written"
     assert _manifest(result.directory)["files"].get("preview") is None
+
+
+# --- dose -----------------------------------------------------------------
+
+
+def test_the_archive_carries_a_per_pixel_fluence(tmp_path):
+    """Dose needs an area, and the area arrives with the frame.
+
+    ``_dose_block`` runs at snapshot time and cannot fill this: it describes
+    instrument state, and the scanned area is an acquisition parameter. The
+    pixel size only exists once a frame comes back carrying its calibration,
+    so the experiment completes the block before the payload is written.
+    """
+    result = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(64, 64), data_root=tmp_path
+    )
+    dose = result.metadata["dose"]
+
+    assert dose["pixel_area_angstrom2"] > 0
+    assert dose["dose_rate"] is not None
+    assert dose["fluence_per_pixel_per_angstrom2"] > 0
+
+    # The two are different quantities: a rate, and the rate times the dwell.
+    expected = dose["dose_rate"] * dose["dwell_time"]
+    assert dose["fluence_per_pixel_per_angstrom2"] == pytest.approx(expected)
+
+
+def test_a_stated_probe_current_never_loses_its_provenance(tmp_path):
+    """A plausible number with no indication of where it came from is the
+    mistake this whole area exists to avoid.
+
+    On JEOL the probe current is an operator-supplied constant, not a reading.
+    Any dose derived from it must say so, in the archive, next to the number.
+    """
+    from nimbus.microscopes.jeol import F200Microscope
+    from nimbus.microscopes.transport import InProcessTransport
+
+    mic = F200Microscope(
+        InProcessTransport(
+            {
+                "identify": lambda m: {"model": "f200", "gun_type": 3},
+                "get_instrument_state": lambda m: {"dwell_time_us": 7.0},
+                "get_stage_pos": lambda m: [0, 0, 0, 0, 0],
+                "get_screen_position": lambda m: 0,
+                "acquire_haadf": lambda m: (
+                    np.zeros((32, 32), dtype=np.int16),
+                    9.765625e-11,
+                ),
+            }
+        )
+    )
+    result = run_single_frame(
+        mic, sample_id=SAMPLE, shape=(32, 32), data_root=tmp_path
+    )
+    dose = result.metadata["dose"]
+
+    assert dose["probe_current"] == pytest.approx(0.04e-9)
+    assert "PROVISIONAL" in dose["probe_current_provenance"]
+    assert "PROVISIONAL" in dose["dose_management"], (
+        "the provenance must survive into the human-readable summary too"
+    )
+    # And it is nowhere near the emission current it replaced.
+    assert dose["probe_current"] < 1e-9

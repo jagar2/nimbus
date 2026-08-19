@@ -163,8 +163,8 @@ def test_the_recorded_instrument_state_reaches_the_snapshot(tmp_path):
 
     assert find(snapshot, "camera_length") == pytest.approx(0.2), "nm -> m failed"
     assert find(snapshot, "emission_current") == pytest.approx(119.8e-6), "uA -> A"
-    # probe_current stays absent: emission is not beam current at the specimen.
-    assert find(snapshot, "probe_current") is None
+    # probe_current is the model's stated value, never derived from emission.
+    assert find(snapshot, "probe_current") == pytest.approx(0.04e-9)
 
 
 def test_emission_current_survives_but_is_not_called_probe_current(tmp_path):
@@ -185,9 +185,17 @@ def test_emission_current_survives_but_is_not_called_probe_current(tmp_path):
     )
 
     assert "emission_current" not in result["nulls"]
-    assert "probe_current" in result["nulls"], (
-        "probe_current must stay an explicit null until it is measured from "
-        "screen current or a Faraday cup"
+
+    # probe_current now carries the operator's stated 0.04 nA — four orders of
+    # magnitude below emission, which is the point. It must never be derived
+    # from emission, and it must never appear without its conditions.
+    state = result["snapshot"]["instrument_state"]
+    assert state["probe_current"] == pytest.approx(0.04e-9)
+    assert state["probe_current"] != pytest.approx(119.8e-6)
+
+    provenance = result["snapshot"]["dose"].get("probe_current_provenance") or ""
+    assert "PROVISIONAL" in provenance and "40 um" in provenance, (
+        "a stated value without its conditions is the mistake this replaces"
     )
 
 
