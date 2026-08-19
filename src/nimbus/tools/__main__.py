@@ -1,0 +1,101 @@
+"""The ``nimbus`` command.
+
+One entry point with subcommands, rather than four separate binaries or
+``python -m nimbus.tools.acquire``. Three reasons, in order of how much they
+matter:
+
+* ``python -m`` **leaks the module path**. Moving ``tools/`` would break every
+  script and every operator's muscle memory, which makes an internal layout
+  decision into a public interface.
+* One name is discoverable. ``nimbus --help`` lists what exists; four separate
+  binaries do not, and somebody who knows ``nimbus-acquire`` never finds
+  ``nimbus-check-link``.
+* A tool added later becomes a subcommand rather than a new binary people have
+  to be told about.
+
+**The command line is not the main interface, and should not become one.** A
+tilt series with drift correction, or a particle loop that finds targets and
+points the beam, is a Python script — it has parameters, branching and analysis
+between steps, none of which a flag expresses well. This covers bring-up and
+the single-frame case; anything real imports from ``nimbus.experiments``.
+
+Each subcommand is the existing tool's ``main(argv)``, imported lazily so that
+``nimbus --help`` does not pay for pyzmq, zarr and h5py just to print four
+lines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Callable
+
+#: subcommand -> (module, one-line help). The module is imported only when the
+#: subcommand is actually run.
+COMMANDS: dict[str, tuple[str, str]] = {
+    "acquire": (
+        "nimbus.tools.acquire",
+        "acquire one frame and archive it as NXem",
+    ),
+    "check-link": (
+        "nimbus.tools.check_link",
+        "diagnose the link to a microscope, layer by layer",
+    ),
+    "stage-server": (
+        "nimbus.tools.stage_server",
+        "build the bundle to copy onto a microscope PC",
+    ),
+    "import-capture": (
+        "nimbus.tools.import_capture",
+        "replay an on-scope capture into an archive",
+    ),
+}
+
+
+def _load(command: str) -> Callable[[list[str]], int]:
+    from importlib import import_module
+
+    module_name, _help = COMMANDS[command]
+    return import_module(module_name).main
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    parser = argparse.ArgumentParser(
+        prog="nimbus",
+        description=(
+            "Acquisition and archiving for electron microscopes. For anything "
+            "beyond a single frame, import from nimbus.experiments instead — "
+            "a real workflow is a script, not a command line."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(
+            [""] + [f"  {name:<16}{help_}" for name, (_m, help_) in COMMANDS.items()]
+        ),
+        add_help=False,
+    )
+    parser.add_argument("command", nargs="?", choices=sorted(COMMANDS))
+    parser.add_argument("-h", "--help", action="store_true")
+
+    # Only the first token is ours; everything after it belongs to the
+    # subcommand, which does its own parsing and prints its own help.
+    known, rest = parser.parse_known_args(argv[:1])
+
+    if known.command is None or known.help and known.command is None:
+        parser.print_help()
+        return 0
+
+    # argparse derives its prog from sys.argv[0], so without this a
+    # subcommand's own --help reports `usage: nimbus ...` and omits the
+    # subcommand — which is exactly the line somebody copies.
+    original = sys.argv[0]
+    sys.argv[0] = f"nimbus {known.command}"
+    try:
+        return _load(known.command)(argv[1:])
+    finally:
+        sys.argv[0] = original
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

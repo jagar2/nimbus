@@ -32,6 +32,12 @@ dependencies = [
     "h5py>=3",
 ]
 
+# One command with subcommands, not four binaries and not `python -m`.
+# `python -m nimbus.tools.acquire` leaks the module path, so moving tools/
+# would break every script written against it.
+[project.scripts]
+nimbus = "nimbus.tools.__main__:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=7"]
 # Image analysis: particle finding, autofocus fitting, cross-correlation

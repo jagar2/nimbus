@@ -32,7 +32,7 @@ against anything but hand-written fakes.
 
 Usage::
 
-    python -m nimbus.tools.import_capture nimbus_onscope_capture.json \\
+    nimbus import-capture nimbus_onscope_capture.json \\
         --sample-id fkf-au-20260816-01 --out-dir ./first_jeol_run
 """
 
