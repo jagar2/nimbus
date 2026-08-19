@@ -26,8 +26,12 @@ by time.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Iterator
 
 from ..metadata.conventions import validate_sample_id
 
@@ -100,3 +104,151 @@ def run_directory(
     if create:
         directory.mkdir(parents=True, exist_ok=True)
     return directory
+
+
+# --- the run archive ------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RunArchive:
+    """What one archived run produced, and the sink it wrote through.
+
+    ``directory`` and ``archive`` are ``None`` when the caller supplied its own
+    sink: it has taken over archiving, and writing to the data root as well
+    would produce two copies of one acquisition in different places.
+    """
+
+    sink: Any
+    run_id: str
+    directory: Path | None = None
+    archive: Path | None = None
+    preview: Path | None = None
+    #: The acquisition snapshot, attached by the experiment. Supplies the
+    #: manifest's vendor, model and timestamp, so those come from the same
+    #: place the archive does rather than being restated.
+    snapshot: dict | None = None
+    #: Set by ``offer_preview``; rendered on exit once the sink has closed.
+    _preview_source: tuple[Any, float | None] | None = None
+
+    def offer_preview(self, image: Any, pixel_size_m: float | None = None) -> None:
+        """Nominate a frame for the quick-look image.
+
+        Optional, and only the first offer is taken. A tilt series has fifty
+        frames and one preview; taking the first means the file is written even
+        if the run is interrupted, and means the same frame every time rather
+        than whichever happened to be last.
+        """
+        if self._preview_source is None:
+            self._preview_source = (image, pixel_size_m)
+
+
+@contextlib.contextmanager
+def archived_run(
+    experiment: str,
+    *,
+    sample_id: str,
+    run_id: str | None = None,
+    data_root: str | Path | None = None,
+    sink: Any = None,
+    preview: str | None = "png",
+) -> "Iterator[RunArchive]":
+    """Open a run directory and a sink; package and describe it on exit.
+
+    This is what ``single_frame`` did inline. Extracted because the other four
+    experiments did **none** of it: their ``sink`` defaulted to ``None`` and
+    they archived nothing at all unless a caller built one by hand, so running
+    ``run_point_eds`` produced objects in memory and no NXem.
+
+    Composes with ``run_context`` rather than replacing it — that owns the run
+    identity, the logging and the guaranteed ``close()``. This owns *where the
+    files go*. Nest them::
+
+        with archived_run("point_eds", sample_id=..., ) as archive:
+            with run_context("point_eds", sink=archive.sink, ...) as run:
+                archive.sink.append(0, payload)      # any number of events
+            # run_context has closed and consolidated the store by here
+        # archived_run has packaged the .nxs and written run.json by here
+
+    Packaging deliberately happens **after** the sink closes, so it reads a
+    consolidated store — and so a run that raised leaves no ``.nxs`` implying
+    it succeeded.
+
+    Passing ``sink`` hands archiving to the caller entirely: nothing is written
+    to the data root and ``directory`` comes back ``None``.
+    """
+    from ..nxem.sink import ZarrSink
+    from .sink import new_run_id
+
+    if sink is not None:
+        yield RunArchive(sink=sink, run_id=run_id or new_run_id())
+        return
+
+    # Resolved before the instrument is touched: an unset data root should
+    # stop a run at the start, not after an hour of acquisition.
+    resolved_run_id = run_id or new_run_id()
+    directory = run_directory(sample_id, resolved_run_id, root=data_root, create=True)
+
+    archive = RunArchive(
+        sink=ZarrSink(directory / STORE_NAME),
+        run_id=resolved_run_id,
+        directory=directory,
+    )
+    yield archive
+
+    from ..nxem.package import package
+
+    package(directory / STORE_NAME, directory / ARCHIVE_NAME)
+    archive.archive = directory / ARCHIVE_NAME
+
+    if preview and archive._preview_source is not None:
+        from ..nxem.preview import write_preview
+
+        image, pixel_size_m = archive._preview_source
+        archive.preview = write_preview(
+            image,
+            directory / f"{PREVIEW_STEM}.{preview}",
+            pixel_size_m=pixel_size_m,
+            fmt=preview,
+        )
+
+    write_manifest(
+        archive,
+        experiment=experiment,
+        sample_id=sample_id,
+        snapshot=archive.snapshot,
+    )
+
+
+def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
+                   snapshot: dict | None = None) -> Path | None:
+    """A small flat record beside the run, for enumeration without HDF5.
+
+    Deliberately **not** authoritative — the ``.nxs`` holds the metadata, and
+    anything here contradicting it is wrong by definition. Its job is to let a
+    catalog sweep list runs, and see which completed, without opening every
+    archive.
+    """
+    if archive.directory is None:
+        return None
+
+    snapshot = snapshot or {}
+    files = {"store": STORE_NAME, "archive": ARCHIVE_NAME}
+    if archive.preview is not None:
+        files["preview"] = archive.preview.name
+
+    payload = {
+        "run_id": archive.run_id,
+        "sample_id": sample_id,
+        "experiment": experiment,
+        "started_utc": snapshot.get("timestamp_utc"),
+        "vendor": snapshot.get("vendor"),
+        "instrument_model": snapshot.get("instrument_model"),
+        "files": files,
+        # Mirrors the store's own flag, so an interrupted run is visible from a
+        # directory listing rather than only from inside the Zarr attributes.
+        "complete": bool(getattr(archive.sink, "closed", False))
+        and not bool(getattr(archive.sink, "_failed", False)),
+    }
+    path = archive.directory / MANIFEST_NAME
+    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    return path
