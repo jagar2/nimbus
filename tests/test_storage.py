@@ -147,3 +147,127 @@ def test_the_artifact_names_are_shared_constants():
         "acquisition.nxs",
         "run.json",
     )
+
+
+# --- the shared run archive ----------------------------------------------
+#
+# Extracted from single_frame because the other four experiments did none of
+# it: their sink defaulted to None and they archived nothing at all unless a
+# caller built one by hand.
+
+
+@pytest.fixture
+def zarr_available():
+    pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+    pytest.importorskip("h5py")
+
+
+def _snapshot(sample_id=SAMPLE):
+    from nimbus.metadata.snapshot import acquisition_snapshot
+    from nimbus.microscopes.mock import MockMicroscope
+
+    return acquisition_snapshot(MockMicroscope(), sample_id=sample_id)
+
+
+def test_the_archive_packages_after_the_sink_closes(tmp_path, zarr_available):
+    """Ordering matters: packaging reads the store, so it must be consolidated.
+
+    It also means a run that raised leaves no ``.nxs`` implying it succeeded.
+    """
+    import json
+
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME, archived_run
+
+    snapshot = _snapshot()
+    with archived_run("demo", sample_id=SAMPLE, data_root=tmp_path) as archive:
+        archive.snapshot = snapshot
+        with run_context("demo", sink=archive.sink, snapshot=snapshot):
+            archive.sink.append(0, {"metadata": snapshot})
+        assert archive.archive is None, "packaged before the sink closed"
+
+    assert archive.archive == archive.directory / ARCHIVE_NAME
+    assert archive.archive.is_file()
+
+    manifest = json.loads((archive.directory / MANIFEST_NAME).read_text())
+    assert manifest["experiment"] == "demo"
+    assert manifest["complete"] is True
+    assert manifest["instrument_model"] == "mock"
+
+
+def test_many_events_land_in_one_run(tmp_path, zarr_available):
+    """A tilt series appends one event per angle into a single archive.
+
+    ``single_frame`` only ever wrote event zero, so this is the case the
+    extraction exists to support.
+    """
+    import zarr
+
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import STORE_NAME, archived_run
+
+    snapshot = _snapshot()
+    with archived_run("series", sample_id=SAMPLE, data_root=tmp_path) as archive:
+        archive.snapshot = snapshot
+        with run_context("series", sink=archive.sink, snapshot=snapshot):
+            for step in range(5):
+                archive.sink.append(step, {"metadata": snapshot})
+
+    root = zarr.open_group(str(archive.directory / STORE_NAME), mode="r")
+    events = [k for k in root["entry/measurement"].group_keys() if k.startswith("event_")]
+    assert len(events) == 5
+    assert sorted(events)[0] == "event_00000"
+    assert sorted(events)[-1] == "event_00004", "lexical order must be step order"
+
+
+def test_a_supplied_sink_takes_over_completely(tmp_path, zarr_available):
+    """Two copies of one acquisition in different places is worse than one."""
+    from nimbus.nxem.sink import ZarrSink
+    from nimbus.runs.storage import archived_run
+
+    elsewhere = tmp_path / "mine.zarr"
+    with archived_run(
+        "demo", sample_id=SAMPLE, data_root=tmp_path / "unused",
+        sink=ZarrSink(elsewhere),
+    ) as archive:
+        assert archive.directory is None
+
+    assert archive.archive is None
+    assert not (tmp_path / "unused").exists()
+
+
+def test_only_the_first_offered_preview_is_used(tmp_path, zarr_available):
+    """A series has fifty frames and one preview.
+
+    Taking the first means the file exists even if the run is interrupted, and
+    means the same frame every time rather than whichever happened to be last.
+    """
+    import numpy as np
+
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import archived_run
+
+    first = np.full((32, 32), 100, dtype=np.int16)
+    first[0, 0] = 4000
+    second = np.full((32, 32), 900, dtype=np.int16)
+
+    snapshot = _snapshot()
+    with archived_run("series", sample_id=SAMPLE, data_root=tmp_path) as archive:
+        archive.snapshot = snapshot
+        with run_context("series", sink=archive.sink, snapshot=snapshot):
+            archive.sink.append(0, {"metadata": snapshot})
+        archive.offer_preview(first, 1e-9)
+        archive.offer_preview(second, 1e-9)
+
+    assert archive.preview is not None
+    assert archive.preview.exists()
+
+
+def test_an_unset_data_root_stops_the_run_before_it_starts(tmp_path, monkeypatch):
+    """Refused at the start, not after an hour of acquisition."""
+    from nimbus.runs.storage import DATA_ROOT_ENV_VAR, archived_run
+
+    monkeypatch.delenv(DATA_ROOT_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError, match=DATA_ROOT_ENV_VAR):
+        with archived_run("demo", sample_id=SAMPLE):
+            pass

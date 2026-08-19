@@ -18,7 +18,6 @@ implicit.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -29,13 +28,7 @@ from ...metadata.snapshot import acquisition_metadata, add_fluence
 from ...microscopes.capabilities import DetectorMechanics, STEMImager
 from ...microscopes.types import HAADFFrame
 from ...runs import Sink, run_context
-from ...runs.storage import (
-    ARCHIVE_NAME,
-    MANIFEST_NAME,
-    PREVIEW_STEM,
-    STORE_NAME,
-    run_directory,
-)
+from ...runs.storage import archived_run
 
 
 @dataclass(slots=True)
@@ -49,19 +42,6 @@ class SingleFrameResult:
     directory: Optional[Path] = None
     archive: Optional[Path] = None
     run_id: str = ""
-
-
-def _write_manifest(directory: Path, payload: dict[str, Any]) -> Path:
-    """A small flat record beside the run, for enumeration without HDF5.
-
-    Deliberately **not** authoritative — the ``.nxs`` holds the metadata, and
-    anything here that contradicts it is wrong by definition. Its only job is
-    to let a later catalog sweep list runs, and see which ones completed,
-    without opening every archive.
-    """
-    path = directory / MANIFEST_NAME
-    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
-    return path
 
 
 def run_single_frame(
@@ -136,92 +116,44 @@ def run_single_frame(
         parameters=parameters,
     )
 
-    owns_sink = sink is None
-    directory: Optional[Path] = None
-    archive: Optional[Path] = None
-    preview_path: Optional[Path] = None
-    resolved_run_id = run_id
-
-    if owns_sink:
-        from ...nxem.sink import ZarrSink
-        from ...runs.sink import new_run_id
-
-        resolved_run_id = run_id or new_run_id()
-        directory = run_directory(
-            sample_id, resolved_run_id, root=data_root, create=True
-        )
-        sink = ZarrSink(directory / STORE_NAME)
-
-    with run_context(
+    with archived_run(
         "single_frame",
-        sink=sink,
-        snapshot=metadata,
-        run_id=resolved_run_id,
         sample_id=sample_id,
-    ) as run:
-        frame = microscope.acquire_haadf(dwell=dwell, shape=(rows, cols), offset=offset)
+        run_id=run_id,
+        data_root=data_root,
+        sink=sink,
+        preview=preview,
+    ) as run_files:
+        run_files.snapshot = metadata
 
-        # Dose needs an area, and the area only exists once the frame reports
-        # its own pixel size. Filled in place before the payload is written, so
-        # the archive carries it rather than a null the reader has to complete.
-        add_fluence(metadata, frame.pixel_size_m)
-        # The payload keys are the sink's contract; an unknown one is refused
-        # rather than silently dropped, which is what once made real runs
-        # archive metadata and no data at all.
-        sink.append(0, {"metadata": metadata, "haadf": frame})
-        resolved_run_id = run.run_id
-
-    # Packaging happens after the context, so the store is closed and
-    # consolidated before it is read. Both artifacts are kept: the store is the
-    # resume record and the crash-safe copy, and re-packaging after a schema
-    # fix needs it.
-    if owns_sink and directory is not None:
-        from ...nxem.package import package
-
-        store = directory / STORE_NAME
-        archive = directory / ARCHIVE_NAME
-        package(store, archive)
-
-        if preview:
-            from ...nxem.preview import write_preview
-
-            preview_path = write_preview(
-                frame.image,
-                directory / f"{PREVIEW_STEM}.{preview}",
-                pixel_size_m=frame.pixel_size_m,
-                fmt=preview,
+        with run_context(
+            "single_frame",
+            sink=run_files.sink,
+            snapshot=metadata,
+            run_id=run_files.run_id,
+            sample_id=sample_id,
+        ):
+            frame = microscope.acquire_haadf(
+                dwell=dwell, shape=(rows, cols), offset=offset
             )
 
-        _write_manifest(
-            directory,
-            {
-                "run_id": resolved_run_id,
-                "sample_id": sample_id,
-                "experiment": "single_frame",
-                "started_utc": metadata.get("timestamp_utc"),
-                "vendor": metadata.get("vendor"),
-                "instrument_model": metadata.get("instrument_model"),
-                "files": {
-                    "store": STORE_NAME,
-                    "archive": ARCHIVE_NAME,
-                    **(
-                        {"preview": preview_path.name}
-                        if preview_path is not None
-                        else {}
-                    ),
-                },
-                # Mirrors the store's own flag so an interrupted run is visible
-                # from a directory listing, not only from inside Zarr attrs.
-                "complete": bool(getattr(sink, "closed", False))
-                and not bool(getattr(sink, "_failed", False)),
-            },
-        )
+            # Dose needs an area, and the area only exists once the frame
+            # reports its own pixel size. Filled in place before the payload is
+            # written, so the archive carries it rather than a null the reader
+            # has to complete.
+            add_fluence(metadata, frame.pixel_size_m)
+
+            # The payload keys are the sink's contract; an unknown one is
+            # refused rather than silently dropped, which is what once made
+            # real runs archive metadata and no data at all.
+            run_files.sink.append(0, {"metadata": metadata, "haadf": frame})
+            run_files.offer_preview(frame.image, frame.pixel_size_m)
 
     return SingleFrameResult(
         haadf=frame,
         metadata=metadata,
-        preview=preview_path,
-        directory=directory,
-        archive=archive,
-        run_id=resolved_run_id,
+        preview=run_files.preview,
+        directory=run_files.directory,
+        archive=run_files.archive,
+        run_id=run_files.run_id,
     )

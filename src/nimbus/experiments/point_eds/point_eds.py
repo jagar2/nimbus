@@ -28,6 +28,7 @@ from ...microscopes.types import (
     HAADFFrame,
 )
 from ...runs import Sink, run_context
+from ...runs.storage import archived_run, warn_save_dir_deprecated
 
 
 @dataclass(slots=True)
@@ -57,6 +58,7 @@ def run_point_eds(
     ed_image_size: int = 2,
     ed_binning: int = 2,
     save_dir: Optional[str] = None,
+    data_root: Optional[str] = None,
     save_basename: str = "point_eds",
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
@@ -78,88 +80,100 @@ def run_point_eds(
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
-    with run_context(
+    if save_dir is not None:
+        warn_save_dir_deprecated("point_eds")
+
+    with archived_run(
         "point_eds",
-        sink=sink,
-        run_id=run_id,
         sample_id=sample_id,
-    ) as run:
-        haadf = microscope.acquire_haadf(
-            dwell=haadf_dwell,
-            shape=shape,
-            offset=offset,
-            park_beam_at=beam_position_m,
-        )
+        run_id=run_id,
+        data_root=data_root,
+        sink=sink,
+    ) as run_files:
+        sink = run_files.sink
 
-        eds: Optional[EDSSpectrum] = None
-        if run_eds:
-            if not isinstance(microscope, EDSSpectrometer):
-                raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
-            eds = microscope.acquire_eds(
-                beam_position=beam_position_m,
-                dwell=eds_dwell,
-                dispersion_index=dispersion_index,
-                spot_size=spot_size,
-            )
-
-        ed: Optional[DiffractionFrame] = None
-        if run_ed:
-            if not isinstance(microscope, Diffractor):
-                raise TypeError("run_ed=True requires a Diffractor microscope.")
-            ed = microscope.acquire_ed(
-                exposure=ed_exposure,
-                image_size=ed_image_size,
-                binning=ed_binning,
-                spot_size=spot_size,
-            )
-
-        metadata = acquisition_metadata(
-            microscope,
+        with run_context(
+            "point_eds",
+            sink=sink,
+            run_id=run_files.run_id,
             sample_id=sample_id,
-            sample_source=sample_source,
-            elements=elements,
-            parameters={
-                "haadf_dwell_s": haadf_dwell,
-                "beam_position_m": beam_position_m,
-                "eds_dwell_s": eds_dwell if run_eds else None,
-                "dispersion_index": dispersion_index if run_eds else None,
-                "ed_exposure_s": ed_exposure if run_ed else None,
-                "ed_binning": ed_binning if run_ed else None,
-                "ed_image_size": ed_image_size if run_ed else None,
-                "spot_size": spot_size,
-            },
-        )
+        ) as run:
+            haadf = microscope.acquire_haadf(
+                dwell=haadf_dwell,
+                shape=shape,
+                offset=offset,
+                park_beam_at=beam_position_m,
+            )
 
-        if sink is not None:
-            sink.append(
-                0,
-                {
-                    "haadf": haadf,
-                    "eds": eds,
-                    "diffraction": ed,
-                    "metadata": metadata,
-                    "_filename": save_basename,
+            eds: Optional[EDSSpectrum] = None
+            if run_eds:
+                if not isinstance(microscope, EDSSpectrometer):
+                    raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
+                eds = microscope.acquire_eds(
+                    beam_position=beam_position_m,
+                    dwell=eds_dwell,
+                    dispersion_index=dispersion_index,
+                    spot_size=spot_size,
+                )
+
+            ed: Optional[DiffractionFrame] = None
+            if run_ed:
+                if not isinstance(microscope, Diffractor):
+                    raise TypeError("run_ed=True requires a Diffractor microscope.")
+                ed = microscope.acquire_ed(
+                    exposure=ed_exposure,
+                    image_size=ed_image_size,
+                    binning=ed_binning,
+                    spot_size=spot_size,
+                )
+
+            metadata = acquisition_metadata(
+                microscope,
+                sample_id=sample_id,
+                sample_source=sample_source,
+                elements=elements,
+                parameters={
+                    "haadf_dwell_s": haadf_dwell,
+                    "beam_position_m": beam_position_m,
+                    "eds_dwell_s": eds_dwell if run_eds else None,
+                    "dispersion_index": dispersion_index if run_eds else None,
+                    "ed_exposure_s": ed_exposure if run_ed else None,
+                    "ed_binning": ed_binning if run_ed else None,
+                    "ed_image_size": ed_image_size if run_ed else None,
+                    "spot_size": spot_size,
                 },
             )
 
-        if save_dir is not None:
-            from pathlib import Path
-            from ...datasave.save import save_quantem
+            if sink is not None:
+                sink.append(
+                    0,
+                    {
+                        "haadf": haadf,
+                        "eds": eds,
+                        "diffraction": ed,
+                        "metadata": metadata,
+                        "_filename": save_basename,
+                    },
+                )
 
-            Path(save_dir).mkdir(parents=True, exist_ok=True)
-            save_quantem(
-                str(Path(save_dir) / f"{save_basename}.zip"),
-                haadf_image=haadf.image,
-                pixel_to_m=haadf.pixel_size_m,
-                eds_spectrum=eds.counts if eds is not None else None,
-                dispersion_ev=eds.dispersion_ev if eds is not None else None,
-                ed_image=ed.image if ed is not None else None,
-                pixel_to_inv_nm=ed.pixel_to_inv_nm if ed is not None else None,
-                metadata=metadata,
-                mode="o",
-            )
+            if save_dir is not None:
+                from pathlib import Path
+                from ...datasave.save import save_quantem
 
-        run.step_done()
+                Path(save_dir).mkdir(parents=True, exist_ok=True)
+                save_quantem(
+                    str(Path(save_dir) / f"{save_basename}.zip"),
+                    haadf_image=haadf.image,
+                    pixel_to_m=haadf.pixel_size_m,
+                    eds_spectrum=eds.counts if eds is not None else None,
+                    dispersion_ev=eds.dispersion_ev if eds is not None else None,
+                    ed_image=ed.image if ed is not None else None,
+                    pixel_to_inv_nm=ed.pixel_to_inv_nm if ed is not None else None,
+                    metadata=metadata,
+                    mode="o",
+                )
+
+            run.step_done()
 
     return PointEDSResult(
         haadf=haadf,

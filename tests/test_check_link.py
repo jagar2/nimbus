@@ -18,7 +18,16 @@ zmq = pytest.importorskip("zmq")
 from nimbus.tools.check_link import Check, format_report, run_checks
 
 
-def _free_port() -> int:
+def _closed_port() -> int:
+    """A port with nothing listening.
+
+    Only for tests that *want* a dead port. Never use it to choose a port for a
+    server: binding, closing, then rebinding later leaves a window in which
+    another test's OS-assigned port lands on the same number. That made the
+    sibling socket test fail under the full suite while passing in isolation —
+    the worst failure mode a test has, because it trains people to re-run
+    rather than look. ``_Server`` binds its own port and keeps it.
+    """
     context = zmq.Context.instance()
     sock = context.socket(zmq.REP)
     sock.bind("tcp://127.0.0.1:*")
@@ -30,8 +39,9 @@ def _free_port() -> int:
 class _Server:
     """A JEOL server's wire behaviour, without PyJEM."""
 
-    def __init__(self, port, *, identify=None, state=None, lock=None):
-        self.port = port
+    def __init__(self, *, identify=None, state=None, lock=None):
+        self.port = None
+        self._ready = threading.Event()
         self.identify = identify if identify is not None else {
             "model": "f200", "gun_type": 3, "offline": False
         }
@@ -47,7 +57,11 @@ class _Server:
         context = zmq.Context.instance()
         sock = context.socket(zmq.REP)
         sock.setsockopt(zmq.LINGER, 0)
-        sock.bind(f"tcp://127.0.0.1:{self.port}")
+        sock.bind("tcp://127.0.0.1:*")   # bind and keep; see _closed_port
+        self.port = int(
+            sock.getsockopt(zmq.LAST_ENDPOINT).decode().rsplit(":", 1)[-1]
+        )
+        self._ready.set()
         poller = zmq.Poller()
         poller.register(sock, zmq.POLLIN)
         try:
@@ -71,6 +85,7 @@ class _Server:
 
     def __enter__(self):
         self._thread.start()
+        assert self._ready.wait(timeout=5), "the test server never bound"
         return self
 
     def __exit__(self, *_exc):
@@ -83,9 +98,8 @@ def _by_name(checks):
 
 
 def test_a_healthy_link_passes_every_layer():
-    port = _free_port()
-    with _Server(port):
-        checks = run_checks("127.0.0.1", port, timeout_ms=2000)
+    with _Server() as server:
+        checks = run_checks("127.0.0.1", server.port, timeout_ms=2000)
 
     assert all(c.ok for c in checks), _by_name(checks)
     names = [c.name for c in checks]
@@ -105,7 +119,7 @@ def test_nothing_listening_stops_at_tcp_and_says_who_fixes_it():
     It must not be reported as "the instrument is broken": the layer that
     failed is the network, and the remedy names the things to check in order.
     """
-    checks = run_checks("127.0.0.1", _free_port(), timeout_ms=300)
+    checks = run_checks("127.0.0.1", _closed_port(), timeout_ms=300)
 
     names = [c.name for c in checks]
     assert names == ["resolve host", "TCP reachable"], (
@@ -130,9 +144,8 @@ def test_a_held_instrument_is_reported_as_scheduling_not_as_a_fault():
 
     Conflating the two sends a person to debug a network that is working.
     """
-    port = _free_port()
-    with _Server(port, lock={"client_id": "tara@control-pc:4711"}):
-        checks = run_checks("127.0.0.1", port, timeout_ms=2000)
+    with _Server(lock={"client_id": "tara@control-pc:4711"}) as server:
+        checks = run_checks("127.0.0.1", server.port, timeout_ms=2000)
 
     held = _by_name(checks)["instrument free"]
     assert not held.ok
@@ -149,9 +162,8 @@ def test_offline_mode_is_called_out():
 
     Left unsaid, a full row of ticks would read as a working instrument.
     """
-    port = _free_port()
-    with _Server(port, identify={"model": "f200", "gun_type": 3, "offline": True}):
-        checks = run_checks("127.0.0.1", port, timeout_ms=2000)
+    with _Server(identify={"model": "f200", "gun_type": 3, "offline": True}) as server:
+        checks = run_checks("127.0.0.1", server.port, timeout_ms=2000)
 
     identify = _by_name(checks)["instrument identifies"]
     assert identify.ok
@@ -165,12 +177,10 @@ def test_a_failed_gun_read_is_a_failure_not_a_pass():
     The server replies, so the RPC layer is fine; what is broken is upstream of
     it, and the report has to distinguish those.
     """
-    port = _free_port()
     with _Server(
-        port,
         identify={"model": "f200", "gun_type": None, "gun_type_error": "COMError"},
-    ):
-        checks = run_checks("127.0.0.1", port, timeout_ms=2000)
+    ) as server:
+        checks = run_checks("127.0.0.1", server.port, timeout_ms=2000)
 
     identify = _by_name(checks)["instrument identifies"]
     assert not identify.ok
@@ -178,9 +188,8 @@ def test_a_failed_gun_read_is_a_failure_not_a_pass():
 
 
 def test_the_state_sweep_reports_both_halves():
-    port = _free_port()
-    with _Server(port):
-        checks = run_checks("127.0.0.1", port, timeout_ms=2000)
+    with _Server() as server:
+        checks = run_checks("127.0.0.1", server.port, timeout_ms=2000)
 
     state = _by_name(checks)["state readable"]
     assert state.ok
@@ -192,7 +201,7 @@ def test_the_state_sweep_reports_both_halves():
 
 
 def test_the_report_names_where_it_stopped():
-    checks = run_checks("127.0.0.1", _free_port(), timeout_ms=300)
+    checks = run_checks("127.0.0.1", _closed_port(), timeout_ms=300)
     text = format_report(checks, "127.0.0.1", 7002)
 
     assert "STOPPED at: TCP reachable" in text
@@ -201,9 +210,10 @@ def test_the_report_names_where_it_stopped():
 
 
 def test_a_clean_report_says_so_plainly():
-    port = _free_port()
-    with _Server(port):
-        text = format_report(run_checks("127.0.0.1", port), "127.0.0.1", port)
+    with _Server() as server:
+        text = format_report(
+            run_checks("127.0.0.1", server.port), "127.0.0.1", server.port
+        )
     assert "All layers passed" in text
     assert "FAIL" not in text
 
