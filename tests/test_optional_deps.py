@@ -72,6 +72,12 @@ def test_the_jeol_client_imports_without_the_analysis_stack(without_analysis):
         # must import on the acquisition-only stack like everything else.
         "nimbus.runs.storage",
         "nimbus.experiments.single_frame",
+        # The experiments that only acquire. tilt_series and particle_loop
+        # are deliberately absent: they genuinely analyse — cross-correlation
+        # alignment between tilts, blob detection to find particles — so
+        # needing the extra is correct, and asserted separately below.
+        "nimbus.experiments.point_eds",
+        "nimbus.experiments.eds_map",
         "nimbus.tools.acquire",
     ):
         importlib.import_module(module)
@@ -276,3 +282,32 @@ def test_the_four_are_declared_optional_and_not_required():
         assert package in extra, f"{package} vanished from the analysis extra"
 
     assert "numpy" in core and "pyzmq" in core, "acquisition still needs these"
+
+
+@pytest.mark.parametrize(
+    "module, feature",
+    [
+        ("nimbus.experiments.tomography", "Stage alignment"),
+        ("nimbus.experiments.multi_modal_particle", "Particle finding"),
+    ],
+)
+def test_the_analysing_experiments_name_the_extra_they_need(
+    without_analysis, module, feature
+):
+    """Two experiments genuinely need the analysis stack, and say so.
+
+    ``tilt_series`` cross-correlates successive tilts to correct stage drift;
+    ``particle_loop`` finds blobs to decide where to point the beam. Both are
+    *deciding where to look*, which is exactly what the extra is for — so
+    requiring it is right, and the only question is whether the failure is
+    legible.
+
+    Archiving is unaffected: all five write NXem through numpy and pyzmq alone.
+    What needs the extra is choosing the next position, not recording it.
+    """
+    with pytest.raises(ImportError) as excinfo:
+        importlib.import_module(module)
+
+    message = str(excinfo.value)
+    assert feature in message
+    assert "pip install 'nimbus[analysis]'" in message
