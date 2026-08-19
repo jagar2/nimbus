@@ -62,6 +62,14 @@ class ZarrSink:
         self.resume = resume
         self.run_id: str | None = None
         self.snapshot: dict[str, Any] | None = None
+        #: The first snapshot actually written, whichever event carried it.
+        #: The run manifest is built from this rather than from a field each
+        #: experiment has to remember to set: only ``single_frame`` ever did,
+        #: so four of five wrote a ``run.json`` with a null vendor, model and
+        #: start time — the exact fields a catalog sweep reads. Derived from
+        #: what reached the store, so it cannot disagree with the archive.
+        self.first_snapshot: dict[str, Any] | None = None
+        self._static_written = False
         self.steps_written = 0
         self.closed = False
         self._failed = False
@@ -91,6 +99,7 @@ class ZarrSink:
                 self.steps_written = 0
             self._root.attrs["complete"] = False
             self._root.attrs["resumed_run_id"] = run_id
+            self._static_written = True   # already on disk from the first run
             return
 
         self.steps_written = 0
@@ -99,13 +108,33 @@ class ZarrSink:
             self._root.attrs[key] = value
         self._root.attrs["run_id"] = run_id
 
-        # The static half of the tree, written once. Built through the same IR
-        # the HDF5 writer uses, so the two containers cannot describe the
-        # instrument differently.
+        # The static half of the tree — sample identity, instrument
+        # fabrication, start time — written once, through the same IR the HDF5
+        # writer uses so the two containers cannot describe the instrument
+        # differently.
+        #
+        # **Deferred when the caller has no snapshot yet.** Three experiments
+        # opened their run before taking one and passed nothing, so this built
+        # the static half from ``{}``: their archives carried no
+        # identifier_sample and no start_time, and could not be tied to the
+        # sample they came from. Nothing reads the store between open() and the
+        # first append, so waiting for a real snapshot costs nothing and does
+        # not oblige every experiment to pre-build one.
+        self._static_written = False
+        self._write_static_half(snapshot)
+
+    def _write_static_half(
+        self, snapshot: dict[str, Any] | None, *, force: bool = False
+    ) -> None:
+        if self._static_written or self._root is None:
+            return
+        if not snapshot and not force:
+            return
         static = build_nxem_tree(snapshot or {})
         entry = static.get("/entry")
         if isinstance(entry, Group):
-            _write_group(self._root.create_group("entry"), entry)
+            _write_group(self._root.require_group("entry"), entry)
+        self._static_written = True
 
     def record_discontinuity(self, record: dict[str, Any]) -> None:
         """Write the seam where a resumed run rejoins.
@@ -150,6 +179,12 @@ class ZarrSink:
         # Per-step snapshot when the caller supplied one, so an event group
         # describes the instrument at *its* moment rather than the run's start.
         step_snapshot = payload.get("metadata") or self.snapshot or {}
+        if self.first_snapshot is None and step_snapshot:
+            self.first_snapshot = step_snapshot
+
+        # Before the event, so entry/measurement exists and the entry describes
+        # the sample rather than nothing.
+        self._write_static_half(step_snapshot)
 
         # Modalities are keyed by name and carry the **typed objects** from
         # microscopes/types.py, which are self-describing: HAADFFrame knows its
@@ -202,6 +237,11 @@ class ZarrSink:
         if self.closed or self._root is None:
             self.closed = True
             return
+        # A run that appended nothing still gets its entry, so an aborted or
+        # empty run produces a well-formed store rather than a rootless one.
+        # Forced, because there may be no snapshot to build it from.
+        self._write_static_half(self.snapshot or self.first_snapshot, force=True)
+
         self._root.attrs["steps"] = self.steps_written
         self._root.attrs["complete"] = not self._failed
         consolidate(self.path)
