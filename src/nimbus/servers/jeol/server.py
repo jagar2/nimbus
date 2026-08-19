@@ -846,12 +846,26 @@ class JEOLControl:
             "set_imaging_area(%d, %d)" % (cols, rows),
         )
 
-        if beam_m is None:
-            det.set_scanmode(0)  # 0 = Scan
-        else:
-            row, col = self._beam_m_to_scan_px(beam_m, (rows, cols))
-            det.set_scanmode(1)  # 1 = Spot
-            det.set_spotposition(X=col, Y=row)
+        # Resolved BEFORE acquiring, so an unparkable request is refused in a
+        # second rather than after a full frame. Applied afterwards — see below.
+        spot = None if beam_m is None else self._beam_m_to_scan_px(beam_m, (rows, cols))
+
+        # IMAGE FIRST, THEN PARK.
+        #
+        # **This was backwards until 2026-08-19**, and it meant point_eds never
+        # worked on JEOL at all: the beam was parked first with
+        # ``set_scanmode(1)`` (Spot), and ``snapshot_rawdata()`` was then asked
+        # for a frame that a stationary beam cannot produce. The client saw
+        # ``TypeError: cannot unpack non-iterable NoneType``, several layers
+        # from the cause.
+        #
+        # The contract is the TFS server's, stated in its own acquire_haadf:
+        # "the beam-park happens *after* acquisition (the survey is taken
+        # normally) — the semantics are 'image, then park the beam for a
+        # follow-up', not 'acquire HAADF with beam parked'." The two servers
+        # must mean the same thing by the same argument, or an experiment that
+        # works on one silently misbehaves on the other.
+        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
 
         # Unblank only if blanked, and restore afterwards. A HAADF cannot be
         # acquired through a blanked beam, and a frame of noise archives
@@ -860,6 +874,20 @@ class JEOLControl:
             raw = det.snapshot_rawdata()
 
         image = self._decode_frame(raw, cols, rows)
+
+        if spot is not None:
+            row, col = spot
+            # Both returns checked. These are detector setters, so they report
+            # failure in band like every other one — and a silently unparked
+            # beam is the worst case there is: the spectrum that follows comes
+            # from wherever the beam happened to be, and nothing in the archive
+            # says so.
+            self._require_ok(det.set_scanmode(1), "set_scanmode(1)")  # 1 = Spot
+            self._require_ok(
+                det.set_spotposition(X=col, Y=row),
+                "set_spotposition(X=%d, Y=%d)" % (col, row),
+            )
+
         return image, self._pixel_size_m(shape)
 
     # --- EDS ------------------------------------------------------------

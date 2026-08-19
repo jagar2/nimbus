@@ -157,7 +157,27 @@ class JEOLMicroscopeBase:
         return self._call("discover_currents") or {}
 
     def _call(self, msg_type: str, **kwargs: Any) -> Any:
+        """Send one instruction and return its data, raising on a server error.
+
+        **The reply message used to be discarded.** The server catches every
+        exception and answers ``{"reply_message": "error: ...", "reply_data":
+        None}``; reading only the data turned any server-side failure into a
+        ``None`` that surfaced as ``TypeError: cannot unpack non-iterable
+        NoneType`` from whichever line happened to destructure it next. The
+        message saying what actually went wrong was already on the wire and was
+        thrown away.
+
+        That is the same defect this file warns about elsewhere — an API that
+        reports failure as data, and a caller that ignores it — committed by
+        nimbus itself rather than by the vendor.
+        """
         reply = self._transport.send({"type": msg_type, **kwargs})
+        message = str(reply.get("reply_message") or "")
+        if message.startswith("error"):
+            raise RuntimeError(
+                f"{msg_type} failed on the microscope server: "
+                f"{message[len('error:'):].strip() or message}"
+            )
         return reply.get("reply_data")
 
     # --- ownership --------------------------------------------------------
