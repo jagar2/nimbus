@@ -916,19 +916,23 @@ class JEOLControl:
         poll -> result -> array, and every name in it was read off the live
         install.
 
-        Two things are **requested and then read back** rather than assumed,
-        because the documentation does not pin them down and a wrong value
-        would be silent:
+        **The scan is not ours.** EDS is rastered by the MDP scan controller,
+        not the TEM server, so FEMTUS owns the beam for the whole acquisition.
+        Nothing here touches ``Detector3``: setting a scan mode or spot position
+        would be a second controller arguing with the first.
 
-        * ``DwellTime`` units. The live instrument reported ``10`` and the
-          vendor example uses ``1``, with no unit given anywhere.
-        * The ``Region`` coordinate space. The live instrument reported
-          ``Left: 863, Top: 676`` — larger than a 512 scan — so region
-          coordinates are not obviously scan pixels.
+        That has a consequence worth stating where it will be read.
+        ``Region`` is in **MDP scan pixels**, which is not the coordinate space
+        a HAADF frame is in — the live instrument reported ``Left: 863, Top:
+        676`` while the TEM scan was 512 wide. Converting a HAADF pixel to an
+        EDS position therefore needs a HAADF-to-MDP calibration that does not
+        exist yet, and ``_beam_m_to_scan_px`` is **not** it. Until that is
+        measured, a spectrum's position is only as good as the two rasters
+        happening to coincide.
 
-        Both are logged as requested-versus-actual so one real acquisition
-        settles them. Guessing either would put a spectrum from the wrong place,
-        or the wrong duration, into an archive that looks correct.
+        The requested region is logged against what FEMTUS reports back, so a
+        real acquisition shows the discrepancy rather than burying it in an
+        archive that looks correct.
         """
         from PyJEM import eds, femtus  # local: only needed on the EDS path
 
@@ -989,8 +993,19 @@ class JEOLControl:
                 # documentation says an Endless acquisition never completes
                 # until stopped, which for an unattended run means never.
                 "CollectionMode": {"Mode": "Sweep", "Count": 1},
-                "DwellTime": dwell_s,
+                # MICROSECONDS. The protocol carries seconds, as everywhere
+                # else in nimbus, and the conversion happens here because this
+                # is the only place that knows FEMTUS's units — the same rule
+                # the HAADF path follows in the opposite direction.
+                #
+                # Sending seconds asked for 5 microseconds when 5 seconds was
+                # meant, which is a spectrum of nothing that would still have
+                # archived as a measurement.
+                "DwellTime": int(round(float(dwell_s) * 1e6)),
                 "IsPlayback": False,
+                # 0.25, 0.5, 1, 2 or 4 — a scan resolution multiplier. 1 is the
+                # documented default and is left alone: it changes the raster,
+                # and therefore the coordinate space Region is expressed in.
                 "PixelResolution": 1,
             },
             "DriftCorrection": {

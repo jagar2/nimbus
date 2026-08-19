@@ -204,12 +204,27 @@ def test_the_result_is_fetched_by_the_acquisition_id(monkeypatch):
     assert isinstance(eds.result_id, str)
 
 
-def test_the_dwell_reaches_femtus(monkeypatch):
-    """--eds-dwell was accepted and silently dropped by the old code."""
+def test_the_dwell_reaches_femtus_in_microseconds(monkeypatch):
+    """--eds-dwell was dropped entirely by the old code, then sent in seconds.
+
+    FEMTUS documents DwellTime in **microseconds**, so passing seconds asked
+    for 5 microseconds when 5 seconds was meant - a spectrum of nothing that
+    would still have archived as a measurement. A factor of a million is
+    invisible in an archive and obvious in a test.
+    """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     _acquire(_control(eds, femtus), eds, femtus, dwell=12.5, monkeypatch=monkeypatch)
 
-    assert femtus.started["Conditions"]["DwellTime"] == 12.5
+    assert femtus.started["Conditions"]["DwellTime"] == 12_500_000
+
+
+def test_the_dwell_is_an_integer(monkeypatch):
+    """The API types DwellTime as int; a float is a 400 waiting to happen."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, dwell=0.15, monkeypatch=monkeypatch)
+
+    dwell = femtus.started["Conditions"]["DwellTime"]
+    assert isinstance(dwell, int) and dwell == 150_000
 
 
 def test_the_beam_position_becomes_a_point_region(monkeypatch):
