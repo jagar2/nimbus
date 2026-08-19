@@ -22,6 +22,7 @@ from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import EDSMapper, STEMImager
 from ...microscopes.types import EDSMap
 from ...runs import Sink, run_context
+from ...runs.storage import archived_run
 from ...workflows.eds_map_scan import eds_map_scan
 
 
@@ -39,6 +40,7 @@ def run_eds_map(
     dispersion_index: Optional[int] = None,
     spot_size: Optional[int] = None,
     save_dir: Optional[str] = None,
+    data_root: Optional[str] = None,
     save_basename: str = "eds_map",
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
@@ -68,105 +70,113 @@ def run_eds_map(
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
-    with run_context(
+    with archived_run(
         "eds_map",
-        sink=sink,
-        run_id=run_id,
         sample_id=sample_id,
-        method=method,
-    ) as run:
-        if method == "rastered":
-            eds_map = eds_map_scan(
-                microscope,
-                scan_shape=scan_shape,
-                eds_dwell=eds_dwell,
-                haadf_dwell=haadf_dwell,
-                haadf_shape=haadf_shape,
-                offset=offset,
-                dispersion_index=dispersion_index,
-                spot_size=spot_size,
-            )
-        elif method == "native":
-            if not isinstance(microscope, EDSMapper):
-                raise TypeError(
-                    "method='native' requires an EDSMapper microscope "
-                    "(acquire_eds_map)."
-                )
-            # Forward EDS settings only when set; let the microscope apply its own
-            # defaults otherwise (the protocol declares them with ``...`` stubs).
-            eds_kwargs: dict = {}
-            if dispersion_index is not None:
-                eds_kwargs["dispersion_index"] = dispersion_index
-            if spot_size is not None:
-                eds_kwargs["spot_size"] = spot_size
-            eds_map = microscope.acquire_eds_map(
-                scan_shape=scan_shape,
-                eds_dwell=eds_dwell,
-                haadf_dwell=haadf_dwell,
-                haadf_shape=haadf_shape,
-                offset=offset,
-                **eds_kwargs,
-            )
-        else:
-            raise ValueError(
-                f"method must be 'rastered' or 'native', got {method!r}"
-            )
+        run_id=run_id,
+        data_root=data_root,
+        sink=sink,
+    ) as run_files:
+        sink = run_files.sink
 
-        map_metadata = acquisition_metadata(
-            microscope,
+        with run_context(
+            "eds_map",
+            sink=sink,
+            run_id=run_files.run_id,
             sample_id=sample_id,
-            sample_source=sample_source,
-            elements=elements,
-            parameters={
-                "method": method,
-                "scan_shape": eds_map.scan_shape,
-                "eds_dwell_s": eds_dwell,
-                "haadf_dwell_s": haadf_dwell,
-                "dispersion_index": dispersion_index,
-                "spot_size": spot_size,
-            },
-        )
+        ) as run:
+            if method == "rastered":
+                eds_map = eds_map_scan(
+                    microscope,
+                    scan_shape=scan_shape,
+                    eds_dwell=eds_dwell,
+                    haadf_dwell=haadf_dwell,
+                    haadf_shape=haadf_shape,
+                    offset=offset,
+                    dispersion_index=dispersion_index,
+                    spot_size=spot_size,
+                )
+            elif method == "native":
+                if not isinstance(microscope, EDSMapper):
+                    raise TypeError(
+                        "method='native' requires an EDSMapper microscope "
+                        "(acquire_eds_map)."
+                    )
+                # Forward EDS settings only when set; let the microscope apply its own
+                # defaults otherwise (the protocol declares them with ``...`` stubs).
+                eds_kwargs: dict = {}
+                if dispersion_index is not None:
+                    eds_kwargs["dispersion_index"] = dispersion_index
+                if spot_size is not None:
+                    eds_kwargs["spot_size"] = spot_size
+                eds_map = microscope.acquire_eds_map(
+                    scan_shape=scan_shape,
+                    eds_dwell=eds_dwell,
+                    haadf_dwell=haadf_dwell,
+                    haadf_shape=haadf_shape,
+                    offset=offset,
+                    **eds_kwargs,
+                )
+            else:
+                raise ValueError(
+                    f"method must be 'rastered' or 'native', got {method!r}"
+                )
 
-        if sink is not None:
-            # One append, not one per scan position: the native mechanism is a
-            # single server-side call that cannot be observed part-way, and the
-            # rastered one is a whole cube by the time it returns. Phase 4's
-            # streaming limitation starts here.
-            sink.append(
-                0,
-                {
-                    # The map carries its own survey frame and calibration, so
-                    # the cube and its scale cannot be paired up wrongly here.
-                    "eds_map": eds_map,
-                    # Sent explicitly as well: build_nxem_tree writes the cube
-                    # from ``eds_cube`` and the image from ``haadf``, and takes
-                    # only calibration from the map's frame. Without this the
-                    # survey image is used to scale the cube and then dropped,
-                    # so the archive has a spectrum image and no picture of
-                    # where it came from.
-                    "haadf": eds_map.haadf,
-                    "metadata": map_metadata,
-                    "_filename": save_basename,
+            map_metadata = acquisition_metadata(
+                microscope,
+                sample_id=sample_id,
+                sample_source=sample_source,
+                elements=elements,
+                parameters={
+                    "method": method,
+                    "scan_shape": eds_map.scan_shape,
+                    "eds_dwell_s": eds_dwell,
+                    "haadf_dwell_s": haadf_dwell,
+                    "dispersion_index": dispersion_index,
+                    "spot_size": spot_size,
                 },
             )
 
-        if save_dir is not None:
-            from pathlib import Path
+            if sink is not None:
+                # One append, not one per scan position: the native mechanism is a
+                # single server-side call that cannot be observed part-way, and the
+                # rastered one is a whole cube by the time it returns. Phase 4's
+                # streaming limitation starts here.
+                sink.append(
+                    0,
+                    {
+                        # The map carries its own survey frame and calibration, so
+                        # the cube and its scale cannot be paired up wrongly here.
+                        "eds_map": eds_map,
+                        # Sent explicitly as well: build_nxem_tree writes the cube
+                        # from ``eds_cube`` and the image from ``haadf``, and takes
+                        # only calibration from the map's frame. Without this the
+                        # survey image is used to scale the cube and then dropped,
+                        # so the archive has a spectrum image and no picture of
+                        # where it came from.
+                        "haadf": eds_map.haadf,
+                        "metadata": map_metadata,
+                        "_filename": save_basename,
+                    },
+                )
 
-            from ...datasave.save import save_quantem
+            if save_dir is not None:
+                from pathlib import Path
 
-            Path(save_dir).mkdir(parents=True, exist_ok=True)
-            save_quantem(
-                str(Path(save_dir) / f"{save_basename}.zip"),
-                haadf_image=eds_map.haadf.image,
-                pixel_to_m=eds_map.haadf.pixel_size_m,
-                eds_cube=eds_map.cube,
-                eds_cube_pixel_to_m=eds_map.haadf.pixel_size_m,
-                eds_cube_dispersion_ev=eds_map.dispersion_ev,
-                metadata=map_metadata,
-                mode="o",
-            )
+                from ...datasave.save import save_quantem
 
-        run.step_done()
+                Path(save_dir).mkdir(parents=True, exist_ok=True)
+                save_quantem(
+                    str(Path(save_dir) / f"{save_basename}.zip"),
+                    haadf_image=eds_map.haadf.image,
+                    pixel_to_m=eds_map.haadf.pixel_size_m,
+                    eds_cube=eds_map.cube,
+                    eds_cube_pixel_to_m=eds_map.haadf.pixel_size_m,
+                    eds_cube_dispersion_ev=eds_map.dispersion_ev,
+                    metadata=map_metadata,
+                    mode="o",
+                )
+
+            run.step_done()
 
     return eds_map

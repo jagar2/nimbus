@@ -20,6 +20,16 @@ dependencies = [
     "numpy>=1.24",
     "pyzmq>=25",
     "tqdm>=4.65",
+    # Archiving is the default for every experiment as of 2026-08-19, so the
+    # working store and the archival container are no longer optional: a
+    # package whose default path raises ImportError is broken.
+    #
+    # This does not undo the analysis split. That was about the *microscope
+    # PC*, which cannot pip-install nimbus at all — the server is a five-file
+    # copy importing neither zarr nor the package. Core weight has never
+    # applied to the constrained machine, so it costs nothing there.
+    "zarr>=3",
+    "h5py>=3",
 ]
 
 [project.optional-dependencies]
@@ -49,6 +59,8 @@ hyperspy = ["hyperspy", "exspy"]
 nxem = ["pynxtools==0.15.0"]
 # Live working store. Note zarr>=3: v2 lacks sharding and uses a different
 # store format, and the append-during-read behaviour differs.
+# Retained as an alias so `pip install nimbus[zarr]` keeps working; both are
+# core now.
 zarr = ["zarr>=3", "h5py>=3"]
 
 [tool.hatch.build.targets.wheel]

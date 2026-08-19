@@ -151,6 +151,7 @@ def archived_run(
     data_root: str | Path | None = None,
     sink: Any = None,
     preview: str | None = "png",
+    resume_from: str | Path | None = None,
 ) -> "Iterator[RunArchive]":
     """Open a run directory and a sink; package and describe it on exit.
 
@@ -175,6 +176,12 @@ def archived_run(
 
     Passing ``sink`` hands archiving to the caller entirely: nothing is written
     to the data root and ``directory`` comes back ``None``.
+
+    ``resume_from`` is a path to an **existing store**. A resumed run must
+    continue the directory it was interrupted in rather than open a second one
+    beside it — two half-archives of one acquisition are worse than one
+    complete record, and the run id has to stay the same or the resumed steps
+    are attributed to a run that never happened.
     """
     from ..nxem.sink import ZarrSink
     from .sink import new_run_id
@@ -183,21 +190,36 @@ def archived_run(
         yield RunArchive(sink=sink, run_id=run_id or new_run_id())
         return
 
-    # Resolved before the instrument is touched: an unset data root should
-    # stop a run at the start, not after an hour of acquisition.
-    resolved_run_id = run_id or new_run_id()
-    directory = run_directory(sample_id, resolved_run_id, root=data_root, create=True)
-
-    archive = RunArchive(
-        sink=ZarrSink(directory / STORE_NAME),
-        run_id=resolved_run_id,
-        directory=directory,
-    )
+    if resume_from is not None:
+        # The store, not the run directory — that is what read_resume_state
+        # takes and what tilt_series already passes around.
+        store = Path(resume_from)
+        directory = store.parent
+        archive = RunArchive(
+            sink=ZarrSink(store, resume=True),
+            run_id=run_id or "",
+            directory=directory,
+        )
+    else:
+        # Resolved before the instrument is touched: an unset data root should
+        # stop a run at the start, not after an hour of acquisition.
+        resolved_run_id = run_id or new_run_id()
+        directory = run_directory(
+            sample_id, resolved_run_id, root=data_root, create=True
+        )
+        archive = RunArchive(
+            sink=ZarrSink(directory / STORE_NAME),
+            run_id=resolved_run_id,
+            directory=directory,
+        )
     yield archive
 
     from ..nxem.package import package
 
-    package(directory / STORE_NAME, directory / ARCHIVE_NAME)
+    store_path = directory / STORE_NAME
+    if not store_path.exists() and resume_from is not None:
+        store_path = Path(resume_from)
+    package(store_path, directory / ARCHIVE_NAME)
     archive.archive = directory / ARCHIVE_NAME
 
     if preview and archive._preview_source is not None:
