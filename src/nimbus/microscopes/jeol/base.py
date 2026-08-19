@@ -508,6 +508,20 @@ class JEOLMicroscopeBase:
     # is a workflow concern, and burying a physical motion inside an acquire
     # call is how it stops being visible.
 
+    def get_beam_blanked(self) -> bool:
+        """Whether the beam is currently blanked."""
+        return bool(self._call("get_beam_blanked"))
+
+    def set_beam_blanked(self, blanked: bool) -> bool:
+        """Blank or unblank; returns the state read back afterwards.
+
+        Rarely needed directly — ``acquire_haadf`` already unblanks only if
+        blanked and restores what it found, on the server where the scan runs.
+        This exists so a workflow can hold the beam blanked across a sequence
+        of steps rather than cycling it per acquisition.
+        """
+        return bool(self._call("set_beam_blanked", blanked=bool(blanked)))
+
     def get_detector_inserted(self) -> bool:
         """Whether the HAADF is in the beam path."""
         return bool(self._call("get_detector_inserted"))

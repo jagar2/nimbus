@@ -33,6 +33,7 @@ Run on the Themis PC:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import pickle
 import signal
 import sys
@@ -359,6 +360,37 @@ class TIAControl:
 
     # ----- HAADF ---------------------------------------------------------
 
+    # --- beam blanker -----------------------------------------------------
+
+    def get_beam_blanked(self):
+        return bool(self._ill.BeamBlanked)
+
+    def set_beam_blanked(self, blanked):
+        self._ill.BeamBlanked = bool(blanked)
+        return bool(self._ill.BeamBlanked)
+
+    @contextlib.contextmanager
+    def _beam_unblanked(self):
+        """Unblank for the acquisition, then restore what was found.
+
+        Until 2026-08-19 every acquisition here unblanked before and blanked
+        **unconditionally** after, so a session that had the beam unblanked got
+        it silently blanked by taking a picture. An acquisition should not
+        change instrument state it was not asked to change, and the JEOL side
+        restores, so both vendors now behave the same way.
+
+        Restoration runs on the failure path too: that is when leaving the beam
+        on matters most, because nobody is watching a run that already failed.
+        """
+        was_blanked = self.get_beam_blanked()
+        if was_blanked:
+            self.set_beam_blanked(False)
+        try:
+            yield was_blanked
+        finally:
+            if was_blanked:
+                self.set_beam_blanked(True)
+
     def acquire_haadf(self, dwell, shape, offset=(0, 0)):
         self._acq.AddAcqDevice(self._detector_by_name("HAADF"))
         sizeX, sizeY = int(shape[0]), int(shape[1])
@@ -384,11 +416,10 @@ class TIAControl:
         self._scan.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
         self._scan.ScanMode = TIA_SCAN_MODE_FRAME
         self._acq_manager.LinkSignal("Analog3", self._d1.Image)
-        self._ill.BeamBlanked = False
-        self._acq_manager.Start()
-        while self._acq_manager.IsAcquiring:
-            pass
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            self._acq_manager.Start()
+            while self._acq_manager.IsAcquiring:
+                pass
         image_data = np.array(self._disp.Data.Array)
         unit_name = self._d1.SpatialUnit.unitString
         self._acq_manager.unlinkAllSignals()
@@ -452,13 +483,22 @@ class TIAControl:
         self._scan.AcquireMode = TIA_ACQUIRE_MODE_CONTINUOUS
         self._scan.ScanMode = TIA_SCAN_MODE_FRAME
         self._acq_manager.LinkSignal("Analog3", self._d1.Image)
-        self._ill.BeamBlanked = False
+        # A start/stop pair cannot use the context manager: the beam stays
+        # unblanked between two separate calls. The state found at start is
+        # remembered so stop restores it, rather than blanking unconditionally
+        # and changing what the operator had set.
+        self._blank_state_before_live = self.get_beam_blanked()
+        if self._blank_state_before_live:
+            self.set_beam_blanked(False)
         self._acq_manager.Start()
 
     def stop_haadf_live_scan(self) -> None:
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
-        self._ill.BeamBlanked = True
+        # Defaults to True if stop is called without a matching start: a live
+        # scan that nobody started is not a reason to leave the beam on.
+        if getattr(self, "_blank_state_before_live", True):
+            self.set_beam_blanked(True)
         self._acq_manager.unlinkAllSignals()
         self._acq.RemoveAllAcqDevices()
 
@@ -486,11 +526,10 @@ class TIAControl:
         self._acq_manager.Reset()
         pos = self._tia.PositionCollection()
         pos.AddPosition(beamposition[0], beamposition[1])
-        self._ill.BeamBlanked = False
-        self._acq_manager.AcquireSet(pos, eds_dwell)
-        while self._acq_manager.IsAcquiring:
-            pass
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            self._acq_manager.AcquireSet(pos, eds_dwell)
+            while self._acq_manager.IsAcquiring:
+                pass
         edx = np.array(self._pr1.Data.Array)
         dispersion = self._pr1.Calibration.Delta
         self._ill.SpotsizeIndex = prev_spotnumber
@@ -576,11 +615,10 @@ class TIAControl:
                 beam_positions[r, c] = (bx, by)
 
         # One acquisition over the whole grid.
-        self._ill.BeamBlanked = False
-        self._acq_manager.AcquireSet(pos, eds_dwell)
-        while self._acq_manager.IsAcquiring:
-            pass
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            self._acq_manager.AcquireSet(pos, eds_dwell)
+            while self._acq_manager.IsAcquiring:
+                pass
 
         # Read back per-position spectra into a cube. ``AcquireSet`` stores one
         # spectrum per position as a SERIES on the linked spectrum object — it
@@ -645,9 +683,8 @@ class TIAControl:
         params.ExposureTime = float(ExposureTime)
         ceta.AcqParams = params
 
-        self._ill.BeamBlanked = False
-        acquired = self._acq.AcquireImages()
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            acquired = self._acq.AcquireImages()
 
         with safearray_as_ndarray:
             ed_data = np.array(acquired(0).AsSafeArray)

@@ -23,6 +23,7 @@ this module only imports it — on the machine where it is installed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import pickle
 import signal
 import sys
@@ -119,6 +120,7 @@ class JEOLControl:
         self._gun = tem3.GUN3()
         self._scan = tem3.Scan3()
         self._det3 = tem3.Detector3()
+        self._def3 = tem3.Def3()
 
     # --- identity -------------------------------------------------------
 
@@ -377,6 +379,29 @@ class JEOLControl:
         return result
 
     @staticmethod
+    def _coerce_bool(value):
+        """Interpret a PyJEM boolean-ish reply, whatever shape it arrives in.
+
+        This API reports booleans as at least three different things:
+        ``get_insert_state`` returns the **string** ``'True'``/``'False'``,
+        and the blanker is documented as an int (0 = off, 1 = on). So neither
+        ``bool(value)`` nor ``int(value)`` is safe on its own — ``bool('False')``
+        is ``True`` and ``bool('0')`` is ``True``, both in the direction that
+        makes a safety check report the reassuring answer.
+
+        Strings are matched on content, not truthiness, which is the whole
+        point: that was a real defect on this instrument.
+        """
+        if isinstance(value, dict):
+            for key in ("Inserted", "inserted", "status", "Status"):
+                if key in value:
+                    value = value[key]
+                    break
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "1", "yes", "on", "inserted", "in"}
+        return bool(value)
+
+    @staticmethod
     def _coerce_inserted(state):
         """Interpret ``get_insert_state()``, whatever shape it arrives in.
 
@@ -396,11 +421,74 @@ class JEOLControl:
         Every shape is handled rather than only the observed one, since the
         cost of guessing wrong here is silent and physical.
         """
-        if isinstance(state, dict):
-            state = state.get("Inserted", state.get("inserted"))
-        if isinstance(state, str):
-            return state.strip().lower() in {"true", "1", "yes", "inserted", "in"}
-        return bool(state)
+        return JEOLControl._coerce_bool(state)
+
+    # --- beam blanker ----------------------------------------------------
+    #
+    # Def3.SetBeamBlank was on the DO NOT TOUCH list until 2026-08-19. See
+    # microscopes/jeol/models.py for why removing it makes the instrument
+    # safer rather than less safe: a HAADF cannot be acquired through a
+    # blanked beam, and excluding the setter only stopped nimbus noticing.
+
+    def get_beam_blanked(self):
+        """Whether the beam is currently blanked."""
+        blanked = self._coerce_bool(self._def3.GetBeamBlank())
+        return blanked
+
+    def set_beam_blanked(self, blanked):
+        """Blank or unblank, and report the state afterwards.
+
+        The reply is the state **read back**, not the request's success. A
+        service that answers "OK" to a request it merely received is not
+        evidence the beam moved, and for the blanker that distinction is the
+        difference between an irradiated specimen and a safe one.
+        """
+        self._def3.SetBeamBlank(1 if blanked else 0)
+        state = self.get_beam_blanked()
+        print("[INFO] beam blanked=%r (requested %r)" % (state, bool(blanked)))
+        return state
+
+    @contextlib.contextmanager
+    def _beam_unblanked(self):
+        """Unblank for the duration of an acquisition, then restore.
+
+        Restores what was found rather than always blanking: an operator who
+        left the beam unblanked gets it back unblanked, and one who blanked
+        deliberately gets it blanked again. An acquisition that silently
+        changes instrument state is the thing this avoids.
+
+        Refuses rather than continuing if the blanker cannot be read or will
+        not move. A frame taken through a blanked beam is noise that archives
+        exactly like a real acquisition — the silent failure is worse than a
+        stopped run.
+        """
+        try:
+            was_blanked = self.get_beam_blanked()
+        except Exception as exc:
+            raise RuntimeError(
+                "cannot read the beam blanker (%s: %s), so whether this frame "
+                "would be exposed is unknown. Refusing: a HAADF acquired "
+                "through a blanked beam is noise that archives like a real "
+                "frame." % (type(exc).__name__, exc)
+            ) from exc
+
+        if was_blanked:
+            if self.set_beam_blanked(False) is not False:
+                raise RuntimeError(
+                    "asked to unblank the beam and it is still blanked. "
+                    "Refusing rather than acquiring a blank frame."
+                )
+        try:
+            yield was_blanked
+        finally:
+            # Restoring must happen even if the acquisition raised — that is
+            # the case where leaving the beam on matters most, because nobody
+            # is watching a run that has already failed.
+            if was_blanked:
+                try:
+                    self.set_beam_blanked(True)
+                except Exception as exc:
+                    print("[WARN] could not re-blank the beam: %r" % (exc,))
 
     def get_detector_inserted(self):
         """Whether the HAADF is in the beam path.
@@ -691,7 +779,12 @@ class JEOLControl:
             det.set_scanmode(1)  # 1 = Spot
             det.set_spotposition(X=col, Y=row)
 
-        raw = det.snapshot_rawdata()
+        # Unblank only if blanked, and restore afterwards. A HAADF cannot be
+        # acquired through a blanked beam, and a frame of noise archives
+        # exactly like a real one.
+        with self._beam_unblanked():
+            raw = det.snapshot_rawdata()
+
         image = self._decode_frame(raw, cols, rows)
         return image, self._pixel_size_m(shape)
 
@@ -764,6 +857,7 @@ _READ_ONLY = frozenset(
         "get_stage_pos",
         "get_instrument_state",
         "get_screen_position",
+        "get_beam_blanked",
         "lock_status",
     }
 )
@@ -811,6 +905,16 @@ def _dispatch(microscope, msg, lock=None):
         return {
             "reply_message": "ok",
             "reply_data": microscope.get_screen_position(),
+        }
+    elif instruction == "get_beam_blanked":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_beam_blanked(),
+        }
+    elif instruction == "set_beam_blanked":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.set_beam_blanked(msg["blanked"]),
         }
     elif instruction == "get_detector_inserted":
         return {

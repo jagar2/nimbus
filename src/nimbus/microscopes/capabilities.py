@@ -172,6 +172,26 @@ class ScreenControl(ScreenReadable, Protocol):
 
 
 @runtime_checkable
+class BeamBlanker(Protocol):
+    """Read and set the beam blanker.
+
+    Optional: not every instrument exposes it, and an acquisition on one that
+    does not is still valid. Gate with ``isinstance`` like the other
+    capabilities.
+
+    The contract is **state-restoring**, and that is the whole design. A
+    caller unblanks to acquire and puts back what it found, so an operator who
+    blanked deliberately — a beam-sensitive specimen, or stepping away — does
+    not return to an irradiated sample. Leaving the beam on is the risk;
+    reading the blanker never was.
+    """
+
+    def get_beam_blanked(self) -> bool: ...
+
+    def set_beam_blanked(self, blanked: bool) -> bool: ...
+
+
+@runtime_checkable
 class DetectorMechanics(Protocol):
     """Can move the HAADF detector in and out of the beam path.
 

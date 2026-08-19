@@ -329,3 +329,76 @@ def test_no_ip_literal_anywhere_in_the_shipped_package():
                     continue
                 offenders.append(f"{path.name}:{lineno}: {found}")
     assert not offenders, "IP literals in the package: " + "; ".join(offenders)
+
+
+# --- beam blanker: restore rather than blank unconditionally ---------------
+
+
+class _ThemisBlankerForTest:
+    """The TFS server's blanker helper, borrowed onto a bare object.
+
+    ``TIAControl`` needs comtypes and a live TIA, so the methods are taken
+    from the real class rather than reimplemented — a change there is seen here.
+    """
+
+    from nimbus.servers.tfs.themis_server import TIAControl as _real
+
+    get_beam_blanked = _real.get_beam_blanked
+    set_beam_blanked = _real.set_beam_blanked
+    _beam_unblanked = _real._beam_unblanked
+
+    class _Illumination:
+        def __init__(self, blanked):
+            self.BeamBlanked = blanked
+
+    def __init__(self, blanked):
+        self._ill = self._Illumination(blanked)
+
+
+def test_tfs_restores_the_blank_state_it_found():
+    """Behaviour change, 2026-08-19, and the reason for it.
+
+    Every TFS acquisition unblanked before and blanked **unconditionally**
+    after, so a session with the beam unblanked had it silently blanked by
+    taking a picture. An acquisition should not change instrument state it was
+    not asked to change, and the JEOL side restores — so both now behave alike.
+    """
+    started_unblanked = _ThemisBlankerForTest(blanked=False)
+    with started_unblanked._beam_unblanked():
+        assert started_unblanked._ill.BeamBlanked is False
+    assert started_unblanked._ill.BeamBlanked is False, (
+        "an unblanked beam was blanked by acquiring — the old behaviour"
+    )
+
+    started_blanked = _ThemisBlankerForTest(blanked=True)
+    with started_blanked._beam_unblanked():
+        assert started_blanked._ill.BeamBlanked is False, "not unblanked to acquire"
+    assert started_blanked._ill.BeamBlanked is True, "not re-blanked afterwards"
+
+
+def test_tfs_restores_the_beam_when_an_acquisition_raises():
+    control = _ThemisBlankerForTest(blanked=True)
+
+    with pytest.raises(RuntimeError):
+        with control._beam_unblanked():
+            raise RuntimeError("acquisition failed")
+
+    assert control._ill.BeamBlanked is True, "a failed run left the beam on"
+
+
+def test_the_tfs_server_no_longer_assigns_the_blanker_inline():
+    """One helper, so the two vendors cannot drift apart again.
+
+    Five acquisition methods each had their own unblank/blank pair. Asserted
+    structurally because adding a sixth by copy-paste is exactly how the
+    inconsistency would return.
+    """
+    import pathlib
+    import re
+
+    source = pathlib.Path("src/nimbus/servers/tfs/themis_server.py").read_text()
+    assignments = re.findall(r"self\._ill\.BeamBlanked = ", source)
+    assert len(assignments) == 1, (
+        f"{len(assignments)} direct blanker assignments; only set_beam_blanked "
+        "should write it, everything else goes through _beam_unblanked"
+    )

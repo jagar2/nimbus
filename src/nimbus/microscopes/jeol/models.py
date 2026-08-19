@@ -120,8 +120,26 @@ EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
         "Apt3.SelectExpKind",
         "Apt3.SetExpSize",
         "Apt3.SetPhasePlateToNext",
-        # blanker — behaviour is instrument-configured and unknowable from the API
-        "Def3.SetBeamBlank",
+        # NOTE: ``Def3.SetBeamBlank`` was here and was removed deliberately
+        # (2026-08-19). The stated reason — "behaviour is instrument-configured
+        # and unknowable from the API" — is true and was the wrong conclusion.
+        #
+        # A HAADF cannot be acquired through a blanked beam. Excluding the
+        # setter did not prevent that; it only prevented nimbus from noticing,
+        # so an acquisition with the beam blanked returned a frame of noise
+        # that archived exactly like a real one. That is the silent-failure
+        # class this package has spent a week removing, and the exclusion was
+        # creating it rather than preventing it.
+        #
+        # What is exposed is **state-restoring**: read the blanker, unblank
+        # only if it was blanked, acquire, and put back what was found. An
+        # operator who blanked deliberately gets the beam blanked again. The
+        # read is never the risk; the risk was leaving the beam on, and
+        # restoring is what removes it.
+        #
+        # TFS has done the unblank/blank bracket in its server since before
+        # this list existed — unconditionally, which is worse: it ends blanked
+        # whatever the initial state, silently changing what the operator set.
         # screen and detector mechanics
         "Detector3.SetScreen",
         "Detector3.SetPosition",

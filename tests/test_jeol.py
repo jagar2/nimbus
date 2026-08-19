@@ -68,6 +68,22 @@ def _f200(**kw):
     return F200Microscope(InProcessTransport(_handlers(**kw)))
 
 
+class _FakeBlanker:
+    """Enough of PyJEM's Def3 to exercise the unblank/restore bracket."""
+
+    def __init__(self, blanked=False):
+        self.blanked = blanked
+        self.calls = []
+
+    def GetBeamBlank(self):
+        self.calls.append(("get", self.blanked))
+        return 1 if self.blanked else 0
+
+    def SetBeamBlank(self, status):
+        self.blanked = bool(int(status))
+        self.calls.append(("set", self.blanked))
+
+
 class JEOLControlForTest:
     """``JEOLControl`` without its PyJEM constructor.
 
@@ -82,6 +98,10 @@ class JEOLControlForTest:
     acquire_haadf = _real.acquire_haadf
     _decode_frame = _real._decode_frame
     _require_ok = staticmethod(_real._require_ok)
+    _coerce_bool = staticmethod(_real._coerce_bool)
+    _beam_unblanked = _real._beam_unblanked
+    get_beam_blanked = _real.get_beam_blanked
+    set_beam_blanked = _real.set_beam_blanked
     _coerce_inserted = staticmethod(_real._coerce_inserted)
 
 
@@ -1142,6 +1162,8 @@ def test_square_scans_are_allowed(shape):
             return np.zeros(shape, dtype="<i2").tobytes()
 
     class _Control(JEOLControlForTest):
+        _def3 = _FakeBlanker()
+
         def _haadf(self):
             return _Detector(), "HAADF"
 
@@ -1350,3 +1372,152 @@ def test_an_unavailable_bind_address_is_not_reported_as_a_port_clash():
     assert "EADDRNOTAVAIL" in source
     assert "no interface with" in source
     assert "not the address of the client" in source
+
+
+# --- beam blanker ---------------------------------------------------------
+#
+# Def3.SetBeamBlank was on the DO NOT TOUCH list until 2026-08-19. Removing it
+# makes the instrument safer, not less: a HAADF cannot be acquired through a
+# blanked beam, so excluding the setter did not prevent that acquisition — it
+# only stopped nimbus noticing, and a frame of noise archives exactly like a
+# real one.
+
+
+def _blanker_control(blanked, raw=None):
+    """A JEOLControl with a fake blanker and a detector that returns a frame."""
+
+    class _Detector:
+        def set_exposuretime_value(self, value): pass
+        def set_imaging_area(self, Width, Height): return {"status": "OK"}
+        def set_scanmode(self, mode): pass
+        def snapshot_rawdata(self):
+            return np.zeros((32, 32), dtype="<i2").tobytes()
+
+    class _Control(JEOLControlForTest):
+        def __init__(self):
+            self._def3 = _FakeBlanker(blanked)
+            if raw is not None:
+                self._def3.GetBeamBlank = lambda: raw
+        def _haadf(self):
+            return _Detector(), "HAADF"
+        def _pixel_size_m(self, shape):
+            return 1e-9
+
+    return _Control()
+
+
+def test_a_blanked_beam_is_unblanked_to_acquire_and_blanked_again():
+    """The state found is the state restored.
+
+    An operator who blanked deliberately — a beam-sensitive specimen, or
+    stepping away — must not come back to an irradiated sample.
+    """
+    control = _blanker_control(blanked=True)
+    control.acquire_haadf(dwell_us=5.0, shape=(32, 32))
+
+    assert [c for c in control._def3.calls if c[0] == "set"] == [
+        ("set", False),
+        ("set", True),
+    ]
+    assert control._def3.blanked is True, "the beam was left unblanked"
+
+
+def test_an_unblanked_beam_is_left_alone():
+    """Restoring means restoring, not blanking unconditionally.
+
+    TFS blanked after every acquisition whatever the initial state, so taking a
+    picture silently changed what the operator had set. Both vendors now
+    restore.
+    """
+    control = _blanker_control(blanked=False)
+    control.acquire_haadf(dwell_us=5.0, shape=(32, 32))
+
+    assert not [c for c in control._def3.calls if c[0] == "set"]
+    assert control._def3.blanked is False
+
+
+def test_the_beam_is_restored_even_when_the_acquisition_fails():
+    """The case where leaving the beam on matters most.
+
+    Nobody is watching a run that has already failed.
+    """
+    control = _blanker_control(blanked=True)
+
+    class _Boom:
+        def set_exposuretime_value(self, value): pass
+        def set_imaging_area(self, Width, Height): return {"status": "OK"}
+        def set_scanmode(self, mode): pass
+        def snapshot_rawdata(self):
+            raise RuntimeError("detector not active")
+
+    control._haadf = lambda: (_Boom(), "HAADF")
+
+    with pytest.raises(RuntimeError, match="detector not active"):
+        control.acquire_haadf(dwell_us=5.0, shape=(32, 32))
+
+    assert control._def3.blanked is True, "a failed run left the beam unblanked"
+
+
+def test_an_unreadable_blanker_refuses_the_acquisition():
+    """Refuse rather than archive noise.
+
+    A frame taken through a blanked beam looks like a real acquisition and
+    archives like one. That silent failure is worse than a stopped run — it is
+    the class that cost two on-scope sessions this week.
+    """
+    control = _blanker_control(blanked=False)
+
+    def _explode():
+        raise OSError("COM error")
+
+    control._def3.GetBeamBlank = _explode
+
+    with pytest.raises(RuntimeError, match="cannot read the beam blanker"):
+        control.acquire_haadf(dwell_us=5.0, shape=(32, 32))
+
+
+def test_a_blanker_that_will_not_unblank_refuses():
+    control = _blanker_control(blanked=True)
+    control._def3.SetBeamBlank = lambda status: None  # accepts, does nothing
+
+    with pytest.raises(RuntimeError, match="still blanked"):
+        control.acquire_haadf(dwell_us=5.0, shape=(32, 32))
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (0, False), (1, True), (False, False), (True, True),
+        # The shapes this API has actually produced. bool('0') is True and
+        # bool('False') is True — both in the direction that makes a safety
+        # check report the reassuring answer.
+        ("0", False), ("1", True), ("False", False), ("True", True),
+        ("off", False), ("on", True),
+    ],
+)
+def test_the_blank_state_is_read_by_content_not_truthiness(raw, expected):
+    from nimbus.servers.jeol.server import JEOLControl
+
+    assert JEOLControl._coerce_bool(raw) is expected
+
+
+def test_the_client_satisfies_the_blanker_capability():
+    from nimbus.microscopes.capabilities import BeamBlanker
+    from nimbus.microscopes.mock import MockMicroscope
+
+    assert isinstance(_f200(), BeamBlanker)
+    assert not isinstance(MockMicroscope(), BeamBlanker), (
+        "the capability must stay optional"
+    )
+
+
+def test_setting_the_blanker_is_no_longer_excluded_but_the_rest_still_is():
+    """The boundary, asserted so 'we allowed blanking' cannot quietly grow."""
+    assert "Def3.SetBeamBlank" not in EXCLUDED_CALLS
+    for still_excluded in (
+        "GUN3.SetBeamSw",
+        "FEG3.SetBeamValve",
+        "HT3.SetHtValue",
+        "Apt3.SelectKind",
+    ):
+        assert still_excluded in EXCLUDED_CALLS
