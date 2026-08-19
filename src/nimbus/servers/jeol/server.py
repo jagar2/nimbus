@@ -892,29 +892,178 @@ class JEOLControl:
 
     # --- EDS ------------------------------------------------------------
 
+    #: How long to wait for FEMTUS to finish, beyond the requested dwell.
+    #: Generous: the acquisition is what it is, and giving up on a spectrum
+    #: that was still coming would throw away the specimen exposure that
+    #: bought it.
+    _EDS_POLL_GRACE_S = 60.0
+    _EDS_POLL_INTERVAL_S = 0.2
+
     def acquire_eds(self, beam_m, dwell_s, dispersion_index=None, spot_size=None):
         """Point EDS at a beam position.
 
-        Energy calibration is returned as ``None``: PyJEM exposes no
-        eV-per-channel or offset anywhere in its eds tree, so there is nothing
-        to read. Inventing one would put a plausible, wrong energy axis on
-        every spectrum.
+        **Rewritten 2026-08-19: this had never worked.** The previous version
+        called ``get_acquisition_result(get_acquisition_status())`` — passing a
+        status dict where the API documents a UUID string — and never started
+        an acquisition at all, because nothing in ``PyJEM.eds.acquisition``
+        starts one. It returned ``None`` and the client reported "returned no
+        data".
+
+        The start call lives in ``PyJEM.femtus.acquisition``, which the eds
+        documentation refers to only as "the AcquisitionREST Start API".
+        Established by enumerating the installed package on the instrument
+        rather than by guessing: the sequence below is settings -> start ->
+        poll -> result -> array, and every name in it was read off the live
+        install.
+
+        Two things are **requested and then read back** rather than assumed,
+        because the documentation does not pin them down and a wrong value
+        would be silent:
+
+        * ``DwellTime`` units. The live instrument reported ``10`` and the
+          vendor example uses ``1``, with no unit given anywhere.
+        * The ``Region`` coordinate space. The live instrument reported
+          ``Left: 863, Top: 676`` — larger than a 512 scan — so region
+          coordinates are not obviously scan pixels.
+
+        Both are logged as requested-versus-actual so one real acquisition
+        settles them. Guessing either would put a spectrum from the wrong place,
+        or the wrong duration, into an archive that looks correct.
         """
-        from PyJEM import eds  # local: only needed on the EDS path
+        from PyJEM import eds, femtus  # local: only needed on the EDS path
 
         shape = self._current_scan_shape()
         row, col = self._beam_m_to_scan_px(beam_m, shape)
-        det, _name = self._haadf()
-        det.set_scanmode(1)
-        det.set_spotposition(X=col, Y=row)
 
-        eds.acquisition.set_acquisition_settings(
-            {"CollectionMode": "LiveTime", "EDSOutput": "Spectrum"}
+        # Spectrum, not DataCube: this is a single point. The live instrument
+        # was found configured for DataCube at 2048 channels, which is the
+        # mapping path's setting and would return a cube for one position.
+        settings = eds.acquisition.set_acquisition_settings(
+            {
+                "CollectionMode": "LiveTime",
+                "EDSOutput": "Spectrum",
+                "SpectrumEnergyRange": 2048,
+                "EnableCubeExport": False,
+            }
         )
-        result = eds.acquisition.get_acquisition_result(
-            eds.acquisition.get_acquisition_status()
+        print("[INFO] eds settings applied: %r" % (settings,))
+
+        requested_region = {
+            "Left": int(col),
+            "Top": int(row),
+            "Width": 1,
+            "Height": 1,
+            "Points": None,
+            "Shape": "Point",
+        }
+        started = femtus.acquisition.start(
+            {
+                "Detectors": ["EDS"],
+                "Region": requested_region,
+                "Conditions": {
+                    # Sweep with Count 1, not Endless: the vendor's own stop()
+                    # documentation says an Endless acquisition never completes
+                    # until stopped, which for an unattended run means never.
+                    "CollectionMode": {"Mode": "Sweep", "Count": 1},
+                    "DwellTime": dwell_s,
+                    "IsPlayback": False,
+                    "PixelResolution": 1,
+                },
+                "DriftCorrection": {
+                    "Type": "None",
+                    "Interval": 1,
+                    "CorrectionRegion": None,
+                },
+            }
         )
-        return result, None, None
+        acquisition_id = (started or {}).get("AcquisitionID")
+        if not acquisition_id:
+            raise RuntimeError(
+                "FEMTUS did not return an AcquisitionID from Scan/Start: %r. "
+                "Nothing was acquired." % (started,)
+            )
+
+        # What FEMTUS actually accepted, against what was asked for. This is
+        # the read-back that settles the two open units questions above.
+        try:
+            actual = femtus.acquisition.get_settings()
+            print(
+                "[INFO] eds requested region=%r dwell=%r; FEMTUS reports %r"
+                % (requested_region, dwell_s, actual)
+            )
+        except Exception as exc:  # never fail an acquisition over a log line
+            print("[WARN] could not read back acquisition settings: %s" % (exc,))
+
+        self._wait_for_eds(femtus, dwell_s)
+
+        result = eds.acquisition.get_acquisition_result(acquisition_id)
+        counts = self._spectrum_from_result(femtus, result)
+
+        # Energy calibration stays None until a measurement establishes it.
+        # The clump metadata carries CalibrationCoefficients (Offset, Scale,
+        # Unit), which is the likely source — but reading it as eV without
+        # confirming the unit would fabricate the axis this deliberately omits.
+        return counts, None, None
+
+    def _wait_for_eds(self, femtus, dwell_s):
+        """Block until FEMTUS reports the acquisition finished."""
+        import time
+
+        deadline = time.time() + float(dwell_s) + self._EDS_POLL_GRACE_S
+        while time.time() < deadline:
+            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            if not status.get("AcquisitionRunning"):
+                return
+            time.sleep(self._EDS_POLL_INTERVAL_S)
+
+        # Stopping is the honest thing: leaving it running would occupy the
+        # spectrometer for the next caller and irradiate the specimen.
+        try:
+            femtus.acquisition.stop()
+        finally:
+            raise RuntimeError(
+                "EDS acquisition still running %.0fs after a %.1fs dwell; "
+                "stopped it. FEMTUS may be in Endless mode."
+                % (float(dwell_s) + self._EDS_POLL_GRACE_S, float(dwell_s))
+            )
+
+    @staticmethod
+    def _spectrum_from_result(femtus, result):
+        """Pull the counts out of a Scan/Acquisition result.
+
+        ``get_acquisition_result`` returns only ``{Id, DataType}`` pairs; the
+        numbers live behind a clump accessor. The accessor is tried by name and
+        a failure reports the whole structure, because a spectrum silently
+        replaced by metadata is exactly the kind of thing that archives
+        successfully and means nothing.
+        """
+        entries = (result or {}).get("Results") or []
+        spectra = [
+            entry
+            for entry in entries
+            if "SPECTRUM" in str(entry.get("DataType", "")).upper()
+        ]
+        if not spectra:
+            raise RuntimeError(
+                "no spectrum in the EDS result: %r. DataTypes present: %r"
+                % (result, [e.get("DataType") for e in entries])
+            )
+
+        clump_id = spectra[0].get("Id")
+        getter = getattr(femtus, "get_clump_num_array", None)
+        if getter is None:
+            raise RuntimeError(
+                "PyJEM.femtus exposes no get_clump_num_array; cannot turn "
+                "clump %r into counts. Available: %r"
+                % (clump_id, sorted(n for n in dir(femtus) if "clump" in n.lower()))
+            )
+        try:
+            return getter(clump_id)
+        except Exception as exc:
+            raise RuntimeError(
+                "get_clump_num_array(%r) failed: %s: %s. The result structure "
+                "was %r" % (clump_id, type(exc).__name__, exc, result)
+            ) from exc
 
     def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us, haadf_shape):
         """Native spectrum image via EDSOutput=DataCube.
