@@ -48,7 +48,7 @@ The only site-scoped values here are ``INSTITUTE_CODE`` and
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Final
 
 # =========================================================================
@@ -234,6 +234,65 @@ def make_sample_id(
     return parts
 
 
+#: Element symbols for each material token, where the token is an unambiguous
+#: chemical formula. NXem **requires** ``sample/atom_types``, and the sample id
+#: already carries the material — so leaving the field null while the answer sat
+#: in the identifier made every archive fail validation for want of information
+#: it already had.
+#:
+#: Deliberately partial. ``steel`` is an alloy whose composition varies by grade
+#: and ``test`` is not a material at all; neither has an honest expansion, so
+#: neither gets one. A wrong composition in an archive is worse than an absent
+#: one, because nothing downstream can tell it is wrong. Those come from the
+#: sample source or from the operator.
+MATERIAL_ATOM_TYPES: Final[dict[str, tuple[str, ...]]] = {
+    "tio2": ("Ti", "O"),
+    "au": ("Au",),
+    "aupd": ("Au", "Pd"),
+    "si": ("Si",),
+    "sio2": ("Si", "O"),
+}
+
+
+def atom_types_for_sample_id(sample_id: str) -> list[str] | None:
+    """Element symbols implied by the material token, or ``None``.
+
+    ``None`` where the token is not an unambiguous formula — see
+    ``MATERIAL_ATOM_TYPES``. The caller then has to supply it or leave the
+    required field empty, which is the honest pair of options.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if not match:
+        return None
+    symbols = MATERIAL_ATOM_TYPES.get(match.group("material"))
+    return list(symbols) if symbols else None
+
+
+def preparation_date_for_sample_id(sample_id: str) -> str | None:
+    """ISO-8601 preparation date, read out of the sample id.
+
+    The identifier format *defines* its date field as the sample's preparation
+    date — "a sample is measured many times but prepared once" — so this is
+    reading a value that is already there, not inferring one. NXem requires
+    ``sample/preparation_date``, and it was being written as null while the
+    date sat in the identifier three fields away.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if not match:
+        return None
+    raw = match.group("date")
+    try:
+        # Timezone-aware, which NXem requires of every date field: a bare
+        # "2026-08-17" is rejected. The identifier carries a calendar date with
+        # no time, so midnight UTC is the only defensible reading of it - and
+        # it is stated explicitly rather than left to whoever parses the file.
+        return datetime(
+            int(raw[:4]), int(raw[4:6]), int(raw[6:8]), tzinfo=timezone.utc
+        ).isoformat()
+    except ValueError:
+        return None
+
+
 def parent_sample_id(sample_id: str) -> str:
     """Return the parent of a sub-sample, or ``NO_PARENT`` for a top-level one.
 
@@ -308,12 +367,88 @@ TFS_BEAM_FRAME: Final[dict[str, object]] = {
     # silently becomes wrong.
 }
 
+JEOL_BEAM_FRAME: Final[dict[str, object]] = {
+    # Structurally identical to TFS, and not by assumption: both vendors reach
+    # beam coordinates through the same helper, geometry.pixel_to_beam_position_m,
+    # so origin and axis assignment are properties of that function rather than
+    # of either instrument. Restating them per vendor keeps the archive
+    # self-describing without implying they were measured separately.
+    "type": "cartesian",
+    "origin": "image_centre",
+    "x": "row",
+    "x_direction": UNVERIFIED,
+    "y": "col",
+    "y_direction": UNVERIFIED,
+    "z": "beam",
+    "z_direction": UNVERIFIED,
+    # MEASURED on the JEM-F200, 2026-08-17, and recorded because it is the one
+    # spatial relation that has been established on this instrument rather than
+    # inherited from the code. Two acquisitions either side of a commanded
+    # stage move, correlated: the image content shifted purely along columns
+    # with a row component of exactly zero, repeated at two step sizes.
+    #
+    # This constrains the STAGE-to-image relation. It does NOT settle
+    # x_direction/y_direction above, which describe the BEAM-to-image relation
+    # used for parking — a different mapping, through the scan generator rather
+    # than the specimen holder, and not measurable by moving the stage. Keeping
+    # them UNVERIFIED while this is known is the honest position, not an
+    # oversight.
+    "stage_x_axis_in_image": "col",
+    "stage_x_sign_in_image": "+",
+    "stage_axis_measured": "2026-08-17, phase/NCC correlation across a "
+                           "commanded stage displacement",
+}
+
 VENDOR_FRAMES: Final[dict[str, dict[str, object]]] = {
     "tfs": {
         "beam_frame": TFS_BEAM_FRAME,
         "rotation_conventions": ROTATION_CONVENTIONS,
     },
+    "jeol": {
+        "beam_frame": JEOL_BEAM_FRAME,
+        "rotation_conventions": ROTATION_CONVENTIONS,
+    },
 }
+
+#: Microscope class attribute naming its vendor, and the fallback.
+#:
+#: Before this existed every experiment took the ``vendor="tfs"`` default, so a
+#: JEOL acquisition would have been archived under the TFS convention block —
+#: recording sign conventions that were never measured on it, in a field
+#: nothing downstream could check. The clients now declare what they are.
+VENDOR_ATTRIBUTE: Final[str] = "VENDOR"
+DEFAULT_VENDOR: Final[str] = "tfs"
+
+
+def model_for(microscope: object) -> str:
+    """Which instrument model this is, for NXem ``fabrication/model``.
+
+    NXem **requires** the field, and until 2026-08-17 nothing populated it:
+    ``build.py`` read ``snapshot["instrument_model"]`` and no snapshot ever set
+    it, so every archive this package has produced — both vendors — declared
+    its instrument as ``"unknown"``. A required identity field, filled with a
+    placeholder, in files whose whole purpose is to stay interpretable.
+
+    JEOL carries the answer already, in the ``ModelSpec`` the client is
+    verified against on connect; others declare ``MODEL_NAME``. Anything that
+    declares neither stays ``"unknown"`` rather than being guessed, since a
+    wrong model in an archive is worse than an absent one.
+    """
+    spec = getattr(microscope, "MODEL", None)
+    name = getattr(spec, "name", None)
+    if name:
+        return str(name)
+    return str(getattr(microscope, "MODEL_NAME", "unknown"))
+
+
+def vendor_for(microscope: object) -> str:
+    """Which convention block describes this microscope.
+
+    Falls back to ``tfs`` for anything that does not declare itself — the mock
+    included, since it emulates a TFS-shaped instrument and every existing
+    archive was written under that block.
+    """
+    return str(getattr(microscope, VENDOR_ATTRIBUTE, DEFAULT_VENDOR))
 
 #: Where a pixel-size calibration came from. This is *not* a frozen constant —
 #: it is per-instrument state recorded at acquisition time, because a

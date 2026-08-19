@@ -25,16 +25,16 @@ from nimbus.nxem.tree import Field, Group
 SAMPLE = "fkf-tio2-20260808-01"
 
 
-def _snapshot(with_eln: bool = True):
+def _snapshot(with_eln: bool = True, sample_id: str = SAMPLE):
     source = (
         StaticSampleSource(
-            {SAMPLE: {"atom_types": "Ti,O", "preparation_date": "2026-08-08T09:00:00+00:00"}}
+            {sample_id: {"atom_types": "Ti,O", "preparation_date": "2026-08-08T09:00:00+00:00"}}
         )
         if with_eln
         else None
     )
     mic = MockMicroscope(rng=np.random.default_rng(0))
-    snap = acquisition_snapshot(mic, sample_id=SAMPLE, sample_source=source)
+    snap = acquisition_snapshot(mic, sample_id=sample_id, sample_source=source)
     return snap, mic
 
 
@@ -130,11 +130,26 @@ def test_required_nxem_fields_are_present():
 
 
 def test_the_eln_gap_is_visible_without_a_sample_source():
-    """Without the ELN seam the file cannot validate, and that must be obvious."""
-    snap, mic = _snapshot(with_eln=False)
+    """The gap is now narrower, and what remains must still be visible.
+
+    Both fields are NXem-required. Without a sample source they used to be
+    null, which failed validation on two counts — while the answers sat inside
+    the sample id, whose format *defines* its date field as the preparation
+    date and whose material token is often an unambiguous formula. Those are
+    now read out rather than left empty.
+
+    What a sample source is still needed for: a material that is not a formula.
+    ``steel`` is an alloy whose composition varies by grade, so it gets no
+    expansion, and that residual gap is what this asserts. Inventing a
+    composition would be worse than leaving it absent, because nothing
+    downstream could tell it was invented.
+    """
+    snap, mic = _snapshot(with_eln=False, sample_id="fkf-steel-20260808-01")
     tree = build_nxem_tree(snap, haadf=mic.acquire_haadf(3e-6, (16, 16)))
-    assert tree.get("/entry/sample/atom_types") is None
-    assert tree.get("/entry/sample/preparation_date") is None
+
+    assert tree.get("/entry/sample/atom_types") is None, "an alloy is not guessed"
+    # The date is structural, so it is available even here.
+    assert tree.get("/entry/sample/preparation_date").value == "2026-08-08T00:00:00+00:00"
 
 
 def test_a_local_identifier_scheme_declares_itself_custom():
@@ -149,7 +164,14 @@ def test_a_local_identifier_scheme_declares_itself_custom():
     tree = build_nxem_tree(snap, haadf=mic.acquire_haadf(3e-6, (16, 16)))
     identifier = tree.get("/entry/sample/identifier_sample")
     assert identifier.attrs["type"] == "local"
-    assert identifier.attrs["custom"] is True
+    # The companion attribute is ``<attribute>_custom``, so for @type it is
+    # @type_custom. A bare @custom is what this asserted until 2026-08-17, and
+    # the validator ignored it completely — the test passed while the file kept
+    # failing validation on exactly this point. The name comes from
+    # pynxtools.dataconverter.helpers.get_custom_attr_path, not from the
+    # wording of the validator's message.
+    assert identifier.attrs["type_custom"] is True
+    assert "custom" not in identifier.attrs, "the bare name is not looked up"
 
 
 def test_the_image_signal_is_named_real():
@@ -334,3 +356,53 @@ def test_the_exit_code_is_not_trusted():
     source = inspect.getsource(hdf5.validate)
     assert "is NOT valid" in source
     assert "returncode" not in source
+
+
+def test_nxdata_axes_carry_their_indices_attributes():
+    """Every axis in ``@axes`` needs a matching ``<axis>_indices``, as NX_UINT.
+
+    Written as ``np.uint32`` because the validator checks the stored dtype and
+    a Python int lands as int64. That was already true on this path; what was
+    **not** true is that it survived the Zarr working store — Zarr attributes
+    are JSON, so uint32 serialised to a plain number and read back as int, and
+    every archive produced through the sink (which is every real acquisition)
+    carried the wrong dtype while this test passed. The HDF5 writer now coerces
+    on the way out, so no path can bypass it.
+    """
+    import numpy as np
+
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, haadf=mic.acquire_haadf(3e-6, (16, 16)))
+    image = tree.get("/entry/measurement/event/image/image_2d")
+
+    for axis in image.attrs["axes"]:
+        key = f"{axis}_indices"
+        assert key in image.attrs, f"{axis} has no {key}"
+        assert np.asarray(image.attrs[key]).dtype.kind == "u", f"{key} must be NX_UINT"
+
+
+def test_events_sit_where_nxem_expects_them():
+    """``measurement/eventID``, not ``measurement/events/eventID``.
+
+    NXem declares ``<group name="eventID" type="NXem_event_data"
+    nameType="partial">`` directly under ``measurement`` — groups whose names
+    begin with ``event``. They used to be nested one level deeper inside an
+    ``events`` NXcollection, which is not an NXem concept, so the validator
+    reported every group beneath it as undocumented and refused the whole
+    entry. The store was shaped like NXem without being NXem.
+
+    Only running the validator against a real file showed the difference, which
+    is why this assertion exists rather than a comment.
+    """
+    from nimbus.nxem.sink import EVENT_PREFIX, EVENTS_PARENT, event_group_name
+
+    assert EVENTS_PARENT == "entry/measurement"
+    assert EVENT_PREFIX == "event_"
+    assert event_group_name(0) == "event_00000"
+    # Zero-padded so lexical order is acquisition order: unpadded, step 10
+    # would sort before step 2 and a resumed run would misidentify its last
+    # completed step.
+    assert sorted([event_group_name(2), event_group_name(10)]) == [
+        "event_00002",
+        "event_00010",
+    ]

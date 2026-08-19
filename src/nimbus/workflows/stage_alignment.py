@@ -21,10 +21,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from skimage.registration import phase_cross_correlation
 
+from .._optional import missing
 from ..microscopes.capabilities import STEMImager, Tiltable
 from ..microscopes.types import HAADFFrame
+
+try:
+    from skimage.registration import phase_cross_correlation
+except ImportError as exc:  # pragma: no cover - covered by a sys.modules test
+    raise missing("Stage alignment", exc) from exc
 
 
 @dataclass(slots=True)

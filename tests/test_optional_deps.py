@@ -1,0 +1,278 @@
+"""Acquisition must work on a machine that has none of the analysis stack.
+
+The JEOL PC cannot have nimbus installed, and that is not unusual — a
+microscope PC is often offline, locked down, or not yours to change. Before
+2026-08-16 ``pip install nimbus`` pulled opencv, scikit-learn, scikit-image
+and scipy as *hard* requirements, so moving a single HAADF frame demanded a
+Gaussian process regressor. The four are now an ``analysis`` extra.
+
+These tests run with those four blocked at the import system, which is the
+only honest way to check it from a machine that has them installed. Blocking
+is done by inserting ``None`` into ``sys.modules``: Python raises
+``ImportError`` for that, exactly as if the package were absent.
+
+They also protect the *reason*. It is easy to reintroduce the dependency by
+accident — an import added to a shared module, or an eager re-export in a
+package ``__init__`` — and nothing else in the suite would notice, because
+every development machine has all four installed.
+"""
+
+from __future__ import annotations
+
+import builtins
+import importlib
+import sys
+
+import numpy as np
+import pytest
+
+#: Every top-level module the ``analysis`` extra provides.
+ANALYSIS_MODULES = ("cv2", "sklearn", "skimage", "scipy")
+
+
+@pytest.fixture
+def without_analysis(monkeypatch):
+    """Make the analysis stack unimportable for the duration of a test.
+
+    Also drops any nimbus module already imported, so a module cached by an
+    earlier test cannot mask a fresh import that would fail.
+    """
+    for name in list(sys.modules):
+        if name.startswith("nimbus") or name.split(".")[0] in ANALYSIS_MODULES:
+            monkeypatch.delitem(sys.modules, name, raising=False)
+
+    blocked = tuple(ANALYSIS_MODULES)
+    real_import = builtins.__import__
+
+    def guarded(name, *args, **kwargs):
+        if name.split(".")[0] in blocked:
+            raise ImportError(f"No module named {name.split('.')[0]!r}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    yield
+
+
+# --- the acquisition path stands alone -----------------------------------
+
+
+def test_the_jeol_client_imports_without_the_analysis_stack(without_analysis):
+    """Client, transport, types, snapshot, sink — the whole acquisition chain."""
+    for module in (
+        "nimbus.microscopes.jeol",
+        "nimbus.microscopes.transport",
+        "nimbus.microscopes.types",
+        "nimbus.microscopes.geometry",
+        "nimbus.metadata.snapshot",
+        "nimbus.nxem.sink",
+        "nimbus.nxem.build",
+        "nimbus.runs.sink",
+        "nimbus.catalog.record",
+        # The single-frame experiment is what a bring-up session runs, so it
+        # must import on the acquisition-only stack like everything else.
+        "nimbus.runs.storage",
+        "nimbus.experiments.single_frame",
+        "nimbus.tools.acquire",
+    ):
+        importlib.import_module(module)
+
+
+def test_a_frame_can_be_acquired_without_the_analysis_stack(without_analysis):
+    """Not just importable — usable. Acquire a frame and read its calibration."""
+    from nimbus.microscopes.jeol import F200Microscope
+    from nimbus.microscopes.transport import InProcessTransport
+
+    handlers = {
+        "identify": lambda msg: {"model": "f200", "gun_type": 3},
+        "acquire_haadf": lambda msg: (np.zeros((8, 8), dtype=np.int16), 2e-9),
+    }
+    mic = F200Microscope(InProcessTransport(handlers))
+    frame = mic.acquire_haadf(dwell=1e-6, shape=(8, 8))
+
+    assert frame.image.shape == (8, 8)
+    assert frame.pixel_size_m == pytest.approx(2e-9)
+
+
+def test_the_server_needs_neither_nimbus_nor_the_analysis_stack():
+    """``servers/jeol/server.py`` is a two-file drop onto the microscope PC.
+
+    Its only internal import is ``runlock``, which is stdlib-only, so the
+    footprint on that machine is pyzmq + numpy + PyJEM. Asserted rather than
+    described, because a single convenience import from ``nimbus.metadata`` or
+    ``nimbus.microscopes`` would quietly end that property and nobody would
+    find out until the next deployment.
+    """
+    import ast
+    import pathlib
+
+    src = pathlib.Path("src/nimbus/servers/jeol/server.py")
+    tree = ast.parse(src.read_text())
+
+    internal = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            internal.add("." * node.level + (node.module or ""))
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+            "nimbus"
+        ):
+            internal.add(node.module)
+
+    assert internal == {"..runlock"}, (
+        f"the JEOL server gained internal imports {sorted(internal)}. It is "
+        "copied onto a microscope PC that cannot install nimbus; every import "
+        "here is another file that has to travel with it."
+    )
+
+    runlock = ast.parse(pathlib.Path("src/nimbus/servers/runlock.py").read_text())
+    third_party = {
+        node.names[0].name.split(".")[0]
+        for node in ast.walk(runlock)
+        if isinstance(node, ast.Import)
+    } - {"time", "os", "sys", "json", "pathlib", "threading"}
+    assert not third_party, f"runlock.py gained third-party imports: {third_party}"
+
+
+# --- absence is reported, not merely raised ------------------------------
+
+
+@pytest.mark.parametrize(
+    "module, feature",
+    [
+        ("nimbus.processing.particle_finding", "Particle finding"),
+        ("nimbus.workflows.autofocus", "Autofocus"),
+        ("nimbus.workflows.stage_alignment", "Stage alignment"),
+    ],
+)
+def test_an_analysis_module_names_the_extra_it_needs(without_analysis, module, feature):
+    """The message has to be an instruction, not a puzzle.
+
+    ``ModuleNotFoundError: No module named 'cv2'`` on an instrument PC in the
+    middle of a session tells you nothing about what to do.
+    """
+    with pytest.raises(ImportError) as excinfo:
+        importlib.import_module(module)
+
+    message = str(excinfo.value)
+    assert feature in message
+    assert "pip install 'nimbus[analysis]'" in message
+
+
+def test_the_named_error_is_still_an_importerror(without_analysis):
+    """``except ImportError`` around an optional feature keeps working."""
+    from nimbus._optional import MissingAnalysisDependency
+
+    assert issubclass(MissingAnalysisDependency, ImportError)
+
+
+# --- the lazy re-exports, which are the easy thing to undo ----------------
+
+
+def test_a_light_workflow_does_not_drag_in_a_heavy_sibling(without_analysis):
+    """``eds_map_scan`` needs nothing from the analysis stack.
+
+    It used to require all of it anyway: ``workflows/__init__.py`` eagerly
+    imported ``autofocus`` (scikit-learn) and ``stage_alignment``
+    (scikit-image), and importing any submodule runs the package ``__init__``.
+    So the EDS-map experiment depended on a Gaussian process regressor it
+    never calls.
+    """
+    importlib.import_module("nimbus.workflows.eds_map_scan")
+    importlib.import_module("nimbus.workflows.grid_scan")
+    importlib.import_module("nimbus.experiments.eds_map")
+
+
+def test_importing_the_package_root_is_free(without_analysis):
+    """``import nimbus.workflows`` / ``nimbus.processing`` must not import them."""
+    importlib.import_module("nimbus.workflows")
+    importlib.import_module("nimbus.processing")
+
+    for name in ANALYSIS_MODULES:
+        assert name not in sys.modules, f"{name} was imported as a side effect"
+
+
+def test_the_lazy_exports_still_export(without_analysis):
+    """Laziness must not quietly drop a name from the public surface."""
+    workflows = importlib.import_module("nimbus.workflows")
+    processing = importlib.import_module("nimbus.processing")
+
+    assert set(workflows.__all__) == {
+        "AlignmentResult",
+        "GridScanResult",
+        "align_to_reference",
+        "bayesian_optimisation",
+        "eds_map_scan",
+        "evaluate_focus_quality",
+        "haadf_grid_scan",
+        "measure_actual_displacement",
+    }
+    assert processing.__all__ == ["ParticleFinding"]
+
+    # A lazily-exported name from a light module resolves normally.
+    assert callable(workflows.eds_map_scan)
+
+    # An unknown name is an AttributeError, not a confusing ImportError.
+    with pytest.raises(AttributeError):
+        workflows.no_such_workflow
+
+
+def test_a_lazy_name_survives_being_looked_up_twice():
+    """The submodule must not shadow the function it exports.
+
+    ``eds_map_scan`` is both a module and the function inside it. Importing
+    the module binds it as an attribute of ``nimbus.workflows``, and module
+    ``__getattr__`` only runs when normal lookup *fails* — so a naive
+    implementation returns the function once and the module ever after. The
+    first call works, the second raises ``TypeError: 'module' object is not
+    callable``, and the traceback points at the caller rather than at the
+    export.
+    """
+    import nimbus.workflows as workflows
+
+    first = workflows.eds_map_scan
+    second = workflows.eds_map_scan
+
+    assert first is second
+    assert callable(first), "the submodule shadowed the function it exports"
+
+    from nimbus.workflows import eds_map_scan
+
+    assert callable(eds_map_scan)
+
+
+def test_every_export_resolves_when_the_stack_is_present():
+    """With the extra installed, every lazy name still reaches its object."""
+    import nimbus.processing as processing
+    import nimbus.workflows as workflows
+
+    for name in workflows.__all__:
+        assert getattr(workflows, name) is not None
+    for name in processing.__all__:
+        assert getattr(processing, name) is not None
+
+
+# --- the packaging metadata has to agree ---------------------------------
+
+
+def test_the_four_are_declared_optional_and_not_required():
+    """Guard the pyproject itself.
+
+    The lazy imports above are only half the fix; if the four reappear in
+    ``[project].dependencies`` the install is fat again and every test here
+    still passes.
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+        pytest.skip("tomllib needs Python 3.11+")
+
+    import pathlib
+
+    data = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+    core = " ".join(data["project"]["dependencies"])
+    extra = " ".join(data["project"]["optional-dependencies"]["analysis"])
+
+    for package in ("scikit-learn", "scikit-image", "opencv-python", "scipy"):
+        assert package not in core, f"{package} is back in the core install"
+        assert package in extra, f"{package} vanished from the analysis extra"
+
+    assert "numpy" in core and "pyzmq" in core, "acquisition still needs these"

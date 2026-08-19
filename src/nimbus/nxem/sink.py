@@ -26,6 +26,26 @@ from .zarr_store import STORE_ATTRS, consolidate, _write_group
 #: ``metadata`` is the per-step snapshot; ``_filename`` is ``QuantemSink``'s
 #: naming hint, which every experiment passes to whichever sink it has and this
 #: one ignores. Both are tolerated so a payload works unchanged across sinks.
+#: Prefix for a per-acquisition event group, and its parent.
+#:
+#: NXem declares ``measurement/eventID`` with ``nameType="partial"`` — groups
+#: **directly under measurement** whose names begin with ``event``. Until
+#: 2026-08-17 these were nested one level deeper, inside an ``events``
+#: NXcollection, which is not an NXem concept: the validator reported every
+#: group beneath it as undocumented and refused the whole entry. The store was
+#: shaped like NXem without being NXem, and only running the validator on a
+#: real file showed the difference.
+EVENTS_PARENT = "entry/measurement"
+EVENT_PREFIX = "event_"
+
+
+def event_group_name(step_index: int) -> str:
+    """Name for step ``step_index``'s event group. Zero-padded so lexical order
+    is acquisition order — a store read back with sorted keys must not put step
+    10 before step 2."""
+    return "%s%05d" % (EVENT_PREFIX, step_index)
+
+
 KNOWN_PAYLOAD_KEYS = frozenset(
     {"haadf", "eds", "eds_map", "diffraction", "metadata", "_filename"}
 )
@@ -63,8 +83,10 @@ class ZarrSink:
             # data that survived the crash is the data worth protecting.
             self._root = zarr.open_group(str(self.path), mode="a")
             try:
-                existing = self._root["entry/measurement/events"]
-                self.steps_written = len(list(existing.group_keys()))
+                parent = self._root[EVENTS_PARENT]
+                self.steps_written = sum(
+                    1 for k in parent.group_keys() if k.startswith(EVENT_PREFIX)
+                )
             except (KeyError, AttributeError):
                 self.steps_written = 0
             self._root.attrs["complete"] = False
@@ -152,8 +174,8 @@ class ZarrSink:
         if not isinstance(event, Group):
             return
 
-        events = self._root.require_group("entry/measurement/events")
-        _write_group(events.create_group(f"event_{step_index:05d}"), event)
+        parent = self._root.require_group(EVENTS_PARENT)
+        _write_group(parent.create_group(event_group_name(step_index)), event)
         self.steps_written += 1
 
     def mark_incomplete(self) -> None:

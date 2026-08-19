@@ -33,7 +33,11 @@ from .conventions import (
     SAMPLE_ID_TYPE,
     conventions_for,
     parent_sample_id,
+    atom_types_for_sample_id,
+    model_for,
+    preparation_date_for_sample_id,
     rot90_k_for,
+    vendor_for,
     unverified_fields,
     validate_sample_id,
 )
@@ -95,13 +99,86 @@ def _dose_block(state: dict[str, Any]) -> dict[str, Any]:
             "state"
         )
 
+    # Where the current came from, carried beside the number it qualifies.
+    #
+    # On JEOL there is no accessor for beam current at the specimen, so the
+    # value is a constant stated by the operator under named conditions. A
+    # reader must be able to tell that from a measurement — the emission-current
+    # mistake was exactly a plausible number in the right field with nothing
+    # saying where it came from, and it survived for months.
+    provenance = state.get("probe_current_provenance")
+    if provenance:
+        management = "%s  [probe_current provenance: %s]" % (management, provenance)
+
     return {
         "dose_rate": None,  # NXem 1/(angstrom^2 s) — needs an area, see above
         "dose_management": management,
         "electron_rate_per_s": rate,
         "probe_current": current,
+        "probe_current_provenance": provenance,
         "dwell_time": dwell,
     }
+
+
+def add_fluence(snapshot: dict[str, Any], pixel_size_m: float | None) -> dict[str, Any]:
+    """Fill the dose block's area-dependent terms, in place, once one is known.
+
+    ``_dose_block`` runs at snapshot time and deliberately leaves these empty:
+    it describes *instrument state*, and the scanned area is an acquisition
+    parameter the instrument does not report. The pixel size only exists once a
+    frame comes back, carrying its own calibration.
+
+    Two quantities, and they are not interchangeable:
+
+    * ``dose_rate`` — NXem's field, typed 1/(angstrom^2 s). A *rate*: how fast
+      the specimen is being irradiated while the beam sits on a pixel.
+    * ``fluence_per_pixel`` — the accumulated electrons per unit area a pixel
+      actually received, i.e. the rate times the dwell. This is what damage
+      arguments are usually made in, and what was asked for.
+
+    Both are only as good as ``probe_current``, which on JEOL is currently an
+    operator-supplied constant. The provenance string travels with them.
+    """
+    dose = snapshot.get("dose") or {}
+    rate = dose.get("electron_rate_per_s")
+    dwell = dose.get("dwell_time")
+
+    if not pixel_size_m or rate is None:
+        return snapshot
+
+    # Angstroms, because that is the unit NXem types dose_rate in. Converting
+    # here rather than at the point of use keeps the stored number and its
+    # declared unit together.
+    pixel_area_a2 = (float(pixel_size_m) * 1e10) ** 2
+    if pixel_area_a2 <= 0:
+        return snapshot
+
+    dose["pixel_area_angstrom2"] = pixel_area_a2
+    dose["dose_rate"] = rate / pixel_area_a2
+    if dwell:
+        dose["fluence_per_pixel_per_angstrom2"] = (rate * float(dwell)) / pixel_area_a2
+
+    dose["dose_management"] = (
+        "dose_rate and per-pixel fluence derived from probe_current, dwell "
+        "time and the acquired pixel size"
+        + (
+            "  [probe_current provenance: %s]" % dose["probe_current_provenance"]
+            if dose.get("probe_current_provenance")
+            else ""
+        )
+    )
+    snapshot["dose"] = dose
+
+    # Recompute the null list. It was built by acquisition_snapshot before the
+    # pixel size existed, so without this it goes on reporting dose_rate as
+    # missing from an archive that now contains it.
+    #
+    # A stale null list is worse than an incomplete one: the list is the
+    # archive's own statement of what it could not determine, and one that
+    # disagrees with the data beside it is the same class of defect as every
+    # other found this week — a summary that reads plausibly and is wrong.
+    snapshot["nulls"] = _collect_nulls(snapshot)
+    return snapshot
 
 
 def _stage_block(microscope: object) -> dict[str, Any]:
@@ -128,6 +205,16 @@ def _sample_block(
     }
     for field in REQUIRED_SAMPLE_FIELDS:
         block[field] = fetched.get(field)
+
+    # Fall back to what the identifier already states. The sample source is the
+    # authority and is never overridden; this only fills a field it left empty.
+    # Both are NXem-required, and both were being written as null while the
+    # answer sat inside the sample id — which is why every archive produced so
+    # far failed validation on two counts.
+    if block.get("preparation_date") is None:
+        block["preparation_date"] = preparation_date_for_sample_id(sample_id)
+    if block.get("atom_types") is None:
+        block["atom_types"] = atom_types_for_sample_id(sample_id)
     return block
 
 
@@ -153,9 +240,16 @@ def acquisition_snapshot(
     *,
     sample_id: str,
     sample_source: SampleSource | None = None,
-    vendor: str = "tfs",
+    vendor: str | None = None,
 ) -> dict[str, Any]:
     """Describe the instrument at this moment.
+
+    ``vendor`` selects the frozen convention block. It is **derived from the
+    microscope** when not given: the default used to be the literal ``"tfs"``,
+    and no experiment ever passed anything else, so a JEOL acquisition would
+    have been archived under the TFS conventions — with sign conventions that
+    were never measured on it, and nothing downstream able to detect the
+    mismatch.
 
     ``sample_id`` is validated before anything else, so a malformed identifier
     fails before the instrument is touched rather than after an acquisition has
@@ -166,6 +260,7 @@ def acquisition_snapshot(
     step.
     """
     validate_sample_id(sample_id)
+    vendor = vendor if vendor is not None else vendor_for(microscope)
     source = sample_source if sample_source is not None else NullSampleSource()
 
     # Timestamp first: it dates the reads that follow, and taking it after
@@ -198,6 +293,9 @@ def acquisition_snapshot(
         "timestamp_utc": timestamp,
         "conventions_version": CONVENTIONS_VERSION,
         "vendor": vendor,
+        # NXem requires fabrication/model. Nothing set this before, so every
+        # archive declared its instrument "unknown".
+        "instrument_model": model_for(microscope),
         "sample": _sample_block(sample_id, source),
         "instrument_state": {name: state.get(name) for name in INSTRUMENT_STATE_FIELDS},
         "stage_position": _stage_block(microscope),
@@ -221,7 +319,7 @@ def acquisition_metadata(
     sample_id: str,
     parameters: dict[str, Any],
     sample_source: SampleSource | None = None,
-    vendor: str = "tfs",
+    vendor: str | None = None,
     elements: list[str] | str | None = None,
 ) -> dict[str, Any]:
     """A snapshot plus the parameters that produced it.

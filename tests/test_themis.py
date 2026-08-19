@@ -279,3 +279,126 @@ def test_zmq_transport_times_out_with_no_server():
     port = _free_port()  # bound + freed; nobody is listening now
     with pytest.raises(ConnectionError):
         ZMQTransport("127.0.0.1", port, connect_timeout_ms=200)
+
+
+# --- no host is baked into the package -----------------------------------
+
+
+def test_connect_refuses_rather_than_guessing_a_host(monkeypatch):
+    """ThemisMicroscope.connect() used to default to a specific machine.
+
+    That address was correct at exactly one installation and wrong everywhere
+    else, and it published that lab's network layout to anyone reading the
+    source. Connecting to the wrong machine on a shared subnet fails in the
+    worst way: it looks like success until the data is inspected.
+    """
+    from nimbus.microscopes.transport import HOST_ENV_VAR
+    from nimbus.microscopes.tfs.themis import ThemisMicroscope
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError, match=HOST_ENV_VAR):
+        ThemisMicroscope.connect()
+
+
+def test_the_environment_supplies_the_host(monkeypatch):
+    from nimbus.microscopes.transport import HOST_ENV_VAR, resolve_host
+
+    monkeypatch.setenv(HOST_ENV_VAR, "tem-pc.example")
+    assert resolve_host() == "tem-pc.example"
+    assert resolve_host("explicit.example") == "explicit.example"
+
+
+def test_no_ip_literal_anywhere_in_the_shipped_package():
+    """A guard, not a one-off cleanup.
+
+    Checks the installed source tree rather than a curated list of files, so a
+    future default slipped into any module is caught. Loopback is allowed:
+    binding a local socket is not a site fact.
+    """
+    import pathlib
+    import re
+
+    import nimbus
+
+    pattern = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    offenders = []
+    for path in pathlib.Path(nimbus.__file__).parent.rglob("*.py"):
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            for found in pattern.findall(line):
+                if found.startswith("127.") or found == "0.0.0.0":
+                    continue
+                offenders.append(f"{path.name}:{lineno}: {found}")
+    assert not offenders, "IP literals in the package: " + "; ".join(offenders)
+
+
+# --- beam blanker: restore rather than blank unconditionally ---------------
+
+
+class _ThemisBlankerForTest:
+    """The TFS server's blanker helper, borrowed onto a bare object.
+
+    ``TIAControl`` needs comtypes and a live TIA, so the methods are taken
+    from the real class rather than reimplemented — a change there is seen here.
+    """
+
+    from nimbus.servers.tfs.themis_server import TIAControl as _real
+
+    get_beam_blanked = _real.get_beam_blanked
+    set_beam_blanked = _real.set_beam_blanked
+    _beam_unblanked = _real._beam_unblanked
+
+    class _Illumination:
+        def __init__(self, blanked):
+            self.BeamBlanked = blanked
+
+    def __init__(self, blanked):
+        self._ill = self._Illumination(blanked)
+
+
+def test_tfs_restores_the_blank_state_it_found():
+    """Behaviour change, 2026-08-19, and the reason for it.
+
+    Every TFS acquisition unblanked before and blanked **unconditionally**
+    after, so a session with the beam unblanked had it silently blanked by
+    taking a picture. An acquisition should not change instrument state it was
+    not asked to change, and the JEOL side restores — so both now behave alike.
+    """
+    started_unblanked = _ThemisBlankerForTest(blanked=False)
+    with started_unblanked._beam_unblanked():
+        assert started_unblanked._ill.BeamBlanked is False
+    assert started_unblanked._ill.BeamBlanked is False, (
+        "an unblanked beam was blanked by acquiring — the old behaviour"
+    )
+
+    started_blanked = _ThemisBlankerForTest(blanked=True)
+    with started_blanked._beam_unblanked():
+        assert started_blanked._ill.BeamBlanked is False, "not unblanked to acquire"
+    assert started_blanked._ill.BeamBlanked is True, "not re-blanked afterwards"
+
+
+def test_tfs_restores_the_beam_when_an_acquisition_raises():
+    control = _ThemisBlankerForTest(blanked=True)
+
+    with pytest.raises(RuntimeError):
+        with control._beam_unblanked():
+            raise RuntimeError("acquisition failed")
+
+    assert control._ill.BeamBlanked is True, "a failed run left the beam on"
+
+
+def test_the_tfs_server_no_longer_assigns_the_blanker_inline():
+    """One helper, so the two vendors cannot drift apart again.
+
+    Five acquisition methods each had their own unblank/blank pair. Asserted
+    structurally because adding a sixth by copy-paste is exactly how the
+    inconsistency would return.
+    """
+    import pathlib
+    import re
+
+    source = pathlib.Path("src/nimbus/servers/tfs/themis_server.py").read_text()
+    assignments = re.findall(r"self\._ill\.BeamBlanked = ", source)
+    assert len(assignments) == 1, (
+        f"{len(assignments)} direct blanker assignments; only set_beam_blanked "
+        "should write it, everything else goes through _beam_unblanked"
+    )

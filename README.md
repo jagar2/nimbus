@@ -143,6 +143,128 @@ Sample identifiers are `<institute>-<material>-<yyyymmdd>-<nn>`, e.g.
 `fkf-tio2-20260808-01`, where the date is the sample's *preparation* date.
 Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
 
+### Deployment: two machines, one isolated link
+
+The reference deployment is a **control PC** bridging an air-gapped microscope
+PC to the institute network:
+
+```
+  JEOL PC  (Windows)                       control PC  (Linux)
+  ┌────────────────────────┐               ┌─────────────────────────────┐
+  │ PyJEM, TEM Center      │               │ nimbus (full install)       │
+  │ FEMTUS  :49326         │   private     │ experiments, NXem, catalog  │
+  │                        │   ethernet    │                             │
+  │ server.py + runlock.py │◄──────────────┤ NIC 1  static, no gateway   │
+  │ pyzmq, numpy           │   :7002       │                             │
+  │                        │               │ NIC 2 ──► institute network │
+  │ NO route to the        │               │          Kadi, MinIO        │
+  │ institute network      │               └─────────────────────────────┘
+  └────────────────────────┘
+```
+
+Why this shape: the microscope PC keeps a vendor-supported, unpatched software
+stack and never sees the institute network, while the control PC — which can be
+updated, backed up and reinstalled freely — does the archiving and deposition.
+Only the control PC needs a full nimbus install.
+
+#### Installing on the microscope PC
+
+Nothing is installed there — not nimbus, not into the conda environment. The
+server travels as files and runs off `PYTHONPATH`, so the machine is left
+exactly as it was and there is nothing to roll back.
+
+**1. Build the bundle** (on any machine with nimbus):
+
+```bash
+python -m nimbus.tools.stage_server --dest /media/usb --model f200
+```
+
+It copies from the **installed package**, so the bundle can never be older than
+the code. A checked-in `deploy/` copy would be a second source of truth and go
+stale the first time someone fixed the real file and forgot it.
+
+```
+nimbus/
+├── deps/                              <- extract the pyzmq wheel here
+├── server/
+│   └── nimbus/
+│       ├── __init__.py
+│       ├── servers/
+│       │   ├── __init__.py
+│       │   ├── runlock.py             <- stdlib only
+│       │   └── jeol/
+│       │       ├── __init__.py
+│       │       └── server.py          <- the only real module
+├── start-jeol-server.cmd
+└── README.txt
+```
+
+Five Python files; two are code and three are package markers that import
+nothing. `server.py` has exactly one internal import (`..runlock`), and a test
+asserts it stays that way — one convenience import would end this property and
+it would surface at the next deployment.
+
+**2. Fetch the pyzmq wheel** matching the microscope PC's interpreter. It has
+no internet, so download elsewhere and carry it:
+
+```bash
+pip download pyzmq --only-binary=:all: \
+  --implementation cp --python-version 312 --abi cp312 \
+  --platform win_amd64 --dest ./wheels
+```
+
+For CPython 3.12 on 64-bit Windows you want `cp312` — an `abi3` wheel is also
+correct and is built against the stable ABI for 3.12 and later. pyzmq has no
+runtime dependencies on CPython, so this is a single file.
+
+**3. Copy the `nimbus` folder to `D:\nimbus`** and extract the wheel:
+
+```cmd
+conda activate vjem312
+python -m zipfile -e D:\wheels\pyzmq-...-cp312-abi3-win_amd64.whl D:\nimbus\deps\
+```
+
+**4. Start it from the Miniconda Prompt** — not plain `cmd.exe`, and not by
+double-clicking, since `conda activate` only works in a shell conda has
+initialised:
+
+```cmd
+D:\nimbus\start-jeol-server.cmd --offline
+```
+
+The launcher activates the environment, sets `PYTHONPATH` for that window only,
+and runs three import checks — `zmq`, `PyJEM`, the server module — separately
+before starting anything. One traceback from the server could be any of the
+three, and each is fixed by a different person. Drop `--offline` once they pass.
+
+**Network.** An isolated segment has no DHCP and no DNS, so give both ends
+static addresses on the same subnet and use the **IP address**, not a name.
+Windows Firewall blocks inbound 7002 by default; add a rule scoped to the
+private adapter. Leave the private NIC without a default gateway so the
+control PC's default route stays on the institute side.
+
+**Do not enable IP forwarding on the control PC.** With forwarding off it is a
+dual-homed host, not a router, and the microscope stays unreachable from the
+institute network — which is the entire reason for the arrangement.
+
+**Check the link before anything else:**
+
+```bash
+export NIMBUS_MICROSCOPE_HOST=<microscope PC address on the private link>
+python -m nimbus.tools.check_link
+```
+
+It walks resolve → TCP → RPC ping → identify → run lock → state sweep and
+stops at the first failure, naming which layer broke and who fixes it. Five
+different faults produce "it didn't connect" — wrong NIC, firewall, server not
+running, PyJEM not responding, instrument already held — and they need
+different people. It is read-only and safe to run mid-experiment.
+
+Rehearse without the column: `--offline` uses PyJEM's own stubs, so the whole
+server can be exercised on the microscope PC with the beam off. `identify`
+reports `offline: True` and the link check says so, since a full row of ticks
+against stub values would otherwise read as a working instrument.
+
 ### Run the server (microscope PC)
 
 ```cmd
@@ -165,7 +287,7 @@ write subtly wrong metadata into every archive it produces.
 ```python
 from nimbus.microscopes.tfs.themis import ThemisMicroscope
 
-mic = ThemisMicroscope.connect('192.168.0.24', port=7001)
+mic = ThemisMicroscope.connect('tem-pc.your-lab.example', port=7001)
 
 # atomic ops
 pos = mic.get_stage_position()
@@ -179,7 +301,7 @@ experiments are unchanged:
 ```python
 from nimbus.microscopes.jeol.f200 import F200Microscope
 
-mic = F200Microscope.connect('192.168.0.31', port=7002)
+mic = F200Microscope.connect('jeol-pc.your-lab.example', port=7002)
 ```
 
 Units are SI at this boundary on both vendors — metres, radians, seconds. The

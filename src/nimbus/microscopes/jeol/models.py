@@ -120,13 +120,42 @@ EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
         "Apt3.SelectExpKind",
         "Apt3.SetExpSize",
         "Apt3.SetPhasePlateToNext",
-        # blanker — behaviour is instrument-configured and unknowable from the API
-        "Def3.SetBeamBlank",
+        # NOTE: ``Def3.SetBeamBlank`` was here and was removed deliberately
+        # (2026-08-19). The stated reason — "behaviour is instrument-configured
+        # and unknowable from the API" — is true and was the wrong conclusion.
+        #
+        # A HAADF cannot be acquired through a blanked beam. Excluding the
+        # setter did not prevent that; it only prevented nimbus from noticing,
+        # so an acquisition with the beam blanked returned a frame of noise
+        # that archived exactly like a real one. That is the silent-failure
+        # class this package has spent a week removing, and the exclusion was
+        # creating it rather than preventing it.
+        #
+        # What is exposed is **state-restoring**: read the blanker, unblank
+        # only if it was blanked, acquire, and put back what was found. An
+        # operator who blanked deliberately gets the beam blanked again. The
+        # read is never the risk; the risk was leaving the beam on, and
+        # restoring is what removes it.
+        #
+        # TFS has done the unblank/blank bracket in its server since before
+        # this list existed — unconditionally, which is worse: it ends blanked
+        # whatever the initial state, silently changing what the operator set.
         # screen and detector mechanics
         "Detector3.SetScreen",
         "Detector3.SetPosition",
-        "detector.Detector.insert",
-        "detector.Detector.retract",
+        # NOTE: ``detector.Detector.insert`` / ``.retract`` were here and were
+        # removed deliberately (2026-08-14). They arrived by porting the TFS
+        # list, where ``tia.XrayServer().Insert(...)`` is an *EDS* detector
+        # entering the column beside the specimen. A HAADF sits below the
+        # specimen and moving it is routine STEM operation — and it is not
+        # optional: the camera cannot see past an inserted HAADF, so
+        # diffraction requires retracting it. Excluding the call did not make
+        # that motion stop happening, only stop being automated, which is
+        # incompatible with unattended operation.
+        #
+        # The EDS detector stays excluded below. Insert and retract are exposed
+        # as a capability; *when* to move is a workflow decision, not this
+        # layer's.
         "eds.acquisition.set_detector_status",
         # vacuum and cryogen
         "VACUUM3.SetPegMonitorSw",
@@ -163,8 +192,56 @@ class ModelSpec:
     expected_gun_types: frozenset[int]
     #: GetPosEx / GetStatusEx / SetRotation — "ARM200F or later" in the docs.
     has_six_axis_stage: bool
+    #: Beam current at the specimen, in amps, **supplied by the operator** —
+    #: not read from the instrument, which exposes no accessor for it.
+    #:
+    #: PROVISIONAL (2026-08-19). 0.04 nA with a 40 um condenser aperture
+    #: inserted, stated by the microscopist. It is a stand-in so the dose path
+    #: can be built and tested; it is not a calibration this package performed,
+    #: it is not traceable, and it is only valid under the conditions named in
+    #: ``probe_current_conditions``.
+    #:
+    #: **Every archive carrying it also carries that provenance string**, so a
+    #: reader can tell a stated value from a measurement. That distinction is
+    #: the whole lesson of the emission-current mistake this replaces: a
+    #: plausible number in the right field with no indication of where it came
+    #: from is worse than an absent one.
+    #:
+    #: Replace with a real measurement — screen current in a hole, or a Faraday
+    #: cup — once the infrastructure exists. Until then treat any dose derived
+    #: from it as indicative.
+    probe_current_a: float | None = None
+    probe_current_conditions: str | None = None
+
+    #: Metres per unit of ``EOS3.GetDefocus()``, or ``None`` while unknown.
+    #:
+    #: PyJEM documents no unit for GetDefocus and the release notes do not
+    #: supply one, so this can only come from the instrument. On the JEM-F200
+    #: (2026-08-19) GetDefocus read **-1162** while TEM Center displayed
+    #: **-116.2 nm** — exactly ten raw units per nanometre, i.e. one raw unit
+    #: is one angstrom. It cross-checks against the 2026-08-11 session, where
+    #: SetObjFocus(10) moved GetDefocus 0 -> 140: 14 nm over ten knob steps,
+    #: a sensible fine-focus increment.
+    #:
+    #: ``None`` keeps the honest null. A model without this calibration
+    #: records defocus as unavailable-with-a-reason rather than writing a raw
+    #: instrument integer into a field NXem types as NX_LENGTH.
+    #:
+    #: **[verify] one point.** A single UI comparison fixes the scale but
+    #: cannot exclude an offset; a second reading at a different focus would.
+    #: Until then this is calibrated, not proven.
+    defocus_raw_to_m: float | None = None
+
     #: CCW 90-degree rotations applied to a raw frame at acquire time.
     #: Unknown until measured on the instrument; 0 until then.
+    #:
+    #: **This is the only place the number is written.** The client classes
+    #: derive ``HAADF_ROT90_K`` from here in ``__init_subclass__``, and setting
+    #: it in a client class body is a ``TypeError`` rather than a silent
+    #: override. Until 2026-08-16 this field had *zero readers* while the
+    #: clients each carried their own copy — so the registry, which is the
+    #: obvious place to record an on-scope measurement, was inert. Tomorrow's
+    #: orientation measurement is exactly what would have been lost to that.
     haadf_rot90_k: int = 0
 
     def supports_gun(self, gun_type: int) -> bool:
@@ -193,6 +270,16 @@ F200 = ModelSpec(
     name="f200",
     expected_gun_types=frozenset({3, 11, 12, 19, 20}),
     has_six_axis_stage=False,
+    #: 1 raw unit = 1 angstrom, from the UI comparison above.
+    defocus_raw_to_m=1e-10,
+    #: PROVISIONAL, operator-supplied. See the field docs above.
+    probe_current_a=0.04e-9,
+    probe_current_conditions=(
+        "PROVISIONAL, operator-supplied 2026-08-19: 0.04 nA with a 40 um "
+        "condenser aperture inserted. Not measured by this package and not "
+        "traceable; valid only under those conditions. Replace with a screen-"
+        "current or Faraday-cup measurement."
+    ),
 )
 
 #: ARM200F: 6-axis stage, thermal or cold FEG. One class covers both because

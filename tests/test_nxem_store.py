@@ -73,7 +73,7 @@ def test_each_step_becomes_its_own_event_group(tmp_path):
     sink.close()
 
     root = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
-    events = sorted(root["entry/measurement/events"].group_keys())
+    events = sorted([k for k in root["entry/measurement"].group_keys() if k.startswith("event_")])
     assert events == ["event_00000", "event_00001", "event_00002"]
 
 
@@ -112,14 +112,14 @@ def test_the_store_is_readable_mid_run(tmp_path):
 
     # A reader arrives mid-run, before close() and before consolidation.
     mid = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
-    assert len(list(mid["entry/measurement/events"].group_keys())) == 2
+    assert len(list([k for k in mid["entry/measurement"].group_keys() if k.startswith("event_")])) == 2
 
     for i in range(2, 4):
         sink.append(i, {"metadata": snap, "haadf": mic.acquire_haadf(3e-6, (16, 16))})
 
     # The same handle must see the new steps, not a frozen snapshot.
     fresh = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
-    assert len(list(fresh["entry/measurement/events"].group_keys())) == 4
+    assert len(list([k for k in fresh["entry/measurement"].group_keys() if k.startswith("event_")])) == 4
     sink.close()
 
 
@@ -204,11 +204,11 @@ def test_packaging_produces_a_readable_nxs(tmp_path):
     with h5py.File(out) as handle:
         assert handle["/entry/definition"][()] == b"NXem"
         assert handle["/entry/sample/atom_types"][()] == b"Ti,O"
-        assert sorted(handle["/entry/measurement/events"]) == [
+        assert sorted(k for k in handle["/entry/measurement"] if k.startswith("event_")) == [
             "event_00000",
             "event_00001",
         ]
-        frame = handle["/entry/measurement/events/event_00000/image/image_2d/real"]
+        frame = handle["/entry/measurement/event_00000/image/image_2d/real"]
         assert frame.shape == (16, 16)
 
 
@@ -227,7 +227,7 @@ def test_arrays_are_copied_so_the_nxs_survives_deleting_the_store(tmp_path):
     shutil.rmtree(tmp_path / "run.zarr")
 
     with h5py.File(out) as handle:
-        frame = handle["/entry/measurement/events/event_00000/image/image_2d/real"]
+        frame = handle["/entry/measurement/event_00000/image/image_2d/real"]
         assert frame.shape == (16, 16)
         assert np.asarray(frame).any()
 
@@ -384,7 +384,7 @@ def test_the_packaged_archive_contains_the_acquisition(tmp_path):
         sink=ZarrSink(store),
     )
     tree = read_store(store)
-    real = tree.get("/entry/measurement/events/event_00000/image/image_2d/real")
+    real = tree.get("/entry/measurement/event_00000/image/image_2d/real")
     assert real is not None, "packaged tree has no image data"
     assert np.asarray(real.value).shape == (16, 16)
 

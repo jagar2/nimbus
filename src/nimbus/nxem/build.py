@@ -142,19 +142,31 @@ def _sample_group(root: Group, snapshot: dict[str, Any]) -> Group:
     # identifier for data that must stay on institute infrastructure), so
     # custom=True is the correct declaration rather than a workaround. Found
     # by running the validator, not by reading the schema.
+    # The companion attribute is named ``<attribute>_custom``, so for ``@type``
+    # it is ``@type_custom`` — NOT a bare ``@custom``, which is what this wrote
+    # until 2026-08-17 and which the validator ignores entirely.
+    #
+    # The bug came from implementing the validator's *message* ("a boolean
+    # 'custom=True' attribute must be added") instead of its behaviour; the
+    # name it actually looks for comes from
+    # ``pynxtools.dataconverter.helpers.get_custom_attr_path``. Writing the
+    # attribute was not enough — it has to be the name the reader looks up, and
+    # the file validated no better for having a plausible one.
     scheme = sample_info.get("identifier_sample_type", "local")
-    custom = scheme not in _REGISTERED_IDENTIFIER_SCHEMES
+    custom = (
+        {"type_custom": True} if scheme not in _REGISTERED_IDENTIFIER_SCHEMES else {}
+    )
     sample.field(
         "identifier_sample",
         sample_info.get("identifier_sample"),
         type=scheme,
-        **({"custom": True} if custom else {}),
+        **custom,
     )
     sample.field(
         "identifier_parent",
         sample_info.get("identifier_parent"),
         type=scheme,
-        **({"custom": True} if custom else {}),
+        **custom,
     )
     return sample
 
@@ -257,6 +269,18 @@ def build_nxem_tree(
         vendor=snapshot.get("vendor"),
         rot90_k=snapshot.get("rot90_k"),
         run_id=snapshot.get("run_id"),
+        # Mode lives here, not under `optics`, because NXem genuinely has no
+        # term for it — checked against the ratified definition and against
+        # NXem_optical_system's fifteen fields, none of which describe a mode.
+        # NXem expects TEM-vs-STEM to be inferred from which components are
+        # configured, and that inference is not available to a reader of this
+        # file. Writing it under `optics` would mint a term_iri pointing at a
+        # concept that does not exist, which is worse than having none.
+        #
+        # Without it, `optics/camera_length` is uninterpretable: it still reads
+        # in TEM mode, where it means nothing.
+        imaging_mode=state.get("imaging_mode"),
+        function_mode=state.get("function_mode"),
         # The honest-nulls record. Kept in the file, not only in the log,
         # because a reader years later needs to distinguish "not measured"
         # from "not recorded".

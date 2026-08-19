@@ -150,7 +150,7 @@ def test_a_resumed_run_completes_the_remaining_steps(tmp_path):
     import zarr
 
     root = zarr.open_group(str(tmp_path / "run.zarr"), mode="r")
-    events = sorted(root["entry/measurement/events"].group_keys())
+    events = sorted([k for k in root["entry/measurement"].group_keys() if k.startswith("event_")])
     assert len(events) == len(STEPS), "all five steps present after resume"
 
 
