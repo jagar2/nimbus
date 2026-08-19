@@ -544,23 +544,60 @@ def test_state_returns_every_field_and_converts_vendor_units():
     assert state["_unavailable"]["eds_dead_time"] == "no acquisition running"
 
 
-def test_raw_defocus_is_not_written_into_a_metre_typed_field():
+def test_an_uncalibrated_model_does_not_write_a_raw_integer_as_a_length():
     """NXem types defocus as NX_LENGTH. An uncalibrated integer is not one.
 
-    The value is preserved with a reason rather than silently converted by an
-    invented factor — which would put a plausible, wrong length in every
-    archive.
+    The value is preserved with a reason rather than converted by an invented
+    factor, which would put a plausible wrong length in every archive. Uses
+    ARM200F because it has no calibration — the F200 acquired one on
+    2026-08-19 and now converts.
     """
-    mic = _f200(get_instrument_state=lambda msg: {"defocus_raw": 32768})
+    mic = ARM200FMicroscope(
+        InProcessTransport(
+            _handlers(
+                model="arm200f",
+                get_instrument_state=lambda msg: {"defocus_raw": 32768},
+            )
+        )
+    )
     state = mic.get_instrument_state()
+
     assert state["defocus"] is None
     reason = state["_unavailable"]["defocus"]
-    assert "32768" in reason and "NX_LENGTH" in reason
+    assert "32768" in reason and "NX_LENGTH" in reason and "arm200f" in reason
 
 
-def test_get_defocus_refuses_rather_than_inventing_metres():
-    mic = _f200()
-    with pytest.raises(NotImplementedError, match="not metres"):
+def test_the_f200_converts_defocus_with_the_measured_factor():
+    """One raw unit is one angstrom, measured against the instrument's own UI.
+
+    JEM-F200, 2026-08-19: GetDefocus returned -1162 while TEM Center displayed
+    -116.2 nm. It cross-checks against the 2026-08-11 session, where
+    SetObjFocus(10) moved GetDefocus 0 -> 140 — 14 nm over ten knob steps.
+    """
+    mic = _f200(get_instrument_state=lambda msg: {"defocus_raw": -1162})
+    state = mic.get_instrument_state()
+
+    assert state["defocus"] == pytest.approx(-116.2e-9)
+    assert "defocus" not in state.get("_unavailable", {})
+
+
+def test_the_calibration_has_exactly_one_home():
+    """On the ModelSpec, like the rotation — not a constant in the client.
+
+    An ARM200F must not inherit the F200's factor by being the same vendor.
+    """
+    assert F200.defocus_raw_to_m == 1e-10
+    assert ARM200F.defocus_raw_to_m is None
+
+
+def test_get_defocus_returns_metres_where_calibrated():
+    mic = _f200(get_instrument_state=lambda msg: {"defocus_raw": -1162})
+    assert mic.get_defocus() == pytest.approx(-116.2e-9)
+
+
+def test_get_defocus_still_refuses_for_an_uncalibrated_model():
+    mic = ARM200FMicroscope(InProcessTransport(_handlers(model="arm200f")))
+    with pytest.raises(NotImplementedError, match="arm200f"):
         mic.get_defocus()
 
 

@@ -84,7 +84,11 @@ def test_the_manifest_describes_the_run_without_opening_hdf5(tmp_path):
     assert manifest["sample_id"] == SAMPLE
     assert manifest["experiment"] == "single_frame"
     assert manifest["complete"] is True
-    assert manifest["files"] == {"store": STORE_NAME, "archive": ARCHIVE_NAME}
+    assert manifest["files"]["store"] == STORE_NAME
+    assert manifest["files"]["archive"] == ARCHIVE_NAME
+    # The preview is listed only when one was actually written, so a sweep
+    # never points at a file that is not there.
+    assert manifest["files"].get("preview") == "preview.png"
     assert manifest["instrument_model"] == "mock"
     assert manifest["started_utc"]
 
@@ -270,3 +274,67 @@ def test_a_supplied_sink_takes_over_and_nothing_hits_the_data_root(tmp_path):
     assert result.archive is None
     assert store.is_dir()
     assert not (tmp_path / "unused").exists()
+
+
+
+# --- the quick-look image -------------------------------------------------
+
+
+def test_a_preview_is_written_with_the_frame(tmp_path):
+    """For the next thirty seconds, not for the archive.
+
+    Someone wants to see whether the frame is in focus and on the feature
+    without opening HDF5 or starting Python.
+    """
+    from PIL import Image
+
+    result = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(128, 128), data_root=tmp_path
+    )
+
+    assert result.preview == result.directory / "preview.png"
+    with Image.open(result.preview) as img:
+        assert img.size == (128, 128)
+
+
+def test_the_preview_can_be_declined_or_asked_for_as_tiff(tmp_path):
+    none_run = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(64, 64),
+        data_root=tmp_path, preview=None,
+    )
+    assert none_run.preview is None
+    assert not list(none_run.directory.glob("preview.*"))
+
+    tiff_run = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(64, 64),
+        data_root=tmp_path, preview="tiff",
+    )
+    assert tiff_run.preview.suffix == ".tiff"
+    assert tiff_run.preview.exists()
+
+
+def test_a_missing_pillow_does_not_fail_the_acquisition(tmp_path, monkeypatch):
+    """A convenience file that cannot be drawn must not fail a real run.
+
+    The frame is acquired, archived and safe by this point; refusing to return
+    it because a preview library is absent would throw away the expensive part
+    over the cheap one.
+    """
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_pillow(name, *args, **kwargs):
+        if name.startswith("PIL"):
+            raise ImportError("No module named 'PIL'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_pillow)
+
+    result = run_single_frame(
+        MockMicroscope(), sample_id=SAMPLE, shape=(64, 64), data_root=tmp_path
+    )
+
+    assert result.preview is None
+    assert result.archive.exists(), "the archive must still be written"
+    assert _manifest(result.directory)["files"].get("preview") is None

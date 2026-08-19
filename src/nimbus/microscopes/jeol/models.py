@@ -174,6 +174,25 @@ class ModelSpec:
     expected_gun_types: frozenset[int]
     #: GetPosEx / GetStatusEx / SetRotation — "ARM200F or later" in the docs.
     has_six_axis_stage: bool
+    #: Metres per unit of ``EOS3.GetDefocus()``, or ``None`` while unknown.
+    #:
+    #: PyJEM documents no unit for GetDefocus and the release notes do not
+    #: supply one, so this can only come from the instrument. On the JEM-F200
+    #: (2026-08-19) GetDefocus read **-1162** while TEM Center displayed
+    #: **-116.2 nm** — exactly ten raw units per nanometre, i.e. one raw unit
+    #: is one angstrom. It cross-checks against the 2026-08-11 session, where
+    #: SetObjFocus(10) moved GetDefocus 0 -> 140: 14 nm over ten knob steps,
+    #: a sensible fine-focus increment.
+    #:
+    #: ``None`` keeps the honest null. A model without this calibration
+    #: records defocus as unavailable-with-a-reason rather than writing a raw
+    #: instrument integer into a field NXem types as NX_LENGTH.
+    #:
+    #: **[verify] one point.** A single UI comparison fixes the scale but
+    #: cannot exclude an offset; a second reading at a different focus would.
+    #: Until then this is calibrated, not proven.
+    defocus_raw_to_m: float | None = None
+
     #: CCW 90-degree rotations applied to a raw frame at acquire time.
     #: Unknown until measured on the instrument; 0 until then.
     #:
@@ -212,6 +231,8 @@ F200 = ModelSpec(
     name="f200",
     expected_gun_types=frozenset({3, 11, 12, 19, 20}),
     has_six_axis_stage=False,
+    #: 1 raw unit = 1 angstrom, from the UI comparison above.
+    defocus_raw_to_m=1e-10,
 )
 
 #: ARM200F: 6-axis stage, thermal or cold FEG. One class covers both because

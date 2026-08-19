@@ -258,21 +258,34 @@ class JEOLControl:
         # percentage: 49168/65535 = 75.0255588617%, and FEMTUS said
         # 75.0255588617. Two independent readings of one number, so the source
         # is settled rather than assumed.
-        def _detector_setting(key):
+        def _detector_setting(key, cast=int):
             det, _name = self._haadf()
             value = det.get_detectorsetting().get(key)
             if value is None:
                 raise KeyError("%s absent from get_detectorsetting()" % (key,))
-            return int(value)
+            return cast(value)
 
         read("detector_gain", lambda: _detector_setting("GainIndex"))
         read("detector_offset", lambda: _detector_setting("OffsetIndex"))
+
+        # Dwell, read back rather than assumed from what was commanded.
+        #
+        # This was reported as "not yet mapped to a PyJEM accessor" while
+        # sitting in the same settings dict as the gain, two keys away:
+        # ``ExposureTimeValue`` in microseconds, with ``ExposureTimeString``
+        # carrying the same number as text ('7.00 usec'). Observed at 5.0 and
+        # 7.0 across sessions, each matching what had been set.
+        #
+        # It matters more than most fields because **dose_rate cannot be
+        # computed without it**. Recording the commanded dwell instead would be
+        # claiming a measurement nobody made; this is the instrument's own
+        # answer, which is what an archive should carry.
+        read("dwell_time_us", lambda: _detector_setting("ExposureTimeValue", float))
 
         for field in (
             "semi_convergence_angle",
             "field_of_view",
             "screen_current",
-            "dwell_time",
             "eds_dead_time",
             "eds_input_count_rate",
             "eds_output_count_rate",

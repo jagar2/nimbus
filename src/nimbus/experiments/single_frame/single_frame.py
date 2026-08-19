@@ -32,6 +32,7 @@ from ...runs import Sink, run_context
 from ...runs.storage import (
     ARCHIVE_NAME,
     MANIFEST_NAME,
+    PREVIEW_STEM,
     STORE_NAME,
     run_directory,
 )
@@ -41,11 +42,13 @@ from ...runs.storage import (
 class SingleFrameResult:
     haadf: HAADFFrame
     metadata: dict
+    #: Quick-look image, or ``None`` if not requested or Pillow was missing.
+    preview: Optional[Path] = None
     #: Directory holding the store, the archive and the manifest. ``None`` when
     #: the caller supplied its own sink and no run directory was created.
-    directory: Optional[Path]
-    archive: Optional[Path]
-    run_id: str
+    directory: Optional[Path] = None
+    archive: Optional[Path] = None
+    run_id: str = ""
 
 
 def _write_manifest(directory: Path, payload: dict[str, Any]) -> Path:
@@ -70,6 +73,7 @@ def run_single_frame(
     shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
     insert_detector: bool = True,
+    preview: str | None = "png",
     sink: Optional[Sink] = None,
     data_root: str | Path | None = None,
     run_id: Optional[str] = None,
@@ -80,6 +84,11 @@ def run_single_frame(
     artifacts are written into it — a Zarr working store and a packaged
     ``.nxs``. Pass a ``sink`` to take over archiving entirely, in which case
     nothing is written to the data root and ``directory`` comes back ``None``.
+
+    ``preview`` writes a stretched 8-bit image with a scale bar beside the
+    archive, for looking at rather than analysing. Pass ``None`` to skip it.
+    It is best-effort: if Pillow is absent the acquisition still succeeds and
+    the preview is simply reported as not written.
 
     ``insert_detector`` is honoured only when the microscope actually declares
     ``DetectorMechanics``; on an instrument that cannot report or move its
@@ -130,6 +139,7 @@ def run_single_frame(
     owns_sink = sink is None
     directory: Optional[Path] = None
     archive: Optional[Path] = None
+    preview_path: Optional[Path] = None
     resolved_run_id = run_id
 
     if owns_sink:
@@ -167,6 +177,16 @@ def run_single_frame(
         archive = directory / ARCHIVE_NAME
         package(store, archive)
 
+        if preview:
+            from ...nxem.preview import write_preview
+
+            preview_path = write_preview(
+                frame.image,
+                directory / f"{PREVIEW_STEM}.{preview}",
+                pixel_size_m=frame.pixel_size_m,
+                fmt=preview,
+            )
+
         _write_manifest(
             directory,
             {
@@ -176,7 +196,15 @@ def run_single_frame(
                 "started_utc": metadata.get("timestamp_utc"),
                 "vendor": metadata.get("vendor"),
                 "instrument_model": metadata.get("instrument_model"),
-                "files": {"store": STORE_NAME, "archive": ARCHIVE_NAME},
+                "files": {
+                    "store": STORE_NAME,
+                    "archive": ARCHIVE_NAME,
+                    **(
+                        {"preview": preview_path.name}
+                        if preview_path is not None
+                        else {}
+                    ),
+                },
                 # Mirrors the store's own flag so an interrupted run is visible
                 # from a directory listing, not only from inside Zarr attrs.
                 "complete": bool(getattr(sink, "closed", False))
@@ -187,6 +215,7 @@ def run_single_frame(
     return SingleFrameResult(
         haadf=frame,
         metadata=metadata,
+        preview=preview_path,
         directory=directory,
         archive=archive,
         run_id=resolved_run_id,

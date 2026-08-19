@@ -354,6 +354,7 @@ class JEOLMicroscopeBase:
         in one file. Fields the instrument cannot supply arrive as ``None``
         with a reason, per the contract in ``metadata/fields.py``.
         """
+        spec = self.MODEL
         state = empty_state()
         reply = self._call("get_instrument_state") or {}
         unavailable = dict(reply.pop("_unavailable", {}) or {})
@@ -368,43 +369,66 @@ class JEOLMicroscopeBase:
         if reply.get("probe_current_ua") is not None:
             state["probe_current"] = float(reply["probe_current_ua"]) * 1e-6
 
-        # defocus is deliberately NOT converted. GetDefocus returns an int of
-        # undocumented unit, independent of the OL lens DACs, so there is no
-        # factor to apply. NXem types defocus as NX_LENGTH, and writing a raw
-        # instrument integer into a metre-typed field would be worse than
-        # leaving it absent — so it stays null with a reason until the unit is
-        # established on the instrument.
-        if reply.get("defocus_raw") is not None:
-            unavailable["defocus"] = (
-                "GetDefocus returned %r in undocumented units; NXem defocus is "
-                "NX_LENGTH and no calibration exists yet"
-                % (reply["defocus_raw"],)
-            )
+        # Defocus, converted only where the model carries a calibration.
+        #
+        # PyJEM documents no unit for GetDefocus, so this stayed null with a
+        # reason for months rather than write a raw instrument integer into a
+        # field NXem types as NX_LENGTH. The F200's factor came from the
+        # instrument itself (2026-08-19): GetDefocus -1162 against a displayed
+        # -116.2 nm, so one raw unit is one angstrom.
+        #
+        # A model without a calibration still records the honest null. That is
+        # the point of keeping the factor on the ModelSpec rather than as a
+        # constant here — an ARM200F is not assumed to share the F200's scale
+        # just because both are JEOL.
+        raw_defocus = reply.get("defocus_raw")
+        if raw_defocus is not None:
+            factor = getattr(spec, "defocus_raw_to_m", None) if spec else None
+            if factor:
+                state["defocus"] = float(raw_defocus) * float(factor)
+            else:
+                unavailable["defocus"] = (
+                    "GetDefocus returned %r and no defocus_raw_to_m is "
+                    "calibrated for model %r; NXem defocus is NX_LENGTH and a "
+                    "raw instrument integer must not be written into it"
+                    % (raw_defocus, getattr(spec, "name", "unknown"))
+                )
 
         if unavailable:
             state["_unavailable"] = unavailable
         return state
 
     def get_defocus(self) -> float:
-        """Not available in metres on JEOL, and not faked.
+        """Defocus in metres, where the model carries a calibration.
 
-        ``EOS3.GetDefocus()`` returns an integer whose unit is undocumented in
-        both the published docs and the shipped source, and which the vendor's
-        own offline model states is independent of the objective-lens DACs.
-        ``FocusControl`` is typed in metres, so satisfying it here would mean
-        inventing a conversion.
+        ``EOS3.GetDefocus()`` returns an integer whose unit PyJEM documents
+        nowhere. For a long time this refused rather than invent a conversion,
+        because ``FocusControl`` is typed in metres and a plausible wrong
+        length in every archive is worse than an explicit absence.
 
-        The raw value is still recorded, as ``defocus_raw`` in the instrument
-        state with a reason attached, so nothing is lost — it simply is not
-        claimed to be a length.
+        The F200's factor now comes from the instrument itself: GetDefocus read
+        -1162 while TEM Center displayed -116.2 nm, so one raw unit is one
+        angstrom. Models without that calibration still refuse — the factor
+        lives on the ``ModelSpec`` precisely so an ARM200F is not assumed to
+        share it.
         """
-        raise NotImplementedError(
-            "JEOL defocus is an uncalibrated instrument integer, not metres. "
-            "Establish the unit on the instrument (Phase 3B) before this can "
-            "satisfy FocusControl; the raw value is in get_instrument_state()."
-        )
+        spec = self.MODEL
+        factor = getattr(spec, "defocus_raw_to_m", None) if spec else None
+        if not factor:
+            raise NotImplementedError(
+                "JEOL defocus is an uncalibrated instrument integer, not "
+                "metres, for model %r. Establish the unit on the instrument "
+                "and set defocus_raw_to_m on its ModelSpec; the raw value is "
+                "in get_instrument_state()." % (getattr(spec, "name", "unknown"),)
+            )
 
-    # --- EDS ------------------------------------------------------------
+        raw = self._call("get_instrument_state") or {}
+        value = raw.get("defocus_raw")
+        if value is None:
+            raise NotImplementedError(
+                "the instrument did not report a defocus value to convert"
+            )
+        return float(value) * float(factor)
 
     def acquire_eds(
         self,

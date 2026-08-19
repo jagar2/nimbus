@@ -40,6 +40,9 @@ STORE_NAME = "store.zarr"
 ARCHIVE_NAME = "acquisition.nxs"
 MANIFEST_NAME = "run.json"
 
+#: Stem of the quick-look image; the extension follows the chosen format.
+PREVIEW_STEM = "preview"
+
 
 def resolve_data_root(root: str | Path | None = None) -> Path:
     """The directory acquired data is written under, explicit or from the
