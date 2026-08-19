@@ -168,6 +168,16 @@ def add_fluence(snapshot: dict[str, Any], pixel_size_m: float | None) -> dict[st
         )
     )
     snapshot["dose"] = dose
+
+    # Recompute the null list. It was built by acquisition_snapshot before the
+    # pixel size existed, so without this it goes on reporting dose_rate as
+    # missing from an archive that now contains it.
+    #
+    # A stale null list is worse than an incomplete one: the list is the
+    # archive's own statement of what it could not determine, and one that
+    # disagrees with the data beside it is the same class of defect as every
+    # other found this week — a summary that reads plausibly and is wrong.
+    snapshot["nulls"] = _collect_nulls(snapshot)
     return snapshot
 
 

@@ -239,3 +239,35 @@ def test_null_report_renders_both_lists():
     assert "field(s) with no value" in text
     assert "convention(s) not yet validated on hardware" in text
     assert "instrument_state.eds_dead_time" in text
+
+
+def test_filling_the_dose_refreshes_the_null_list():
+    """The null list must describe the archive it ships with.
+
+    ``_collect_nulls`` runs inside ``acquisition_snapshot``, before the pixel
+    size exists — a frame has not been acquired yet. Without a refresh,
+    ``add_fluence`` fills ``dose_rate`` and the list goes on reporting it as
+    missing, so the archive contains a value its own summary denies.
+    """
+    from nimbus.metadata.snapshot import add_fluence
+
+    s = snap()
+    assert "dose.dose_rate" in s["nulls"], "precondition: unfilled at snapshot time"
+
+    add_fluence(s, 6.510416666666667e-09)
+
+    assert s["dose"]["dose_rate"] is not None
+    assert "dose.dose_rate" not in s["nulls"], (
+        "the null list still claims dose_rate is missing after it was filled"
+    )
+
+
+def test_a_pixel_size_that_cannot_help_leaves_the_list_alone():
+    """No pixel size, no area, no dose — and the list must still say so."""
+    from nimbus.metadata.snapshot import add_fluence
+
+    s = snap()
+    add_fluence(s, None)
+
+    assert s["dose"]["dose_rate"] is None
+    assert "dose.dose_rate" in s["nulls"]
