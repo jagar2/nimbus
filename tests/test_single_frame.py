@@ -382,6 +382,9 @@ def test_a_stated_probe_current_never_loses_its_provenance(tmp_path):
                 "get_instrument_state": lambda m: {"dwell_time_us": 7.0},
                 "get_stage_pos": lambda m: [0, 0, 0, 0, 0],
                 "get_screen_position": lambda m: 0,
+                # The JEOL client declares DetectorMechanics, so the experiment
+                # correctly probes the detector before acquiring.
+                "get_detector_inserted": lambda m: True,
                 "acquire_haadf": lambda m: (
                     np.zeros((32, 32), dtype=np.int16),
                     9.765625e-11,
