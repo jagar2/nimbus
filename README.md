@@ -176,7 +176,7 @@ exactly as it was and there is nothing to roll back.
 **1. Build the bundle** (on any machine with nimbus):
 
 ```bash
-python -m nimbus.tools.stage_server --dest /media/usb --model f200
+nimbus stage-server --dest /media/usb --model f200
 ```
 
 It copies from the **installed package**, so the bundle can never be older than
@@ -251,7 +251,7 @@ institute network — which is the entire reason for the arrangement.
 
 ```bash
 export NIMBUS_MICROSCOPE_HOST=<microscope PC address on the private link>
-python -m nimbus.tools.check_link
+nimbus check-link
 ```
 
 It walks resolve → TCP → RPC ping → identify → run lock → state sweep and

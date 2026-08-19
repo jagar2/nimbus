@@ -10,7 +10,7 @@ path should not require writing Python, and the first thing anyone does after
 
     export NIMBUS_MICROSCOPE_HOST=<instrument PC address>
     export NIMBUS_DATA_ROOT=/data/nimbus
-    python -m nimbus.tools.acquire --sample-id fkf-au-20260819-01
+    nimbus acquire --sample-id fkf-au-20260819-01
 """
 
 from __future__ import annotations

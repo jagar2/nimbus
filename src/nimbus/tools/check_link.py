@@ -21,8 +21,8 @@ Read-only throughout: it resolves, connects, pings, identifies, asks who holds
 the lock, and reads state. It sets nothing and moves nothing, so it is safe to
 run against an instrument someone else is using — it will say so.
 
-    python -m nimbus.tools.check_link
-    python -m nimbus.tools.check_link --host <microscope-pc-address> --port 7002
+    nimbus check-link
+    nimbus check-link --host <microscope-pc-address> --port 7002
 """
 
 from __future__ import annotations
