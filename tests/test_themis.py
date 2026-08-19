@@ -18,6 +18,8 @@ import time
 
 import numpy as np
 import pytest
+
+from .portutils import reserved_port
 import zmq
 
 from nimbus.microscopes.tfs.themis import ThemisMicroscope
@@ -208,13 +210,14 @@ def _fake_server_loop(port: int, handlers: dict, stop_event: threading.Event) ->
 
 
 def _free_port() -> int:
-    """Bind a transient REP socket to port 0 to get an OS-assigned free port."""
-    ctx = zmq.Context.instance()
-    s = ctx.socket(zmq.REP)
-    s.bind("tcp://127.0.0.1:*")
-    endpoint = s.getsockopt(zmq.LAST_ENDPOINT).decode()
-    s.close(0)
-    return int(endpoint.rsplit(":", 1)[-1])
+    """A port outside the range ``bind("*")`` allocates from.
+
+    This used to bind to port 0, read the OS-assigned number, close, and let
+    the server thread rebind it — a window in which another test's ``*`` bind
+    could be handed the same port. That is what made this file fail roughly
+    one full-suite run in three.
+    """
+    return reserved_port()
 
 
 @pytest.fixture

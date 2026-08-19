@@ -13,27 +13,25 @@ import threading
 
 import pytest
 
+from .portutils import closed_port
+
 zmq = pytest.importorskip("zmq")
 
 from nimbus.tools.check_link import Check, format_report, run_checks
 
 
 def _closed_port() -> int:
-    """A port with nothing listening.
+    """A port nothing is listening on, so a connection is refused.
 
-    Only for tests that *want* a dead port. Never use it to choose a port for a
-    server: binding, closing, then rebinding later leaves a window in which
-    another test's OS-assigned port lands on the same number. That made the
-    sibling socket test fail under the full suite while passing in isolation —
-    the worst failure mode a test has, because it trains people to re-run
-    rather than look. ``_Server`` binds its own port and keeps it.
+    **Not for choosing a server's port**: binding, closing and rebinding later
+    leaves a window in which another test's ``*`` bind can take the number.
+    ``_Server`` binds its own and keeps it.
+
+    Drawn from below the ephemeral range, so no other test in this session can
+    be assigned it while a refusal is being asserted. Reading it from an
+    ``*`` bind meant the "connection refused" case occasionally connected.
     """
-    context = zmq.Context.instance()
-    sock = context.socket(zmq.REP)
-    sock.bind("tcp://127.0.0.1:*")
-    endpoint = sock.getsockopt(zmq.LAST_ENDPOINT).decode()
-    sock.close(0)
-    return int(endpoint.rsplit(":", 1)[-1])
+    return closed_port()
 
 
 class _Server:
