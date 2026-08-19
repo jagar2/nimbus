@@ -223,10 +223,19 @@ def test_the_beam_position_becomes_a_point_region(monkeypatch):
     assert (region["Top"], region["Left"]) == (256, 256)
 
 
-def test_the_eds_detector_is_selected(monkeypatch):
+def test_both_the_spectrometer_and_the_survey_detector_are_requested(monkeypatch):
+    """"Image" is FEMTUS's survey, and it refuses a point without one.
+
+    Scan/Start returned HTTP 400 with {'Except': 'Survey live image is not
+    available.'} while only "EDS" was asked for — with and without a HAADF live
+    raster on our side, so the survey it wants is its own. The detector list is
+    copied from the instrument's own last-used configuration, captured live:
+    ["EDS", "Image"] with a Point region.
+    """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
-    assert femtus.started["Detectors"] == ["EDS"]
+
+    assert femtus.started["Detectors"] == ["EDS", "Image"]
 
 
 def test_sweep_not_endless(monkeypatch):
@@ -319,22 +328,18 @@ def test_the_energy_axis_is_still_reported_absent(monkeypatch):
 # --- the live survey FEMTUS requires ------------------------------------
 
 
-def test_a_live_survey_is_running_when_the_acquisition_starts(monkeypatch):
-    """FEMTUS refuses Scan/Start without one.
+def test_no_raster_of_our_own_is_started(monkeypatch):
+    """FEMTUS drives its own scan for the survey.
 
-    Measured on the F200: HTTP 400 with
-    {'Except': 'Survey live image is not available.'}. Its Region is defined
-    against the survey image, so without a live raster there is no frame for a
-    point to be a point in.
+    Running a HAADF live view alongside is two things competing for the scan
+    generator, and it demonstrably did not satisfy FEMTUS anyway.
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     detector = _FakeDetector()
-    control = _control(eds, femtus, detector=detector)
-    femtus.observer = lambda: detector.live
+    _acquire(_control(eds, femtus, detector=detector), eds, femtus,
+             monkeypatch=monkeypatch)
 
-    _acquire(control, eds, femtus, monkeypatch=monkeypatch)
-
-    assert femtus.observed_at_start is True, "no live survey when start was called"
+    assert "livestart" not in detector.calls
 
 
 def test_the_beam_is_unblanked_for_the_acquisition(monkeypatch):
@@ -349,26 +354,43 @@ def test_the_beam_is_unblanked_for_the_acquisition(monkeypatch):
     assert control.unblanked is False, "left the beam unblanked"
 
 
-def test_the_survey_is_stopped_afterwards(monkeypatch):
-    """A live raster left running keeps irradiating and holds the detector."""
-    eds, femtus = _FakeEDS(), _FakeFemtus()
-    detector = _FakeDetector()
-    _acquire(_control(eds, femtus, detector=detector), eds, femtus,
-             monkeypatch=monkeypatch)
-
-    assert detector.live is False
-    assert detector.calls.count("livestop") == 1
-
-
-def test_the_survey_is_stopped_even_when_the_acquisition_fails(monkeypatch):
-    """The failure path is the one that matters: an exception must not leave
-    the beam rastering over the specimen unattended."""
+def test_the_beam_is_reblanked_when_the_acquisition_fails(monkeypatch):
+    """An exception must not leave the beam on the specimen unattended."""
     eds = _FakeEDS()
     femtus = _FakeFemtus(start_reply={"Version": "1.0.0"})   # no AcquisitionID
-    detector = _FakeDetector()
+    control = _control(eds, femtus)
 
     with pytest.raises(RuntimeError, match="AcquisitionID"):
-        _acquire(_control(eds, femtus, detector=detector), eds, femtus,
-                 monkeypatch=monkeypatch)
+        _acquire(control, eds, femtus, monkeypatch=monkeypatch)
 
-    assert detector.live is False, "left the survey running after a failure"
+    assert control.unblanked is False, "left the beam unblanked after a failure"
+
+
+def test_a_refused_start_reports_what_was_sent(monkeypatch):
+    """FEMTUS answers a bad request with a 400 and a one-line Except that does
+    not say what it objected to.
+
+    Each round trip to find out costs a walk to the instrument, and three have
+    been spent that way already. The payload belongs in the error.
+    """
+    class _Refusing(_FakeFemtus):
+        class _Acq(_FakeFemtus._Acq):
+            def start(self, param):
+                raise ConnectionError(
+                    "Http status= 400 content={'Except': 'Survey live image "
+                    "is not available.'}"
+                )
+
+        @property
+        def acquisition(self):
+            return self._Acq(self)
+
+    eds, femtus = _FakeEDS(), _Refusing()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
+
+    text = str(excinfo.value)
+    assert "Survey live image" in text, "lost the instrument's own reason"
+    assert "'Detectors': ['EDS', 'Image']" in text, "did not report the payload"
+    assert "Shape" in text, "did not report the region"

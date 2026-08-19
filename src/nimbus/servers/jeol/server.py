@@ -957,30 +957,32 @@ class JEOLControl:
             "Shape": "Point",
         }
 
-        # A LIVE SURVEY MUST BE RUNNING.
+        # FEMTUS PRODUCES ITS OWN SURVEY. WE DO NOT SUPPLY ONE.
         #
-        # FEMTUS refused Scan/Start with HTTP 400 and
-        # {'Except': 'Survey live image is not available.'} until this was
-        # added, measured on the F200 on 2026-08-19. Its Region is defined
-        # against the survey image, which is why get_detectors() reports "EDS"
-        # *and* "Image": without a live raster there is no frame for a point to
-        # be a point *in*.
+        # Scan/Start was refused with HTTP 400 and {'Except': 'Survey live image
+        # is not available.'} both with and without a HAADF live raster running
+        # on our side (measured on the F200, 2026-08-19). So "survey live image"
+        # is not the TEM's live view: it is FEMTUS's own ``Image`` detector,
+        # which ``get_detectors()`` reports alongside ``EDS``.
         #
-        # It also means the positioning here is **FEMTUS's**, not
-        # _beam_m_to_scan_px's. This drives the scan generator only far enough
-        # to give FEMTUS a survey; where the spectrum comes from is decided by
-        # the Region above, in whatever coordinate space FEMTUS uses. Those are
-        # two different mappings and only the read-back tells us they agree.
-        det, _name = self._haadf()
-        rows, cols_ = int(shape[0]), int(shape[1])
-        self._require_ok(
-            det.set_imaging_area(Width=cols_, Height=rows),
-            "set_imaging_area(%d, %d)" % (cols_, rows),
-        )
-        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+        # Asking for both in one request is what the instrument's own last-used
+        # configuration does — captured live from ``get_settings()``:
+        #
+        #     "Detectors": ["EDS", "Image"],
+        #     "Region": {"Left": 863, "Top": 676, "Width": 1, "Height": 1,
+        #                "Shape": "Point"}
+        #
+        # That is a real point-EDS acquisition on this machine, so the detector
+        # list is copied from evidence rather than reasoned about.
+        #
+        # It also settles where the beam goes: **FEMTUS positions this**, from
+        # the Region, in FEMTUS's coordinate space. Not
+        # ``_beam_m_to_scan_px``. Driving our own raster here would be two
+        # things competing for the scan generator, and did not help.
+        DETECTORS = ["EDS", "Image"]
 
         payload = {
-            "Detectors": ["EDS"],
+            "Detectors": DETECTORS,
             "Region": requested_region,
             "Conditions": {
                 # Sweep with Count 1, not Endless: the vendor's own stop()
@@ -998,11 +1000,22 @@ class JEOLControl:
             },
         }
 
-        # The survey stays live for the whole acquisition, not just the start
-        # call, and the beam stays unblanked for the same span — a blanked beam
-        # yields an empty spectrum that archives exactly like a real one.
-        with self._beam_unblanked(), self._live_survey(det):
-            started = femtus.acquisition.start(payload)
+        # The beam is unblanked for the whole acquisition. It never was: a
+        # blanked beam yields an empty spectrum that archives exactly like a
+        # real one, and nothing downstream could tell the difference.
+        with self._beam_unblanked():
+            try:
+                started = femtus.acquisition.start(payload)
+            except Exception as exc:
+                # The payload, in the failure. FEMTUS answers a bad request
+                # with a 400 and a one-line Except that does not say what it
+                # objected to, and each round trip to find out costs a walk to
+                # the instrument. Three have been spent that way already.
+                raise RuntimeError(
+                    "FEMTUS refused Scan/Start (%s: %s). Sent: %r"
+                    % (type(exc).__name__, exc, payload)
+                ) from exc
+
             acquisition_id = (started or {}).get("AcquisitionID")
             if not acquisition_id:
                 raise RuntimeError(
@@ -1031,38 +1044,6 @@ class JEOLControl:
         # Unit), which is the likely source — but reading it as eV without
         # confirming the unit would fabricate the axis this deliberately omits.
         return counts, None, None
-
-    #: How long to let the live raster settle before FEMTUS is asked whether a
-    #: survey exists. livestart() returns immediately; the feed does not.
-    _SURVEY_SETTLE_S = 0.5
-
-    @contextlib.contextmanager
-    def _live_survey(self, det):
-        """Run the live scan for the duration, then stop it.
-
-        FEMTUS defines its acquisition Region against the survey image and
-        refuses Scan/Start without one — HTTP 400, ``{'Except': 'Survey live
-        image is not available.'}``, measured on the F200.
-
-        Always stopped, including on the failure path. A live raster left
-        running keeps irradiating the specimen and occupies the detector for
-        whoever acquires next, which for unattended operation is the difference
-        between a session and a ruined sample.
-        """
-        import time
-
-        det.livestart()
-        try:
-            time.sleep(self._SURVEY_SETTLE_S)
-            yield
-        finally:
-            try:
-                det.livestop()
-            except Exception as exc:
-                # Do not mask the real failure with a teardown error, but do
-                # not hide it either: a scan that would not stop matters.
-                print("[WARN] livestop() failed after EDS: %s: %s"
-                      % (type(exc).__name__, exc))
 
     def _wait_for_eds(self, femtus, dwell_s):
         """Block until FEMTUS reports the acquisition finished."""
