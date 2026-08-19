@@ -44,23 +44,29 @@ class _Server:
     def __init__(self, lock=None):
         self.lock = lock or RunLock()
         self._stop = threading.Event()
-        self.port = self._free_port()
+        #: Set once the socket is bound and ``port`` is readable. Replaces a
+        #: sleep, which was both slower and not a guarantee.
+        self._ready = threading.Event()
+        self.port: int | None = None
         self._thread = threading.Thread(target=self._serve, daemon=True)
-
-    @staticmethod
-    def _free_port() -> int:
-        context = zmq.Context.instance()
-        sock = context.socket(zmq.REP)
-        sock.bind("tcp://127.0.0.1:*")
-        endpoint = sock.getsockopt(zmq.LAST_ENDPOINT).decode()
-        sock.close(0)
-        return int(endpoint.rsplit(":", 1)[-1])
 
     def _serve(self):
         context = zmq.Context.instance()
         sock = context.socket(zmq.REP)
         sock.setsockopt(zmq.LINGER, 0)
-        sock.bind(f"tcp://127.0.0.1:{self.port}")
+
+        # Bind to an OS-assigned port and **keep** it. The obvious version —
+        # bind to :*, read the port, close, then rebind later — leaves a window
+        # in which another test's OS-assigned port lands on the same number.
+        # That made this file fail roughly one run in four under the full
+        # suite while passing every time in isolation, which is the worst
+        # failure mode a test can have: it trains people to re-run rather than
+        # to look.
+        sock.bind("tcp://127.0.0.1:*")
+        self.port = int(
+            sock.getsockopt(zmq.LAST_ENDPOINT).decode().rsplit(":", 1)[-1]
+        )
+        self._ready.set()
         poller = zmq.Poller()
         poller.register(sock, zmq.POLLIN)
         try:
@@ -81,7 +87,7 @@ class _Server:
 
     def __enter__(self):
         self._thread.start()
-        time.sleep(0.2)
+        assert self._ready.wait(timeout=5), "the test server never bound"
         return self
 
     def __exit__(self, *_exc):

@@ -28,7 +28,7 @@ from ...microscopes.types import (
     HAADFFrame,
 )
 from ...runs import Sink, run_context
-from ...runs.storage import archived_run
+from ...runs.storage import archived_run, warn_save_dir_deprecated
 
 
 @dataclass(slots=True)
@@ -79,6 +79,9 @@ def run_point_eds(
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    if save_dir is not None:
+        warn_save_dir_deprecated("point_eds")
 
     with archived_run(
         "point_eds",

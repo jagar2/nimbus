@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -274,3 +275,30 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
     path = archive.directory / MANIFEST_NAME
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return path
+
+
+def warn_save_dir_deprecated(experiment: str) -> None:
+    """Announce that ``save_dir`` is superseded, once per run.
+
+    It writes a quantem ``.zip`` and predates the NXem work. Since 2026-08-19
+    every experiment archives by default, so ``save_dir`` is a second and
+    weaker output path: no instrument state beyond what quantem's metadata
+    dictionary holds, no sample identity usable as a catalog key, no
+    conventions block, and nothing a NeXus reader can open.
+
+    Kept working rather than removed — something outside this repository may
+    depend on it, and the cost of keeping it is one warning. Emitted from the
+    experiment entry point rather than at each write, so a particle loop over
+    two hundred particles says this once.
+    """
+    warnings.warn(
+        f"save_dir is deprecated in {experiment} and will be removed. Every "
+        "experiment now archives to NIMBUS_DATA_ROOT as NXem by default — a "
+        "Zarr working store, a packaged .nxs, a preview and a manifest. The "
+        "quantem .zip that save_dir writes carries no sample identity, no "
+        "conventions block and no per-event instrument state, so it cannot be "
+        "deposited in a catalog or read by a NeXus tool. Drop save_dir, or "
+        "pass data_root= to choose where the archive goes.",
+        DeprecationWarning,
+        stacklevel=3,
+    )

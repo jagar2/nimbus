@@ -57,7 +57,7 @@ from ...microscopes.capabilities import (
 )
 from ...microscopes.types import HAADFFrame, StagePosition
 from ...runs import Sink, run_context, with_retries
-from ...runs.storage import archived_run
+from ...runs.storage import archived_run, warn_save_dir_deprecated
 from ...runs.resume import discontinuity_record, read_resume_state
 from ...workflows.stage_alignment import AlignmentResult, align_to_reference
 
@@ -185,6 +185,9 @@ def run_tilt_series(
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    if save_dir is not None:
+        warn_save_dir_deprecated("tilt_series")
 
     if not isinstance(microscope, Tiltable):
         raise TypeError("run_tilt_series requires a Tiltable microscope.")

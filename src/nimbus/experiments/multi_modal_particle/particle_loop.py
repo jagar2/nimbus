@@ -36,7 +36,7 @@ from ...microscopes.types import (
 )
 from ...processing.particle_finding import ParticleFinding
 from ...runs import Sink, run_context, with_retries
-from ...runs.storage import archived_run
+from ...runs.storage import archived_run, warn_save_dir_deprecated
 
 
 @dataclass(slots=True)
@@ -251,6 +251,9 @@ def run_particle_loop(
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    if save_dir is not None:
+        warn_save_dir_deprecated("particle_loop")
 
     if run_eds and not isinstance(microscope, EDSSpectrometer):
         raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")

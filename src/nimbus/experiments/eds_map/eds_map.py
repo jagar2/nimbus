@@ -22,7 +22,7 @@ from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import EDSMapper, STEMImager
 from ...microscopes.types import EDSMap
 from ...runs import Sink, run_context
-from ...runs.storage import archived_run
+from ...runs.storage import archived_run, warn_save_dir_deprecated
 from ...workflows.eds_map_scan import eds_map_scan
 
 
@@ -69,6 +69,9 @@ def run_eds_map(
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    if save_dir is not None:
+        warn_save_dir_deprecated("eds_map")
 
     with archived_run(
         "eds_map",
