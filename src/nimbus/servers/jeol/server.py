@@ -956,45 +956,72 @@ class JEOLControl:
             "Points": None,
             "Shape": "Point",
         }
-        started = femtus.acquisition.start(
-            {
-                "Detectors": ["EDS"],
-                "Region": requested_region,
-                "Conditions": {
-                    # Sweep with Count 1, not Endless: the vendor's own stop()
-                    # documentation says an Endless acquisition never completes
-                    # until stopped, which for an unattended run means never.
-                    "CollectionMode": {"Mode": "Sweep", "Count": 1},
-                    "DwellTime": dwell_s,
-                    "IsPlayback": False,
-                    "PixelResolution": 1,
-                },
-                "DriftCorrection": {
-                    "Type": "None",
-                    "Interval": 1,
-                    "CorrectionRegion": None,
-                },
-            }
+
+        # A LIVE SURVEY MUST BE RUNNING.
+        #
+        # FEMTUS refused Scan/Start with HTTP 400 and
+        # {'Except': 'Survey live image is not available.'} until this was
+        # added, measured on the F200 on 2026-08-19. Its Region is defined
+        # against the survey image, which is why get_detectors() reports "EDS"
+        # *and* "Image": without a live raster there is no frame for a point to
+        # be a point *in*.
+        #
+        # It also means the positioning here is **FEMTUS's**, not
+        # _beam_m_to_scan_px's. This drives the scan generator only far enough
+        # to give FEMTUS a survey; where the spectrum comes from is decided by
+        # the Region above, in whatever coordinate space FEMTUS uses. Those are
+        # two different mappings and only the read-back tells us they agree.
+        det, _name = self._haadf()
+        rows, cols_ = int(shape[0]), int(shape[1])
+        self._require_ok(
+            det.set_imaging_area(Width=cols_, Height=rows),
+            "set_imaging_area(%d, %d)" % (cols_, rows),
         )
-        acquisition_id = (started or {}).get("AcquisitionID")
-        if not acquisition_id:
-            raise RuntimeError(
-                "FEMTUS did not return an AcquisitionID from Scan/Start: %r. "
-                "Nothing was acquired." % (started,)
-            )
+        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
 
-        # What FEMTUS actually accepted, against what was asked for. This is
-        # the read-back that settles the two open units questions above.
-        try:
-            actual = femtus.acquisition.get_settings()
-            print(
-                "[INFO] eds requested region=%r dwell=%r; FEMTUS reports %r"
-                % (requested_region, dwell_s, actual)
-            )
-        except Exception as exc:  # never fail an acquisition over a log line
-            print("[WARN] could not read back acquisition settings: %s" % (exc,))
+        payload = {
+            "Detectors": ["EDS"],
+            "Region": requested_region,
+            "Conditions": {
+                # Sweep with Count 1, not Endless: the vendor's own stop()
+                # documentation says an Endless acquisition never completes
+                # until stopped, which for an unattended run means never.
+                "CollectionMode": {"Mode": "Sweep", "Count": 1},
+                "DwellTime": dwell_s,
+                "IsPlayback": False,
+                "PixelResolution": 1,
+            },
+            "DriftCorrection": {
+                "Type": "None",
+                "Interval": 1,
+                "CorrectionRegion": None,
+            },
+        }
 
-        self._wait_for_eds(femtus, dwell_s)
+        # The survey stays live for the whole acquisition, not just the start
+        # call, and the beam stays unblanked for the same span — a blanked beam
+        # yields an empty spectrum that archives exactly like a real one.
+        with self._beam_unblanked(), self._live_survey(det):
+            started = femtus.acquisition.start(payload)
+            acquisition_id = (started or {}).get("AcquisitionID")
+            if not acquisition_id:
+                raise RuntimeError(
+                    "FEMTUS did not return an AcquisitionID from Scan/Start: "
+                    "%r. Nothing was acquired." % (started,)
+                )
+
+            # What FEMTUS actually accepted, against what was asked for. This
+            # is the read-back that settles the open units questions above.
+            try:
+                actual = femtus.acquisition.get_settings()
+                print(
+                    "[INFO] eds requested region=%r dwell=%r; FEMTUS reports %r"
+                    % (requested_region, dwell_s, actual)
+                )
+            except Exception as exc:  # never fail an acquisition over a log line
+                print("[WARN] could not read back acquisition settings: %s" % (exc,))
+
+            self._wait_for_eds(femtus, dwell_s)
 
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         counts = self._spectrum_from_result(femtus, result)
@@ -1004,6 +1031,38 @@ class JEOLControl:
         # Unit), which is the likely source — but reading it as eV without
         # confirming the unit would fabricate the axis this deliberately omits.
         return counts, None, None
+
+    #: How long to let the live raster settle before FEMTUS is asked whether a
+    #: survey exists. livestart() returns immediately; the feed does not.
+    _SURVEY_SETTLE_S = 0.5
+
+    @contextlib.contextmanager
+    def _live_survey(self, det):
+        """Run the live scan for the duration, then stop it.
+
+        FEMTUS defines its acquisition Region against the survey image and
+        refuses Scan/Start without one — HTTP 400, ``{'Except': 'Survey live
+        image is not available.'}``, measured on the F200.
+
+        Always stopped, including on the failure path. A live raster left
+        running keeps irradiating the specimen and occupies the detector for
+        whoever acquires next, which for unattended operation is the difference
+        between a session and a ruined sample.
+        """
+        import time
+
+        det.livestart()
+        try:
+            time.sleep(self._SURVEY_SETTLE_S)
+            yield
+        finally:
+            try:
+                det.livestop()
+            except Exception as exc:
+                # Do not mask the real failure with a teardown error, but do
+                # not hide it either: a scan that would not stop matters.
+                print("[WARN] livestop() failed after EDS: %s: %s"
+                      % (type(exc).__name__, exc))
 
     def _wait_for_eds(self, femtus, dwell_s):
         """Block until FEMTUS reports the acquisition finished."""

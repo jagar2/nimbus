@@ -13,6 +13,8 @@ metadata, or comes from the wrong place, archives exactly like a real one.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 zmq = pytest.importorskip("zmq", reason="the server module imports pyzmq")
@@ -66,6 +68,9 @@ class _FakeFemtus:
         self._always_running = always_running
         self._counts = counts
         self.requested_clump: str | None = None
+        #: Set by a test to capture instrument state at the moment of start.
+        self.observer = None
+        self.observed_at_start = None
         # Per instance, never patched onto the class: _Acq is shared, so a
         # class-level patch leaks into every later test in the file.
         self.start_reply = start_reply if start_reply is not None else {
@@ -79,6 +84,8 @@ class _FakeFemtus:
         def start(self, param):
             self._outer.calls.append("start")
             self._outer.started = param
+            if self._outer.observer is not None:
+                self._outer.observed_at_start = self._outer.observer()
             return self._outer.start_reply
 
         def stop(self):
@@ -106,7 +113,32 @@ class _FakeFemtus:
         return self._counts
 
 
-def _control(eds, femtus, pixel_size=1e-9, shape=(512, 512)):
+class _FakeDetector:
+    """The scan detector, recording when the live survey ran."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.live = False
+        self.live_while_started = None
+
+    def set_imaging_area(self, Width, Height):
+        self.calls.append("imaging_area")
+        return {"status": "OK"}
+
+    def set_scanmode(self, mode):
+        self.calls.append(f"scanmode({mode})")
+        return {"status": "OK"}
+
+    def livestart(self):
+        self.calls.append("livestart")
+        self.live = True
+
+    def livestop(self):
+        self.calls.append("livestop")
+        self.live = False
+
+
+def _control(eds, femtus, pixel_size=1e-9, shape=(512, 512), detector=None):
     control = JEOLControl.__new__(JEOLControl)
     control.model = "f200"
     control.offline = False
@@ -114,6 +146,24 @@ def _control(eds, femtus, pixel_size=1e-9, shape=(512, 512)):
     control._pixel_size_m = lambda s: pixel_size
     control._EDS_POLL_INTERVAL_S = 0.0
     control._EDS_POLL_GRACE_S = 1.0
+    control._SURVEY_SETTLE_S = 0.0
+
+    control.detector = detector or _FakeDetector()
+    control._haadf = lambda: (control.detector, "HAADF")
+
+    # The blanker has its own tests; here it only has to be a context manager,
+    # and the assertion is that the EDS path enters it at all.
+    control.unblanked = False
+
+    @contextlib.contextmanager
+    def _unblanked():
+        control.unblanked = True
+        try:
+            yield
+        finally:
+            control.unblanked = False
+
+    control._beam_unblanked = _unblanked
     return control
 
 
@@ -264,3 +314,61 @@ def test_the_energy_axis_is_still_reported_absent(monkeypatch):
     counts, dispersion, offset = _control(eds, femtus).acquire_eds((0.0, 0.0), 5.0)
     assert counts is not None
     assert dispersion is None and offset is None
+
+
+# --- the live survey FEMTUS requires ------------------------------------
+
+
+def test_a_live_survey_is_running_when_the_acquisition_starts(monkeypatch):
+    """FEMTUS refuses Scan/Start without one.
+
+    Measured on the F200: HTTP 400 with
+    {'Except': 'Survey live image is not available.'}. Its Region is defined
+    against the survey image, so without a live raster there is no frame for a
+    point to be a point in.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    detector = _FakeDetector()
+    control = _control(eds, femtus, detector=detector)
+    femtus.observer = lambda: detector.live
+
+    _acquire(control, eds, femtus, monkeypatch=monkeypatch)
+
+    assert femtus.observed_at_start is True, "no live survey when start was called"
+
+
+def test_the_beam_is_unblanked_for_the_acquisition(monkeypatch):
+    """A blanked beam gives an empty spectrum that archives like a real one."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+    femtus.observer = lambda: control.unblanked
+
+    _acquire(control, eds, femtus, monkeypatch=monkeypatch)
+
+    assert femtus.observed_at_start is True, "acquired through a blanked beam"
+    assert control.unblanked is False, "left the beam unblanked"
+
+
+def test_the_survey_is_stopped_afterwards(monkeypatch):
+    """A live raster left running keeps irradiating and holds the detector."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    detector = _FakeDetector()
+    _acquire(_control(eds, femtus, detector=detector), eds, femtus,
+             monkeypatch=monkeypatch)
+
+    assert detector.live is False
+    assert detector.calls.count("livestop") == 1
+
+
+def test_the_survey_is_stopped_even_when_the_acquisition_fails(monkeypatch):
+    """The failure path is the one that matters: an exception must not leave
+    the beam rastering over the specimen unattended."""
+    eds = _FakeEDS()
+    femtus = _FakeFemtus(start_reply={"Version": "1.0.0"})   # no AcquisitionID
+    detector = _FakeDetector()
+
+    with pytest.raises(RuntimeError, match="AcquisitionID"):
+        _acquire(_control(eds, femtus, detector=detector), eds, femtus,
+                 monkeypatch=monkeypatch)
+
+    assert detector.live is False, "left the survey running after a failure"
