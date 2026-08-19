@@ -1521,3 +1521,44 @@ def test_setting_the_blanker_is_no_longer_excluded_but_the_rest_still_is():
         "Apt3.SelectKind",
     ):
         assert still_excluded in EXCLUDED_CALLS
+
+
+def test_closing_the_client_releases_the_instrument():
+    """Nothing released the lock until 2026-08-19, and the lease is 5 minutes.
+
+    ``RunLock.require`` claims a free instrument implicitly on the first write,
+    so every acquisition took ownership and never gave it back. A second run in
+    the same session was refused as an interleaving attempt — by the same
+    person, at the same machine, with a different process id. Found on the
+    instrument, not in a test.
+    """
+    sent = []
+
+    class _Recording(InProcessTransport):
+        def send(self, message):
+            sent.append(message.get("type"))
+            return super().send(message)
+
+        def close(self):
+            self.send({"type": "release_lock"})
+
+    mic = F200Microscope(
+        _Recording(_handlers(release_lock=lambda msg: {"released": True}))
+    )
+    mic.close()
+
+    assert "release_lock" in sent
+
+
+def test_the_client_is_a_context_manager():
+    """So a script cannot forget, which is how this happened."""
+    released = []
+
+    class _Recording(InProcessTransport):
+        def close(self):
+            released.append(True)
+
+    with F200Microscope(_Recording(_handlers())) as mic:
+        assert mic.gun_type is not None
+
+    assert released == [True]

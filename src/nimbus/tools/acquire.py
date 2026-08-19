@@ -78,18 +78,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 3
 
+    # Released on every path, including the failure one. The lease runs for
+    # five minutes, so a run that exits without releasing locks the instrument
+    # against its own operator — the refusal names a different process id
+    # belonging to the same person at the same machine, which is a confusing
+    # way to discover a missing close().
     try:
-        result = run_single_frame(
-            microscope,
-            sample_id=args.sample_id,
-            dwell=args.dwell,
-            shape=(args.shape, args.shape),
-            insert_detector=not args.no_insert,
-            data_root=args.data_root,
-        )
-    except (ValueError, RuntimeError) as exc:
-        print(f"acquisition refused: {exc}")
-        return 1
+        try:
+            result = run_single_frame(
+                microscope,
+                sample_id=args.sample_id,
+                dwell=args.dwell,
+                shape=(args.shape, args.shape),
+                insert_detector=not args.no_insert,
+                data_root=args.data_root,
+            )
+        except (ValueError, RuntimeError) as exc:
+            print(f"acquisition refused: {exc}")
+            if "LockError" in str(exc) or "in use by" in str(exc):
+                print(
+                    "\nIf that holder is a run of yours that has already "
+                    "finished, it did not release. The lease expires on its "
+                    "own after five minutes, or restart the server."
+                )
+            return 1
+    finally:
+        microscope.close()
 
     frame = result.haadf
     print(f"run       : {result.run_id}")

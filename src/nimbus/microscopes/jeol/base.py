@@ -149,6 +149,32 @@ class JEOLMicroscopeBase:
         reply = self._transport.send({"type": msg_type, **kwargs})
         return reply.get("reply_data")
 
+    # --- ownership --------------------------------------------------------
+
+    def close(self) -> None:
+        """Release the instrument and drop the connection.
+
+        **Not optional in practice.** ``RunLock.require`` claims a free
+        instrument implicitly on the first write, and the lease runs for five
+        minutes. Nothing released it until 2026-08-19, so every acquisition
+        locked the microscope for five minutes after it finished and a second
+        run in the same session was refused as an interleaving attempt — by the
+        same person, at the same machine, with a different process id.
+
+        Best-effort by way of the transport, which releases before closing the
+        socket. Safe to call twice, and safe on a transport that has no lock.
+        """
+        transport = getattr(self, "_transport", None)
+        closer = getattr(transport, "close", None)
+        if closer is not None:
+            closer()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.close()
+
     # --- identity -------------------------------------------------------
 
     def verify_model(self) -> dict[str, Any]:
