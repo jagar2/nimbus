@@ -247,7 +247,11 @@ def test_the_survey_comes_back_with_the_spectrum(monkeypatch):
         _control(eds, femtus), eds, femtus, monkeypatch=monkeypatch
     )
 
-    assert counts == (1, 2, 3, 4)
+    # Normalised to a real 1-D array by the server. The first spectrum this
+    # path retrieved arrived as something numpy made 0-dimensional, which then
+    # raised IndexError deep inside the NXem writer asking for shape[-1].
+    assert list(counts) == [1, 2, 3, 4]
+    assert counts.ndim == 1
     assert survey.shape == (512, 512)
     # The MDP reports its own PixelsPerMeter — 5120 at a 1024 raster, the same
     # 4 um field the TEM detector reports as 2560 at 512. Reading the TEM's
@@ -431,7 +435,7 @@ def test_an_acquisition_that_will_not_stop_is_stopped_and_its_data_kept():
         )
 
     assert femtus.stopped, "left the spectrometer running"
-    assert counts == (1, 2, 3, 4), "discarded the spectrum it had collected"
+    assert list(counts) == [1, 2, 3, 4], "discarded the spectrum it had collected"
     assert ending == "stopped"
 
 
@@ -646,3 +650,41 @@ def test_a_blanker_that_will_not_unblank_refuses_rather_than_acquiring(monkeypat
 
     with pytest.raises(RuntimeError, match="will not unblank"):
         _acquire(control, eds, femtus, monkeypatch=monkeypatch)
+
+
+# --- what the clump accessor actually returns ----------------------------
+
+
+@pytest.mark.parametrize("returned", [7, 7.0, "spectrum"])
+def test_a_scalar_from_the_clump_accessor_is_refused(returned):
+    """It reached the NXem writer as a 0-d array and raised IndexError there.
+
+    The accessor is named "num_array" but does not guarantee one, and a scalar
+    dressed as a spectrum is worse than a refusal: it gets most of the way to
+    an archive before anything notices.
+    """
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="scalar|non-numeric"):
+        JEOLControl._as_counts(returned)
+
+
+def test_a_dict_is_unwrapped_by_its_data_key():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    assert list(JEOLControl._as_counts({"Data": [1, 2, 3]})) == [1, 2, 3]
+
+
+def test_a_dict_with_no_data_key_reports_the_keys_it_had():
+    """So the next run says how to read it instead of guessing a dtype."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="Alpha"):
+        JEOLControl._as_counts({"Alpha": 1, "Beta": 2})
+
+
+def test_a_single_value_is_not_a_spectrum():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="channels"):
+        JEOLControl._as_counts([42])

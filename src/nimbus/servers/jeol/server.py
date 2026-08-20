@@ -1508,7 +1508,7 @@ class JEOLControl:
 
             for clump_id in clump_ids:
                 try:
-                    return femtus.get_clump_num_array(clump_id)
+                    return self._as_counts(femtus.get_clump_num_array(clump_id))
                 except Exception as exc:
                     attempts.append(
                         "%s -> clump %s: %s: %s"
@@ -1519,6 +1519,53 @@ class JEOLControl:
             "could not turn result entity %s into counts. Tried: %s"
             % (entity_id, "; ".join(attempts))
         )
+
+    @staticmethod
+    def _as_counts(value):
+        """Whatever the clump accessor returns -> a 1-D array of counts.
+
+        The first spectrum this path retrieved arrived as something numpy
+        wrapped into a **0-dimensional** array, which then raised
+        ``IndexError: tuple index out of range`` deep inside the NXem writer
+        asking for ``shape[-1]``. The name says "num_array" but the accessor
+        does not guarantee one, and a scalar dressed as a spectrum is worse
+        than a refusal: it reaches the archive before anything notices.
+
+        Refuses with the type and a truncated repr rather than coercing. If
+        this is a dict or a byte buffer the shape of it decides how to read it,
+        and guessing a dtype would produce a plausible spectrum of noise.
+        """
+        import numpy as np
+
+        # A container that plainly holds the numbers.
+        if isinstance(value, dict):
+            for key in ("Data", "data", "Values", "values", "Counts", "counts"):
+                if key in value:
+                    return JEOLControl._as_counts(value[key])
+            raise RuntimeError(
+                "the clump accessor returned a dict with no recognised data "
+                "key. Keys: %r" % (sorted(value),)
+            )
+
+        array = np.asarray(value)
+        if array.ndim == 0:
+            raise RuntimeError(
+                "the clump accessor returned a scalar, not a spectrum: "
+                "type=%s repr=%.200r" % (type(value).__name__, value)
+            )
+        array = array.ravel()
+        if array.size < 2:
+            raise RuntimeError(
+                "the clump accessor returned %d value(s); a spectrum needs "
+                "channels. type=%s repr=%.200r"
+                % (array.size, type(value).__name__, value)
+            )
+        if not np.issubdtype(array.dtype, np.number):
+            raise RuntimeError(
+                "the clump accessor returned a non-numeric array of dtype %s. "
+                "repr=%.200r" % (array.dtype, value)
+            )
+        return array
 
     def _spectrum_from_result(self, femtus, result):
         """Pull the counts out of a Scan/Acquisition result.

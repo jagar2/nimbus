@@ -366,6 +366,12 @@ def _energy_axis(spectrum: Any, channels: int) -> tuple[Any, str | None]:
 
 def _spectrum_0d(spectrum: Any) -> Group:
     counts = np.asarray(getattr(spectrum, "counts", spectrum))
+    if counts.ndim == 0:
+        raise ValueError(
+            "the EDS spectrum has no channels — its counts are a scalar "
+            f"({counts!r}). A spectrum with no axis cannot be written, and "
+            "writing it as one would archive a single number as a measurement."
+        )
     energy, units = _energy_axis(spectrum, counts.shape[-1])
     return nxdata(
         "intensity",
