@@ -1128,12 +1128,15 @@ class JEOLControl:
                 det, rows, cols, survey_dwell_us
             )
 
-            counts = self._femtus_acquire(
+            counts, ending = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=dwell_s,
                 detectors=["EDS"], label="point",
             )
 
-        return counts, None, None, survey, survey_pixel_size
+        # ``ending`` travels with the data. A spectrum cut short by a timeout
+        # is a different measurement from one that ran to term, and the counts
+        # alone cannot say which it was.
+        return counts, None, None, survey, survey_pixel_size, ending
 
     @staticmethod
     def _fraction_to_pixel(fraction, shape):
@@ -1298,31 +1301,52 @@ class JEOLControl:
         except Exception as exc:  # never fail an acquisition over a log line
             print("[WARN] could not read back acquisition settings: %s" % (exc,))
 
-        self._wait_for_eds(femtus, dwell_s)
+        ending = self._wait_for_eds(femtus, dwell_s)
         result = eds.acquisition.get_acquisition_result(acquisition_id)
-        return self._spectrum_from_result(femtus, result)
+        return self._spectrum_from_result(femtus, result), ending
 
     def _wait_for_eds(self, femtus, dwell_s):
-        """Block until FEMTUS reports the acquisition finished."""
+        """Wait for the acquisition, stopping it if it will not stop itself.
+
+        Returns ``"completed"`` or ``"stopped"``.
+
+        **Stopping is a normal ending here, not a failure.** The F200 kept
+        AcquisitionRunning true 65 seconds after a 5 second dwell, and the
+        vendor's own stop() documentation says an Endless acquisition never
+        completes until stopped — so an acquisition that outlives its dwell is
+        expected rather than exceptional, and the spectrum it produced is very
+        likely fine. Raising here discarded a real measurement and the specimen
+        exposure that bought it.
+
+        Which of the two happened is returned rather than swallowed. A spectrum
+        cut short by a timeout is not the same measurement as one that ran to
+        term, and nothing downstream could tell them apart from the counts.
+        """
         import time
 
         deadline = time.time() + float(dwell_s) + self._EDS_POLL_GRACE_S
         while time.time() < deadline:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             if not status.get("AcquisitionRunning"):
-                return
+                return "completed"
             time.sleep(self._EDS_POLL_INTERVAL_S)
 
-        # Stopping is the honest thing: leaving it running would occupy the
-        # spectrometer for the next caller and irradiate the specimen.
-        try:
-            femtus.acquisition.stop()
-        finally:
-            raise RuntimeError(
-                "EDS acquisition still running %.0fs after a %.1fs dwell; "
-                "stopped it. FEMTUS may be in Endless mode."
-                % (float(dwell_s) + self._EDS_POLL_GRACE_S, float(dwell_s))
-            )
+        print(
+            "[WARN] EDS still running %.0fs after a %.1fs dwell; stopping it "
+            "and keeping what it collected"
+            % (float(dwell_s) + self._EDS_POLL_GRACE_S, float(dwell_s))
+        )
+        femtus.acquisition.stop()
+
+        # Give the service a moment to finalise the result before it is asked
+        # for. Reading immediately after a stop is how a partial spectrum, or
+        # none at all, gets archived as a complete one.
+        for _ in range(int(5.0 / max(self._EDS_POLL_INTERVAL_S, 0.05)) + 1):
+            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            if not status.get("AcquisitionRunning"):
+                break
+            time.sleep(max(self._EDS_POLL_INTERVAL_S, 0.05))
+        return "stopped"
 
     @staticmethod
     def _spectrum_from_result(femtus, result):

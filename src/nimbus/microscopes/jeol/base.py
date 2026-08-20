@@ -26,6 +26,7 @@ while looking entirely reasonable.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -595,7 +596,15 @@ class JEOLMicroscopeBase:
                 "detector is inserted and enabled."
             )
 
-        counts, dispersion_ev, offset_ev, survey, survey_pixel_size = data
+        counts, dispersion_ev, offset_ev, survey, survey_pixel_size, ending = data
+        if ending == "stopped":
+            warnings.warn(
+                "the EDS acquisition did not end on its own and was stopped "
+                "after its dwell elapsed; the spectrum is what had been "
+                "collected by then, not necessarily a full acquisition",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         spectrum = EDSSpectrum(
             counts=counts,
             dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,

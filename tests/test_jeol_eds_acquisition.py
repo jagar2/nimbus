@@ -224,7 +224,7 @@ def test_the_survey_comes_back_with_the_spectrum(monkeypatch):
     same result. An archive holding one without the other cannot say where the
     spectrum came from."""
     eds, femtus = _FakeEDS(), _FakeFemtus()
-    counts, _d, _o, survey, pixel_size = _acquire(
+    counts, _d, _o, survey, pixel_size, _end = _acquire(
         _control(eds, femtus), eds, femtus, monkeypatch=monkeypatch
     )
 
@@ -395,16 +395,36 @@ def test_a_refused_start_reports_what_was_sent(monkeypatch):
     assert "'Shape': 'Point'" in text, "did not report the region"
 
 
-def test_an_acquisition_that_never_finishes_is_stopped_and_raised(monkeypatch):
-    """Leaving it running occupies the spectrometer and keeps irradiating."""
+def test_an_acquisition_that_will_not_stop_is_stopped_and_its_data_kept():
+    """Stopping is a normal ending, not a failure.
+
+    The F200 kept AcquisitionRunning true 65 seconds after a 5 second dwell,
+    and the vendor's own stop() says an Endless acquisition never completes
+    until stopped. Raising discarded a real measurement and the specimen
+    exposure that bought it.
+    """
     eds = _FakeEDS()
     femtus = _FakeFemtus(always_running=True)
 
-    with pytest.raises(RuntimeError, match="still running"):
-        _acquire(_control(eds, femtus), eds, femtus, dwell=0.0,
-                 monkeypatch=monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:
+        counts, _d, _o, _survey, _size, ending = _acquire(
+            _control(eds, femtus), eds, femtus, dwell=0.0, monkeypatch=mp
+        )
 
-    assert femtus.stopped
+    assert femtus.stopped, "left the spectrometer running"
+    assert counts == (1, 2, 3, 4), "discarded the spectrum it had collected"
+    assert ending == "stopped"
+
+
+def test_an_acquisition_that_ends_on_its_own_says_so(monkeypatch):
+    """The two endings are different measurements and the counts cannot say
+    which is which."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    *_rest, ending = _acquire(_control(eds, femtus), eds, femtus,
+                              monkeypatch=monkeypatch)
+
+    assert ending == "completed"
+    assert femtus.stopped is False
 
 
 def test_a_result_with_no_spectrum_names_what_it_did_contain(monkeypatch):
@@ -420,7 +440,7 @@ def test_the_energy_axis_is_still_reported_absent(monkeypatch):
     """Clump metadata carries CalibrationCoefficients, but its unit is
     unconfirmed. Reading it as eV would fabricate the axis this omits."""
     eds, femtus = _FakeEDS(), _FakeFemtus()
-    _counts, dispersion, offset, _survey, _size = _acquire(
+    _counts, dispersion, offset, _survey, _size, _end = _acquire(
         _control(eds, femtus), eds, femtus, monkeypatch=monkeypatch
     )
 
@@ -441,7 +461,7 @@ def test_the_survey_is_decoded_from_the_granted_area(monkeypatch):
     eds, femtus = _FakeEDS(), _FakeFemtus()
     mdp = _MDP(granted=(500, 400))          # what the instrument reports back
 
-    _c, _d, _o, survey, _size = _acquire(
+    _c, _d, _o, survey, _size, _end = _acquire(
         _control(eds, femtus, mdp), eds, femtus, monkeypatch=monkeypatch,
         survey_shape=(512, 512),
     )
