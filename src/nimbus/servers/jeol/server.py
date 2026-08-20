@@ -464,8 +464,35 @@ class JEOLControl:
     #: vendor's own LUT example uses.
     _MDP_SCANMODE_LUT = 4
 
+    #: Names the MDP might call its bright/annular-field detector, best first.
+    #:
+    #: **The two controllers have different namespaces.** ``detector`` reports
+    #: ``['HAADF', 'Screen Camera', 'Scan External 1', 'Scan External 2']`` on
+    #: the F200 while ``detectorext`` reports ``['ADF1', 'EXT1', 'EXT2']`` — so
+    #: asking the MDP for "HAADF" names something it has never heard of.
+    #: Measured 2026-08-20; before that this was hard-coded to the TEM's name.
+    _MDP_DETECTOR_NAMES = ("ADF1", "HAADF", "ADF", "DF", "BF")
+
+    def _mdp_detector_name(self, ext):
+        """Pick the MDP's own name for the annular-field detector.
+
+        By name from its own attached list, never by index: index 0 is whatever
+        happens to be first and differs between installations — the same reason
+        ``_haadf`` does this on the TEM side.
+        """
+        attached = list(ext.get_attached_detector())
+        for wanted in self._MDP_DETECTOR_NAMES:
+            if wanted in attached:
+                return wanted
+        raise RuntimeError(
+            "no annular-field detector among the MDP's attached detectors: %r. "
+            "Tried %r. The MDP names its detectors differently from TEM Center, "
+            "so a name that works there may not work here."
+            % (attached, list(self._MDP_DETECTOR_NAMES))
+        )
+
     @contextlib.contextmanager
-    def _mdp_session(self, channel=1, detector_name="HAADF"):
+    def _mdp_session(self, channel=1, detector_name=None):
         """Hand the beam to the MDP for the duration, then hand it back.
 
         **Restoring is not hygiene here.** ``set_mdp_enable(1)`` takes the scan
@@ -480,6 +507,8 @@ class JEOLControl:
         what was there.
         """
         ext = self._detectorext()
+        if detector_name is None:
+            detector_name = self._mdp_detector_name(ext)
         ext.assign_channel(detector_name, channel)
         assigned = ext.get_assignChannels()
         name = assigned.get(str(channel)) or assigned.get(channel)

@@ -38,11 +38,21 @@ class _Det:
 class _Ext:
     """Stands in for PyJEM.detectorext."""
 
-    def __init__(self, fail_on=None, channels=None):
+    #: What the F200's MDP actually reports, measured 2026-08-20. Deliberately
+    #: NOT the TEM's names: ``detector`` reports ['HAADF', 'Screen Camera',
+    #: 'Scan External 1', 'Scan External 2'] while ``detectorext`` reports
+    #: these. Asking the MDP for "HAADF" names something it has never heard of.
+    ATTACHED = ["ADF1", "EXT1", "EXT2"]
+
+    def __init__(self, fail_on=None, channels=None, attached=None):
         self.calls: list[str] = []
         self.mdp_enabled = None
         self._fail_on = fail_on or set()
-        self._channels = channels if channels is not None else {"1": "HAADF"}
+        self._attached = list(self.ATTACHED if attached is None else attached)
+        self._channels = channels if channels is not None else {"1": "ADF1"}
+
+    def get_attached_detector(self):
+        return list(self._attached)
 
     def assign_channel(self, name, channel):
         self.calls.append(f"assign({name},{channel})")
@@ -192,3 +202,44 @@ def test_release_mdp_reports_failure_rather_than_raising():
     ext.mdp_enabled = True
 
     assert _control(ext).release_mdp() is False
+
+
+# --- the two controllers have different detector namespaces ---------------
+
+
+def test_the_mdp_detector_is_found_by_its_own_name():
+    """``detectorext`` calls it ADF1; TEM Center calls it HAADF.
+
+    This was hard-coded to the TEM's name until 2026-08-20, so the first real
+    MDP session would have asked the controller for a detector it has never
+    heard of.
+    """
+    ext = _Ext()
+    with _control(ext)._mdp_session():
+        pass
+
+    assert "assign(ADF1,1)" in ext.calls
+
+
+def test_a_controller_with_no_annular_detector_says_what_it_had():
+    """Naming the list is the difference between a two-minute fix and another
+    trip to the instrument."""
+    ext = _Ext(attached=["EXT1", "EXT2"])
+
+    with pytest.raises(RuntimeError) as excinfo:
+        with _control(ext)._mdp_session():
+            pass
+
+    message = str(excinfo.value)
+    assert "EXT1" in message, "did not report what the MDP actually has"
+    assert "ADF1" in message, "did not report what was looked for"
+    assert ext.mdp_enabled is None, "took the scan before checking the name"
+
+
+def test_an_explicit_name_overrides_discovery():
+    """An installation whose detector is called something else entirely."""
+    ext = _Ext(attached=["WeirdName"], channels={"1": "WeirdName"})
+    with _control(ext)._mdp_session(detector_name="WeirdName"):
+        pass
+
+    assert "assign(WeirdName,1)" in ext.calls
