@@ -783,26 +783,51 @@ def test_the_descriptor_is_followed_to_the_accessor(monkeypatch):
     assert list(counts) == [1, 2, 3, 4]
 
 
-def test_the_buffer_is_read_with_the_dtype_the_descriptor_gives():
-    """ElementSize 4 and ElementType Int is <i4. Guessing would produce a
-    plausible spectrum of noise, which nothing downstream could detect."""
+def test_a_single_is_a_float_not_an_int():
+    """The bug that produced a 2048-channel spectrum summing to 2097152000.
+
+    'Single' is .NET's name for a 32-bit float, and it is what the F200
+    returns. An earlier version tested for "float" or "double" as substrings,
+    which "Single" matches neither, so the buffer was read as int32. The
+    giveaway was max=1065353216 — the int32 bit pattern of 1.0f.
+    """
     from nimbus.servers.jeol.server import JEOLControl
     import numpy as _np
 
-    raw = _np.asarray([5, 6, 7], dtype="<i4").tobytes()
-    counts = JEOLControl._as_counts(
-        raw, descriptor={"ElementSize": 4, "ElementType": "Int"}
-    )
-    assert list(counts) == [5, 6, 7]
+    descriptor = {"ElementSize": 4, "ElementType": "Single", "ElementCount": 3}
+    assert JEOLControl._numpy_dtype_for(descriptor) == "<f4"
+
+    raw = _np.asarray([1.0, 2.5, 0.0], dtype="<f4").tobytes()
+    assert list(JEOLControl._as_counts(raw, descriptor=descriptor)) == [1.0, 2.5, 0.0]
 
 
-def test_an_unreadable_element_type_refuses_rather_than_guessing():
+@pytest.mark.parametrize(
+    "name,size,expected",
+    [("Single", 4, "<f4"), ("Double", 8, "<f8"), ("Int16", 2, "<i2"),
+     ("UInt32", 4, "<u4"), ("Byte", 1, "<u1")],
+)
+def test_the_element_types_the_vendor_uses(name, size, expected):
     from nimbus.servers.jeol.server import JEOLControl
 
-    with pytest.raises(RuntimeError, match="guessing a dtype"):
-        JEOLControl._as_counts(
-            b"\x00\x01\x02", descriptor={"ElementSize": 3, "ElementType": "Odd"}
-        )
+    assert JEOLControl._numpy_dtype_for(
+        {"ElementType": name, "ElementSize": size}
+    ) == expected
+
+
+def test_an_unknown_element_type_refuses_rather_than_guessing():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="not a type this server knows"):
+        JEOLControl._numpy_dtype_for({"ElementSize": 3, "ElementType": "Odd"})
+
+
+def test_a_descriptor_that_contradicts_itself_is_refused():
+    """A known name whose ElementSize disagrees means the mapping has drifted
+    from the vendor's, and reading either way produces nonsense."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="disagrees with itself"):
+        JEOLControl._numpy_dtype_for({"ElementType": "Single", "ElementSize": 8})
 
 
 def test_the_accessor_arguments_come_from_its_own_signature():

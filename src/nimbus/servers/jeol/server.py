@@ -1741,6 +1741,62 @@ class JEOLControl:
         # Unknown: try the shapes the rest of this API uses.
         return [(clump_id,), (clump_id, 0, max(count - 1, 0)), (clump_id, count)]
 
+    #: FEMTUS ElementType -> numpy dtype. **Named, not inferred.**
+    #:
+    #: The F200 returns ``'Single'`` for a spectrum: .NET's name for a 32-bit
+    #: float. An earlier version tested for "float" or "double" as substrings,
+    #: which "Single" matches neither, so a float32 buffer was read as int32
+    #: and a 2048-channel spectrum summed to 2097152000 — with a maximum of
+    #: 1065353216, which is the int32 bit pattern of 1.0f and the giveaway.
+    #:
+    #: A table of names the vendor actually uses, because the failure mode of
+    #: guessing is a spectrum full of plausible numbers that mean nothing.
+    _ELEMENT_DTYPES = {
+        "single": "f4",
+        "float": "f4",
+        "double": "f8",
+        "byte": "u1",
+        "sbyte": "i1",
+        "int16": "i2", "short": "i2",
+        "uint16": "u2", "ushort": "u2",
+        "int32": "i4", "int": "i4",
+        "uint32": "u4", "uint": "u4",
+        "int64": "i8", "long": "i8",
+        "uint64": "u8", "ulong": "u8",
+    }
+
+    @staticmethod
+    def _numpy_dtype_for(descriptor):
+        """The dtype a clump descriptor calls for, or a refusal naming it.
+
+        Both the name and the size have to agree. A name this table knows but
+        whose ElementSize contradicts it means the mapping has drifted from the
+        vendor's, and reading on regardless is how a spectrum of noise gets
+        archived as a measurement.
+        """
+        raw_name = str(descriptor.get("ElementType") or "").strip()
+        size = descriptor.get("ElementSize")
+        code = JEOLControl._ELEMENT_DTYPES.get(raw_name.lower())
+
+        if code is None:
+            raise RuntimeError(
+                "cannot read the clump buffer: ElementType=%r ElementSize=%r "
+                "is not a type this server knows. Refusing rather than "
+                "guessing a dtype, which would produce a spectrum of plausible "
+                "numbers that mean nothing. Known: %r"
+                % (raw_name, size, sorted(JEOLControl._ELEMENT_DTYPES))
+            )
+
+        expected_size = int(code[1:])
+        if size is not None and int(size) != expected_size:
+            raise RuntimeError(
+                "the clump descriptor disagrees with itself: ElementType=%r "
+                "implies %d bytes but ElementSize=%r. Refusing: one of the two "
+                "is wrong and reading either way produces nonsense."
+                % (raw_name, expected_size, size)
+            )
+        return "<" + code
+
     @staticmethod
     def _as_counts(value, descriptor=None):
         """Whatever the clump accessor returns -> a 1-D array of counts.
@@ -1760,19 +1816,7 @@ class JEOLControl:
 
         # Raw bytes, with the descriptor saying how to read them.
         if isinstance(value, (bytes, bytearray, memoryview)) and descriptor:
-            size = int(descriptor.get("ElementSize") or 0)
-            kind = str(descriptor.get("ElementType") or "").lower()
-            dtype = {
-                (2, "int"): "<i2", (4, "int"): "<i4", (8, "int"): "<i8",
-                (4, "float"): "<f4", (8, "float"): "<f8",
-            }.get((size, "float" if "float" in kind or "double" in kind else "int"))
-            if dtype is None:
-                raise RuntimeError(
-                    "cannot read the clump buffer: ElementSize=%r "
-                    "ElementType=%r. Refusing rather than guessing a dtype, "
-                    "which would produce a plausible spectrum of noise."
-                    % (descriptor.get("ElementSize"), descriptor.get("ElementType"))
-                )
+            dtype = JEOLControl._numpy_dtype_for(descriptor)
             return np.frombuffer(bytes(value), dtype=dtype)
 
         # A container that plainly holds the numbers.
