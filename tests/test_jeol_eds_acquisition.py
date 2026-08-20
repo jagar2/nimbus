@@ -31,6 +31,7 @@ from nimbus.servers.jeol.server import JEOLControl  # noqa: E402
 
 class _FakeEDS:
     def __init__(self, results=None):
+        self.status_read = False
         self.settings: dict | None = None
         self.result_id: str | None = None
         self._results = results if results is not None else {
@@ -49,6 +50,10 @@ class _FakeEDS:
         def get_acquisition_result(self, id):
             self._outer.result_id = id
             return self._outer._results
+
+        def get_detector_status(self):
+            self._outer.status_read = True
+            return {"Position": [3, -1, -1, -1], "MovingPosition": [0, -1, -1, -1]}
 
     @property
     def acquisition(self):
@@ -476,3 +481,42 @@ def test_a_short_read_reports_everything_known_about_it(monkeypatch):
     assert "LiveStatus" in text, "must say whether the scan had finished"
     assert "MdpEnable" in text, "must say whether the MDP had the beam"
     assert mdp.enabled is False, "stranded the MDP on a decode failure"
+
+
+# --- the EDS detector's own readiness ------------------------------------
+
+
+def test_the_detector_status_is_read_before_the_beam_is_taken(monkeypatch):
+    """FEMTUS refuses a start with "EDS detector is not ready" when the
+    spectrometer is not in place.
+
+    Finding that out after the survey costs a scan and the specimen exposure
+    that bought it, so the state is captured before the MDP session opens.
+    """
+    eds, femtus, mdp = _FakeEDS(), _FakeFemtus(), _MDP()
+    femtus.observer = lambda: eds.status_read
+
+    _acquire(_control(eds, femtus, mdp), eds, femtus, monkeypatch=monkeypatch)
+
+    assert femtus.observed_at_start is True, "status not read before acquiring"
+
+
+def test_a_refused_start_reports_the_detector_status(monkeypatch):
+    """The status is reported, never interpreted.
+
+    The Position encoding is undocumented, and guessing which integer means
+    inserted would turn a clear vendor message into a wrong nimbus one.
+    Inserting is on the no-touch list, so the operator acts on it either way.
+    """
+    eds = _FakeEDS()
+    femtus = _FakeFemtus(raise_on_start=ConnectionError(
+        "400 content={'Except': 'EDS: EDS detector is not ready.'}"
+    ))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
+
+    text = str(excinfo.value)
+    assert "EDS detector is not ready" in text, "lost the vendor's own reason"
+    assert "'Position': [3, -1, -1, -1]" in text, "did not report the status"
+    assert "no-touch list" in text, "did not say who has to act"

@@ -1094,6 +1094,23 @@ class JEOLControl:
         )
         print("[INFO] eds settings applied: %r" % (settings,))
 
+        # Read BEFORE the beam is taken and a survey rastered. FEMTUS refuses a
+        # start with "EDS detector is not ready" when the spectrometer is not
+        # in place, and finding that out afterwards costs a scan and the
+        # specimen exposure that bought it.
+        #
+        # Reported rather than interpreted: the Position encoding is not
+        # documented and guessing which integer means inserted would turn a
+        # clear vendor message into a wrong nimbus one. Inserting is on the
+        # no-touch list either way, so the operator is the one who acts on it.
+        try:
+            detector_status = eds.acquisition.get_detector_status()
+            print("[INFO] eds detector status before acquiring: %r"
+                  % (detector_status,))
+        except Exception as exc:
+            detector_status = "unreadable: %s: %s" % (type(exc).__name__, exc)
+            print("[WARN] could not read the EDS detector status: %s" % (exc,))
+
         region = {
             "Left": left,
             "Top": top,
@@ -1104,6 +1121,7 @@ class JEOLControl:
         }
 
         with self._beam_unblanked(), self._mdp_session() as det:
+            self._eds_detector_status = detector_status
             # The survey. Its imaging area defines the pixel space `region` is
             # expressed in, which is why it is set here and not assumed.
             survey, survey_pixel_size = self._mdp_raster(
@@ -1257,7 +1275,12 @@ class JEOLControl:
             # and each round trip to find out costs a walk to the instrument.
             raise RuntimeError(
                 "FEMTUS refused Scan/Start for the %s acquisition (%s: %s). "
-                "Sent: %r" % (label, type(exc).__name__, exc, payload)
+                "Sent: %r. EDS detector status before the attempt: %r — if "
+                "FEMTUS says the detector is not ready, insert it from the "
+                "vendor software; EDS insertion is on the no-touch list and "
+                "this will not do it."
+                % (label, type(exc).__name__, exc, payload,
+                   getattr(self, "_eds_detector_status", "not read"))
             ) from exc
 
         acquisition_id = (started or {}).get("AcquisitionID")
