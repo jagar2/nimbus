@@ -417,15 +417,45 @@ def test_the_result_is_fetched_by_the_acquisition_id(monkeypatch):
     assert eds.result_id == "acq-uuid"
 
 
-def test_the_dwell_is_sent_in_microseconds_as_an_integer(monkeypatch):
-    """The protocol carries seconds; FEMTUS documents microseconds. Sending
-    seconds asked for 5 microseconds when 5 seconds was meant — a spectrum of
-    nothing that would still have archived as a measurement."""
-    eds, femtus = _FakeEDS(), _FakeFemtus()
-    _acquire(_control(eds, femtus), eds, femtus, dwell=12.5, monkeypatch=monkeypatch)
+def test_a_total_time_becomes_sweeps_of_a_per_point_dwell(monkeypatch):
+    """DwellTime is per point and has a ceiling; sweeps make up the total.
 
-    dwell = femtus.started["Conditions"]["DwellTime"]
-    assert dwell == 12_500_000 and isinstance(dwell, int)
+    Measured: DwellTime 5000 gave 8 counts, and 5000000 gave **zero**. A
+    thousand times the dwell produced fewer counts, so the large value is out
+    of range. Total collection is Count x DwellTime, so a long acquisition is
+    many sweeps of a short dwell rather than one enormous dwell.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, dwell=5.0, monkeypatch=monkeypatch)
+
+    conditions = femtus.started["Conditions"]
+    dwell = conditions["DwellTime"]
+    sweeps = conditions["CollectionMode"]["Count"]
+
+    assert isinstance(dwell, int) and dwell == 5000
+    assert sweeps == 1000, "5 s at 5 ms per point is 1000 sweeps"
+    assert dwell * sweeps == 5_000_000, "the product must be the time asked for"
+
+
+def test_a_raw_dwell_is_sent_verbatim_with_the_given_sweeps(monkeypatch):
+    """The experimentation knob stays exact: no arithmetic behind the
+    operator's back while they are establishing what the instrument does."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, dwell=5.0, monkeypatch=monkeypatch,
+             dwell_time_raw=5000, sweep_count=3)
+
+    conditions = femtus.started["Conditions"]
+    assert conditions["DwellTime"] == 5000
+    assert conditions["CollectionMode"]["Count"] == 3
+
+
+def test_an_explicit_sweep_count_is_a_floor_not_a_cap(monkeypatch):
+    """Asking for more sweeps than the total implies must not be reduced."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, dwell=0.005,
+             sweep_count=250, monkeypatch=monkeypatch)
+
+    assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 250
 
 
 def test_sweep_not_endless(monkeypatch):

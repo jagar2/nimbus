@@ -898,6 +898,21 @@ class JEOLControl:
         # Non-square pixels cannot be expressed as one scalar, and quietly
         # using the horizontal would put the beam in the wrong place along one
         # axis only - the hardest kind of error to see in an image.
+        # The MDP reported horizontal=81920.0 vertical=5.0 on the F200. Five
+        # pixels per metre is 20 cm pixels; that is an unpopulated field, not a
+        # real anisotropy, and refusing on it discards a calibration that is
+        # otherwise fine. A vertical wildly below the horizontal is treated as
+        # absent — but one that is merely *different* still refuses, because
+        # genuine non-square pixels cannot be expressed as one scalar and
+        # quietly using the horizontal would misplace the beam along one axis.
+        if 0 < vertical < horizontal / 100.0:
+            print(
+                "[INFO] PixelsPerMeter vertical=%r is implausible beside "
+                "horizontal=%r; treating it as unreported"
+                % (vertical, horizontal)
+            )
+            vertical = 0.0
+
         if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
             print(
                 "[WARN] no pixel size: non-square pixels, PixelsPerMeter "
@@ -1109,6 +1124,18 @@ class JEOLControl:
     #: rather than an archaeology exercise. ``dwell_time_raw`` bypasses it
     #: entirely for an experiment.
     _EDS_DWELL_PER_SECOND = 1e6      # microseconds, per the vendor page
+
+    #: Per-point dwell, in microseconds, when a total time is asked for.
+    #:
+    #: **DwellTime is per point and has a ceiling.** Two runs settle it: 5000
+    #: gave 8 counts, and 5000000 gave **zero** — a thousand times the dwell
+    #: produced fewer counts, so the large value is out of range and clamped or
+    #: refused. Total collection is ``Count x DwellTime``, so a long
+    #: acquisition is many sweeps of a short dwell, not one enormous dwell.
+    #:
+    #: 5000 us is used because it is the value that demonstrably collected: 8
+    #: counts in 5 ms is about 1600 counts/s, an ordinary EDS rate.
+    _EDS_DWELL_PER_POINT_US = 5000
 
     def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
                     spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0,
@@ -1477,18 +1504,29 @@ class JEOLControl:
         No default is right for both, and choosing one silently is how a map
         ends up with a point's timing.
         """
-        dwell_time = (
-            int(dwell_time_raw)
-            if dwell_time_raw is not None
-            else int(round(float(dwell_s) * self._EDS_DWELL_PER_SECOND))
-        )
+        # A requested total is split into a per-point dwell and a sweep count.
+        # Sending the whole total as DwellTime asks for a single point dwell of
+        # several seconds, which the hardware will not do - it returned zero
+        # counts for 5000000 us having returned 8 for 5000.
+        if dwell_time_raw is not None:
+            dwell_time = int(dwell_time_raw)
+            sweeps = int(sweep_count)
+        else:
+            dwell_time = int(self._EDS_DWELL_PER_POINT_US)
+            total_us = float(dwell_s) * self._EDS_DWELL_PER_SECOND
+            sweeps = max(int(sweep_count), int(round(total_us / dwell_time)))
+            print(
+                "[INFO] eds %s: %.3fs requested -> %d sweeps x %d us "
+                "(DwellTime is per point; total time comes from sweeps)"
+                % (label, float(dwell_s), sweeps, dwell_time)
+            )
         payload = {
             "Detectors": list(detectors),
             "Region": region,
             "Conditions": {
                 "CollectionMode": {
                     "Mode": collection_mode,
-                    "Count": int(sweep_count),
+                    "Count": int(sweeps),
                 },
                 "DwellTime": dwell_time,
                 "IsPlayback": False,
