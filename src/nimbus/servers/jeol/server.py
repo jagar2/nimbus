@@ -1035,11 +1035,17 @@ class JEOLControl:
 
     # --- EDS ------------------------------------------------------------
 
-    #: How long to wait for FEMTUS to finish, beyond the requested dwell.
-    #: Generous: the acquisition is what it is, and giving up on a spectrum
-    #: that was still coming would throw away the specimen exposure that
-    #: bought it.
-    _EDS_POLL_GRACE_S = 60.0
+    #: How long past the requested dwell to wait before stopping the
+    #: acquisition ourselves.
+    #:
+    #: **Short, because stopping is the normal ending.** The F200 does not
+    #: self-terminate a point acquisition — it ran 65s past a 5s dwell — so this
+    #: is not a timeout guarding an exceptional case, it is how long to let the
+    #: spectrometer settle before ending a run that was always going to be
+    #: ended deliberately. The old 60s made every point cost a minute of extra
+    #: irradiation, which for a map of a few hundred points is the difference
+    #: between a session and an overnight run.
+    _EDS_POLL_GRACE_S = 5.0
     _EDS_POLL_INTERVAL_S = 0.2
 
     def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
@@ -1293,13 +1299,22 @@ class JEOLControl:
                 "Nothing was acquired." % (started,)
             )
 
+        # NOT a read-back of what was just sent. get_settings() reports the
+        # conditions configured in the FEMTUS UI — the vendor documents it as
+        # "you cannot retrieve the conditions unless they are configured in the
+        # FEMTUS UI" — and it answered {'Settings': []} while an acquisition
+        # started from here was running. So there is no way to confirm from the
+        # API that FEMTUS honoured Mode or DwellTime as sent.
+        #
+        # Logged anyway, labelled for what it is: when the UI *has* conditions
+        # configured, knowing they differ from ours is worth having.
+        print("[INFO] eds %s: sent region=%r dwell_s=%r" % (label, region, dwell_s))
         try:
-            print(
-                "[INFO] eds %s: requested %r; FEMTUS reports %r"
-                % (label, region, femtus.acquisition.get_settings())
-            )
+            configured = femtus.acquisition.get_settings()
+            if (configured or {}).get("Settings"):
+                print("[INFO] FEMTUS UI conditions (not ours): %r" % (configured,))
         except Exception as exc:  # never fail an acquisition over a log line
-            print("[WARN] could not read back acquisition settings: %s" % (exc,))
+            print("[WARN] could not read the FEMTUS UI conditions: %s" % (exc,))
 
         ending = self._wait_for_eds(femtus, dwell_s)
         result = eds.acquisition.get_acquisition_result(acquisition_id)
