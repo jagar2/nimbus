@@ -464,8 +464,10 @@ def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
     five seconds was meant.
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
-    _acquire(_control(eds, femtus), eds, femtus, dwell=45.0,
-             monkeypatch=monkeypatch)
+    control = _control(eds, femtus)
+    control._EDS_SECONDS_PER_SWEEP_SEED = 0.45   # as if already measured here
+
+    _acquire(control, eds, femtus, dwell=45.0, monkeypatch=monkeypatch)
 
     conditions = femtus.started["Conditions"]
     assert conditions["DwellTime"] == 5000
@@ -967,3 +969,65 @@ def test_the_dead_time_ratio_is_reported(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "EDS reports live=" in out and "real=" in out
     assert "scan reports sweeps=" in out, "must report both statuses"
+
+
+# --- the timing must not be one instrument's constant ---------------------
+
+
+def test_the_seed_is_a_bound_and_is_replaced_by_measurement(monkeypatch):
+    """0.45 s per sweep was one instrument, one magnification, one count rate.
+
+    Nothing may depend on it being right elsewhere, so the seed is deliberately
+    several times larger than what was measured and is superseded as soon as a
+    real acquisition has been timed.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+
+    assert control._observed_seconds_per_sweep is None
+    assert control._seconds_per_sweep() == control._EDS_SECONDS_PER_SWEEP_SEED
+
+    control._note_sweep_cost(sweeps=100, wall_s=40.0)      # 0.4 s each
+
+    assert control._observed_seconds_per_sweep == pytest.approx(0.4)
+    assert control._seconds_per_sweep() == pytest.approx(0.8), (
+        "the refined value must still be a bound, not a prediction"
+    )
+
+
+def test_the_bound_only_ever_grows_within_a_session():
+    """A single fast acquisition must not shrink the limit under a slower one.
+
+    Sweep cost varies with magnification and count rate on the same
+    instrument, so taking the fastest seen would truncate the next slow run.
+    """
+    from nimbus.servers.jeol.server import JEOLControl
+
+    control = JEOLControl.__new__(JEOLControl)
+    control._observed_seconds_per_sweep = None
+
+    control._note_sweep_cost(sweeps=10, wall_s=10.0)     # 1.0 s each
+    control._note_sweep_cost(sweeps=10, wall_s=1.0)      # 0.1 s each
+
+    assert control._observed_seconds_per_sweep == pytest.approx(1.0)
+
+
+def test_no_count_prediction_is_printed(capsys, monkeypatch):
+    """Counts per sweep depend on the specimen, not the instrument. The 6.3
+    this used to quote came from Au on carbon."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, dwell=5.0,
+             monkeypatch=monkeypatch)
+
+    assert "counts at the rate" not in capsys.readouterr().out
+
+
+def test_a_dwell_above_the_ceiling_warns_but_does_not_refuse(monkeypatch):
+    """One instrument's ceiling must not become every instrument's limit."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    counts, *_ = _acquire(_control(eds, femtus), eds, femtus,
+                          monkeypatch=monkeypatch,
+                          dwell_time_raw=50000, sweep_count=10)
+
+    assert femtus.started["Conditions"]["DwellTime"] == 50000
+    assert list(counts) == [1, 2, 3, 4], "refused instead of warning"

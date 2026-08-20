@@ -1520,12 +1520,17 @@ class JEOLControl:
             dwell_time = int(self._EDS_DWELL_PER_POINT_US)
             sweeps = max(
                 int(sweep_count),
-                int(round(float(dwell_s) / self._EDS_SECONDS_PER_SWEEP)),
+                int(round(float(dwell_s) / self._seconds_per_sweep())),
             )
+            # No count prediction. Counts per sweep depend on the specimen and
+            # the beam, not the instrument — the 6.3 this used to quote came
+            # from Au on carbon, and printing it for any other sample would be
+            # inventing an expectation.
             print(
                 "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us "
-                "(about %.0f counts at the rate measured on this instrument)"
-                % (label, float(dwell_s), sweeps, dwell_time, sweeps * 6.3)
+                "(at up to %.2fs per sweep)"
+                % (label, float(dwell_s), sweeps, dwell_time,
+                   self._seconds_per_sweep())
             )
 
         if dwell_time > self._EDS_DWELL_CEILING_US:
@@ -1595,17 +1600,58 @@ class JEOLControl:
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         return self._spectrum_from_result(femtus, result), ending
 
-    #: Wall-clock cost of one sweep of a point region, measured on the F200.
+    #: Starting guess at the wall-clock cost of one sweep, **as an upper
+    #: bound rather than an estimate**.
     #:
-    #: 10 sweeps took 4.4 s of acquisition and 100 took 40 s — 0.40 to 0.44 s
-    #: each, essentially independent of a 5 ms dwell. It is per-sweep overhead,
-    #: not collection. Counts scale with sweeps at about 6.3 each, so a usable
-    #: spectrum is a minute of wall clock rather than a few seconds.
-    _EDS_SECONDS_PER_SWEEP = 0.45
+    #: The F200 measured 0.40–0.44 s per sweep at one magnification, one dwell
+    #: and one count rate. That is a single instrument on a single day, and
+    #: nothing here should depend on it being right elsewhere — so this is
+    #: deliberately several times larger than what was measured.
+    #:
+    #: **Completion is not timed.** It is ``AcquisitionRunning`` going false,
+    #: which is the same on every machine. This value only sizes the limit
+    #: after which a *stalled* acquisition is abandoned, so being too generous
+    #: costs nothing on a healthy instrument and being too tight silently
+    #: truncates a good acquisition. The asymmetry decides the direction.
+    _EDS_SECONDS_PER_SWEEP_SEED = 2.0
 
-    #: Above this the spectrometer stops collecting. DwellTime 5000 gave 6.3
-    #: counts per sweep; 50000 gave **one count in ten sweeps**. The ceiling is
-    #: somewhere between, and has not been narrowed further.
+    #: Refined from this instrument as it runs. The seed is only ever used
+    #: until a real acquisition has been timed, after which the machine speaks
+    #: for itself — which is the only way this can be right on hardware nobody
+    #: here has seen.
+    _observed_seconds_per_sweep = None
+
+    def _seconds_per_sweep(self):
+        observed = self._observed_seconds_per_sweep
+        if observed is None:
+            return self._EDS_SECONDS_PER_SWEEP_SEED
+        # Still a bound, not a prediction: allow for a slower sweep than the
+        # fastest one seen.
+        return max(observed * 2.0, 0.05)
+
+    def _note_sweep_cost(self, sweeps, wall_s):
+        """Record what a sweep actually cost on this instrument."""
+        if sweeps <= 0 or wall_s <= 0:
+            return
+        per_sweep = wall_s / sweeps
+        previous = self._observed_seconds_per_sweep
+        self._observed_seconds_per_sweep = (
+            per_sweep if previous is None else max(previous, per_sweep)
+        )
+        print(
+            "[INFO] EDS: %.3fs per sweep this run (%d sweeps in %.1fs); "
+            "using %.2fs as the bound from here"
+            % (per_sweep, sweeps, wall_s, self._seconds_per_sweep())
+        )
+
+    #: Above this the F200's spectrometer stopped collecting: DwellTime 5000
+    #: gave 6.3 counts per sweep, 50000 gave one count in ten sweeps. The
+    #: ceiling is somewhere between and has not been narrowed.
+    #:
+    #: **A warning, never a limit.** It is one instrument's measurement and
+    #: another may differ, so refusing on it would impose the F200's ceiling on
+    #: hardware that does not share it. Saying what was seen here, and letting
+    #: the operator proceed, is the honest use of a single data point.
     _EDS_DWELL_CEILING_US = 5000
 
     def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1):
@@ -1630,12 +1676,13 @@ class JEOLControl:
         import time
 
         started_at = time.monotonic()
-        expected_s = max(sweeps, 1) * self._EDS_SECONDS_PER_SWEEP
+        per_sweep = self._seconds_per_sweep()
+        expected_s = max(sweeps, 1) * per_sweep
         hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
         print(
-            "[INFO] EDS: %d sweeps, expecting about %.0fs (%.2fs each); "
-            "giving up after %.0fs" % (sweeps, expected_s,
-                                       self._EDS_SECONDS_PER_SWEEP, hard_limit)
+            "[INFO] EDS: %d sweeps at up to %.2fs each; abandoning as stalled "
+            "after %.0fs. Completion is the instrument saying so, not this "
+            "clock." % (sweeps, per_sweep, hard_limit)
         )
 
         last = {}
@@ -1643,6 +1690,7 @@ class JEOLControl:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
             if not status.get("AcquisitionRunning"):
+                self._note_sweep_cost(sweeps, time.monotonic() - started_at)
                 self._report_eds_timing(femtus, eds, "completed", started_at,
                                         dwell_s)
                 return "completed"
