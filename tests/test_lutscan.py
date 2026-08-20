@@ -17,6 +17,9 @@ import numpy as np
 import pytest
 
 from nimbus.servers.lutscan import (
+    LUT_LIMIT,
+    LUT_MAX_POINTS,
+    bounding_box,
     lut_scan_settings,
     normalised_axis,
     point_lut,
@@ -165,8 +168,8 @@ def test_no_positions_is_refused():
         positions_lut([])
 
 
-@pytest.mark.parametrize("bad", [(1.5, 0.0), (0.0, -2.0), (-1.01, 0.0)])
-def test_a_position_outside_the_field_is_refused_not_clipped(bad):
+@pytest.mark.parametrize("bad", [(4.5, 0.0), (0.0, -5.0), (-4.01, 0.0)])
+def test_a_position_the_controller_cannot_reach_is_refused_not_clipped(bad):
     """Clipping would acquire from somewhere the caller did not ask for, with
     nothing in the result saying so — and for a spectrum that is an archive
     naming the wrong place."""
@@ -175,6 +178,30 @@ def test_a_position_outside_the_field_is_refused_not_clipped(bad):
 
     with pytest.raises(ValueError, match="outside"):
         point_lut(*bad)
+
+
+@pytest.mark.parametrize("over_scan", [(1.5, 0.0), (0.0, -2.0), (-3.9, 3.9)])
+def test_over_scan_beyond_the_field_is_allowed(over_scan):
+    """The limit is the hardware's, not the field's.
+
+    ``LookUpTableMaximum`` reads 4.0 on the F200 while [-1, 1] spans the scan
+    field. Validating at ±1 — as this did until 2026-08-20 — would refuse
+    positions the controller accepts.
+    """
+    assert positions_lut([over_scan]) == [list(over_scan)]
+
+
+def test_the_limit_is_the_instruments_reported_one():
+    assert LUT_LIMIT == 4.0
+
+
+def test_a_table_above_the_point_maximum_is_refused():
+    """The controller would truncate it, rastering part of the field and
+    returning an image of it as if it were whole."""
+    with pytest.raises(ValueError, match="PointMaximum"):
+        raster_lut(2048, 2048)
+
+    assert 1024 * 1024 <= LUT_MAX_POINTS, "a 1024 raster must still fit"
 
 
 # --- the payload ----------------------------------------------------------
@@ -186,12 +213,32 @@ def test_the_settings_payload_declares_free_shape():
     settings = lut_scan_settings(raster_lut(2, 2))["LUTScanSetting"]
 
     assert settings["Shape"] == 0
-    assert settings["Position"] == [[-1.0, -1.0], [1.0, 1.0]]
     assert len(settings["LookUpTable"]) == 4
 
 
-def test_the_field_is_always_the_full_normalised_range():
-    """The table carries where the beam goes; narrowing Position would apply a
-    second, invisible transform on top of it."""
-    settings = lut_scan_settings(point_lut(0.5, 0.5))["LUTScanSetting"]
-    assert settings["Position"] == [[-1.0, -1.0], [1.0, 1.0]]
+def test_position_is_the_bounding_box_of_the_table():
+    """Not the scan field.
+
+    Read off the instrument: a parked beam reported
+    Position [[0.6855469, 0.3203125], [0.6855469, 0.3203125]] — the same point
+    twice — while this code sent the full field for every table. The vendor's
+    raster example spans the field, which is why the two looked alike and the
+    difference only showed on a point.
+    """
+    settings = lut_scan_settings(point_lut(0.5, -0.25))["LUTScanSetting"]
+    assert settings["Position"] == [[0.5, -0.25], [0.5, -0.25]]
+
+
+def test_a_raster_still_spans_the_field():
+    """The correction must not break the case that already worked."""
+    settings = lut_scan_settings(raster_lut(16, 16))["LUTScanSetting"]
+    (left, top), (right, bottom) = settings["Position"]
+
+    assert (left, top) == (-1.0, -1.0)
+    assert right == 0.875 and bottom == 0.875   # the axis stops short of +1
+
+
+def test_the_bounding_box_of_a_scattered_table():
+    assert bounding_box([[0.1, -0.4], [-0.9, 0.3], [0.5, 0.0]]) == [
+        [-0.9, -0.4], [0.5, 0.3]
+    ]
