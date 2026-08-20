@@ -767,7 +767,7 @@ class JEOLControl:
     _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
 
 
-    def _pixel_size_m(self, shape):
+    def _pixel_size_m(self, shape, det=None):
         """Metres per scan pixel, or None if it cannot be established.
 
         Derived from ``OutputImageInformation.PixelsPerMeter`` and the
@@ -834,7 +834,13 @@ class JEOLControl:
         acquires from the wrong place while looking successful.
         """
         try:
-            det, _name = self._haadf()
+            # ``det`` is passed when the frame came from a different scan
+            # controller. The MDP reports its own PixelsPerMeter - 5120 at a
+            # 1024 imaging area, which is the same 4 um field the TEM detector
+            # reports as 2560 at 512 - so reading the TEM's value for an MDP
+            # frame would give a pixel size off by the ratio of their rasters.
+            if det is None:
+                det, _name = self._haadf()
             settings = det.get_detectorsetting()
             info = settings.get("OutputImageInformation") or {}
             per_metre = info.get("PixelsPerMeter") or {}
@@ -1100,14 +1106,16 @@ class JEOLControl:
         with self._beam_unblanked(), self._mdp_session() as det:
             # The survey. Its imaging area defines the pixel space `region` is
             # expressed in, which is why it is set here and not assumed.
-            survey = self._mdp_raster(det, rows, cols, survey_dwell_us)
+            survey, survey_pixel_size = self._mdp_raster(
+                det, rows, cols, survey_dwell_us
+            )
 
             counts = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=dwell_s,
                 detectors=["EDS"], label="point",
             )
 
-        return counts, None, None, survey
+        return counts, None, None, survey, survey_pixel_size
 
     @staticmethod
     def _fraction_to_pixel(fraction, shape):
@@ -1142,7 +1150,12 @@ class JEOLControl:
         )
         self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
         raw = det.snapshot_rawdata()
-        return self._decode_frame(raw, cols, rows)
+
+        # Read after setting the area, and from the MDP's own detector:
+        # PixelsPerMeter is reported alongside the ImageSize it describes, and
+        # the two controllers raster at different sizes.
+        pixel_size = self._pixel_size_m((rows, cols), det=det)
+        return self._decode_frame(raw, cols, rows), pixel_size
 
     def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label):
         """Start a FEMTUS acquisition over ``region`` and return its data."""

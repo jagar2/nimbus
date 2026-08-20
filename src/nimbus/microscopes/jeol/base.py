@@ -595,19 +595,20 @@ class JEOLMicroscopeBase:
                 "detector is inserted and enabled."
             )
 
-        counts, dispersion_ev, offset_ev, survey = data
+        counts, dispersion_ev, offset_ev, survey, survey_pixel_size = data
         spectrum = EDSSpectrum(
             counts=counts,
             dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
             offset_ev=offset_ev if offset_ev is not None else 0.0,
         )
-        # pixel_size_m is None on purpose. The MDP has its own scan
-        # calibration and nothing has measured it; carrying the TEM raster's
-        # value here would put a plausible, wrong scale bar on an image from a
-        # different controller. Absent is recoverable, wrong is not.
+        # The MDP reports its own PixelsPerMeter, so the survey has a real
+        # scale rather than a borrowed one. None when the server could not
+        # establish it — an honest null, since a frame with an unknown scale is
+        # still valid data and the writer omits the axis rather than inventing
+        # one.
         frame = HAADFFrame(
             image=np.rot90(survey, k=self.HAADF_ROT90_K),
-            pixel_size_m=None,
+            pixel_size_m=survey_pixel_size,
             unit="m",
             rot90_k=self.HAADF_ROT90_K,
         )

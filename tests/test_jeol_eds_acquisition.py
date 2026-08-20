@@ -140,6 +140,7 @@ def _control(eds, femtus, mdp=None):
     control._EDS_POLL_INTERVAL_S = 0.0
     control._EDS_POLL_GRACE_S = 0.5
     control.mdp = mdp or _MDP()
+    control._pixel_size_m = lambda shape, det=None: 3.90625e-9
     control.unblanked = False
 
     @contextlib.contextmanager
@@ -199,12 +200,17 @@ def test_the_survey_comes_back_with_the_spectrum(monkeypatch):
     same result. An archive holding one without the other cannot say where the
     spectrum came from."""
     eds, femtus = _FakeEDS(), _FakeFemtus()
-    counts, _d, _o, survey = _acquire(
+    counts, _d, _o, survey, pixel_size = _acquire(
         _control(eds, femtus), eds, femtus, monkeypatch=monkeypatch
     )
 
     assert counts == (1, 2, 3, 4)
     assert survey.shape == (512, 512)
+    # The MDP reports its own PixelsPerMeter — 5120 at a 1024 raster, the same
+    # 4 um field the TEM detector reports as 2560 at 512. Reading the TEM's
+    # value for an MDP frame would scale the survey by the ratio of the two
+    # rasters, which is a plausible-looking wrong scale bar.
+    assert pixel_size == 3.90625e-9
 
 
 def test_the_mdp_is_held_during_the_acquisition_and_released_after(monkeypatch):
@@ -390,7 +396,7 @@ def test_the_energy_axis_is_still_reported_absent(monkeypatch):
     """Clump metadata carries CalibrationCoefficients, but its unit is
     unconfirmed. Reading it as eV would fabricate the axis this omits."""
     eds, femtus = _FakeEDS(), _FakeFemtus()
-    _counts, dispersion, offset, _survey = _acquire(
+    _counts, dispersion, offset, _survey, _size = _acquire(
         _control(eds, femtus), eds, femtus, monkeypatch=monkeypatch
     )
 
