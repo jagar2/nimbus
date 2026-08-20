@@ -70,6 +70,10 @@ class _FakeFemtus:
         self._raise_on_start = raise_on_start
         self.observer = None
         self.observed_at_start = None
+        #: Successive ElapsedLiveTime readings, so a test can let an
+        #: acquisition accumulate live time without any wall clock passing.
+        self.live_times = []
+        self.elapsed_live = 0.0
         self.resolved_via = None
         self.clump_asked = None
         self.accessor_args = None
@@ -94,7 +98,16 @@ class _FakeFemtus:
             return {"Result": "OK"}
 
         def get_status(self):
-            return {"Status": {"AcquisitionRunning": self._outer._always_running}}
+            outer = self._outer
+            if outer.live_times:
+                outer.elapsed_live = outer.live_times.pop(0)
+            return {
+                "Status": {
+                    "AcquisitionRunning": outer._always_running,
+                    "ElapsedLiveTime": outer.elapsed_live,
+                    "ElapsedRealTime": outer.elapsed_live * 12,
+                }
+            }
 
         def get_settings(self):
             return {"Settings": [{"Region": {"Left": 863, "Top": 676}}]}
@@ -515,10 +528,14 @@ def test_an_acquisition_that_will_not_stop_is_stopped_and_its_data_kept():
     """
     eds = _FakeEDS()
     femtus = _FakeFemtus(always_running=True)
+    control = _control(eds, femtus)
+    # No wall clock to spare: the backstop fires immediately.
+    control._EDS_REALTIME_FACTOR = 0.0
+    control._EDS_POLL_GRACE_S = 0.0
 
     with pytest.MonkeyPatch.context() as mp:
         counts, _d, _o, _survey, _size, ending = _acquire(
-            _control(eds, femtus), eds, femtus, dwell=0.0, monkeypatch=mp
+            control, eds, femtus, dwell=0.0, monkeypatch=mp
         )
 
     assert femtus.stopped, "left the spectrometer running"
@@ -872,3 +889,52 @@ def test_the_accessor_arguments_come_from_its_own_signature():
         lambda clump_id, start, end: None, "c", 10
     )
     assert three[0] == ("c", 0, 9)
+
+
+# --- live time, not wall clock -------------------------------------------
+
+
+def test_the_acquisition_stops_when_it_has_its_live_time(monkeypatch):
+    """An acquisition of 1000 sweeps takes far longer in real time than the
+    live time it accumulates - per-sweep overhead, plus detector dead time.
+
+    Timing 5 s of live time against 10 s of wall clock stopped a healthy
+    acquisition after about 17 of its 1000 sweeps and returned 140 counts where
+    the sweeps were on course for thousands.
+    """
+    eds = _FakeEDS()
+    femtus = _FakeFemtus(always_running=True)
+    femtus.live_times = [0.0, 1.0, 3.0, 5.0]      # reaches the requested 5 s
+
+    *_rest, ending = _acquire(_control(eds, femtus), eds, femtus, dwell=5.0,
+                              monkeypatch=monkeypatch)
+
+    assert ending == "completed", "treated a finished acquisition as a timeout"
+    assert femtus.stopped, "left it running once it had its live time"
+
+
+def test_an_acquisition_that_never_accumulates_is_eventually_stopped(monkeypatch):
+    """The wall-clock limit stays, as a backstop against a stall rather than
+    as the normal ending."""
+    eds = _FakeEDS()
+    femtus = _FakeFemtus(always_running=True)
+    control = _control(eds, femtus)
+    control._EDS_REALTIME_FACTOR = 0.0
+    control._EDS_POLL_GRACE_S = 0.0
+
+    *_rest, ending = _acquire(control, eds, femtus, dwell=5.0,
+                              monkeypatch=monkeypatch)
+
+    assert ending == "stopped"
+    assert femtus.stopped
+
+
+def test_the_dead_time_ratio_is_reported(capsys, monkeypatch):
+    """Live against real time is the one number that says whether a requested
+    live time is achievable in a reasonable wall clock, and nothing else in
+    this system reports it."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
+
+    out = capsys.readouterr().out
+    assert "elapsed live=" in out and "real=" in out

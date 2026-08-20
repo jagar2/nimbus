@@ -1581,47 +1581,115 @@ class JEOLControl:
         return self._spectrum_from_result(femtus, result), ending
 
     def _wait_for_eds(self, femtus, dwell_s):
-        """Wait for the acquisition, stopping it if it will not stop itself.
+        """Wait for the acquisition to collect the live time it was asked for.
 
         Returns ``"completed"`` or ``"stopped"``.
 
-        **Stopping is a normal ending here, not a failure.** The F200 kept
-        AcquisitionRunning true 65 seconds after a 5 second dwell, and the
-        vendor's own stop() documentation says an Endless acquisition never
-        completes until stopped — so an acquisition that outlives its dwell is
-        expected rather than exceptional, and the spectrum it produced is very
-        likely fine. Raising here discarded a real measurement and the specimen
-        exposure that bought it.
+        **Wall clock is the wrong thing to time against.** An acquisition of
+        1000 sweeps takes far longer in real time than the live time it
+        accumulates: there is per-sweep overhead, and the detector is dead
+        while it processes. Timing 5 s of live time against 10 s of wall clock
+        stopped a healthy acquisition after about 17 of its 1000 sweeps and
+        returned 140 counts where the sweeps were on course for thousands.
 
-        Which of the two happened is returned rather than swallowed. A spectrum
-        cut short by a timeout is not the same measurement as one that ran to
-        term, and nothing downstream could tell them apart from the counts.
+        FEMTUS reports ``ElapsedLiveTime`` and ``ElapsedRealTime``, so the
+        acquisition's own accounting decides when it is done. The wall-clock
+        limit stays, but only as a backstop against something that has stalled
+        rather than as the normal ending — and it scales with the work asked
+        for instead of being a flat grace period.
         """
         import time
 
-        deadline = time.time() + float(dwell_s) + self._EDS_POLL_GRACE_S
-        while time.time() < deadline:
+        requested = float(dwell_s)
+        started_at = time.monotonic()
+        # Generous, and proportional: real time runs ahead of live time by the
+        # dead-time ratio, which is a property of the specimen and the count
+        # rate rather than anything knowable here.
+        hard_limit = requested * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
+        last = {}
+
+        while time.monotonic() - started_at < hard_limit:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            last = status or last
             if not status.get("AcquisitionRunning"):
+                self._report_eds_timing(femtus, "completed", started_at, requested)
                 return "completed"
+
+            elapsed_live = self._elapsed_live_time(femtus)
+            if elapsed_live is not None and elapsed_live >= requested:
+                print(
+                    "[INFO] EDS collected its %.3fs of live time; stopping"
+                    % (requested,)
+                )
+                femtus.acquisition.stop()
+                self._settle_after_stop(femtus)
+                self._report_eds_timing(femtus, "collected", started_at, requested)
+                return "completed"
+
             time.sleep(self._EDS_POLL_INTERVAL_S)
 
         print(
-            "[WARN] EDS still running %.0fs after a %.1fs dwell; stopping it "
-            "and keeping what it collected"
-            % (float(dwell_s) + self._EDS_POLL_GRACE_S, float(dwell_s))
+            "[WARN] EDS did not reach %.3fs of live time within %.0fs of wall "
+            "clock (last status %r); stopping it and keeping what it collected"
+            % (requested, hard_limit, last)
         )
         femtus.acquisition.stop()
+        self._settle_after_stop(femtus)
+        self._report_eds_timing(femtus, "stopped", started_at, requested)
+        return "stopped"
 
-        # Give the service a moment to finalise the result before it is asked
-        # for. Reading immediately after a stop is how a partial spectrum, or
-        # none at all, gets archived as a complete one.
+    #: How much wall clock to allow per second of requested live time before
+    #: calling an acquisition stalled. Real time exceeds live time by the dead
+    #: time, which depends on the specimen and the count rate.
+    _EDS_REALTIME_FACTOR = 20.0
+
+    @staticmethod
+    def _elapsed_live_time(femtus):
+        """Live seconds collected so far, or None if it cannot be read."""
+        try:
+            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            value = status.get("ElapsedLiveTime")
+            return None if value is None else float(value)
+        except Exception:
+            return None
+
+    def _settle_after_stop(self, femtus):
+        """Let the service finalise before the result is asked for.
+
+        Reading immediately after a stop is how a partial spectrum, or none at
+        all, gets archived as a complete one.
+        """
+        import time
+
         for _ in range(int(5.0 / max(self._EDS_POLL_INTERVAL_S, 0.05)) + 1):
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             if not status.get("AcquisitionRunning"):
-                break
+                return
             time.sleep(max(self._EDS_POLL_INTERVAL_S, 0.05))
-        return "stopped"
+
+    @staticmethod
+    def _report_eds_timing(femtus, ending, started_at, requested):
+        """Live against real time, which is the dead-time ratio measured.
+
+        Worth printing every run: it is the number that says whether a
+        requested live time is achievable in a reasonable wall clock, and
+        nothing else in this system reports it.
+        """
+        import time
+
+        try:
+            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+        except Exception:
+            status = {}
+        print(
+            "[INFO] EDS %s: requested %.3fs live, elapsed live=%r real=%r, "
+            "wall clock %.1fs"
+            % (
+                ending, requested,
+                status.get("ElapsedLiveTime"), status.get("ElapsedRealTime"),
+                time.monotonic() - started_at,
+            )
+        )
 
     #: Entity accessors to resolve a result Id through, best first.
     #:
