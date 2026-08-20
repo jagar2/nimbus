@@ -1281,43 +1281,57 @@ class JEOLControl:
         return image, self._pixel_size_m((rows, cols), det=det)
 
     def _wait_for_mdp_scan(self, det, points, dwell_us):
-        """Block until the MDP has finished rastering.
+        """Wait one pass of the lookup table, then let the caller read.
 
-        ``LiveStatus`` reports ``"LiveStopped"`` when idle — found by reading
-        ``get_detectorsetting`` on the instrument, after this code had been
-        written to assume no completion signal existed. ``ScanFrameTime``
-        bounds the wait: the F200 reports 5.621 ms per line, 5757 ms for a
-        1024-line frame.
+        **There is no completion signal, and LiveStatus is not one.**
+        ``livestart()`` begins *continuous* live imaging — the table is rastered
+        over and over — so LiveStatus reports "LiveStarted" until something
+        stops it. An earlier version here polled for "LiveStopped" and waited
+        for a state that could not arrive; the vendor's own MDP example says
+        what to do instead, in as many words: "grab the data after the scan has
+        been done (maybe you have to use time.sleep())".
 
-        Waiting on the reported state rather than a sleep is what stops a short
-        read, and a short read is not a visible failure — it is an image of the
-        top of the field with the rest never scanned.
+        The duration is not guessed. Two independent figures agree on the F200:
+
+            262144 points x 30 us          = 7.86 s
+            ScanFrameTime.FrameTime50Hz    = 7864.85 ms = 7.86 s
+
+        so ScanFrameTime is in milliseconds and describes one pass of the table.
+        Taking the larger of the two covers a dwell the instrument has not
+        applied yet, and the margin covers the start of the raster.
+
+        Polling was also the wrong shape for another reason: it asked
+        get_detectorsetting every 50 ms for the whole scan, which is several
+        hundred calls into a service that is busy driving the beam.
         """
         import time
 
         settings = det.get_detectorsetting() or {}
         frame = settings.get("ScanFrameTime") or {}
-        expected_s = max(
-            float(frame.get("FrameTime50Hz") or 0.0) / 1000.0,
-            points * float(dwell_us) / 1e6,
+        by_frame_time = float(frame.get("FrameTime50Hz") or 0.0) / 1000.0
+        by_points = points * float(dwell_us) / 1e6
+        expected_s = max(by_frame_time, by_points)
+
+        if expected_s <= 0:
+            raise RuntimeError(
+                "cannot tell how long the MDP raster will take: %d points at "
+                "%r us and ScanFrameTime=%r. Refusing rather than reading at an "
+                "arbitrary moment, which would return part of the field as if "
+                "it were the whole of it." % (points, dwell_us, frame)
+            )
+
+        wait_s = expected_s * self._MDP_SCAN_MARGIN + self._MDP_SCAN_SETTLE_S
+        print(
+            "[INFO] MDP raster: %d points, expecting %.2fs "
+            "(frame time %.2fs, points x dwell %.2fs); waiting %.2fs"
+            % (points, expected_s, by_frame_time, by_points, wait_s)
         )
-        deadline = time.time() + expected_s + self._MDP_SCAN_GRACE_S
+        time.sleep(wait_s)
 
-        while time.time() < deadline:
-            status = (det.get_detectorsetting() or {}).get("LiveStatus")
-            if status and "stop" in str(status).lower():
-                return
-            time.sleep(0.05)
-
-        raise RuntimeError(
-            "the MDP scan did not finish within %.1fs (%d points at %r us, "
-            "ScanFrameTime=%r). Reading now would return part of the field as "
-            "if it were the whole of it."
-            % (expected_s + self._MDP_SCAN_GRACE_S, points, dwell_us, frame)
-        )
-
-    #: Slack beyond the expected frame time before a scan is called stuck.
-    _MDP_SCAN_GRACE_S = 30.0
+    #: Fraction over the expected pass to allow before reading. The raster does
+    #: not start the instant livestart returns.
+    _MDP_SCAN_MARGIN = 1.25
+    _MDP_SCAN_SETTLE_S = 0.5
 
     def _decode_mdp_samples(self, raw, expected, det):
         """``get_selectdata`` bytes -> one value per lookup-table point."""

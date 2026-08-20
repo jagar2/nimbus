@@ -212,6 +212,11 @@ def _control(eds, femtus, mdp=None):
     control._EDS_POLL_GRACE_S = 0.5
     control.mdp = mdp or _MDP()
     control._detectorext_mod = _Ext(control.mdp)
+    # The raster wait is a real sleep sized from the instrument's own frame
+    # time. Zeroed here: a unit suite that sleeps through a simulated 512x512
+    # scan is a suite people stop running.
+    control._MDP_SCAN_MARGIN = 0.0
+    control._MDP_SCAN_SETTLE_S = 0.0
     control._pixel_size_m = lambda shape, det=None: 3.90625e-9
     control.unblanked = False
 
