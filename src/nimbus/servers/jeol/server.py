@@ -1178,6 +1178,13 @@ class JEOLControl:
             self._eds_detector_status = detector_status
             # The survey. Its imaging area defines the pixel space `region` is
             # expressed in, which is why it is set here and not assumed.
+            # RE-CHECK THE BLANKER BEFORE THE SURVEY.
+            #
+            # This used to run after it, which left the survey itself exposed to
+            # exactly the condition it guards against — and the first survey the
+            # MDP returned came back completely black.
+            self._reassert_unblanked("before the MDP survey")
+
             survey, survey_pixel_size = self._mdp_raster(
                 det, rows, cols, survey_dwell_us
             )
@@ -1246,6 +1253,26 @@ class JEOLControl:
         from ..lutscan import lut_scan_settings, raster_lut, reconstruct
 
         table = raster_lut(rows, cols)
+
+        # A HAADF at zero gain is black, and the MDP keeps its own gain and
+        # offset: the instrument reported GainIndex 0 and OffsetIndex 0 on the
+        # MDP side while the TEM detector was running at 49168 of 65535.
+        # Reported rather than set — what the right value is depends on the
+        # specimen and the operator's eye, and picking one here would be nimbus
+        # deciding how an image should look.
+        try:
+            current = det.get_detectorsetting() or {}
+            gain, offset = current.get("GainIndex"), current.get("OffsetIndex")
+            print("[INFO] MDP detector gain=%r offset=%r" % (gain, offset))
+            if not gain:
+                print(
+                    "[WARN] the MDP detector gain is %r. A HAADF acquired at "
+                    "zero gain is black regardless of what the beam is doing — "
+                    "set it in TEM Center or pass gain_index." % (gain,)
+                )
+        except Exception as exc:
+            print("[WARN] could not read the MDP detector gain: %s" % (exc,))
+
         self._require_ok(
             det.set_exposuretime_value(float(dwell_us)),
             "set_exposuretime_value(%r)" % (dwell_us,),
@@ -1604,7 +1631,7 @@ class JEOLControl:
 
             for clump_id in clump_ids:
                 try:
-                    return self._as_counts(femtus.get_clump_num_array(clump_id))
+                    return self._counts_for_clump(femtus, clump_id)
                 except Exception as exc:
                     attempts.append(
                         "%s -> clump %s: %s: %s"
@@ -1616,8 +1643,90 @@ class JEOLControl:
             % (entity_id, "; ".join(attempts))
         )
 
+    #: Keys that mark a clump reply as a DESCRIPTION of an array rather than
+    #: the array. ``get_clump_num_array`` returns these — Dimensions,
+    #: ElementCount, ElementSize, ElementType, WholeSize — and the values come
+    #: from the separate accessor.
+    _CLUMP_DESCRIPTOR_KEYS = frozenset({"ElementCount", "ElementType", "Dimensions"})
+
+    def _counts_for_clump(self, femtus, clump_id):
+        """Clump Id -> counts, through the descriptor and then the accessor.
+
+        ``get_clump_num_array`` does not return an array despite its name. It
+        returns a description of one: ElementCount, ElementSize, ElementType,
+        Dimensions, WholeSize. The values are behind
+        ``get_clump_num_array_accessor``, which is a third hop after the result
+        entity and the clump.
+
+        The accessor's arguments are read from its own signature rather than
+        assumed. Guessing an offset-and-count convention wrong would return a
+        slice of the spectrum and nothing would say so.
+        """
+        reply = femtus.get_clump_num_array(clump_id)
+
+        if not (isinstance(reply, dict)
+                and self._CLUMP_DESCRIPTOR_KEYS & set(reply)):
+            # Some other shape: let the normaliser judge it.
+            return self._as_counts(reply)
+
+        accessor = getattr(femtus, "get_clump_num_array_accessor", None)
+        if accessor is None:
+            raise RuntimeError(
+                "get_clump_num_array described an array rather than returning "
+                "one (%r) and PyJEM.femtus has no "
+                "get_clump_num_array_accessor to read it with. Available: %r"
+                % (reply, sorted(n for n in dir(femtus) if "clump" in n.lower()))
+            )
+
+        count = int(reply.get("ElementCount") or 0)
+        attempts = []
+        for args in self._accessor_arguments(accessor, clump_id, count):
+            try:
+                values = accessor(*args)
+            except Exception as exc:
+                attempts.append("%r: %s: %s" % (args, type(exc).__name__, exc))
+                continue
+            return self._as_counts(values, descriptor=reply)
+
+        raise RuntimeError(
+            "could not read clump %s through get_clump_num_array_accessor. "
+            "Descriptor: %r. Tried: %s"
+            % (clump_id, reply, "; ".join(attempts))
+        )
+
     @staticmethod
-    def _as_counts(value):
+    def _accessor_arguments(accessor, clump_id, count):
+        """Argument tuples to try, narrowest plausible set first.
+
+        Derived from the accessor's own signature where one is available —
+        PyJEM is Python, so it usually is — rather than from a guess about the
+        vendor's calling convention.
+        """
+        import inspect
+
+        try:
+            parameters = [
+                name
+                for name, p in inspect.signature(accessor).parameters.items()
+                if p.kind
+                in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                and p.default is p.empty
+            ]
+        except (TypeError, ValueError):
+            parameters = []
+
+        required = len(parameters)
+        if required == 1:
+            return [(clump_id,)]
+        if required == 2:
+            return [(clump_id, count)]
+        if required >= 3:
+            return [(clump_id, 0, max(count - 1, 0)), (clump_id, 0, count)]
+        # Unknown: try the shapes the rest of this API uses.
+        return [(clump_id,), (clump_id, 0, max(count - 1, 0)), (clump_id, count)]
+
+    @staticmethod
+    def _as_counts(value, descriptor=None):
         """Whatever the clump accessor returns -> a 1-D array of counts.
 
         The first spectrum this path retrieved arrived as something numpy
@@ -1632,6 +1741,23 @@ class JEOLControl:
         and guessing a dtype would produce a plausible spectrum of noise.
         """
         import numpy as np
+
+        # Raw bytes, with the descriptor saying how to read them.
+        if isinstance(value, (bytes, bytearray, memoryview)) and descriptor:
+            size = int(descriptor.get("ElementSize") or 0)
+            kind = str(descriptor.get("ElementType") or "").lower()
+            dtype = {
+                (2, "int"): "<i2", (4, "int"): "<i4", (8, "int"): "<i8",
+                (4, "float"): "<f4", (8, "float"): "<f8",
+            }.get((size, "float" if "float" in kind or "double" in kind else "int"))
+            if dtype is None:
+                raise RuntimeError(
+                    "cannot read the clump buffer: ElementSize=%r "
+                    "ElementType=%r. Refusing rather than guessing a dtype, "
+                    "which would produce a plausible spectrum of noise."
+                    % (descriptor.get("ElementSize"), descriptor.get("ElementType"))
+                )
+            return np.frombuffer(bytes(value), dtype=dtype)
 
         # A container that plainly holds the numbers.
         if isinstance(value, dict):

@@ -72,6 +72,7 @@ class _FakeFemtus:
         self.observed_at_start = None
         self.resolved_via = None
         self.clump_asked = None
+        self.accessor_args = None
         self.start_reply = start_reply if start_reply is not None else {
             "AcquisitionID": "acq-uuid", "Version": "1.0.0"
         }
@@ -111,10 +112,26 @@ class _FakeFemtus:
         return {"Id": entity_id, "Children": [{"Clump": {"Id": "real-clump"}}]}
 
     def get_clump_num_array(self, clump_id):
+        """Despite the name, a DESCRIPTION of the array, not the array.
+
+        Measured on the F200: keys Dimensions, ElementCount, ElementSize,
+        ElementType, IsEdited, MemoryLoadableSize, WholeSize.
+        """
         self.clump_asked = clump_id
         if clump_id != "real-clump":
             raise ConnectionError("404 The entity of ID is not found.")
-        return self._counts
+        return {
+            "Dimensions": [len(self._counts)],
+            "ElementCount": len(self._counts),
+            "ElementSize": 4,
+            "ElementType": "Int",
+            "WholeSize": len(self._counts) * 4,
+        }
+
+    def get_clump_num_array_accessor(self, clump_id, start, end):
+        self.accessor_args = (clump_id, start, end)
+        import numpy as _np
+        return _np.asarray(self._counts, dtype="<i4").tobytes()
 
 
 class _MDP:
@@ -743,3 +760,60 @@ def test_a_single_value_is_not_a_spectrum():
 
     with pytest.raises(RuntimeError, match="channels"):
         JEOLControl._as_counts([42])
+
+
+# --- the third hop: descriptor, then accessor ----------------------------
+
+
+def test_the_descriptor_is_followed_to_the_accessor(monkeypatch):
+    """get_clump_num_array does not return an array despite its name.
+
+    On the F200 it returned {'Dimensions', 'ElementCount', 'ElementSize',
+    'ElementType', 'IsEdited', 'MemoryLoadableSize', 'WholeSize'} — a
+    description of an array. The values are behind
+    get_clump_num_array_accessor, a third hop after the result entity and the
+    clump.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    counts, *_ = _acquire(_control(eds, femtus), eds, femtus,
+                          monkeypatch=monkeypatch)
+
+    assert femtus.accessor_args is not None, "never reached the accessor"
+    assert femtus.accessor_args[0] == "real-clump"
+    assert list(counts) == [1, 2, 3, 4]
+
+
+def test_the_buffer_is_read_with_the_dtype_the_descriptor_gives():
+    """ElementSize 4 and ElementType Int is <i4. Guessing would produce a
+    plausible spectrum of noise, which nothing downstream could detect."""
+    from nimbus.servers.jeol.server import JEOLControl
+    import numpy as _np
+
+    raw = _np.asarray([5, 6, 7], dtype="<i4").tobytes()
+    counts = JEOLControl._as_counts(
+        raw, descriptor={"ElementSize": 4, "ElementType": "Int"}
+    )
+    assert list(counts) == [5, 6, 7]
+
+
+def test_an_unreadable_element_type_refuses_rather_than_guessing():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(RuntimeError, match="guessing a dtype"):
+        JEOLControl._as_counts(
+            b"\x00\x01\x02", descriptor={"ElementSize": 3, "ElementType": "Odd"}
+        )
+
+
+def test_the_accessor_arguments_come_from_its_own_signature():
+    """Guessing an offset-and-count convention wrong would return a slice of
+    the spectrum with nothing saying so."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    one = JEOLControl._accessor_arguments(lambda clump_id: None, "c", 10)
+    assert one == [("c",)]
+
+    three = JEOLControl._accessor_arguments(
+        lambda clump_id, start, end: None, "c", 10
+    )
+    assert three[0] == ("c", 0, 9)
