@@ -200,6 +200,12 @@ def _control(eds, femtus, mdp=None):
 
     control._mdp_session = _session
     control._beam_unblanked = _unblanked
+    control.get_beam_blanked = lambda: control.reblanked_by_mdp
+    control.set_beam_blanked = lambda blanked: (
+        setattr(control, "reblanked_by_mdp", blanked) or blanked
+    )
+    #: Set by a test to simulate the MDP handover re-blanking the beam.
+    control.reblanked_by_mdp = False
     return control
 
 
@@ -600,3 +606,43 @@ def test_a_clump_is_found_however_it_is_nested():
     assert find({"Clump": {"Id": "b"}}) == ["b"]
     assert find({"Clump": {"Id": "c", "ClumpType": "Clump"}}) == ["c"]
     assert find({"nothing": 1}) == []
+
+
+# --- the blanker across the MDP handover ---------------------------------
+
+
+def test_the_blanker_is_rechecked_after_the_scan_is_handed_over(capsys, monkeypatch):
+    """The unblank happens before set_mdp_enable(1).
+
+    The first spectra came back empty with FEMTUS's own worksheet showing no
+    counts, which is exactly what a beam blanked by the handover produces: an
+    acquisition that runs, ends, and collects nothing, while the state read
+    beforehand still says unblanked.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
+
+    out = capsys.readouterr().out
+    assert "blanker before the EDS acquisition" in out, "never re-read the blanker"
+
+
+def test_a_beam_reblanked_by_the_handover_is_unblanked_again(monkeypatch):
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+    control.reblanked_by_mdp = True          # the handover blanked it
+
+    femtus.observer = lambda: control.reblanked_by_mdp
+    _acquire(control, eds, femtus, monkeypatch=monkeypatch)
+
+    assert femtus.observed_at_start is False, "acquired through a blanked beam"
+
+
+def test_a_blanker_that_will_not_unblank_refuses_rather_than_acquiring(monkeypatch):
+    """A spectrum of nothing archives exactly like a real one."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+    control.reblanked_by_mdp = True
+    control.set_beam_blanked = lambda blanked: True    # refuses to unblank
+
+    with pytest.raises(RuntimeError, match="will not unblank"):
+        _acquire(control, eds, femtus, monkeypatch=monkeypatch)

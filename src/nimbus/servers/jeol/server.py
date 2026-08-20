@@ -543,6 +543,39 @@ class JEOLControl:
                         % (label, type(exc).__name__, exc)
                     )
 
+    def _reassert_unblanked(self, when):
+        """Confirm the beam is still unblanked, and unblank it if not.
+
+        Distinct from ``_beam_unblanked``, which reads once at the start and
+        restores at the end. Anything that changes instrument state in between
+        — handing the scan to another controller, most obviously — can move the
+        blanker without that being visible to a check made beforehand.
+
+        Reports what it found either way. "It was already unblanked" is a
+        result: it rules out blanking as the cause of an empty spectrum, which
+        is otherwise indistinguishable from a dozen other causes.
+        """
+        try:
+            blanked = self.get_beam_blanked()
+        except Exception as exc:
+            print("[WARN] could not re-read the blanker %s: %s: %s"
+                  % (when, type(exc).__name__, exc))
+            return None
+
+        print("[INFO] blanker %s: blanked=%r" % (when, blanked))
+        if not blanked:
+            return False
+
+        print("[WARN] the beam was re-blanked after the unblank — unblanking "
+              "again %s" % (when,))
+        state = self.set_beam_blanked(False)
+        if state is not False:
+            raise RuntimeError(
+                "the beam is blanked %s and will not unblank. Refusing rather "
+                "than acquiring a spectrum of nothing." % (when,)
+            )
+        return True
+
     def _detectorext(self):
         """The MDP-capable detector module.
 
@@ -1133,6 +1166,20 @@ class JEOLControl:
             survey, survey_pixel_size = self._mdp_raster(
                 det, rows, cols, survey_dwell_us
             )
+
+            # RE-CHECK THE BLANKER, INSIDE THE SESSION.
+            #
+            # The unblank above happens before set_mdp_enable(1) hands the scan
+            # to the MDP, and the first spectra came back empty while FEMTUS's
+            # own worksheet showed no counts. A beam blanked by the handover
+            # would produce exactly that: an acquisition that runs, ends, and
+            # collects nothing, with the state we read beforehand still saying
+            # "unblanked".
+            #
+            # Reading is free and the answer is worth having either way — if it
+            # reports unblanked, the empty spectra are not a blanking problem
+            # and that rules out a whole line of enquiry.
+            self._reassert_unblanked("before the EDS acquisition")
 
             counts, ending = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=dwell_s,
