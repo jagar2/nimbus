@@ -124,9 +124,22 @@ class _MDP:
         self.calls: list[str] = []
         self.enabled = False
         self.area = (512, 512)
+        self.lut = []
         #: What the instrument reports back after a set_imaging_area request,
         #: when that differs from what was asked for.
         self.granted = granted
+
+
+class _Ext:
+    """The detectorext module: the LUT scan settings live here."""
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def set_LUTscansetting(self, body):
+        self.owner.calls.append("lut(%d)" % len(body["LUTScanSetting"]["LookUpTable"]))
+        self.owner.lut = body["LUTScanSetting"]["LookUpTable"]
+        return {"status": "OK"}
 
 
 class _MDPDetector:
@@ -164,10 +177,31 @@ class _MDPDetector:
         self.owner.calls.append(f"scanmode({value})")
         return {"status": "OK"}
 
-    def snapshot_rawdata(self):
-        self.owner.calls.append("survey")
+    def livestart(self):
+        self.owner.calls.append("livestart")
+
+    def livestop(self):
+        self.owner.calls.append("livestop")
+
+    def get_detectorsetting(self):
         cols, rows = self.owner.area
-        return np.arange(rows * cols, dtype="<i2").tobytes()
+        return {
+            "ImagingArea": {"Width": cols, "Height": rows, "X": 0, "Y": 0},
+            "LiveStatus": "LiveStopped",
+            "ScanFrameTime": {"FrameTime50Hz": 1.0},
+            "scanMode": 4,
+            "MdpEnable": True,
+            "OutputImageInformation": {
+                "ImageSize": {"Width": cols, "Height": rows},
+                "DataBits": 16,
+                "PixelsPerMeter": {"Horizontal": 5120.0, "Vertical": 5120.0},
+            },
+        }
+
+    def get_selectdata(self, start, end):
+        """The MDP's own readout, one value per lookup-table point."""
+        self.owner.calls.append("survey")
+        return np.arange(end - start + 1, dtype="<i2").tobytes()
 
 
 def _control(eds, femtus, mdp=None):
@@ -177,6 +211,7 @@ def _control(eds, femtus, mdp=None):
     control._EDS_POLL_INTERVAL_S = 0.0
     control._EDS_POLL_GRACE_S = 0.5
     control.mdp = mdp or _MDP()
+    control._detectorext_mod = _Ext(control.mdp)
     control._pixel_size_m = lambda shape, det=None: 3.90625e-9
     control.unblanked = False
 
@@ -473,23 +508,38 @@ def test_the_energy_axis_is_still_reported_absent(monkeypatch):
 # --- the area the instrument grants, not the one requested ---------------
 
 
-def test_the_survey_is_decoded_from_the_granted_area(monkeypatch):
-    """The first real MDP run asked for 512x512 and got 200000 samples.
+def test_the_survey_is_rastered_by_lookup_table(monkeypatch):
+    """Not snapshot_rawdata, which is the TEM-side one-shot.
 
-    512x512 is 262144; 200000 is 500x400. The MDP does not take every imaging
-    area verbatim, so reshaping into the shape that was *asked for* rather than
-    the shape it *is* fails - or worse, succeeds on a size that happens to
-    divide, and returns a picture of something else.
+    Under the MDP it returned a single line: a 512x512 imaging area whose
+    OutputImageInformation.ImageSize came back {Width: 200, Height: 1}, which
+    the operator saw in FEMTUS as "about two lines". The area was applied
+    correctly; the readout was the wrong one.
     """
-    eds, femtus = _FakeEDS(), _FakeFemtus()
-    mdp = _MDP(granted=(500, 400))          # what the instrument reports back
+    eds, femtus, mdp = _FakeEDS(), _FakeFemtus(), _MDP()
 
     _c, _d, _o, survey, _size, _end = _acquire(
         _control(eds, femtus, mdp), eds, femtus, monkeypatch=monkeypatch,
-        survey_shape=(512, 512),
+        survey_shape=(64, 64),
     )
 
-    assert survey.shape == (500, 400), "decoded to the requested shape, not the real one"
+    assert survey.shape == (64, 64)
+    assert "lut(4096)" in mdp.calls, "no lookup table was set"
+    assert mdp.calls.index("livestart") < mdp.calls.index("survey")
+    assert "livestop" in mdp.calls, "left the MDP rastering"
+
+
+def test_the_table_and_the_readout_agree_on_length(monkeypatch):
+    """get_selectdata is asked for exactly the points the table defines.
+
+    Asking for a different range is how an image comes back reshaped from
+    somebody else's raster.
+    """
+    eds, femtus, mdp = _FakeEDS(), _FakeFemtus(), _MDP()
+    _acquire(_control(eds, femtus, mdp), eds, femtus, monkeypatch=monkeypatch,
+             survey_shape=(32, 32))
+
+    assert len(mdp.lut) == 1024
 
 
 def test_a_short_read_reports_everything_known_about_it(monkeypatch):
@@ -500,7 +550,7 @@ def test_a_short_read_reports_everything_known_about_it(monkeypatch):
     control = _control(eds, femtus, mdp)
 
     class _Short(_MDPDetector):
-        def snapshot_rawdata(self):
+        def get_selectdata(self, start, end):
             return np.zeros(10, dtype="<i2").tobytes()
 
     import contextlib as _ctx
@@ -522,7 +572,7 @@ def test_a_short_read_reports_everything_known_about_it(monkeypatch):
     text = str(excinfo.value)
     assert "10 samples" in text
     assert "LiveStatus" in text, "must say whether the scan had finished"
-    assert "MdpEnable" in text, "must say whether the MDP had the beam"
+    assert "ImageSize" in text, "must say what shape the instrument reported"
     assert mdp.enabled is False, "stranded the MDP on a decode failure"
 
 

@@ -102,11 +102,16 @@ def test_a_frame_can_be_acquired_without_the_analysis_stack(without_analysis):
 def test_the_server_needs_neither_nimbus_nor_the_analysis_stack():
     """``servers/jeol/server.py`` is a two-file drop onto the microscope PC.
 
-    Its only internal import is ``runlock``, which is stdlib-only, so the
-    footprint on that machine is pyzmq + numpy + PyJEM. Asserted rather than
-    described, because a single convenience import from ``nimbus.metadata`` or
-    ``nimbus.microscopes`` would quietly end that property and nobody would
-    find out until the next deployment.
+    It may import from the bundle it ships with — ``runlock`` and ``lutscan``,
+    both stdlib-plus-numpy — so the footprint on that machine stays pyzmq +
+    numpy + PyJEM. Asserted against ``SERVER_FILES`` rather than a hand-written
+    list, so an import and the bundle cannot drift apart: an import of
+    something not staged breaks the deployment, and a file staged for nothing
+    is dead weight nobody removes.
+
+    A single convenience import from ``nimbus.metadata`` or
+    ``nimbus.microscopes`` would quietly end this property, and nobody would
+    find out until the next time somebody stood at the instrument.
     """
     import ast
     import pathlib
@@ -123,10 +128,18 @@ def test_the_server_needs_neither_nimbus_nor_the_analysis_stack():
         ):
             internal.add(node.module)
 
-    assert internal == {"..runlock"}, (
-        f"the JEOL server gained internal imports {sorted(internal)}. It is "
-        "copied onto a microscope PC that cannot install nimbus; every import "
-        "here is another file that has to travel with it."
+    from nimbus.tools.stage_server import SERVER_FILES
+
+    staged = {
+        ".." + pathlib.Path(relative).stem
+        for relative in SERVER_FILES
+        if relative.startswith("servers/") and not relative.endswith("__init__.py")
+    }
+    assert internal <= staged, (
+        f"the JEOL server imports {sorted(internal - staged)}, which "
+        f"stage-server does not ship (it stages {sorted(staged)}). It is copied "
+        "onto a microscope PC that cannot install nimbus, so every import here "
+        "is another file that has to travel with it."
     )
 
     runlock = ast.parse(pathlib.Path("src/nimbus/servers/runlock.py").read_text())

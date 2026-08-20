@@ -1228,45 +1228,127 @@ class JEOLControl:
         return left, top
 
     def _mdp_raster(self, det, rows, cols, dwell_us):
-        """A HAADF through the MDP coils, in ordinary raster mode.
+        """A HAADF through the MDP coils, by lookup table.
 
-        No lookup table: a plain raster does not need one, and scan mode 0 with
-        an imaging area is what the MDP does natively. ``lutscan`` is for
-        pattern scans, which this is not.
+        **Not ``snapshot_rawdata``.** That is the TEM-side one-shot, and under
+        the MDP it returned a single line: a 512x512 imaging area whose
+        ``OutputImageInformation.ImageSize`` came back ``{Width: 200, Height:
+        1}``, which is what the operator saw in FEMTUS as "about two lines".
+        The imaging area was applied correctly; the readout was the wrong one.
 
-        **Decoded from the area the instrument reports, not the one requested.**
-        The first real run asked for 512x512 and got a buffer of 200000
-        samples — 512x512 is 262144, and 200000 is 500x400. Reshaping a buffer
-        into the shape that was *asked for* rather than the shape it *is* was
-        already a latent bug on the TEM side; here it is a live one, because the
-        MDP evidently does not take every imaging area verbatim.
+        The MDP's own readout is ``get_selectdata(start, end)`` — documented
+        "MDP only" — and it pairs with a lookup table and ``livestart``, which
+        is what the vendor's own MDP example does. An earlier version of this
+        function reasoned that a plain raster does not need a table; that was
+        wrong, because the table is not there to describe the raster, it is
+        what makes the positions readable back one-for-one.
         """
-        det.set_exposuretime_value(float(dwell_us))
+        from ..lutscan import lut_scan_settings, raster_lut, reconstruct
+
+        table = raster_lut(rows, cols)
+        self._require_ok(
+            det.set_exposuretime_value(float(dwell_us)),
+            "set_exposuretime_value(%r)" % (dwell_us,),
+        )
         self._require_ok(
             det.set_imaging_area(Width=cols, Height=rows),
             "set_imaging_area(%d, %d)" % (cols, rows),
         )
-        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+        ext = self._detectorext()
+        self._require_ok(
+            ext.set_LUTscansetting(lut_scan_settings(table)),
+            "set_LUTscansetting(%d points)" % (len(table),),
+        )
+        self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
 
-        settings = det.get_detectorsetting() or {}
-        area = settings.get("ImagingArea") or {}
-        actual_cols = int(area.get("Width") or cols)
-        actual_rows = int(area.get("Height") or rows)
-        if (actual_rows, actual_cols) != (rows, cols):
-            print(
-                "[WARN] MDP imaging area is %dx%d (asked for %dx%d); decoding "
-                "and reporting what the instrument actually rastered"
-                % (actual_cols, actual_rows, cols, rows)
-            )
+        det.livestart()
+        try:
+            self._wait_for_mdp_scan(det, len(table), dwell_us)
+            raw = det.get_selectdata(0, len(table) - 1)
+        finally:
+            try:
+                det.livestop()
+            except Exception as exc:
+                print("[WARN] livestop after the MDP raster failed: %s: %s"
+                      % (type(exc).__name__, exc))
 
-        raw = det.snapshot_rawdata()
-        image = self._decode_mdp_frame(det, raw, actual_cols, actual_rows, settings)
+        values = self._decode_mdp_samples(raw, len(table), det)
+        image = reconstruct(values, rows, cols)
 
-        # Read after setting the area, and from the MDP's own detector:
+        # Read after the area is set, and from the MDP's own detector:
         # PixelsPerMeter is reported alongside the ImageSize it describes, and
         # the two controllers raster at different sizes.
-        pixel_size = self._pixel_size_m((actual_rows, actual_cols), det=det)
-        return image, pixel_size
+        return image, self._pixel_size_m((rows, cols), det=det)
+
+    def _wait_for_mdp_scan(self, det, points, dwell_us):
+        """Block until the MDP has finished rastering.
+
+        ``LiveStatus`` reports ``"LiveStopped"`` when idle — found by reading
+        ``get_detectorsetting`` on the instrument, after this code had been
+        written to assume no completion signal existed. ``ScanFrameTime``
+        bounds the wait: the F200 reports 5.621 ms per line, 5757 ms for a
+        1024-line frame.
+
+        Waiting on the reported state rather than a sleep is what stops a short
+        read, and a short read is not a visible failure — it is an image of the
+        top of the field with the rest never scanned.
+        """
+        import time
+
+        settings = det.get_detectorsetting() or {}
+        frame = settings.get("ScanFrameTime") or {}
+        expected_s = max(
+            float(frame.get("FrameTime50Hz") or 0.0) / 1000.0,
+            points * float(dwell_us) / 1e6,
+        )
+        deadline = time.time() + expected_s + self._MDP_SCAN_GRACE_S
+
+        while time.time() < deadline:
+            status = (det.get_detectorsetting() or {}).get("LiveStatus")
+            if status and "stop" in str(status).lower():
+                return
+            time.sleep(0.05)
+
+        raise RuntimeError(
+            "the MDP scan did not finish within %.1fs (%d points at %r us, "
+            "ScanFrameTime=%r). Reading now would return part of the field as "
+            "if it were the whole of it."
+            % (expected_s + self._MDP_SCAN_GRACE_S, points, dwell_us, frame)
+        )
+
+    #: Slack beyond the expected frame time before a scan is called stuck.
+    _MDP_SCAN_GRACE_S = 30.0
+
+    def _decode_mdp_samples(self, raw, expected, det):
+        """``get_selectdata`` bytes -> one value per lookup-table point."""
+        import numpy as np
+
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "MDP get_selectdata returned a status instead of data: %r" % (raw,)
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                "MDP get_selectdata returned %s, expected bytes: %.200r"
+                % (type(raw).__name__, raw)
+            )
+
+        samples = np.frombuffer(raw, dtype="<i2")
+        if samples.size != expected:
+            settings = det.get_detectorsetting() or {}
+            info = settings.get("OutputImageInformation") or {}
+            raise RuntimeError(
+                "MDP returned %d samples for a %d-point lookup table. "
+                "LiveStatus=%r, ImagingArea=%r, ImageSize=%r, DataBits=%r"
+                % (
+                    samples.size, expected,
+                    settings.get("LiveStatus"),
+                    settings.get("ImagingArea"),
+                    info.get("ImageSize"),
+                    info.get("DataBits"),
+                )
+            )
+        return samples
 
     def _decode_mdp_frame(self, det, raw, cols, rows, settings):
         """Bytes from an MDP raster -> a 2-D array, or a useful refusal.
