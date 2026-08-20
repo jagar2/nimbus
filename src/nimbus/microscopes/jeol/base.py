@@ -560,6 +560,9 @@ class JEOLMicroscopeBase:
         spot_size: int | None = None,
         survey_shape: tuple[int, int] = (512, 512),
         survey_dwell: float = 7e-6,
+        collection_mode: str = "Sweep",
+        sweep_count: int = 1,
+        dwell_time_raw: int | None = None,
     ) -> tuple[EDSSpectrum, HAADFFrame]:
         """The spectrum and the survey it was positioned in.
 
@@ -573,6 +576,20 @@ class JEOLMicroscopeBase:
         acquire without one, and it is the image the spectrum's position refers
         to. An archive holding the spectrum without it cannot say where the
         spectrum came from.
+
+        **How long to collect for is the caller's decision.** ``collection_mode``
+        is FEMTUS's own: "Sweep" repeats the region ``sweep_count`` times at
+        ``dwell`` each, "Endless" runs until stopped. A point spectrum wants a
+        total duration; a map wants a per-pixel dwell repeated across a field.
+        No default is right for both, and choosing one here silently is how a
+        map ends up with a point's timing.
+
+        ``dwell_time_raw`` sends FEMTUS's ``DwellTime`` verbatim, bypassing the
+        conversion from seconds. The unit is contested — the vendor page says
+        microseconds, the operator says milliseconds, and ``get_settings``
+        cannot settle it because it reports the UI's conditions rather than what
+        was sent. This exists so the question can be answered in one run on the
+        instrument instead of a code change per attempt.
         """
         data = self._call(
             "acquire_eds",
@@ -588,6 +605,9 @@ class JEOLMicroscopeBase:
             ),
             survey_shape=tuple(int(v) for v in survey_shape),
             survey_dwell_us=s_to_us(survey_dwell),
+            collection_mode=collection_mode,
+            sweep_count=sweep_count,
+            dwell_time_raw=dwell_time_raw,
         )
         if data is None:
             raise RuntimeError(

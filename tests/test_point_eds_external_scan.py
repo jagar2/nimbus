@@ -41,9 +41,12 @@ class _ExternalScanMicroscope(MockMicroscope):
 
     def acquire_eds_with_survey(self, beam_fraction, dwell, dispersion_index=None,
                                 spot_size=None, survey_shape=(512, 512),
-                                survey_dwell=7e-6):
+                                survey_dwell=7e-6, collection_mode="Sweep",
+                                sweep_count=1, dwell_time_raw=None):
         self.eds_calls.append(
-            {"fraction": beam_fraction, "dwell": dwell, "shape": survey_shape}
+            {"fraction": beam_fraction, "dwell": dwell, "shape": survey_shape,
+             "mode": collection_mode, "sweeps": sweep_count,
+             "dwell_raw": dwell_time_raw}
         )
         rows, cols = survey_shape
         return (
@@ -150,3 +153,35 @@ def test_an_ordinary_instrument_still_takes_metres(tmp_path):
 
     assert result.metadata["parameters"]["beam_positioned_by"] == "tem_raster"
     assert result.eds is not None
+
+
+def test_the_collection_mode_reaches_the_instrument(tmp_path):
+    """A point spectrum and a map want different timing, so the caller picks.
+
+    Choosing here silently is how a map ends up with a point's timing.
+    """
+    microscope = _mic()
+    run_point_eds(
+        microscope, sample_id=SAMPLE, beam_position_m=(0.0, 0.0),
+        beam_fraction=(0.0, 0.0), shape=(32, 32), data_root=tmp_path,
+        eds_collection_mode="Endless", eds_sweep_count=7, eds_dwell_time_raw=10,
+    )
+
+    call = microscope.eds_calls[0]
+    assert call["mode"] == "Endless"
+    assert call["sweeps"] == 7
+    assert call["dwell_raw"] == 10
+
+
+def test_the_archive_records_how_long_it_collected_for(tmp_path):
+    """Two spectra with the same counts and different modes are different
+    measurements, and the counts cannot say which is which."""
+    result = run_point_eds(
+        _mic(), sample_id=SAMPLE, beam_position_m=(0.0, 0.0),
+        beam_fraction=(0.0, 0.0), shape=(32, 32), data_root=tmp_path,
+        eds_collection_mode="Sweep", eds_sweep_count=500,
+    )
+
+    parameters = result.metadata["parameters"]
+    assert parameters["eds_collection_mode"] == "Sweep"
+    assert parameters["eds_sweep_count"] == 500

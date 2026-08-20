@@ -56,6 +56,14 @@ def run_point_eds(
     offset: tuple[float, float] = (0.0, 0.0),
     run_eds: bool = True,
     eds_dwell: float = 50.0,
+    #: FEMTUS collection mode: "Sweep" repeats the region ``eds_sweep_count``
+    #: times, "Endless" runs until stopped. The right choice differs between a
+    #: point and a map, so it is the caller's.
+    eds_collection_mode: str = "Sweep",
+    eds_sweep_count: int = 1,
+    #: FEMTUS DwellTime sent verbatim, bypassing the conversion from seconds.
+    #: For settling the contested unit on the instrument.
+    eds_dwell_time_raw: Optional[int] = None,
     dispersion_index: int = 13,
     spot_size: int = 3,
     run_ed: bool = False,
@@ -132,6 +140,9 @@ def run_point_eds(
                     spot_size=spot_size,
                     survey_shape=shape,
                     survey_dwell=haadf_dwell,
+                    collection_mode=eds_collection_mode,
+                    sweep_count=eds_sweep_count,
+                    dwell_time_raw=eds_dwell_time_raw,
                 )
             else:
                 haadf = microscope.acquire_haadf(
@@ -181,6 +192,9 @@ def run_point_eds(
                         "external_scan_controller" if external_scan else "tem_raster"
                     ),
                     "eds_dwell_s": eds_dwell if run_eds else None,
+                    "eds_collection_mode": eds_collection_mode if run_eds else None,
+                    "eds_sweep_count": eds_sweep_count if run_eds else None,
+                    "eds_dwell_time_raw": eds_dwell_time_raw if run_eds else None,
                     "dispersion_index": dispersion_index if run_eds else None,
                     "ed_exposure_s": ed_exposure if run_ed else None,
                     "ed_binning": ed_binning if run_ed else None,

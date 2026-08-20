@@ -1081,8 +1081,23 @@ class JEOLControl:
     _EDS_POLL_GRACE_S = 5.0
     _EDS_POLL_INTERVAL_S = 0.2
 
+    #: What FEMTUS's Conditions.DwellTime is counted in.
+    #:
+    #: **Contested, and not answerable from the API.** The vendor page for
+    #: femtus.acquisition.get_settings says microseconds; the operator says
+    #: milliseconds. get_settings cannot settle it, because it reports the
+    #: FEMTUS UI's conditions rather than what was sent. A 5 s dwell sent as
+    #: 5_000_000 produced a spectrum with no counts in FEMTUS's own worksheet,
+    #: which is what an out-of-range value clamped to nothing looks like.
+    #:
+    #: One named place, so testing the other reading is a one-line change
+    #: rather than an archaeology exercise. ``dwell_time_raw`` bypasses it
+    #: entirely for an experiment.
+    _EDS_DWELL_PER_SECOND = 1e6      # microseconds, per the vendor page
+
     def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
-                    spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0):
+                    spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0,
+                    collection_mode="Sweep", sweep_count=1, dwell_time_raw=None):
         """Point EDS through the MDP, with its own HAADF survey first.
 
         **The sequence, established on the instrument on 2026-08-20:**
@@ -1184,6 +1199,8 @@ class JEOLControl:
             counts, ending = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=dwell_s,
                 detectors=["EDS"], label="point",
+                collection_mode=collection_mode, sweep_count=sweep_count,
+                dwell_time_raw=dwell_time_raw,
             )
 
         # ``ending`` travels with the data. A spectrum cut short by a timeout
@@ -1303,19 +1320,37 @@ class JEOLControl:
             )
         )
 
-    def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label):
-        """Start a FEMTUS acquisition over ``region`` and return its data."""
+    def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label,
+                        collection_mode="Sweep", sweep_count=1,
+                        dwell_time_raw=None):
+        """Start a FEMTUS acquisition over ``region`` and return its data.
+
+        ``collection_mode`` is FEMTUS's own ``Mode``, passed through. "Sweep"
+        and "Endless" have both been seen on this instrument; anything else is
+        sent verbatim rather than refused here, because rejecting a mode the
+        vendor supports and this file has not heard of would be nimbus
+        inventing a limit. A mode FEMTUS will not take comes back as a 400
+        carrying the payload, which beats a guess.
+
+        **Which mode to use is the caller's decision.** A point spectrum wants a
+        total duration; a map wants a per-pixel dwell repeated across a field.
+        No default is right for both, and choosing one silently is how a map
+        ends up with a point's timing.
+        """
+        dwell_time = (
+            int(dwell_time_raw)
+            if dwell_time_raw is not None
+            else int(round(float(dwell_s) * self._EDS_DWELL_PER_SECOND))
+        )
         payload = {
             "Detectors": list(detectors),
             "Region": region,
             "Conditions": {
-                # Sweep with Count 1, not Endless: the vendor's own stop()
-                # documentation says an Endless acquisition never completes
-                # until stopped, which for an unattended run means never.
-                "CollectionMode": {"Mode": "Sweep", "Count": 1},
-                # MICROSECONDS. The protocol carries seconds; sending those
-                # asked for 5 microseconds when 5 seconds was meant.
-                "DwellTime": int(round(float(dwell_s) * 1e6)),
+                "CollectionMode": {
+                    "Mode": collection_mode,
+                    "Count": int(sweep_count),
+                },
+                "DwellTime": dwell_time,
                 "IsPlayback": False,
                 "PixelResolution": 1,
             },
@@ -1649,6 +1684,9 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("spot_size"),
             msg.get("survey_shape", (512, 512)),
             msg.get("survey_dwell_us", 7.0),
+            msg.get("collection_mode", "Sweep"),
+            msg.get("sweep_count", 1),
+            msg.get("dwell_time_raw"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "start_live_scan":
