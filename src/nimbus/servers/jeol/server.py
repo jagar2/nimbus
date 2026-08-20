@@ -1512,13 +1512,28 @@ class JEOLControl:
             dwell_time = int(dwell_time_raw)
             sweeps = int(sweep_count)
         else:
+            # A requested time is a WALL-CLOCK budget, converted through the
+            # measured cost of a sweep. It is not a live time and it is not a
+            # dwell: a sweep costs about 0.45 s regardless of a 5 ms dwell, so
+            # dividing the request by the dwell asked for a thousand sweeps and
+            # six minutes when five seconds was meant.
             dwell_time = int(self._EDS_DWELL_PER_POINT_US)
-            total_us = float(dwell_s) * self._EDS_DWELL_PER_SECOND
-            sweeps = max(int(sweep_count), int(round(total_us / dwell_time)))
+            sweeps = max(
+                int(sweep_count),
+                int(round(float(dwell_s) / self._EDS_SECONDS_PER_SWEEP)),
+            )
             print(
-                "[INFO] eds %s: %.3fs requested -> %d sweeps x %d us "
-                "(DwellTime is per point; total time comes from sweeps)"
-                % (label, float(dwell_s), sweeps, dwell_time)
+                "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us "
+                "(about %.0f counts at the rate measured on this instrument)"
+                % (label, float(dwell_s), sweeps, dwell_time, sweeps * 6.3)
+            )
+
+        if dwell_time > self._EDS_DWELL_CEILING_US:
+            print(
+                "[WARN] DwellTime %d us is above %d, where this instrument "
+                "stopped collecting: 5000 gave 6.3 counts per sweep and 50000 "
+                "gave one count in ten sweeps. Expect an empty spectrum."
+                % (dwell_time, self._EDS_DWELL_CEILING_US)
             )
         payload = {
             "Detectors": list(detectors),
@@ -1576,97 +1591,75 @@ class JEOLControl:
         except Exception as exc:  # never fail an acquisition over a log line
             print("[WARN] could not read the FEMTUS UI conditions: %s" % (exc,))
 
-        ending = self._wait_for_eds(femtus, eds, dwell_s)
+        ending = self._wait_for_eds(femtus, eds, dwell_s, sweeps=sweeps)
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         return self._spectrum_from_result(femtus, result), ending
 
-    def _wait_for_eds(self, femtus, eds, dwell_s):
-        """Wait for the acquisition to collect the live time it was asked for.
+    #: Wall-clock cost of one sweep of a point region, measured on the F200.
+    #:
+    #: 10 sweeps took 4.4 s of acquisition and 100 took 40 s — 0.40 to 0.44 s
+    #: each, essentially independent of a 5 ms dwell. It is per-sweep overhead,
+    #: not collection. Counts scale with sweeps at about 6.3 each, so a usable
+    #: spectrum is a minute of wall clock rather than a few seconds.
+    _EDS_SECONDS_PER_SWEEP = 0.45
+
+    #: Above this the spectrometer stops collecting. DwellTime 5000 gave 6.3
+    #: counts per sweep; 50000 gave **one count in ten sweeps**. The ceiling is
+    #: somewhere between, and has not been narrowed further.
+    _EDS_DWELL_CEILING_US = 5000
+
+    def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1):
+        """Wait for the acquisition to finish its sweeps.
 
         Returns ``"completed"`` or ``"stopped"``.
 
-        **Wall clock is the wrong thing to time against.** An acquisition of
-        1000 sweeps takes far longer in real time than the live time it
-        accumulates: there is per-sweep overhead, and the detector is dead
-        while it processes. Timing 5 s of live time against 10 s of wall clock
-        stopped a healthy acquisition after about 17 of its 1000 sweeps and
-        returned 140 counts where the sweeps were on course for thousands.
+        **It does self-terminate**, which two earlier versions of this function
+        assumed it did not. 10 sweeps finished in 4.4 s and 100 in 40 s, both
+        well inside their limits. The reason it looked otherwise is that we
+        never waited long enough: the wait was sized from the requested dwell,
+        and the cost of an acquisition is its *sweeps*.
 
-        **The live time is on the EDS status, not the scan status.** There are
-        two, and they report different things:
+        **``ElapsedLiveTime`` is unusable here.** It reads 0 for the whole
+        acquisition — the vendor documents the time fields as reflecting the
+        *previous* result when one is not running, so they are only populated
+        after the end. The version before this waited on it and it never once
+        moved.
 
-            femtus.acquisition.get_status()        -> AcquisitionID,
-                AcquisitionRunning, SweepCount, ElapsedSeconds
-            eds.acquisition.get_acquisition_status() -> AcquisitionRunning,
-                ElapsedLiveTime, ElapsedRealTime
-
-        An earlier version read ElapsedLiveTime off the scan status, where it
-        does not exist, so the check silently read None on every poll and the
-        wall-clock backstop was the only thing that ever ended an acquisition.
-        Both are now polled, and both are reported: the scan status says how
-        far through its sweeps it is, the EDS status says how much live time it
-        has collected.
+        So: poll ``AcquisitionRunning``, and size the limit from the sweeps.
         """
         import time
 
-        requested = float(dwell_s)
         started_at = time.monotonic()
-        # Generous, and proportional: real time runs ahead of live time by the
-        # dead-time ratio, which is a property of the specimen and the count
-        # rate rather than anything knowable here.
-        hard_limit = requested * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
-        last = {}
+        expected_s = max(sweeps, 1) * self._EDS_SECONDS_PER_SWEEP
+        hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
+        print(
+            "[INFO] EDS: %d sweeps, expecting about %.0fs (%.2fs each); "
+            "giving up after %.0fs" % (sweeps, expected_s,
+                                       self._EDS_SECONDS_PER_SWEEP, hard_limit)
+        )
 
+        last = {}
         while time.monotonic() - started_at < hard_limit:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
             if not status.get("AcquisitionRunning"):
                 self._report_eds_timing(femtus, eds, "completed", started_at,
-                                        requested)
+                                        dwell_s)
                 return "completed"
-
-            elapsed_live = self._elapsed_live_time(eds)
-            if elapsed_live is not None and elapsed_live >= requested:
-                print(
-                    "[INFO] EDS collected its %.3fs of live time; stopping"
-                    % (requested,)
-                )
-                femtus.acquisition.stop()
-                self._settle_after_stop(femtus)
-                self._report_eds_timing(femtus, eds, "collected", started_at,
-                                        requested)
-                return "completed"
-
             time.sleep(self._EDS_POLL_INTERVAL_S)
 
         print(
-            "[WARN] EDS did not reach %.3fs of live time within %.0fs of wall "
-            "clock (last status %r); stopping it and keeping what it collected"
-            % (requested, hard_limit, last)
+            "[WARN] EDS still running after %.0fs for %d sweeps (last status "
+            "%r); stopping it and keeping what it collected"
+            % (hard_limit, sweeps, last)
         )
         femtus.acquisition.stop()
         self._settle_after_stop(femtus)
-        self._report_eds_timing(femtus, eds, "stopped", started_at, requested)
+        self._report_eds_timing(femtus, eds, "stopped", started_at, dwell_s)
         return "stopped"
 
-    #: How much wall clock to allow per second of requested live time before
-    #: calling an acquisition stalled. Real time exceeds live time by the dead
-    #: time, which depends on the specimen and the count rate.
-    _EDS_REALTIME_FACTOR = 20.0
-
-    @staticmethod
-    def _elapsed_live_time(eds):
-        """Live seconds collected so far, or None if it cannot be read.
-
-        From the **EDS** status. The scan status has no such field, and reading
-        it there returned None on every poll.
-        """
-        try:
-            status = eds.acquisition.get_acquisition_status() or {}
-            value = status.get("ElapsedLiveTime")
-            return None if value is None else float(value)
-        except Exception:
-            return None
+    #: Multiple of the expected sweep time to allow before calling it stalled.
+    _EDS_REALTIME_FACTOR = 3.0
 
     def _settle_after_stop(self, femtus):
         """Let the service finalise before the result is asked for.
@@ -1684,11 +1677,10 @@ class JEOLControl:
 
     @staticmethod
     def _report_eds_timing(femtus, eds, ending, started_at, requested):
-        """Live against real time, which is the dead-time ratio measured.
+        """What the two statuses say once it is over.
 
-        Worth printing every run: it is the number that says whether a
-        requested live time is achievable in a reasonable wall clock, and
-        nothing else in this system reports it.
+        The EDS time fields are only meaningful *after* an acquisition — they
+        read 0 throughout — so this is the one moment they are worth printing.
         """
         import time
 
@@ -1701,13 +1693,12 @@ class JEOLControl:
         except Exception:
             spectro = {}
         print(
-            "[INFO] EDS %s: requested %.3fs live; EDS reports live=%r real=%r; "
-            "scan reports sweeps=%r elapsed=%r; wall clock %.1fs"
+            "[INFO] EDS %s in %.1fs wall clock; EDS reports live=%r real=%r; "
+            "scan reports sweeps=%r elapsed=%r"
             % (
-                ending, requested,
+                ending, time.monotonic() - started_at,
                 spectro.get("ElapsedLiveTime"), spectro.get("ElapsedRealTime"),
                 scan.get("SweepCount"), scan.get("ElapsedSeconds"),
-                time.monotonic() - started_at,
             )
         )
 

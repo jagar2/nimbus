@@ -452,24 +452,33 @@ def test_the_result_is_fetched_by_the_acquisition_id(monkeypatch):
     assert eds.result_id == "acq-uuid"
 
 
-def test_a_total_time_becomes_sweeps_of_a_per_point_dwell(monkeypatch):
-    """DwellTime is per point and has a ceiling; sweeps make up the total.
+def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
+    """Measured on the F200, by parameter scan:
 
-    Measured: DwellTime 5000 gave 8 counts, and 5000000 gave **zero**. A
-    thousand times the dwell produced fewer counts, so the large value is out
-    of range. Total collection is Count x DwellTime, so a long acquisition is
-    many sweeps of a short dwell rather than one enormous dwell.
+        dwell 5000, 10 sweeps  ->  66 counts in  4.4 s of acquisition
+        dwell 5000, 100 sweeps -> 613 counts in 40   s
+
+    So a sweep costs about 0.45 s regardless of a 5 ms dwell, and counts scale
+    with sweeps at roughly 6.3 each. Dividing a requested time by the dwell —
+    what this did before — asked for a thousand sweeps and six minutes when
+    five seconds was meant.
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
-    _acquire(_control(eds, femtus), eds, femtus, dwell=5.0, monkeypatch=monkeypatch)
+    _acquire(_control(eds, femtus), eds, femtus, dwell=45.0,
+             monkeypatch=monkeypatch)
 
     conditions = femtus.started["Conditions"]
-    dwell = conditions["DwellTime"]
-    sweeps = conditions["CollectionMode"]["Count"]
+    assert conditions["DwellTime"] == 5000
+    assert conditions["CollectionMode"]["Count"] == 100, "45 s at 0.45 s each"
 
-    assert isinstance(dwell, int) and dwell == 5000
-    assert sweeps == 1000, "5 s at 5 ms per point is 1000 sweeps"
-    assert dwell * sweeps == 5_000_000, "the product must be the time asked for"
+
+def test_a_dwell_above_the_ceiling_is_warned_about(capsys, monkeypatch):
+    """5000 gave 6.3 counts per sweep; 50000 gave one count in ten sweeps."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch,
+             dwell_time_raw=50000, sweep_count=10)
+
+    assert "stopped collecting" in capsys.readouterr().out
 
 
 def test_a_raw_dwell_is_sent_verbatim_with_the_given_sweeps(monkeypatch):
@@ -916,23 +925,20 @@ def test_the_accessor_arguments_come_from_its_own_signature():
 # --- live time, not wall clock -------------------------------------------
 
 
-def test_the_acquisition_stops_when_it_has_its_live_time(monkeypatch):
-    """An acquisition of 1000 sweeps takes far longer in real time than the
-    live time it accumulates - per-sweep overhead, plus detector dead time.
+def test_an_acquisition_that_finishes_is_not_treated_as_a_timeout(monkeypatch):
+    """It DOES self-terminate, which two earlier versions assumed it did not.
 
-    Timing 5 s of live time against 10 s of wall clock stopped a healthy
-    acquisition after about 17 of its 1000 sweeps and returned 140 counts where
-    the sweeps were on course for thousands.
+    10 sweeps finished in 4.4 s and 100 in 40 s, both well inside their limits.
+    It looked otherwise because the wait was sized from the requested dwell,
+    and the cost of an acquisition is its sweeps.
     """
-    eds = _FakeEDS()
-    femtus = _FakeFemtus(always_running=True)
-    eds.live_times = [0.0, 1.0, 3.0, 5.0]      # reaches the requested 5 s
+    eds, femtus = _FakeEDS(), _FakeFemtus()      # not always_running
 
     *_rest, ending = _acquire(_control(eds, femtus), eds, femtus, dwell=5.0,
                               monkeypatch=monkeypatch)
 
-    assert ending == "completed", "treated a finished acquisition as a timeout"
-    assert femtus.stopped, "left it running once it had its live time"
+    assert ending == "completed"
+    assert femtus.stopped is False, "stopped an acquisition that had finished"
 
 
 def test_an_acquisition_that_never_accumulates_is_eventually_stopped(monkeypatch):
