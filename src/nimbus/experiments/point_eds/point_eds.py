@@ -163,6 +163,12 @@ def run_point_eds(
                         spot_size=spot_size,
                     )
 
+            # The survey, as a quick-look image. Without one, "is the frame
+            # black?" can only be answered by opening HDF5 — which is how a
+            # black survey went unnoticed through several on-scope attempts.
+            if haadf is not None:
+                run_files.offer_preview(haadf.image, haadf.pixel_size_m)
+
             ed: Optional[DiffractionFrame] = None
             if run_ed:
                 if not isinstance(microscope, Diffractor):

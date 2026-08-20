@@ -880,13 +880,19 @@ class JEOLControl:
             horizontal = float(per_metre.get("Horizontal"))
             vertical = float(per_metre.get("Vertical"))
             magnification = float(self._eos.GetMagValue()[0])
-        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
+            print("[WARN] no pixel size: %s: %s" % (type(exc).__name__, exc))
             return None
-        except Exception:
+        except Exception as exc:
             # A vendor transport error is a missing value here, not a crash.
+            print("[WARN] no pixel size: %s: %s" % (type(exc).__name__, exc))
             return None
 
         if horizontal <= 0 or magnification <= 0:
+            print(
+                "[WARN] no pixel size: PixelsPerMeter=%r magnification=%r"
+                % (horizontal, magnification)
+            )
             return None
 
         # Non-square pixels cannot be expressed as one scalar, and quietly
@@ -1686,7 +1692,17 @@ class JEOLControl:
             except Exception as exc:
                 attempts.append("%r: %s: %s" % (args, type(exc).__name__, exc))
                 continue
-            return self._as_counts(values, descriptor=reply)
+            counts = self._as_counts(values, descriptor=reply)
+            # The descriptor and what came of it, together. A spectrum summing
+            # to something near 2**32 is a dtype misread rather than a
+            # measurement, and only these two lines side by side show that.
+            print(
+                "[INFO] clump %s: descriptor=%r -> %d channels, dtype=%s, "
+                "min=%r max=%r sum=%r"
+                % (clump_id, reply, counts.size, counts.dtype,
+                   counts.min(), counts.max(), counts.sum())
+            )
+            return counts
 
         raise RuntimeError(
             "could not read clump %s through get_clump_num_array_accessor. "

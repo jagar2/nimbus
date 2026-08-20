@@ -185,3 +185,31 @@ def test_the_archive_records_how_long_it_collected_for(tmp_path):
     parameters = result.metadata["parameters"]
     assert parameters["eds_collection_mode"] == "Sweep"
     assert parameters["eds_sweep_count"] == 500
+
+
+def test_the_survey_is_written_as_a_preview(tmp_path):
+    """"Is the frame black?" should not require opening HDF5.
+
+    A black survey went unnoticed through several on-scope attempts precisely
+    because there was nothing to look at without a reader.
+    """
+    run_point_eds(
+        _mic(), sample_id=SAMPLE, beam_position_m=(0.0, 0.0),
+        beam_fraction=(0.0, 0.0), shape=(32, 32), data_root=tmp_path,
+    )
+
+    run = next((tmp_path / SAMPLE).iterdir())
+    previews = list(run.glob("preview.*"))
+    assert previews, f"no preview written; run holds {[p.name for p in run.iterdir()]}"
+
+
+def test_a_preview_is_written_even_with_no_pixel_size(tmp_path):
+    """The MDP survey has no calibration yet, and an uncalibrated image is
+    still worth looking at — it just cannot carry a scale bar."""
+    run_point_eds(
+        _mic(), sample_id=SAMPLE, beam_position_m=(0.0, 0.0),
+        beam_fraction=(0.0, 0.0), shape=(32, 32), data_root=tmp_path,
+    )
+
+    run = next((tmp_path / SAMPLE).iterdir())
+    assert list(run.glob("preview.*"))
