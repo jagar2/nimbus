@@ -1007,45 +1007,44 @@ class JEOLControl:
     _EDS_POLL_GRACE_S = 60.0
     _EDS_POLL_INTERVAL_S = 0.2
 
-    def acquire_eds(self, beam_m, dwell_s, dispersion_index=None, spot_size=None):
-        """Point EDS at a beam position.
+    def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
+                    spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0):
+        """Point EDS through the MDP, with its own HAADF survey first.
 
-        **Rewritten 2026-08-19: this had never worked.** The previous version
-        called ``get_acquisition_result(get_acquisition_status())`` — passing a
-        status dict where the API documents a UUID string — and never started
-        an acquisition at all, because nothing in ``PyJEM.eds.acquisition``
-        starts one. It returned ``None`` and the client reported "returned no
-        data".
+        **The sequence, established on the instrument on 2026-08-20:**
 
-        The start call lives in ``PyJEM.femtus.acquisition``, which the eds
-        documentation refers to only as "the AcquisitionREST Start API".
-        Established by enumerating the installed package on the instrument
-        rather than by guessing: the sequence below is settings -> start ->
-        poll -> result -> array, and every name in it was read off the live
-        install.
+        1. take the beam with the MDP
+        2. raster a HAADF through the MDP — *this is the survey*
+        3. hand the position to FEMTUS as a ``Point`` region and let it acquire
+        4. give the beam back
 
-        **The scan is not ours.** EDS is rastered by the MDP scan controller,
-        not the TEM server, so FEMTUS owns the beam for the whole acquisition.
-        Nothing here touches ``Detector3``: setting a scan mode or spot position
-        would be a second controller arguing with the first.
+        The survey is the part four earlier attempts were missing. FEMTUS
+        refused ``Scan/Start`` with ``{'Except': 'Survey live image is not
+        available.'}``, and it does not mean the TEM's live view — starting one
+        of those changed nothing. It means the MDP's own HAADF, and FEMTUS's
+        ``Region`` is a region *in that image*. The survey does not have to keep
+        scanning afterwards; it only has to exist.
 
-        That has a consequence worth stating where it will be read.
-        ``Region`` is in **MDP scan pixels**, which is not the coordinate space
-        a HAADF frame is in — the live instrument reported ``Left: 863, Top:
-        676`` while the TEM scan was 512 wide. Converting a HAADF pixel to an
-        EDS position therefore needs a HAADF-to-MDP calibration that does not
-        exist yet, and ``_beam_m_to_scan_px`` is **not** it. Until that is
-        measured, a spectrum's position is only as good as the two rasters
-        happening to coincide.
+        That also retires the coordinate mystery. ``Region`` is in **MDP
+        imaging-area pixels**, and this sets the imaging area itself, so the
+        space is known rather than inferred. The live instrument's
+        ``Left: 863, Top: 676`` was simply an MDP raster larger than the 512 TEM
+        scan it was being compared against.
 
-        The requested region is logged against what FEMTUS reports back, so a
-        real acquisition shows the discrepancy rather than burying it in an
-        archive that looks correct.
+        ``beam_fraction`` is ``(x, y)`` in ``[-1, 1]`` — a fraction of the scan
+        field, not metres and not pixels. Metres would need a pixel calibration
+        that is still open on this instrument, and pixels would tie the caller
+        to a raster size it does not choose. A fraction is the one thing every
+        scan engine has, and it survives a change of survey size.
+
+        Nothing here touches ``Detector3``. EDS is scanned by the MDP, and two
+        controllers driving one beam is the state that hung an acquisition
+        mid-session on 2026-08-19.
         """
         from PyJEM import eds, femtus  # local: only needed on the EDS path
 
-        shape = self._current_scan_shape()
-        row, col = self._beam_m_to_scan_px(beam_m, shape)
+        rows, cols = int(survey_shape[0]), int(survey_shape[1])
+        left, top = self._fraction_to_pixel(beam_fraction, (rows, cols))
 
         # Spectrum, not DataCube: this is a single point. The live instrument
         # was found configured for DataCube at 2048 channels, which is the
@@ -1060,113 +1059,111 @@ class JEOLControl:
         )
         print("[INFO] eds settings applied: %r" % (settings,))
 
-        requested_region = {
-            "Left": int(col),
-            "Top": int(row),
+        region = {
+            "Left": left,
+            "Top": top,
             "Width": 1,
             "Height": 1,
             "Points": None,
             "Shape": "Point",
         }
 
-        # FEMTUS PRODUCES ITS OWN SURVEY. WE DO NOT SUPPLY ONE.
-        #
-        # Scan/Start was refused with HTTP 400 and {'Except': 'Survey live image
-        # is not available.'} both with and without a HAADF live raster running
-        # on our side (measured on the F200, 2026-08-19). So "survey live image"
-        # is not the TEM's live view: it is FEMTUS's own ``Image`` detector,
-        # which ``get_detectors()`` reports alongside ``EDS``.
-        #
-        # Asking for both in one request is what the instrument's own last-used
-        # configuration does — captured live from ``get_settings()``:
-        #
-        #     "Detectors": ["EDS", "Image"],
-        #     "Region": {"Left": 863, "Top": 676, "Width": 1, "Height": 1,
-        #                "Shape": "Point"}
-        #
-        # That is a real point-EDS acquisition on this machine, so the detector
-        # list is copied from evidence rather than reasoned about.
-        #
-        # It also settles where the beam goes: **FEMTUS positions this**, from
-        # the Region, in FEMTUS's coordinate space. Not
-        # ``_beam_m_to_scan_px``. Driving our own raster here would be two
-        # things competing for the scan generator, and did not help.
-        DETECTORS = ["EDS", "Image"]
+        with self._beam_unblanked(), self._mdp_session() as det:
+            # The survey. Its imaging area defines the pixel space `region` is
+            # expressed in, which is why it is set here and not assumed.
+            survey = self._mdp_raster(det, rows, cols, survey_dwell_us)
 
+            counts = self._femtus_acquire(
+                femtus, eds, region=region, dwell_s=dwell_s,
+                detectors=["EDS"], label="point",
+            )
+
+        return counts, None, None, survey
+
+    @staticmethod
+    def _fraction_to_pixel(fraction, shape):
+        """(x, y) in [-1, 1] -> (Left, Top) in imaging-area pixels.
+
+        Refuses outside the field rather than clipping: a clipped position
+        acquires from somewhere the caller did not ask for, and the archive
+        would still record what was requested.
+        """
+        x, y = float(fraction[0]), float(fraction[1])
+        if not (-1.0 <= x <= 1.0) or not (-1.0 <= y <= 1.0):
+            raise ValueError(
+                "beam fraction (%r, %r) is outside the scan field [-1, 1]. "
+                "Refusing rather than clipping." % (x, y)
+            )
+        rows, cols = int(shape[0]), int(shape[1])
+        left = int(round((x + 1.0) / 2.0 * (cols - 1)))
+        top = int(round((y + 1.0) / 2.0 * (rows - 1)))
+        return left, top
+
+    def _mdp_raster(self, det, rows, cols, dwell_us):
+        """A HAADF through the MDP coils, in ordinary raster mode.
+
+        No lookup table: a plain raster does not need one, and scan mode 0 with
+        an imaging area is what the MDP does natively. ``lutscan`` is for
+        pattern scans, which this is not.
+        """
+        det.set_exposuretime_value(float(dwell_us))
+        self._require_ok(
+            det.set_imaging_area(Width=cols, Height=rows),
+            "set_imaging_area(%d, %d)" % (cols, rows),
+        )
+        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+        raw = det.snapshot_rawdata()
+        return self._decode_frame(raw, cols, rows)
+
+    def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label):
+        """Start a FEMTUS acquisition over ``region`` and return its data."""
         payload = {
-            "Detectors": DETECTORS,
-            "Region": requested_region,
+            "Detectors": list(detectors),
+            "Region": region,
             "Conditions": {
                 # Sweep with Count 1, not Endless: the vendor's own stop()
                 # documentation says an Endless acquisition never completes
                 # until stopped, which for an unattended run means never.
                 "CollectionMode": {"Mode": "Sweep", "Count": 1},
-                # MICROSECONDS. The protocol carries seconds, as everywhere
-                # else in nimbus, and the conversion happens here because this
-                # is the only place that knows FEMTUS's units — the same rule
-                # the HAADF path follows in the opposite direction.
-                #
-                # Sending seconds asked for 5 microseconds when 5 seconds was
-                # meant, which is a spectrum of nothing that would still have
-                # archived as a measurement.
+                # MICROSECONDS. The protocol carries seconds; sending those
+                # asked for 5 microseconds when 5 seconds was meant.
                 "DwellTime": int(round(float(dwell_s) * 1e6)),
                 "IsPlayback": False,
-                # 0.25, 0.5, 1, 2 or 4 — a scan resolution multiplier. 1 is the
-                # documented default and is left alone: it changes the raster,
-                # and therefore the coordinate space Region is expressed in.
                 "PixelResolution": 1,
             },
-            "DriftCorrection": {
-                "Type": "None",
-                "Interval": 1,
-                "CorrectionRegion": None,
-            },
+            "DriftCorrection": {"Type": "None", "Interval": 1,
+                                "CorrectionRegion": None},
         }
 
-        # The beam is unblanked for the whole acquisition. It never was: a
-        # blanked beam yields an empty spectrum that archives exactly like a
-        # real one, and nothing downstream could tell the difference.
-        with self._beam_unblanked():
-            try:
-                started = femtus.acquisition.start(payload)
-            except Exception as exc:
-                # The payload, in the failure. FEMTUS answers a bad request
-                # with a 400 and a one-line Except that does not say what it
-                # objected to, and each round trip to find out costs a walk to
-                # the instrument. Three have been spent that way already.
-                raise RuntimeError(
-                    "FEMTUS refused Scan/Start (%s: %s). Sent: %r"
-                    % (type(exc).__name__, exc, payload)
-                ) from exc
+        try:
+            started = femtus.acquisition.start(payload)
+        except Exception as exc:
+            # The payload, in the failure. FEMTUS answers a bad request with a
+            # 400 and a one-line Except that does not say what it objected to,
+            # and each round trip to find out costs a walk to the instrument.
+            raise RuntimeError(
+                "FEMTUS refused Scan/Start for the %s acquisition (%s: %s). "
+                "Sent: %r" % (label, type(exc).__name__, exc, payload)
+            ) from exc
 
-            acquisition_id = (started or {}).get("AcquisitionID")
-            if not acquisition_id:
-                raise RuntimeError(
-                    "FEMTUS did not return an AcquisitionID from Scan/Start: "
-                    "%r. Nothing was acquired." % (started,)
-                )
+        acquisition_id = (started or {}).get("AcquisitionID")
+        if not acquisition_id:
+            raise RuntimeError(
+                "FEMTUS did not return an AcquisitionID from Scan/Start: %r. "
+                "Nothing was acquired." % (started,)
+            )
 
-            # What FEMTUS actually accepted, against what was asked for. This
-            # is the read-back that settles the open units questions above.
-            try:
-                actual = femtus.acquisition.get_settings()
-                print(
-                    "[INFO] eds requested region=%r dwell=%r; FEMTUS reports %r"
-                    % (requested_region, dwell_s, actual)
-                )
-            except Exception as exc:  # never fail an acquisition over a log line
-                print("[WARN] could not read back acquisition settings: %s" % (exc,))
+        try:
+            print(
+                "[INFO] eds %s: requested %r; FEMTUS reports %r"
+                % (label, region, femtus.acquisition.get_settings())
+            )
+        except Exception as exc:  # never fail an acquisition over a log line
+            print("[WARN] could not read back acquisition settings: %s" % (exc,))
 
-            self._wait_for_eds(femtus, dwell_s)
-
+        self._wait_for_eds(femtus, dwell_s)
         result = eds.acquisition.get_acquisition_result(acquisition_id)
-        counts = self._spectrum_from_result(femtus, result)
-
-        # Energy calibration stays None until a measurement establishes it.
-        # The clump metadata carries CalibrationCoefficients (Offset, Scale,
-        # Unit), which is the likely source — but reading it as eV without
-        # confirming the unit would fabricate the axis this deliberately omits.
-        return counts, None, None
+        return self._spectrum_from_result(femtus, result)
 
     def _wait_for_eds(self, femtus, dwell_s):
         """Block until FEMTUS reports the acquisition finished."""
@@ -1359,11 +1356,17 @@ def _dispatch(microscope, msg, lock=None):
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_eds":
+        # beam_fraction, not beam_m: the position is a fraction of the scan
+        # field. Metres would need a pixel calibration that is still open on
+        # this instrument, and the MDP survey's size is chosen here rather than
+        # by the caller.
         data = microscope.acquire_eds(
-            msg["beam_m"],
+            msg["beam_fraction"],
             msg["dwell_s"],
             msg.get("dispersion_index"),
             msg.get("spot_size"),
+            msg.get("survey_shape", (512, 512)),
+            msg.get("survey_dwell_us", 7.0),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "start_live_scan":

@@ -305,8 +305,34 @@ def _image_2d(frame: Any) -> Group:
     "The required field .../image_2d/real hasn't been supplied".
     """
     image = np.asarray(getattr(frame, "image", frame))
-    pixel_size = float(getattr(frame, "pixel_size_m", 1.0))
     rows, cols = image.shape[:2]
+
+    # No pixel size means no spatial axis, exactly as _energy_axis does below
+    # for an uncalibrated spectrum: bare indices and no units, rather than a
+    # fabricated scale that looks usable.
+    #
+    # This is not hypothetical. A survey rastered by the MDP scan controller
+    # has no measured pixel calibration — the MDP's is a separate quantity from
+    # the TEM raster's — and the previous default of 1.0 would have labelled
+    # those axes as **one-metre pixels** while the file still validated.
+    pixel_size = getattr(frame, "pixel_size_m", None)
+    if pixel_size is None:
+        return nxdata(
+            "real",
+            image,
+            {
+                "axis_j": np.arange(rows, dtype=float),
+                "axis_i": np.arange(cols, dtype=float),
+            },
+            axis_units=None,
+            long_names={
+                "real": "HAADF intensity",
+                "axis_j": "row index (uncalibrated)",
+                "axis_i": "column index (uncalibrated)",
+            },
+        )
+
+    pixel_size = float(pixel_size)
     return nxdata(
         "real",
         image,

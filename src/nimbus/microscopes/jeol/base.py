@@ -11,13 +11,16 @@ radians and seconds throughout (``microscopes/types.py``). Every conversion in
 this file is a boundary conversion. If one leaks upward, a workflow starts
 carrying vendor units and the abstraction has failed.
 
-**Beam position stays in metres across the protocol.** JEOL addresses the beam
-in *scan pixels* via ``set_scanmode(1)`` + ``set_spotposition(X, Y)``, which is
-a closer fit to how nimbus uses it than the raw deflector DACs — but the
-conversion is done inside this client. Two files above the vendor layer
-(``workflows/eds_map_scan.py``, ``experiments/multi_modal_particle``) already
-convert pixels to metres before calling, so a pixel-valued protocol would mean
-teaching shared TFS code that vendors differ.
+**Beam position is in metres for the TEM raster, and a fraction for the MDP.**
+Those are two scan controllers, not one convention with an exception.
+
+The TEM raster takes metres and converts to scan pixels server-side, where the
+pixel calibration lives. EDS is scanned by the **MDP controller**, which cannot
+run at the same time as the TEM raster and addresses its field as a fraction in
+``[-1, 1]`` — so ``acquire_eds_with_survey`` takes a fraction. Metres are not
+convertible there: the MDP's pixel calibration is a separate, unmeasured
+quantity, and reusing the TEM's would put every spectrum in the wrong place
+while looking entirely reasonable.
 """
 
 from __future__ import annotations
@@ -529,18 +532,50 @@ class JEOLMicroscopeBase:
         dispersion_index: int | None = None,
         spot_size: int | None = None,
     ) -> EDSSpectrum:
-        """Point EDS at a beam position given in metres.
+        """Point EDS at ``beam_position``, as a fraction of the scan field.
 
-        ``dispersion_ev`` and ``offset_ev`` come back ``None``: the energy
-        calibration is **absent from PyJEM entirely** — nothing in its ``eds``
-        tree exposes eV-per-channel or an offset — so it has to come from the
-        EDS vendor software or a measured calibration against known lines.
-        Emitting a fabricated dispersion would put a plausible, wrong energy
-        axis on every spectrum, which no downstream consumer could detect.
+        Satisfies ``EDSSpectrometer`` and returns only the spectrum. The MDP
+        acquires a HAADF survey as part of the same sequence — FEMTUS positions
+        within it — and `acquire_eds_with_survey` returns both. Use that where
+        the image matters, which is anywhere the spectrum's position has to be
+        defensible later.
+
+        ``dispersion_ev`` and ``offset_ev`` come back ``None``: PyJEM exposes no
+        eV-per-channel or offset anywhere, so it has to come from the EDS vendor
+        software or a measured calibration against known lines. Emitting a
+        fabricated dispersion would put a plausible, wrong energy axis on every
+        spectrum, which no downstream consumer could detect.
+        """
+        spectrum, _survey = self.acquire_eds_with_survey(
+            beam_position, dwell, dispersion_index, spot_size
+        )
+        return spectrum
+
+    def acquire_eds_with_survey(
+        self,
+        beam_position: tuple[float, float],
+        dwell: float,
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+        survey_shape: tuple[int, int] = (512, 512),
+        survey_dwell: float = 7e-6,
+    ) -> tuple[EDSSpectrum, HAADFFrame]:
+        """The spectrum and the survey it was positioned in.
+
+        **``beam_position`` is a fraction of the scan field**, ``(x, y)`` in
+        ``[-1, 1]`` — not metres. EDS is scanned by the MDP controller, whose
+        field is addressed as a fraction; metres would need a pixel calibration
+        that is still open on this instrument, and pixels would tie the caller
+        to a survey size it does not choose.
+
+        The survey is not optional and not a convenience: FEMTUS refuses to
+        acquire without one, and it is the image the spectrum's position refers
+        to. An archive holding the spectrum without it cannot say where the
+        spectrum came from.
         """
         data = self._call(
             "acquire_eds",
-            beam_m=tuple(float(v) for v in beam_position),
+            beam_fraction=tuple(float(v) for v in beam_position),
             dwell_s=dwell,
             dispersion_index=(
                 self.DEFAULT_DISPERSION_INDEX
@@ -550,6 +585,8 @@ class JEOLMicroscopeBase:
             spot_size=(
                 self.DEFAULT_STEM_SPOT_SIZE if spot_size is None else spot_size
             ),
+            survey_shape=tuple(int(v) for v in survey_shape),
+            survey_dwell_us=s_to_us(survey_dwell),
         )
         if data is None:
             raise RuntimeError(
@@ -557,14 +594,24 @@ class JEOLMicroscopeBase:
                 "the instrument. Check the server console and confirm the EDS "
                 "detector is inserted and enabled."
             )
-        counts, dispersion_ev, offset_ev = data
-        return EDSSpectrum(
+
+        counts, dispersion_ev, offset_ev, survey = data
+        spectrum = EDSSpectrum(
             counts=counts,
             dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
             offset_ev=offset_ev if offset_ev is not None else 0.0,
         )
-
-    # --- screen ---------------------------------------------------------
+        # pixel_size_m is None on purpose. The MDP has its own scan
+        # calibration and nothing has measured it; carrying the TEM raster's
+        # value here would put a plausible, wrong scale bar on an image from a
+        # different controller. Absent is recoverable, wrong is not.
+        frame = HAADFFrame(
+            image=np.rot90(survey, k=self.HAADF_ROT90_K),
+            pixel_size_m=None,
+            unit="m",
+            rot90_k=self.HAADF_ROT90_K,
+        )
+        return spectrum, frame
 
     def get_screen_position(self) -> ScreenPosition:
         index = self._call("get_screen_position")

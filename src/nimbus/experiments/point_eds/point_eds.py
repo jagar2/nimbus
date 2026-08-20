@@ -47,6 +47,10 @@ def run_point_eds(
     note: str | None = None,
     sample_source: SampleSource | None = None,
     beam_position_m: tuple[float, float],
+    #: Position as a fraction of the scan field, (x, y) in [-1, 1]. Required on
+    #: instruments whose EDS runs on a separate scan controller, which addresses
+    #: the field as a fraction rather than in metres.
+    beam_fraction: tuple[float, float] | None = None,
     haadf_dwell: float = 3e-5,
     shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -99,23 +103,54 @@ def run_point_eds(
             run_id=run_files.run_id,
             sample_id=sample_id,
         ) as run:
-            haadf = microscope.acquire_haadf(
-                dwell=haadf_dwell,
-                shape=shape,
-                offset=offset,
-                park_beam_at=beam_position_m,
-            )
-
             eds: Optional[EDSSpectrum] = None
-            if run_eds:
-                if not isinstance(microscope, EDSSpectrometer):
-                    raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
-                eds = microscope.acquire_eds(
-                    beam_position=beam_position_m,
-                    dwell=eds_dwell,
+            haadf = None
+
+            # An instrument whose EDS runs on a separate scan controller
+            # acquires its own survey and positions within it, so the image and
+            # the spectrum come from one call. On JEOL the MDP owns the beam for
+            # the whole sequence, and taking a TEM-side HAADF alongside is two
+            # controllers driving one beam — the state that hung an acquisition
+            # on 2026-08-19.
+            external_scan = run_eds and hasattr(microscope, "acquire_eds_with_survey")
+
+            if external_scan:
+                if beam_fraction is None:
+                    raise ValueError(
+                        "this instrument positions EDS through an external scan "
+                        "controller, which addresses the field as a fraction in "
+                        "[-1, 1] rather than in metres. Pass beam_fraction=. "
+                        "Metres cannot be converted here: the controller's pixel "
+                        "calibration is a separate, unmeasured quantity, and "
+                        "silently reusing beam_position_m would put every "
+                        "spectrum near the field centre."
+                    )
+                eds, haadf = microscope.acquire_eds_with_survey(
+                    beam_fraction,
+                    eds_dwell,
                     dispersion_index=dispersion_index,
                     spot_size=spot_size,
+                    survey_shape=shape,
+                    survey_dwell=haadf_dwell,
                 )
+            else:
+                haadf = microscope.acquire_haadf(
+                    dwell=haadf_dwell,
+                    shape=shape,
+                    offset=offset,
+                    park_beam_at=beam_position_m,
+                )
+                if run_eds:
+                    if not isinstance(microscope, EDSSpectrometer):
+                        raise TypeError(
+                            "run_eds=True requires an EDSSpectrometer microscope."
+                        )
+                    eds = microscope.acquire_eds(
+                        beam_position=beam_position_m,
+                        dwell=eds_dwell,
+                        dispersion_index=dispersion_index,
+                        spot_size=spot_size,
+                    )
 
             ed: Optional[DiffractionFrame] = None
             if run_ed:
@@ -137,6 +172,14 @@ def run_point_eds(
                 parameters={
                     "haadf_dwell_s": haadf_dwell,
                     "beam_position_m": beam_position_m,
+                    # Which one actually positioned the beam. Recording both
+                    # without saying which was used would leave a reader to
+                    # guess, and on the external-scan path beam_position_m is
+                    # not what the instrument acted on.
+                    "beam_fraction": beam_fraction,
+                    "beam_positioned_by": (
+                        "external_scan_controller" if external_scan else "tem_raster"
+                    ),
                     "eds_dwell_s": eds_dwell if run_eds else None,
                     "dispersion_index": dispersion_index if run_eds else None,
                     "ed_exposure_s": ed_exposure if run_ed else None,
