@@ -899,11 +899,20 @@ class JEOLControl:
         # using the horizontal would put the beam in the wrong place along one
         # axis only - the hardest kind of error to see in an image.
         if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
+            print(
+                "[WARN] no pixel size: non-square pixels, PixelsPerMeter "
+                "horizontal=%r vertical=%r" % (horizontal, vertical)
+            )
             return None
 
         pixel_size = 1.0 / (horizontal * magnification)
         low, high = self._PIXEL_SIZE_BOUNDS_M
         if not (low < pixel_size < high):
+            print(
+                "[WARN] no pixel size: 1/(%r x %r) = %r m is outside the "
+                "plausible range (%r, %r)"
+                % (horizontal, magnification, pixel_size, low, high)
+            )
             return None
         return pixel_size
 
@@ -1311,7 +1320,9 @@ class JEOLControl:
         # Read after the area is set, and from the MDP's own detector:
         # PixelsPerMeter is reported alongside the ImageSize it describes, and
         # the two controllers raster at different sizes.
-        return image, self._pixel_size_m((rows, cols), det=det)
+        pixel_size = self._pixel_size_m((rows, cols), det=det)
+        print("[INFO] MDP survey pixel size: %r m" % (pixel_size,))
+        return image, pixel_size
 
     def _wait_for_mdp_scan(self, det, points, dwell_us):
         """Wait one pass of the lookup table, then let the caller read.
