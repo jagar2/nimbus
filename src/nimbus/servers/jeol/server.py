@@ -1363,15 +1363,88 @@ class JEOLControl:
             time.sleep(max(self._EDS_POLL_INTERVAL_S, 0.05))
         return "stopped"
 
+    #: Entity accessors to resolve a result Id through, best first.
+    #:
+    #: ``get_acquisition_result`` returns ``{Id, DataType}`` where the Id is a
+    #: **result entity**, not a clump — calling ``get_clump_num_array`` on it
+    #: answers 404 "The entity of ID is not found." The numbers live one hop
+    #: further in, behind whichever accessor owns that entity: a spectrum is a
+    #: graph, so ``get_graph_content`` is tried first.
+    _CLUMP_RESOLVERS = ("get_graph_content", "get_data_set", "get_clump")
+
     @staticmethod
-    def _spectrum_from_result(femtus, result):
+    def _find_clump_ids(payload):
+        """Every clump Id anywhere in a FEMTUS entity, outermost first.
+
+        Walked structurally rather than by a fixed path. FEMTUS nests a Clump
+        under ``Children`` for a graph and directly for a data set, and a path
+        written for one shape silently finds nothing in the other — which is
+        indistinguishable from an empty result.
+        """
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                clump = node.get("Clump")
+                if isinstance(clump, dict) and clump.get("Id"):
+                    found.append(clump["Id"])
+                if node.get("ClumpType") and node.get("Id"):
+                    found.append(node["Id"])
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item)
+
+        walk(payload)
+        # De-duplicate, keeping order.
+        return list(dict.fromkeys(found))
+
+    def _counts_for_entity(self, femtus, entity_id):
+        """Result entity Id -> the array of counts behind it.
+
+        Every accessor tried is reported on failure. The alternative is another
+        round trip to the instrument to find out which hop was missing, and
+        those have cost most of two sessions.
+        """
+        attempts = []
+        for name in self._CLUMP_RESOLVERS:
+            resolver = getattr(femtus, name, None)
+            if resolver is None:
+                attempts.append("%s: absent" % name)
+                continue
+            try:
+                payload = resolver(entity_id)
+            except Exception as exc:
+                attempts.append("%s: %s: %s" % (name, type(exc).__name__, exc))
+                continue
+
+            clump_ids = self._find_clump_ids(payload)
+            if not clump_ids:
+                attempts.append("%s: no Clump in %r" % (name, payload))
+                continue
+
+            for clump_id in clump_ids:
+                try:
+                    return femtus.get_clump_num_array(clump_id)
+                except Exception as exc:
+                    attempts.append(
+                        "%s -> clump %s: %s: %s"
+                        % (name, clump_id, type(exc).__name__, exc)
+                    )
+
+        raise RuntimeError(
+            "could not turn result entity %s into counts. Tried: %s"
+            % (entity_id, "; ".join(attempts))
+        )
+
+    def _spectrum_from_result(self, femtus, result):
         """Pull the counts out of a Scan/Acquisition result.
 
-        ``get_acquisition_result`` returns only ``{Id, DataType}`` pairs; the
-        numbers live behind a clump accessor. The accessor is tried by name and
-        a failure reports the whole structure, because a spectrum silently
-        replaced by metadata is exactly the kind of thing that archives
-        successfully and means nothing.
+        ``get_acquisition_result`` returns only ``{Id, DataType}`` pairs and the
+        Id is a result entity rather than a clump, so the numbers are two hops
+        away. A spectrum silently replaced by metadata archives successfully and
+        means nothing, which is why every step here refuses loudly instead.
         """
         entries = (result or {}).get("Results") or []
         spectra = [
@@ -1385,21 +1458,7 @@ class JEOLControl:
                 % (result, [e.get("DataType") for e in entries])
             )
 
-        clump_id = spectra[0].get("Id")
-        getter = getattr(femtus, "get_clump_num_array", None)
-        if getter is None:
-            raise RuntimeError(
-                "PyJEM.femtus exposes no get_clump_num_array; cannot turn "
-                "clump %r into counts. Available: %r"
-                % (clump_id, sorted(n for n in dir(femtus) if "clump" in n.lower()))
-            )
-        try:
-            return getter(clump_id)
-        except Exception as exc:
-            raise RuntimeError(
-                "get_clump_num_array(%r) failed: %s: %s. The result structure "
-                "was %r" % (clump_id, type(exc).__name__, exc, result)
-            ) from exc
+        return self._counts_for_entity(femtus, spectra[0].get("Id"))
 
     def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us, haadf_shape):
         """Native spectrum image via EDSOutput=DataCube.

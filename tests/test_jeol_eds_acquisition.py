@@ -70,6 +70,8 @@ class _FakeFemtus:
         self._raise_on_start = raise_on_start
         self.observer = None
         self.observed_at_start = None
+        self.resolved_via = None
+        self.clump_asked = None
         self.start_reply = start_reply if start_reply is not None else {
             "AcquisitionID": "acq-uuid", "Version": "1.0.0"
         }
@@ -100,7 +102,18 @@ class _FakeFemtus:
     def acquisition(self):
         return self._Acq(self)
 
+    def get_graph_content(self, entity_id):
+        """A spectrum is a graph. FEMTUS nests the Clump under Children, and
+        the Clump has its own Id — the result Id is not it."""
+        self.resolved_via = "get_graph_content"
+        if entity_id != "clump-1":
+            raise ConnectionError("404 The entity of ID is not found.")
+        return {"Id": entity_id, "Children": [{"Clump": {"Id": "real-clump"}}]}
+
     def get_clump_num_array(self, clump_id):
+        self.clump_asked = clump_id
+        if clump_id != "real-clump":
+            raise ConnectionError("404 The entity of ID is not found.")
         return self._counts
 
 
@@ -540,3 +553,50 @@ def test_a_refused_start_reports_the_detector_status(monkeypatch):
     assert "EDS detector is not ready" in text, "lost the vendor's own reason"
     assert "'Position': [3, -1, -1, -1]" in text, "did not report the status"
     assert "no-touch list" in text, "did not say who has to act"
+
+
+# --- getting the numbers out ---------------------------------------------
+
+
+def test_the_result_id_is_resolved_to_a_clump_before_reading_counts(monkeypatch):
+    """get_acquisition_result returns a RESULT entity, not a clump.
+
+    Calling get_clump_num_array on it answers 404 "The entity of ID is not
+    found." on the real instrument. The numbers are one hop further in, behind
+    whichever accessor owns that entity.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
+
+    assert femtus.resolved_via == "get_graph_content"
+    assert femtus.clump_asked == "real-clump", "asked for the result id, not the clump"
+
+
+def test_every_accessor_tried_is_reported_when_none_work(monkeypatch):
+    """Another round trip to find out which hop was missing has cost most of
+    two sessions."""
+    class _Opaque(_FakeFemtus):
+        def get_graph_content(self, entity_id):
+            raise ConnectionError("404 The entity of ID is not found.")
+
+    eds, femtus = _FakeEDS(), _Opaque()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
+
+    text = str(excinfo.value)
+    assert "get_graph_content" in text
+    assert "404" in text, "lost the vendor's own reason"
+
+
+def test_a_clump_is_found_however_it_is_nested():
+    """FEMTUS nests a Clump under Children for a graph and directly for a data
+    set. A path written for one shape finds nothing in the other, which is
+    indistinguishable from an empty result."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    find = JEOLControl._find_clump_ids
+    assert find({"Children": [{"Clump": {"Id": "a"}}]}) == ["a"]
+    assert find({"Clump": {"Id": "b"}}) == ["b"]
+    assert find({"Clump": {"Id": "c", "ClumpType": "Clump"}}) == ["c"]
+    assert find({"nothing": 1}) == []
