@@ -1576,11 +1576,11 @@ class JEOLControl:
         except Exception as exc:  # never fail an acquisition over a log line
             print("[WARN] could not read the FEMTUS UI conditions: %s" % (exc,))
 
-        ending = self._wait_for_eds(femtus, dwell_s)
+        ending = self._wait_for_eds(femtus, eds, dwell_s)
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         return self._spectrum_from_result(femtus, result), ending
 
-    def _wait_for_eds(self, femtus, dwell_s):
+    def _wait_for_eds(self, femtus, eds, dwell_s):
         """Wait for the acquisition to collect the live time it was asked for.
 
         Returns ``"completed"`` or ``"stopped"``.
@@ -1592,11 +1592,20 @@ class JEOLControl:
         stopped a healthy acquisition after about 17 of its 1000 sweeps and
         returned 140 counts where the sweeps were on course for thousands.
 
-        FEMTUS reports ``ElapsedLiveTime`` and ``ElapsedRealTime``, so the
-        acquisition's own accounting decides when it is done. The wall-clock
-        limit stays, but only as a backstop against something that has stalled
-        rather than as the normal ending — and it scales with the work asked
-        for instead of being a flat grace period.
+        **The live time is on the EDS status, not the scan status.** There are
+        two, and they report different things:
+
+            femtus.acquisition.get_status()        -> AcquisitionID,
+                AcquisitionRunning, SweepCount, ElapsedSeconds
+            eds.acquisition.get_acquisition_status() -> AcquisitionRunning,
+                ElapsedLiveTime, ElapsedRealTime
+
+        An earlier version read ElapsedLiveTime off the scan status, where it
+        does not exist, so the check silently read None on every poll and the
+        wall-clock backstop was the only thing that ever ended an acquisition.
+        Both are now polled, and both are reported: the scan status says how
+        far through its sweeps it is, the EDS status says how much live time it
+        has collected.
         """
         import time
 
@@ -1612,10 +1621,11 @@ class JEOLControl:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
             if not status.get("AcquisitionRunning"):
-                self._report_eds_timing(femtus, "completed", started_at, requested)
+                self._report_eds_timing(femtus, eds, "completed", started_at,
+                                        requested)
                 return "completed"
 
-            elapsed_live = self._elapsed_live_time(femtus)
+            elapsed_live = self._elapsed_live_time(eds)
             if elapsed_live is not None and elapsed_live >= requested:
                 print(
                     "[INFO] EDS collected its %.3fs of live time; stopping"
@@ -1623,7 +1633,8 @@ class JEOLControl:
                 )
                 femtus.acquisition.stop()
                 self._settle_after_stop(femtus)
-                self._report_eds_timing(femtus, "collected", started_at, requested)
+                self._report_eds_timing(femtus, eds, "collected", started_at,
+                                        requested)
                 return "completed"
 
             time.sleep(self._EDS_POLL_INTERVAL_S)
@@ -1635,7 +1646,7 @@ class JEOLControl:
         )
         femtus.acquisition.stop()
         self._settle_after_stop(femtus)
-        self._report_eds_timing(femtus, "stopped", started_at, requested)
+        self._report_eds_timing(femtus, eds, "stopped", started_at, requested)
         return "stopped"
 
     #: How much wall clock to allow per second of requested live time before
@@ -1644,10 +1655,14 @@ class JEOLControl:
     _EDS_REALTIME_FACTOR = 20.0
 
     @staticmethod
-    def _elapsed_live_time(femtus):
-        """Live seconds collected so far, or None if it cannot be read."""
+    def _elapsed_live_time(eds):
+        """Live seconds collected so far, or None if it cannot be read.
+
+        From the **EDS** status. The scan status has no such field, and reading
+        it there returned None on every poll.
+        """
         try:
-            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            status = eds.acquisition.get_acquisition_status() or {}
             value = status.get("ElapsedLiveTime")
             return None if value is None else float(value)
         except Exception:
@@ -1668,7 +1683,7 @@ class JEOLControl:
             time.sleep(max(self._EDS_POLL_INTERVAL_S, 0.05))
 
     @staticmethod
-    def _report_eds_timing(femtus, ending, started_at, requested):
+    def _report_eds_timing(femtus, eds, ending, started_at, requested):
         """Live against real time, which is the dead-time ratio measured.
 
         Worth printing every run: it is the number that says whether a
@@ -1678,15 +1693,20 @@ class JEOLControl:
         import time
 
         try:
-            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            scan = (femtus.acquisition.get_status() or {}).get("Status", {})
         except Exception:
-            status = {}
+            scan = {}
+        try:
+            spectro = eds.acquisition.get_acquisition_status() or {}
+        except Exception:
+            spectro = {}
         print(
-            "[INFO] EDS %s: requested %.3fs live, elapsed live=%r real=%r, "
-            "wall clock %.1fs"
+            "[INFO] EDS %s: requested %.3fs live; EDS reports live=%r real=%r; "
+            "scan reports sweeps=%r elapsed=%r; wall clock %.1fs"
             % (
                 ending, requested,
-                status.get("ElapsedLiveTime"), status.get("ElapsedRealTime"),
+                spectro.get("ElapsedLiveTime"), spectro.get("ElapsedRealTime"),
+                scan.get("SweepCount"), scan.get("ElapsedSeconds"),
                 time.monotonic() - started_at,
             )
         )

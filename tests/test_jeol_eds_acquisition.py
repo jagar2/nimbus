@@ -31,6 +31,10 @@ from nimbus.servers.jeol.server import JEOLControl  # noqa: E402
 
 class _FakeEDS:
     def __init__(self, results=None):
+        #: Successive ElapsedLiveTime readings, so a test can let an
+        #: acquisition accumulate live time with no wall clock passing.
+        self.live_times = []
+        self.elapsed_live = 0.0
         self.status_read = False
         self.settings: dict | None = None
         self.result_id: str | None = None
@@ -51,6 +55,22 @@ class _FakeEDS:
             self._outer.result_id = id
             return self._outer._results
 
+        def get_acquisition_status(self):
+            """The EDS status — where ElapsedLiveTime actually lives.
+
+            Distinct from femtus.acquisition.get_status(), which reports
+            SweepCount and ElapsedSeconds and has no live time at all. Reading
+            live time off the scan status returned None on every poll.
+            """
+            outer = self._outer
+            if outer.live_times:
+                outer.elapsed_live = outer.live_times.pop(0)
+            return {
+                "AcquisitionRunning": True,
+                "ElapsedLiveTime": outer.elapsed_live,
+                "ElapsedRealTime": outer.elapsed_live * 12,
+            }
+
         def get_detector_status(self):
             self._outer.status_read = True
             return {"Position": [3, -1, -1, -1], "MovingPosition": [0, -1, -1, -1]}
@@ -70,10 +90,6 @@ class _FakeFemtus:
         self._raise_on_start = raise_on_start
         self.observer = None
         self.observed_at_start = None
-        #: Successive ElapsedLiveTime readings, so a test can let an
-        #: acquisition accumulate live time without any wall clock passing.
-        self.live_times = []
-        self.elapsed_live = 0.0
         self.resolved_via = None
         self.clump_asked = None
         self.accessor_args = None
@@ -95,17 +111,23 @@ class _FakeFemtus:
 
         def stop(self):
             self._outer.stopped = True
+            # A stopped acquisition is not running. Leaving it "running" made
+            # the settle-after-stop loop wait out its full timeout in every
+            # test that stopped one.
+            self._outer._always_running = False
             return {"Result": "OK"}
 
         def get_status(self):
-            outer = self._outer
-            if outer.live_times:
-                outer.elapsed_live = outer.live_times.pop(0)
+            """The SCAN status: sweeps and elapsed wall clock, no live time.
+
+            Measured on the F200: {'AcquisitionID', 'AcquisitionRunning',
+            'SweepCount', 'ElapsedSeconds'}.
+            """
             return {
                 "Status": {
-                    "AcquisitionRunning": outer._always_running,
-                    "ElapsedLiveTime": outer.elapsed_live,
-                    "ElapsedRealTime": outer.elapsed_live * 12,
+                    "AcquisitionRunning": self._outer._always_running,
+                    "SweepCount": 1,
+                    "ElapsedSeconds": 104.89,
                 }
             }
 
@@ -904,7 +926,7 @@ def test_the_acquisition_stops_when_it_has_its_live_time(monkeypatch):
     """
     eds = _FakeEDS()
     femtus = _FakeFemtus(always_running=True)
-    femtus.live_times = [0.0, 1.0, 3.0, 5.0]      # reaches the requested 5 s
+    eds.live_times = [0.0, 1.0, 3.0, 5.0]      # reaches the requested 5 s
 
     *_rest, ending = _acquire(_control(eds, femtus), eds, femtus, dwell=5.0,
                               monkeypatch=monkeypatch)
@@ -937,4 +959,5 @@ def test_the_dead_time_ratio_is_reported(capsys, monkeypatch):
     _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
 
     out = capsys.readouterr().out
-    assert "elapsed live=" in out and "real=" in out
+    assert "EDS reports live=" in out and "real=" in out
+    assert "scan reports sweeps=" in out, "must report both statuses"
