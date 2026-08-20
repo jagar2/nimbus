@@ -102,10 +102,13 @@ class _FakeFemtus:
 class _MDP:
     """Records session entry and exit, and the calls made inside."""
 
-    def __init__(self):
+    def __init__(self, granted=None):
         self.calls: list[str] = []
         self.enabled = False
         self.area = (512, 512)
+        #: What the instrument reports back after a set_imaging_area request,
+        #: when that differs from what was asked for.
+        self.granted = granted
 
 
 class _MDPDetector:
@@ -120,8 +123,24 @@ class _MDPDetector:
 
     def set_imaging_area(self, Width, Height):
         self.owner.calls.append(f"imaging_area({Width},{Height})")
-        self.owner.area = (Width, Height)
+        # The instrument may not take the request verbatim; ``granted`` is what
+        # it then reports, which is what the decode must use.
+        self.owner.area = self.owner.granted or (Width, Height)
         return {"status": "OK"}
+
+    def get_detectorsetting(self):
+        cols, rows = self.owner.area
+        return {
+            "ImagingArea": {"Width": cols, "Height": rows, "X": 0, "Y": 0},
+            "LiveStatus": "LiveStopped",
+            "scanMode": 0,
+            "MdpEnable": True,
+            "OutputImageInformation": {
+                "ImageSize": {"Width": cols, "Height": rows},
+                "DataBits": 16,
+                "PixelsPerMeter": {"Horizontal": 5120.0, "Vertical": 5120.0},
+            },
+        }
 
     def set_scanmode(self, value):
         self.owner.calls.append(f"scanmode({value})")
@@ -401,3 +420,59 @@ def test_the_energy_axis_is_still_reported_absent(monkeypatch):
     )
 
     assert dispersion is None and offset is None
+
+
+# --- the area the instrument grants, not the one requested ---------------
+
+
+def test_the_survey_is_decoded_from_the_granted_area(monkeypatch):
+    """The first real MDP run asked for 512x512 and got 200000 samples.
+
+    512x512 is 262144; 200000 is 500x400. The MDP does not take every imaging
+    area verbatim, so reshaping into the shape that was *asked for* rather than
+    the shape it *is* fails - or worse, succeeds on a size that happens to
+    divide, and returns a picture of something else.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    mdp = _MDP(granted=(500, 400))          # what the instrument reports back
+
+    _c, _d, _o, survey, _size = _acquire(
+        _control(eds, femtus, mdp), eds, femtus, monkeypatch=monkeypatch,
+        survey_shape=(512, 512),
+    )
+
+    assert survey.shape == (500, 400), "decoded to the requested shape, not the real one"
+
+
+def test_a_short_read_reports_everything_known_about_it(monkeypatch):
+    """Another round trip to the instrument to find out which cause it was has
+    been expensive several times over, so the refusal carries all of it."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    mdp = _MDP()
+    control = _control(eds, femtus, mdp)
+
+    class _Short(_MDPDetector):
+        def snapshot_rawdata(self):
+            return np.zeros(10, dtype="<i2").tobytes()
+
+    import contextlib as _ctx
+
+    @_ctx.contextmanager
+    def _session(channel=1, detector_name="ADF1"):
+        mdp.enabled = True
+        try:
+            yield _Short(mdp)
+        finally:
+            mdp.enabled = False
+
+    control._mdp_session = _session
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _acquire(control, eds, femtus, monkeypatch=monkeypatch,
+                 survey_shape=(512, 512))
+
+    text = str(excinfo.value)
+    assert "10 samples" in text
+    assert "LiveStatus" in text, "must say whether the scan had finished"
+    assert "MdpEnable" in text, "must say whether the MDP had the beam"
+    assert mdp.enabled is False, "stranded the MDP on a decode failure"

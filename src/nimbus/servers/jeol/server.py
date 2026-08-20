@@ -1142,6 +1142,13 @@ class JEOLControl:
         No lookup table: a plain raster does not need one, and scan mode 0 with
         an imaging area is what the MDP does natively. ``lutscan`` is for
         pattern scans, which this is not.
+
+        **Decoded from the area the instrument reports, not the one requested.**
+        The first real run asked for 512x512 and got a buffer of 200000
+        samples — 512x512 is 262144, and 200000 is 500x400. Reshaping a buffer
+        into the shape that was *asked for* rather than the shape it *is* was
+        already a latent bug on the TEM side; here it is a live one, because the
+        MDP evidently does not take every imaging area verbatim.
         """
         det.set_exposuretime_value(float(dwell_us))
         self._require_ok(
@@ -1149,13 +1156,78 @@ class JEOLControl:
             "set_imaging_area(%d, %d)" % (cols, rows),
         )
         self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+
+        settings = det.get_detectorsetting() or {}
+        area = settings.get("ImagingArea") or {}
+        actual_cols = int(area.get("Width") or cols)
+        actual_rows = int(area.get("Height") or rows)
+        if (actual_rows, actual_cols) != (rows, cols):
+            print(
+                "[WARN] MDP imaging area is %dx%d (asked for %dx%d); decoding "
+                "and reporting what the instrument actually rastered"
+                % (actual_cols, actual_rows, cols, rows)
+            )
+
         raw = det.snapshot_rawdata()
+        image = self._decode_mdp_frame(det, raw, actual_cols, actual_rows, settings)
 
         # Read after setting the area, and from the MDP's own detector:
         # PixelsPerMeter is reported alongside the ImageSize it describes, and
         # the two controllers raster at different sizes.
-        pixel_size = self._pixel_size_m((rows, cols), det=det)
-        return self._decode_frame(raw, cols, rows), pixel_size
+        pixel_size = self._pixel_size_m((actual_rows, actual_cols), det=det)
+        return image, pixel_size
+
+    def _decode_mdp_frame(self, det, raw, cols, rows, settings):
+        """Bytes from an MDP raster -> a 2-D array, or a useful refusal.
+
+        Kept apart from ``_decode_frame`` because the failure it has to explain
+        is different. On the TEM side a wrong length means the detector was not
+        active; here it means the MDP rastered something other than what was
+        asked for, or the read happened before the scan finished — and which of
+        those it was is worth saying, because they have different fixes.
+        """
+        import numpy as np
+
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "MDP returned a status instead of image data: %r"
+                % (raw.get("status", raw),)
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                "MDP snapshot_rawdata returned %s, expected bytes: %r"
+                % (type(raw).__name__, raw)
+            )
+
+        samples = np.frombuffer(raw, dtype="<i2")
+        expected = rows * cols
+        if samples.size == expected:
+            return samples.reshape((cols, rows))
+
+        # Everything known about the mismatch, in one place. The alternative is
+        # another round trip to the instrument to find out which of these it
+        # was, and those have been expensive.
+        info = settings.get("OutputImageInformation") or {}
+        raise RuntimeError(
+            "MDP raster returned %d samples (%d bytes) for a %dx%d imaging "
+            "area, which needs %d. LiveStatus=%r, scanMode=%r, MdpEnable=%r, "
+            "ImagingArea=%r, OutputImageInformation.ImageSize=%r, "
+            "DataBits=%r. Either the scan had not finished when the buffer was "
+            "read, or the MDP rastered a different area than it reports."
+            % (
+                samples.size,
+                len(bytes(raw)),
+                cols,
+                rows,
+                expected,
+                settings.get("LiveStatus"),
+                settings.get("scanMode"),
+                settings.get("MdpEnable"),
+                settings.get("ImagingArea"),
+                info.get("ImageSize"),
+                info.get("DataBits"),
+            )
+        )
 
     def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label):
         """Start a FEMTUS acquisition over ``region`` and return its data."""
