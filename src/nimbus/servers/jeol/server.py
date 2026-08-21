@@ -211,23 +211,70 @@ class JEOLControl:
 
         return bool(eds.acquisition.check_communication())
 
-    def _probe_eds_inserted(self):
-        """Whether the EDS detector is in the column.
+    #: ``get_detector_status()['Position']`` codes, from the PyJEM reference.
+    #: Four elements, one per detector slot.
+    #:
+    #: **This decoding is vendor-specific and stays on this side of the
+    #: protocol.** What crosses the wire is a plain true/false/unknown, so a
+    #: TFS server can answer the same question from a completely different
+    #: encoding without anything above the vendor layer learning that JEOL
+    #: numbers its detector states.
+    _EDS_POSITION_UNKNOWN = -1
+    _EDS_POSITION_BAKE = 0
+    _EDS_POSITION_SAMPLE_CHANGED = 1
+    _EDS_POSITION_RETRACT = 2
+    _EDS_POSITION_INSERT = 3
 
-        The Position encoding is not documented — the F200 reports
-        ``[3, -1, -1, -1]`` — so this reports **movement-free presence** rather
-        than decoding it: a detector at a position other than the retracted
-        sentinel, and not currently moving. Getting this wrong in the confident
-        direction would refuse a good acquisition, so it errs towards None.
+    #: ``MovingPosition``: -1 unknown, 0 stopped, 1 moving.
+    _EDS_MOVING = 1
+
+    def _probe_eds_inserted(self):
+        """Whether an EDS detector is in the column and settled.
+
+        **Only ``3`` (Insert) counts.** An earlier version of this asked
+        whether the position was ``>= 0``, which is true for Bake, for
+        SampleChanged and for **Retract** — so a retracted detector would have
+        been declared present and the capability check would have waved through
+        the acquisition it exists to stop. Wrong in the direction that costs a
+        run.
+
+        A detector mid-travel raises rather than answering, so the capability
+        comes back undetermined: it is neither in nor out, and saying either
+        would be a guess about where it will end up.
         """
         from PyJEM import eds
 
         status = eds.acquisition.get_detector_status() or {}
-        positions = list(status.get("Position") or [])
+        positions = [int(p) for p in (status.get("Position") or [])]
+        moving = [int(m) for m in (status.get("MovingPosition") or [])]
+        errors = status.get("DetectorErrorCode") or []
+
         if not positions:
-            raise RuntimeError("no Position in %r" % (status,))
-        # -1 is the sentinel for "no detector in this slot" on the F200.
-        return any(int(p) >= 0 for p in positions)
+            raise RuntimeError("no Position in the detector status: %r" % (status,))
+
+        if any(code for code in errors if code):
+            raise RuntimeError(
+                "the EDS detector reports error codes %r; not treating its "
+                "position as meaningful" % (errors,)
+            )
+
+        if any(m == self._EDS_MOVING for m in moving):
+            raise RuntimeError(
+                "an EDS detector is moving (MovingPosition=%r); it is neither "
+                "in nor out and saying either would be a guess" % (moving,)
+            )
+
+        if any(p == self._EDS_POSITION_INSERT for p in positions):
+            return True
+
+        # Every slot unknown means the question was not answered, not that the
+        # detector is out. Raising sends it back as undetermined.
+        if all(p == self._EDS_POSITION_UNKNOWN for p in positions):
+            raise RuntimeError(
+                "every EDS detector slot reports Unknown (%r)" % (positions,)
+            )
+
+        return False
 
     def _probe_detector_mechanics(self):
         det, _name = self._haadf()

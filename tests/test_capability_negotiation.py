@@ -154,3 +154,84 @@ def test_structural_checks_still_pass_where_they_always_did():
         "the class still declares the method; that is the point — only the "
         "instrument can say whether the hardware is there"
     )
+
+
+# --- decoding the EDS detector position ----------------------------------
+#
+# The codes are PyJEM's: -1 Unknown, 0 Bake, 1 SampleChanged, 2 Retract,
+# 3 Insert, across four detector slots. **The decoding stays in the JEOL
+# server.** What crosses the protocol is a plain true/false/unknown, so a TFS
+# server can answer the same question from a different encoding without
+# anything above the vendor layer learning that JEOL numbers detector states.
+
+
+def _probe(position, moving=None, errors=None):
+    """Run the real probe against a status dict."""
+    import sys
+    import types
+
+    zmq = pytest.importorskip("zmq")
+    from nimbus.servers.jeol.server import JEOLControl
+
+    status = {
+        "Position": position,
+        "MovingPosition": moving if moving is not None else [0] * len(position),
+        "DetectorErrorCode": errors or [[] for _ in position],
+    }
+
+    module = types.ModuleType("PyJEM")
+    module.eds = types.SimpleNamespace(
+        acquisition=types.SimpleNamespace(get_detector_status=lambda: status)
+    )
+    saved = sys.modules.get("PyJEM")
+    sys.modules["PyJEM"] = module
+    try:
+        return JEOLControl._probe_eds_inserted(JEOLControl.__new__(JEOLControl))
+    finally:
+        if saved is None:
+            sys.modules.pop("PyJEM", None)
+        else:
+            sys.modules["PyJEM"] = saved
+
+
+def test_the_f200s_own_reading_is_inserted():
+    """[3, -1, -1, -1]: detector 1 Insert, the other three slots empty."""
+    assert _probe([3, -1, -1, -1]) is True
+
+
+@pytest.mark.parametrize(
+    "code,state", [(0, "Bake"), (1, "SampleChanged"), (2, "Retract")]
+)
+def test_only_insert_counts_as_inserted(code, state):
+    """The bug this fixes, and it was wrong in the direction that costs a run.
+
+    The first version asked whether the position was >= 0, which is true for
+    Bake, SampleChanged and Retract — so a retracted detector would have been
+    declared present and the capability check would have waved through exactly
+    the acquisition it exists to stop.
+    """
+    assert _probe([code, -1, -1, -1]) is False, f"{state} is not inserted"
+
+
+def test_a_moving_detector_is_undetermined_not_guessed():
+    """Mid-travel it is neither in nor out, and saying either is a guess about
+    where it will end up."""
+    with pytest.raises(RuntimeError, match="moving"):
+        _probe([2, -1, -1, -1], moving=[1, 0, 0, 0])
+
+
+def test_all_slots_unknown_is_undetermined_not_absent():
+    """Unknown means the question was not answered. Reporting False would
+    refuse a good acquisition on no evidence."""
+    with pytest.raises(RuntimeError, match="Unknown"):
+        _probe([-1, -1, -1, -1])
+
+
+def test_an_error_code_makes_the_position_meaningless():
+    with pytest.raises(RuntimeError, match="error codes"):
+        _probe([3, -1, -1, -1], errors=[["E01"], [], [], []])
+
+
+def test_any_slot_may_hold_the_detector():
+    """Four slots; the reference does not promise which one is populated."""
+    assert _probe([-1, -1, 3, -1]) is True
