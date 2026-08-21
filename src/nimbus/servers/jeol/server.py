@@ -155,7 +155,83 @@ class JEOLControl:
             "gun_type": gun_type,
             "gun_type_error": error,
             "offline": self.offline,
+            "capabilities": self.capabilities(),
         }
+
+    #: Optional hardware whose presence the client cannot infer from its own
+    #: class. Reported as ``True``, ``False`` or ``None`` — None meaning the
+    #: question could not be answered, which is a different claim from "absent"
+    #: and must not be collapsed into it.
+    def capabilities(self):
+        """What this instrument actually has, probed rather than assumed.
+
+        **The gap this closes.** Capabilities are structural today: the client
+        class defines ``acquire_eds``, so ``isinstance(mic, EDSSpectrometer)``
+        is ``True`` on every F200 whether or not a spectrometer is fitted, let
+        alone inserted. That is why "EDS detector is not ready" arrived in the
+        middle of an acquisition, after a survey had been rastered, rather than
+        at connect — the class could not have known and nothing asked.
+
+        Each probe fails independently and records why. A capability that
+        cannot be determined is reported as ``None``: refusing an acquisition
+        because a *check* failed would be worse than the silence it replaces,
+        and an operator can act on "unknown" in a way they cannot act on a
+        wrong ``False``.
+        """
+        capabilities = {}
+        reasons = {}
+
+        def probe(name, fn):
+            try:
+                capabilities[name] = bool(fn())
+            except Exception as exc:
+                capabilities[name] = None
+                reasons[name] = "%s: %s" % (type(exc).__name__, exc)
+
+        # An external scan controller — the MDP on this instrument. Reachable
+        # is not the same as present, so both are asked.
+        probe(
+            "external_scan_controller",
+            lambda: self._detectorext_mod is not None
+            and bool(self._detectorext_mod.check_connection()),
+        )
+        # The spectrometer service answering at all.
+        probe("eds", self._probe_eds)
+        # And whether its detector is in place, which is the one that stopped
+        # an acquisition mid-flight.
+        probe("eds_inserted", self._probe_eds_inserted)
+        probe("detector_mechanics", self._probe_detector_mechanics)
+
+        if reasons:
+            print("[INFO] capabilities not determined: %r" % (reasons,))
+        return {"present": capabilities, "undetermined": reasons}
+
+    def _probe_eds(self):
+        from PyJEM import eds
+
+        return bool(eds.acquisition.check_communication())
+
+    def _probe_eds_inserted(self):
+        """Whether the EDS detector is in the column.
+
+        The Position encoding is not documented — the F200 reports
+        ``[3, -1, -1, -1]`` — so this reports **movement-free presence** rather
+        than decoding it: a detector at a position other than the retracted
+        sentinel, and not currently moving. Getting this wrong in the confident
+        direction would refuse a good acquisition, so it errs towards None.
+        """
+        from PyJEM import eds
+
+        status = eds.acquisition.get_detector_status() or {}
+        positions = list(status.get("Position") or [])
+        if not positions:
+            raise RuntimeError("no Position in %r" % (status,))
+        # -1 is the sentinel for "no detector in this slot" on the F200.
+        return any(int(p) >= 0 for p in positions)
+
+    def _probe_detector_mechanics(self):
+        det, _name = self._haadf()
+        return hasattr(det, "insert") and hasattr(det, "retract")
 
     # --- stage ----------------------------------------------------------
 

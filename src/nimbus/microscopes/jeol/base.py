@@ -72,6 +72,14 @@ def s_to_us(value: float) -> float:
     return float(value) * _US_PER_S
 
 
+class CapabilityUnavailableError(RuntimeError):
+    """The instrument declared it cannot do what was asked.
+
+    Raised at the point of asking rather than at the point of failing, so an
+    operator finds out before an acquisition has spent specimen exposure on it.
+    """
+
+
 class GunMismatchError(RuntimeError):
     """The declared model and the instrument's reported gun disagree.
 
@@ -155,6 +163,38 @@ class JEOLMicroscopeBase:
 
     # --- transport ------------------------------------------------------
 
+    def has_capability(self, name: str) -> bool | None:
+        """Whether the instrument declared ``name``.
+
+        ``True``, ``False``, or **``None`` for "could not be determined"** —
+        which is a different claim from absent and must not collapse into it.
+        A server too old to declare anything returns ``None`` for everything,
+        so nothing that predates this negotiation starts refusing.
+        """
+        return getattr(self, "declared_capabilities", {}).get(name)
+
+    def require_capability(self, name: str, what_for: str) -> None:
+        """Refuse now if the instrument has said it cannot do this.
+
+        Refuses only on a declared **False**. Unknown proceeds: a capability
+        probe that failed is not evidence of absent hardware, and blocking an
+        acquisition because a check errored would be worse than the silence
+        this replaces.
+
+        The point is *when* it fails. "EDS detector is not ready" arrived after
+        the beam had been taken and a survey rastered; asked at connect it
+        costs nothing and the operator can go and insert it.
+        """
+        declared = self.has_capability(name)
+        if declared is False:
+            reason = getattr(self, "undetermined_capabilities", {}).get(name)
+            raise CapabilityUnavailableError(
+                f"this instrument reports no {name!r}, which {what_for} "
+                f"requires. Refusing before the beam is touched"
+                + (f" ({reason})" if reason else "")
+                + "."
+            )
+
     def acquire_eds_map(
         self,
         scan_shape: tuple[int, int],
@@ -186,6 +226,10 @@ class JEOLMicroscopeBase:
         metres; fabricating metre coordinates from the TEM raster's scale would
         register the map to the wrong field.
         """
+        self.require_capability("eds", "EDS mapping")
+        self.require_capability("eds_inserted", "EDS mapping")
+        self.require_capability("external_scan_controller", "EDS mapping")
+
         data = self._call(
             "acquire_eds_map",
             scan_shape=(int(scan_shape[0]), int(scan_shape[1])),
@@ -236,6 +280,9 @@ class JEOLMicroscopeBase:
         area and pixel calibration, and a caller that does not know which it
         got cannot interpret the result.
         """
+        self.require_capability(
+            "external_scan_controller", "an MDP-rastered HAADF"
+        )
         data = self._call(
             "acquire_haadf_mdp",
             dwell_us=s_to_us(dwell),
@@ -270,6 +317,9 @@ class JEOLMicroscopeBase:
         An EDS-based check would test FEMTUS's ``Region`` space instead, which
         is a different coordinate system on a different controller.
         """
+        self.require_capability(
+            "external_scan_controller", "probing the detector at a position"
+        )
         data = self._call(
             "acquire_signal_at",
             positions=[(float(x), float(y)) for x, y in positions],
@@ -380,6 +430,14 @@ class JEOLMicroscopeBase:
         server_model = info.get("model")
         gun_type = info.get("gun_type")
         self.offline = bool(info.get("offline"))
+
+        # What the instrument reports it actually has. Structural capability
+        # checks cannot see this: the class defines acquire_eds whether or not
+        # a spectrometer is fitted, which is how "EDS detector is not ready"
+        # reached the middle of an acquisition instead of connect.
+        declared = info.get("capabilities") or {}
+        self.declared_capabilities = dict(declared.get("present") or {})
+        self.undetermined_capabilities = dict(declared.get("undetermined") or {})
 
         # The model check applies whether or not an instrument is attached:
         # pointing an F200 client at a server started `--model arm200f` is a
@@ -725,6 +783,12 @@ class JEOLMicroscopeBase:
         was sent. This exists so the question can be answered in one run on the
         instrument instead of a code change per attempt.
         """
+        # Asked before the beam is taken. FEMTUS refuses a start with "EDS
+        # detector is not ready" only after a survey has been rastered.
+        self.require_capability("eds", "point EDS")
+        self.require_capability("eds_inserted", "point EDS")
+        self.require_capability("external_scan_controller", "point EDS")
+
         data = self._call(
             "acquire_eds",
             beam_fraction=tuple(float(v) for v in beam_position),
