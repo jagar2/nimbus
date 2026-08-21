@@ -149,6 +149,34 @@ class JEOLMicroscopeBase:
 
     # --- transport ------------------------------------------------------
 
+    def acquire_haadf_mdp(
+        self, dwell: float, shape: tuple[int, int] = (512, 512)
+    ) -> HAADFFrame:
+        """A HAADF rastered by the external scan controller, not TEM Center.
+
+        Same interface as ``acquire_haadf``, different scan generator. Worth
+        having separately rather than behind a flag on one method: they are
+        genuinely different acquisitions with their own detector, gain, imaging
+        area and pixel calibration, and a caller that does not know which it
+        got cannot interpret the result.
+        """
+        data = self._call(
+            "acquire_haadf_mdp",
+            dwell_us=s_to_us(dwell),
+            shape=(int(shape[0]), int(shape[1])),
+        )
+        if data is None:
+            raise RuntimeError(
+                "the MDP raster returned no data — check the server console."
+            )
+        image, pixel_size_m = data
+        return HAADFFrame(
+            image=np.rot90(image, k=self.HAADF_ROT90_K),
+            pixel_size_m=pixel_size_m,
+            unit="m",
+            rot90_k=self.HAADF_ROT90_K,
+        )
+
     def acquire_signal_at(
         self,
         positions: list[tuple[float, float]],

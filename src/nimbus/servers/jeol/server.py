@@ -1277,6 +1277,24 @@ class JEOLControl:
         top = int(round((y + 1.0) / 2.0 * (rows - 1)))
         return left, top
 
+    def acquire_haadf_mdp(self, dwell_us, shape):
+        """A HAADF rastered by the MDP rather than by TEM Center.
+
+        The same raster ``acquire_eds`` takes as its survey, exposed on its own
+        so the two controllers can be compared at one field. They have
+        different detectors, different gain, different imaging areas and
+        different PixelsPerMeter, and nothing has ever put their output side by
+        side — which bears on both the beam↔image mapping and the unexplained
+        2.5x scale discrepancy.
+
+        Takes the beam and gives it back, like every MDP path here.
+        """
+        rows, cols = int(shape[0]), int(shape[1])
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the MDP raster")
+            image, pixel_size = self._mdp_raster(det, rows, cols, dwell_us)
+        return image, pixel_size
+
     def acquire_signal_at(self, positions, dwell_us=30.0, samples_per_point=8):
         """Detector signal at each of ``positions``, in normalised coordinates.
 
@@ -2190,6 +2208,9 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok", "reply_data": microscope.identify()}
     elif instruction == "discover_currents":
         return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
+    elif instruction == "acquire_haadf_mdp":
+        data = microscope.acquire_haadf_mdp(msg["dwell_us"], msg["shape"])
+        return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_signal_at":
         data = microscope.acquire_signal_at(
             msg["positions"],
