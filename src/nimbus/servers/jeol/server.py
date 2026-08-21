@@ -30,6 +30,7 @@ import sys
 
 import zmq
 
+from ..lutscan import point_lut
 from ..runlock import RunLock
 
 # PyJEM imports are guarded so this module stays importable on a development
@@ -1276,6 +1277,75 @@ class JEOLControl:
         top = int(round((y + 1.0) / 2.0 * (rows - 1)))
         return left, top
 
+    def acquire_signal_at(self, positions, dwell_us=30.0, samples_per_point=8):
+        """Detector signal at each of ``positions``, in normalised coordinates.
+
+        The primitive the beam↔image check needs, and the reason the lookup
+        table is worth having: the MDP visits exactly the points it is given,
+        in the order given, and ``get_selectdata`` returns one value per point.
+        Position and reading line up by construction — no image to register, no
+        pixel calibration in the way.
+
+        **This tests the mapping the beam actually uses.** An EDS verdict tests
+        FEMTUS's ``Region`` space instead, which is a different coordinate
+        system on a different controller and cannot answer the question.
+
+        ``samples_per_point`` repeats each position, because one sample of a
+        noisy detector is not a measurement. The mean of each run is returned.
+        """
+        table = []
+        for x, y in positions:
+            table.extend(point_lut(float(x), float(y), samples_per_point))
+
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the signal probe")
+            values = self._mdp_lut_scan(det, table, dwell_us)
+
+        import numpy as np
+
+        per_point = np.asarray(values, dtype=float).reshape(
+            len(positions), samples_per_point
+        )
+        means = per_point.mean(axis=1)
+        print(
+            "[INFO] signal at %d position(s): %s"
+            % (len(positions), ", ".join("%.1f" % v for v in means))
+        )
+        return [float(v) for v in means]
+
+    def _mdp_lut_scan(self, det, table, dwell_us):
+        """Run one pass of ``table`` and return a value per entry.
+
+        Shared by the raster and the point probe: the only difference between
+        imaging and sampling is which table is sent, which is the property that
+        makes the lookup table worth using for both.
+        """
+        from ..lutscan import lut_scan_settings
+
+        self._require_ok(
+            det.set_exposuretime_value(float(dwell_us)),
+            "set_exposuretime_value(%r)" % (dwell_us,),
+        )
+        ext = self._detectorext()
+        self._require_ok(
+            ext.set_LUTscansetting(lut_scan_settings(table)),
+            "set_LUTscansetting(%d points)" % (len(table),),
+        )
+        self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+
+        det.livestart()
+        try:
+            self._wait_for_mdp_scan(det, len(table), dwell_us)
+            raw = det.get_selectdata(0, len(table) - 1)
+        finally:
+            try:
+                det.livestop()
+            except Exception as exc:
+                print("[WARN] livestop after the LUT scan failed: %s: %s"
+                      % (type(exc).__name__, exc))
+
+        return self._decode_mdp_samples(raw, len(table), det)
+
     def _mdp_raster(self, det, rows, cols, dwell_us):
         """A HAADF through the MDP coils, by lookup table.
 
@@ -2120,6 +2190,13 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok", "reply_data": microscope.identify()}
     elif instruction == "discover_currents":
         return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
+    elif instruction == "acquire_signal_at":
+        data = microscope.acquire_signal_at(
+            msg["positions"],
+            msg.get("dwell_us", 30.0),
+            msg.get("samples_per_point", 8),
+        )
+        return {"reply_message": "ok", "reply_data": data}
     elif instruction == "release_mdp":
         return {"reply_message": "ok", "reply_data": microscope.release_mdp()}
     elif instruction == "get_stage_pos":

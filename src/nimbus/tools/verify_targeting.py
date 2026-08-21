@@ -1,24 +1,25 @@
-"""Prove that parking the beam puts it where the image says.
+"""Prove that the beam goes where the image says.
 
 The last thing standing between this package and unattended operation.
 ``point_eds``, ``eds_map`` and ``particle_loop`` all pick a feature by pixel and
-park the beam on it; all three archive correctly, and none has been shown to
-*target* correctly on hardware. A sign flip or transpose in the server's
-metres→scan-pixel conversion puts the beam somewhere else and every archive
-still looks perfect — real frame, real spectrum, wrong place.
+send the beam there; a sign flip or a transpose puts it somewhere else and every
+archive still looks perfect — real frame, real spectrum, wrong place.
 
     export NIMBUS_MICROSCOPE_HOST=<instrument PC address>
     export NIMBUS_DATA_ROOT=/data/nimbus
-    nimbus verify-targeting --sample-id fkf-au-20260819-05
+    nimbus verify-targeting --sample-id fkf-au-20260821-01
 
-Needs a **holey specimen with a heavy element** — holey carbon with Au is
-ideal. The test parks the beam in a hole and on the film and compares total EDS
-counts: vacuum is near-silent, film is not. Non-destructive, and it drives
-``run_point_eds`` so every probe is archived as NXem rather than existing only
-in this terminal.
+**HAADF only.** An earlier version of this took EDS spectra in a hole and on the
+film, which was the operator's idea and a good one — but on JEOL the EDS beam is
+positioned by FEMTUS's ``Region``, in the MDP's own pixel space. That verdict
+would have tested FEMTUS's coordinate system rather than the one
+``acquire_signal_at`` and every targeting workflow uses. Two different
+questions, and only this one blocks unattended operation.
 
-The EDS detector stays on the no-touch list. If no spectrum comes back this
-says so and stops; it will not insert anything.
+Needs a specimen with **holes** — holey carbon is ideal. The beam is sent to a
+point in vacuum and a point on the film and the detector signal compared:
+near-nothing against plenty. Non-destructive, and seconds rather than the
+minutes ten spectra cost.
 """
 
 from __future__ import annotations
@@ -34,8 +35,8 @@ MODELS = ("f200", "arm200f")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Verify the beam-to-image mapping by parking the beam in a hole "
-            "and on the film, and comparing EDS counts."
+            "Verify the beam-to-image mapping by sending the beam into a hole "
+            "and onto the film, and comparing the detector signal."
         )
     )
     parser.add_argument("--sample-id", required=True)
@@ -43,26 +44,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=None, help=f"defaults to ${HOST_ENV_VAR}")
     parser.add_argument("--port", type=int, default=7002)
     parser.add_argument(
-        "--shape", type=int, default=512, help="survey size; square only"
+        "--shape", type=int, default=256, help="survey size; square only"
     )
-    parser.add_argument("--dwell", type=float, default=7e-6, help="survey s/pixel")
+    parser.add_argument("--dwell", type=float, default=3e-5, help="seconds/pixel")
     parser.add_argument(
-        "--eds-dwell",
-        type=float,
-        default=5.0,
+        "--samples",
+        type=int,
+        default=16,
         help=(
-            "seconds per spectrum. Short on purpose: separating vacuum from "
-            "film needs orders of magnitude, not good counting statistics, and "
-            "the diagnosis path may take ten spectra"
+            "readings per probed position. One sample of a noisy detector is "
+            "not a measurement"
         ),
     )
-    parser.add_argument("--dispersion-index", type=int, default=13)
-    parser.add_argument("--spot-size", type=int, default=3)
     parser.add_argument(
-        "--window",
-        type=int,
-        default=9,
-        help="box size for the target's local mean; must be odd",
+        "--window", type=int, default=9, help="box for a target's local mean; odd"
     )
     parser.add_argument(
         "--min-offset",
@@ -70,8 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         default=0.15,
         help=(
             "how far a target must sit from the centre, the axes and the "
-            "diagonals, as a fraction of the frame. Targets closer than this "
-            "make some candidate transforms coincide"
+            "diagonals, as a fraction of the frame"
         ),
     )
     parser.add_argument(
@@ -79,10 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from ..experiments.point_eds import run_point_eds
     from ..experiments.single_frame import run_single_frame
-    from ..microscopes.capabilities import EDSSpectrometer
-    from ..microscopes.geometry import pixel_to_beam_position_m
+    from ..microscopes.geometry import pixel_to_normalised
     from ..microscopes.jeol import ARM200FMicroscope, F200Microscope
     from ..onscope.targeting import (
         Probe,
@@ -91,7 +83,6 @@ def main(argv: list[str] | None = None) -> int:
         diagnose,
         fast_path_verdict,
         pick_targets,
-        total_counts,
     )
 
     client = {"f200": F200Microscope, "arm200f": ARM200FMicroscope}[args.model]
@@ -103,14 +94,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if getattr(microscope, "offline", False):
         print(
-            "REFUSING: the server is running with --offline. Every count would "
-            "be a stub, and this tool exists to answer a question about real "
-            "hardware. Restart the server without --offline."
+            "REFUSING: the server is running with --offline, so every value "
+            "would be a stub. This exists to answer a question about real "
+            "hardware."
         )
         return 3
 
-    if not isinstance(microscope, EDSSpectrometer):
-        print(f"REFUSING: {args.model} exposes no EDS; this test needs spectra.")
+    if not hasattr(microscope, "acquire_signal_at"):
+        print(
+            f"REFUSING: {args.model} cannot sample the detector at a given "
+            "beam position, so the mapping cannot be probed directly."
+        )
         microscope.close()
         return 2
 
@@ -119,25 +113,21 @@ def main(argv: list[str] | None = None) -> int:
             microscope,
             args,
             run_single_frame=run_single_frame,
-            run_point_eds=run_point_eds,
-            pixel_to_beam_position_m=pixel_to_beam_position_m,
+            pixel_to_normalised=pixel_to_normalised,
             pick_targets=pick_targets,
             candidate_transforms=candidate_transforms,
             fast_path_verdict=fast_path_verdict,
             diagnose=diagnose,
-            total_counts=total_counts,
             Probe=Probe,
             TargetingRefusal=TargetingRefusal,
         )
     finally:
-        # Released on every path. A held lease refuses the operator's next run
-        # naming a process that is already gone.
+        # Released on every path, including the failure one.
         microscope.close()
 
 
 def _run(microscope, args, **deps) -> int:
-    """The sequence, with its collaborators injected so the ordering is testable
-    without an instrument."""
+    """The sequence, with its collaborators injected so it is testable."""
     TargetingRefusal = deps["TargetingRefusal"]
 
     print("survey ...")
@@ -151,15 +141,6 @@ def _run(microscope, args, **deps) -> int:
     )
     frame = survey.haadf
 
-    if not frame.pixel_size_m:
-        print(
-            "REFUSING: the survey reports no pixel size, so a pixel cannot be "
-            "converted to a beam position at all. That is the same refusal the "
-            "server makes when asked to park the beam, and it has to be fixed "
-            "before targeting can be tested."
-        )
-        return 1
-
     try:
         vacuum, film = deps["pick_targets"](
             frame.image, window=args.window, min_offset_frac=args.min_offset
@@ -171,63 +152,63 @@ def _run(microscope, args, **deps) -> int:
     print(f"  vacuum target {vacuum.pixel}  (local mean {vacuum.window_mean:.1f})")
     print(f"  film   target {film.pixel}  (local mean {film.window_mean:.1f})")
 
+    rot90_k = getattr(frame, "rot90_k", 0)
+
     def to_beam(pixel):
-        return deps["pixel_to_beam_position_m"](
-            pixel, frame.image.shape, frame.pixel_size_m, getattr(frame, "rot90_k", 0)
-        )
+        return deps["pixel_to_normalised"](pixel, frame.image.shape, rot90_k)
 
-    def probe(beam_m, label):
-        result = deps["run_point_eds"](
-            microscope,
-            sample_id=args.sample_id,
-            note=f"targeting check: {label}",
-            beam_position_m=beam_m,
-            haadf_dwell=args.dwell,
-            shape=(128, 128),      # small: the survey already chose the target
-            eds_dwell=args.eds_dwell,
-            dispersion_index=args.dispersion_index,
-            spot_size=args.spot_size,
-            data_root=args.data_root,
-        )
-        return deps["total_counts"](result.eds)
+    vacuum_beam = to_beam(vacuum.pixel)
+    film_beam = to_beam(film.pixel)
 
+    # Both in one call. Two calls would take the beam through two MDP sessions
+    # with the specimen drifting between them, and the whole comparison is
+    # between the two readings.
+    print("probing ...")
     try:
-        print("probing the film ...")
-        film_counts = probe(to_beam(film.pixel), "film reference")
-        print(f"  {film_counts:.0f} counts")
-
-        print("probing the hole ...")
-        vacuum_beam = to_beam(vacuum.pixel)
-        vacuum_counts = probe(vacuum_beam, "identity")
-        print(f"  {vacuum_counts:.0f} counts")
-    except TargetingRefusal as exc:
-        print(f"REFUSING: {exc}")
+        readings = microscope.acquire_signal_at(
+            [vacuum_beam, film_beam],
+            dwell=args.dwell,
+            samples_per_point=args.samples,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"probe failed: {exc}")
         return 1
 
-    verdict = deps["fast_path_verdict"](vacuum_counts, film_counts)
+    vacuum_signal, film_signal = readings[0], readings[1]
+    print(f"  vacuum {vacuum_signal:.1f}   film {film_signal:.1f}")
+
+    verdict = deps["fast_path_verdict"](vacuum_signal, film_signal)
     if verdict.ok:
         print(f"\nPASS: {verdict.detail}")
         return 0
 
     print(f"\n{verdict.detail}")
-    if film_counts <= 0:
+    if film_signal <= 0:
         return 1
 
     print("\nthe beam is not where the image says; testing which convention it is")
     candidates = deps["candidate_transforms"](vacuum_beam)
-    probes = [deps["Probe"]("identity", vacuum_beam, vacuum_counts)]
+    labels = [name for name in candidates if name != "identity"]
+
     try:
-        for label, position in candidates.items():
-            if label == "identity":
-                continue                       # already measured; do not repeat
-            print(f"  {label} ...")
-            probes.append(deps["Probe"](label, position, probe(position, label)))
-            print(f"    {probes[-1].total_counts:.0f} counts")
-    except TargetingRefusal as exc:
-        print(f"REFUSING: {exc}")
+        # One call again, so every candidate is measured under the same
+        # conditions. Sampling them across separate sessions would let drift
+        # decide the verdict.
+        more = microscope.acquire_signal_at(
+            [candidates[name] for name in labels],
+            dwell=args.dwell,
+            samples_per_point=args.samples,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"probe failed: {exc}")
         return 1
 
-    diagnosis = deps["diagnose"](probes, film_counts)
+    probes = [deps["Probe"]("identity", vacuum_beam, vacuum_signal)]
+    for name, value in zip(labels, more):
+        print(f"  {name}: {value:.1f}")
+        probes.append(deps["Probe"](name, candidates[name], value))
+
+    diagnosis = deps["diagnose"](probes, film_signal)
     print(f"\nFAIL: {diagnosis.detail}")
     return 1
 

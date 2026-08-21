@@ -149,6 +149,36 @@ class JEOLMicroscopeBase:
 
     # --- transport ------------------------------------------------------
 
+    def acquire_signal_at(
+        self,
+        positions: list[tuple[float, float]],
+        dwell: float = 3e-5,
+        samples_per_point: int = 8,
+    ) -> list[float]:
+        """Detector signal at each position, given as a fraction of the field.
+
+        ``positions`` are ``(x, y)`` in ``[-1, 1]``. The MDP visits exactly
+        those points, in order, and returns one value each — so a reading and
+        the position it came from line up by construction, with no image to
+        register and no pixel calibration in between.
+
+        This is what makes the beam↔image mapping testable with HAADF alone.
+        An EDS-based check would test FEMTUS's ``Region`` space instead, which
+        is a different coordinate system on a different controller.
+        """
+        data = self._call(
+            "acquire_signal_at",
+            positions=[(float(x), float(y)) for x, y in positions],
+            dwell_us=s_to_us(dwell),
+            samples_per_point=int(samples_per_point),
+        )
+        if data is None:
+            raise RuntimeError(
+                "the instrument returned no signal values. Check the server "
+                "console: the MDP scan may not have completed."
+            )
+        return [float(v) for v in data]
+
     def release_mdp(self) -> bool:
         """Give the scan back to TEM Center.
 

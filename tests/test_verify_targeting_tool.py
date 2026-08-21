@@ -1,9 +1,14 @@
-"""The tool's sequencing, without an instrument.
+"""The beam↔image check, without an instrument.
 
-``tests/test_targeting.py`` covers the arithmetic. These cover the order things
-happen in, which is where the cost lives: a refusal that arrives *after* ten
-50-second spectra is not a refusal, and a lock that outlives a failure refuses
-the operator's next run naming a process that is already gone.
+``tests/test_targeting.py`` covers the arithmetic. These cover the sequence and
+the verdict, driven by a synthetic holey-carbon field through a *simulated scan
+controller* — so a wrong mapping is injected the way a real one would be wrong,
+rather than asserted about.
+
+The property under test is not "does it pass on good data". It is **does a
+wrong mapping get detected and named**. A check that only confirms the happy
+path would have let a transposed convention through, which is the defect this
+tool exists to find.
 """
 
 from __future__ import annotations
@@ -11,61 +16,87 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from nimbus.microscopes.geometry import pixel_to_normalised
 from nimbus.onscope.targeting import (
     Probe,
     TargetingRefusal,
-    Target,
-    Verdict,
     candidate_transforms,
     diagnose,
     fast_path_verdict,
-    total_counts,
+    pick_targets,
 )
+from nimbus.servers.lutscan import normalised_axis
 from nimbus.tools.verify_targeting import _run
 
 
 class _Args:
-    sample_id = "fkf-au-20260819-05"
-    dwell = 7e-6
+    sample_id = "fkf-au-20260821-01"
+    dwell = 3e-5
     shape = 256
-    eds_dwell = 5.0
-    dispersion_index = 13
-    spot_size = 3
+    samples = 16
     window = 9
     min_offset = 0.15
     data_root = None
 
 
+def holey_field(shape=(256, 256), holes=((38, 172), (230, 70)), radius=20):
+    """Film at 1000, holes at 0. Off-diagonal on purpose: a target on a
+    diagonal maps to itself under transpose and settles nothing."""
+    rows, cols = shape
+    field = np.full(shape, 1000.0)
+    rr, cc = np.ogrid[:rows, :cols]
+    for r0, c0 in holes:
+        field[(rr - r0) ** 2 + (cc - c0) ** 2 <= radius**2] = 0.0
+    return field
+
+
 class _Frame:
-    def __init__(self, pixel_size_m=1e-9, shape=(256, 256)):
-        self.image = np.zeros(shape)
-        self.pixel_size_m = pixel_size_m
+    def __init__(self, image):
+        self.image = image
+        self.pixel_size_m = 1e-9
         self.rot90_k = 0
 
 
 class _Survey:
-    def __init__(self, frame):
-        self.haadf = frame
+    def __init__(self, image):
+        self.haadf = _Frame(image)
 
 
-def _deps(**overrides):
-    """Real logic, fake instrument. The verdict functions are the genuine ones
-    so the tool cannot pass by disagreeing with what was tested elsewhere."""
+class _Scope:
+    """A microscope whose scan controller can be given a broken convention.
+
+    ``transform`` is applied to the (row, col) the beam lands on, exactly as a
+    wrong server-side mapping would — so the tool has to detect it from the
+    readings, with no knowledge that anything is wrong.
+    """
+
+    def __init__(self, field, transform=None):
+        self.field = field
+        self.transform = transform or (lambda r, c: (r, c))
+        self.calls: list[list[tuple[float, float]]] = []
+
+    def acquire_signal_at(self, positions, dwell=3e-5, samples_per_point=8):
+        self.calls.append(list(positions))
+        rows, cols = self.field.shape
+        out = []
+        for x, y in positions:
+            col = int(round((x + 1.0) / 2.0 * cols))
+            row = int(round((y + 1.0) / 2.0 * rows))
+            row, col = self.transform(row, col)
+            row = min(max(row, 0), rows - 1)
+            col = min(max(col, 0), cols - 1)
+            out.append(float(self.field[row, col]))
+        return out
+
+
+def _deps(field, **overrides):
     base = dict(
-        run_single_frame=lambda mic, **kw: _Survey(_Frame()),
-        run_point_eds=None,
-        pixel_to_beam_position_m=lambda pixel, shape, size, k: (
-            (pixel[0] - shape[0] / 2) * size,
-            (pixel[1] - shape[1] / 2) * size,
-        ),
-        pick_targets=lambda image, **kw: (
-            Target((38, 172), "vacuum", 0.0),
-            Target((120, 40), "film", 1000.0),
-        ),
+        run_single_frame=lambda mic, **kw: _Survey(field),
+        pixel_to_normalised=pixel_to_normalised,
+        pick_targets=pick_targets,
         candidate_transforms=candidate_transforms,
         fast_path_verdict=fast_path_verdict,
         diagnose=diagnose,
-        total_counts=total_counts,
         Probe=Probe,
         TargetingRefusal=TargetingRefusal,
     )
@@ -73,154 +104,119 @@ def _deps(**overrides):
     return base
 
 
-class _Spectrum:
-    def __init__(self, total):
-        self.counts = np.full(64, total / 64.0)
+# --- the round trip ------------------------------------------------------
 
 
-class _Result:
-    def __init__(self, spectrum):
-        self.eds = spectrum
+def test_a_pixel_maps_to_the_position_the_table_would_visit():
+    """The client's conversion and the server's table must agree exactly.
+
+    They are the same function — geometry imports normalised_axis rather than
+    reimplementing it — and this asserts the property that import exists for.
+    """
+    for pixel in [(0, 0), (64, 64), (127, 200), (255, 255)]:
+        x, y = pixel_to_normalised(pixel, (256, 256))
+        assert x == normalised_axis(pixel[1], 256)
+        assert y == normalised_axis(pixel[0], 256)
 
 
-def test_a_good_mapping_passes_on_two_spectra(capsys):
-    """The fast path must not pay for the diagnosis path."""
-    calls = []
+# --- the verdict ---------------------------------------------------------
 
-    def point_eds(mic, **kw):
-        calls.append(kw["note"])
-        # The hole is quiet, the film is not.
-        return _Result(_Spectrum(80.0 if "identity" in kw["note"] else 50000.0))
 
-    assert _run(object(), _Args(), **_deps(run_point_eds=point_eds)) == 0
-    assert len(calls) == 2, f"took {len(calls)} spectra, expected 2: {calls}"
+def test_a_correct_mapping_passes(capsys):
+    field = holey_field()
+    assert _run(_Scope(field), _Args(), **_deps(field)) == 0
     assert "PASS" in capsys.readouterr().out
 
 
-def test_a_transposed_mapping_is_named(capsys):
-    """The whole point. "Something is wrong" would leave five candidates to guess."""
-    def point_eds(mic, **kw):
-        note = kw["note"]
-        # Only the transposed position finds the hole.
-        quiet = "transpose" in note
-        return _Result(_Spectrum(70.0 if quiet else 50000.0))
+def test_a_transposed_mapping_is_detected_and_named(capsys):
+    """The assertion the whole tool exists for.
 
-    assert _run(object(), _Args(), **_deps(run_point_eds=point_eds)) == 1
+    "Something is wrong" would leave five candidates to guess between while
+    standing at the instrument.
+    """
+    field = holey_field()
+    scope = _Scope(field, transform=lambda r, c: (c, r))
+
+    assert _run(scope, _Args(), **_deps(field)) == 1
     out = capsys.readouterr().out
     assert "transpose" in out
-    assert "_beam_m_to_scan_px" in out, "must say where to fix it"
+    assert "_beam_m_to_scan_px" in out, "must say where the fix goes"
 
 
-def test_no_spectra_are_taken_when_the_survey_is_unusable(capsys):
-    """The refusal that saves the session.
+def test_a_sign_flip_is_named_too(capsys):
+    field = holey_field()
+    scope = _Scope(field, transform=lambda r, c: (255 - r, c))
 
-    Ten spectra is minutes of instrument time. Discovering afterwards that the
-    field had no holes in it wastes all of it and produces no verdict.
-    """
-    taken = []
+    assert _run(scope, _Args(), **_deps(field)) == 1
+    assert "negate_y" in capsys.readouterr().out
 
-    def refuse(image, **kw):
-        raise TargetingRefusal("survey contrast is 0.010, below 0.2")
 
-    deps = _deps(
-        pick_targets=refuse,
-        run_point_eds=lambda mic, **kw: taken.append(kw) or _Result(_Spectrum(1.0)),
-    )
-    assert _run(object(), _Args(), **deps) == 1
-    assert not taken, "acquired a spectrum despite refusing the survey"
+def test_both_targets_are_probed_in_one_call():
+    """Two calls would take the beam through two MDP sessions with the
+    specimen drifting between them, and the comparison is between the two
+    readings."""
+    field = holey_field()
+    scope = _Scope(field)
+    _run(scope, _Args(), **_deps(field))
+
+    assert len(scope.calls) == 1, "probed across separate sessions"
+    assert len(scope.calls[0]) == 2
+
+
+def test_the_candidates_are_also_probed_together():
+    """Sampling them across sessions would let drift decide the verdict."""
+    field = holey_field()
+    scope = _Scope(field, transform=lambda r, c: (c, r))
+    _run(scope, _Args(), **_deps(field))
+
+    assert len(scope.calls) == 2
+    assert len(scope.calls[1]) == 4, "four candidates besides identity"
+
+
+# --- refusals ------------------------------------------------------------
+
+
+def test_a_field_with_no_holes_refuses_before_probing(capsys):
+    """A verdict from a uniform field would be read from noise and acted on."""
+    field = np.full((256, 256), 1000.0)
+    scope = _Scope(field)
+
+    assert _run(scope, _Args(), **_deps(field)) == 1
+    assert not scope.calls, "probed despite refusing the survey"
     assert "REFUSING" in capsys.readouterr().out
 
 
-def test_an_uncalibrated_survey_refuses_before_probing(capsys):
-    """No pixel size means a pixel cannot become a beam position at all.
+def test_a_dead_detector_is_not_diagnosed_as_a_mapping_fault(capsys):
+    """Zero everywhere means the detector is not reading, which is a different
+    fix. Running four more probes would waste the session and blame the wrong
+    component."""
+    field = holey_field()
+    scope = _Scope(np.zeros((256, 256)))
 
-    The server makes the same refusal when asked to park; reaching it after a
-    survey rather than before a spectrum is the point.
-    """
-    taken = []
-    deps = _deps(
-        run_single_frame=lambda mic, **kw: _Survey(_Frame(pixel_size_m=None)),
-        run_point_eds=lambda mic, **kw: taken.append(kw) or _Result(_Spectrum(1.0)),
-    )
-    assert _run(object(), _Args(), **deps) == 1
-    assert not taken
-    assert "no pixel size" in capsys.readouterr().out
+    assert _run(scope, _Args(), **_deps(field)) == 1
+    assert len(scope.calls) == 1, "diagnosed a dead detector"
 
 
-def test_a_missing_spectrum_stops_rather_than_inserting_the_detector(capsys):
-    """EDS insertion is on the no-touch list and stays there."""
-    deps = _deps(run_point_eds=lambda mic, **kw: _Result(None))
+def test_a_probe_failure_is_reported_not_raised(capsys):
+    field = holey_field()
 
-    assert _run(object(), _Args(), **deps) == 1
-    assert "no-touch" in capsys.readouterr().out
+    class _Broken(_Scope):
+        def acquire_signal_at(self, positions, dwell=3e-5, samples_per_point=8):
+            raise RuntimeError("the MDP scan did not finish")
 
-
-def test_a_dead_detector_does_not_trigger_the_diagnosis_path(capsys):
-    """Zero everywhere is an EDS fault, not a coordinate fault.
-
-    Running eight more spectra to diagnose a retracted detector would waste the
-    session and then blame the wrong component.
-    """
-    calls = []
-
-    def point_eds(mic, **kw):
-        calls.append(kw["note"])
-        return _Result(_Spectrum(0.0))
-
-    assert _run(object(), _Args(), **_deps(run_point_eds=point_eds)) == 1
-    assert len(calls) == 2, f"diagnosed a dead detector with {len(calls)} spectra"
-    assert "EDS problem" in capsys.readouterr().out
+    assert _run(_Broken(field), _Args(), **_deps(field)) == 1
+    assert "probe failed" in capsys.readouterr().out
 
 
-def test_the_identity_probe_is_not_repeated_during_diagnosis():
-    """It was already measured on the fast path. Repeating it costs a spectrum
-    and invites the two readings to disagree."""
-    notes = []
-
-    def point_eds(mic, **kw):
-        notes.append(kw["note"])
-        return _Result(_Spectrum(50000.0))
-
-    _run(object(), _Args(), **_deps(run_point_eds=point_eds))
-    assert notes.count("targeting check: identity") == 1
-
-
-def test_every_probe_is_archived_with_its_candidate_in_the_note():
-    """So the verdict is reconstructable from the archive, not just the console."""
-    notes = []
-
-    def point_eds(mic, **kw):
-        notes.append(kw["note"])
-        assert kw["data_root"] is None or kw["data_root"] == _Args.data_root
-        return _Result(_Spectrum(50000.0))
-
-    _run(object(), _Args(), **_deps(run_point_eds=point_eds))
-
-    for label in candidate_transforms((1.0, 2.0)):
-        assert any(label in note for note in notes), f"{label} was not archived"
-
-
-def test_the_survey_is_archived_too():
+def test_the_survey_is_archived():
     """It is the evidence for which pixels were chosen."""
+    field = holey_field()
     seen = {}
 
     def survey(mic, **kw):
         seen.update(kw)
-        return _Survey(_Frame())
+        return _Survey(field)
 
-    _run(object(), _Args(), **_deps(
-        run_single_frame=survey,
-        run_point_eds=lambda mic, **kw: _Result(_Spectrum(50000.0)),
-    ))
+    _run(_Scope(field), _Args(), **_deps(field, run_single_frame=survey))
     assert seen["sample_id"] == _Args.sample_id
     assert "survey" in seen["note"]
-
-
-@pytest.mark.parametrize("counts,expected_code", [(80.0, 0), (50000.0, 1)])
-def test_the_exit_code_reports_the_verdict(counts, expected_code):
-    """A shell script checking $? must be able to act on it."""
-    def point_eds(mic, **kw):
-        quiet = "identity" in kw["note"]
-        return _Result(_Spectrum(counts if quiet else 50000.0))
-
-    assert _run(object(), _Args(), **_deps(run_point_eds=point_eds)) == expected_code
