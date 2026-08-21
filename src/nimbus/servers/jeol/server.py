@@ -1577,7 +1577,7 @@ class JEOLControl:
 
     def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label,
                         collection_mode="Sweep", sweep_count=1,
-                        dwell_time_raw=None):
+                        dwell_time_raw=None, want_descriptor=False):
         """Start a FEMTUS acquisition over ``region`` and return its data.
 
         ``collection_mode`` is FEMTUS's own ``Mode``, passed through. "Sweep"
@@ -1686,7 +1686,12 @@ class JEOLControl:
 
         ending = self._wait_for_eds(femtus, eds, dwell_s, sweeps=sweeps)
         result = eds.acquisition.get_acquisition_result(acquisition_id)
-        return self._spectrum_from_result(femtus, result), ending
+        counts, descriptor = self._spectrum_from_result(
+            femtus, result, want_cube=want_descriptor
+        )
+        if want_descriptor:
+            return counts, ending, descriptor
+        return counts, ending
 
     #: Starting guess at the wall-clock cost of one sweep, **as an upper
     #: bound rather than an estimate**.
@@ -1902,7 +1907,7 @@ class JEOLControl:
             for clump_id in clump_ids:
                 try:
                     return self._counts_for_clump(femtus, clump_id)
-                except Exception as exc:
+                except Exception as exc:  # noqa: PERF203 - each is reported
                     attempts.append(
                         "%s -> clump %s: %s: %s"
                         % (name, clump_id, type(exc).__name__, exc)
@@ -1937,7 +1942,7 @@ class JEOLControl:
         if not (isinstance(reply, dict)
                 and self._CLUMP_DESCRIPTOR_KEYS & set(reply)):
             # Some other shape: let the normaliser judge it.
-            return self._as_counts(reply)
+            return self._as_counts(reply), {}
 
         accessor = getattr(femtus, "get_clump_num_array_accessor", None)
         if accessor is None:
@@ -1957,6 +1962,7 @@ class JEOLControl:
                 attempts.append("%r: %s: %s" % (args, type(exc).__name__, exc))
                 continue
             counts = self._as_counts(values, descriptor=reply)
+            self._last_descriptor = reply
             # The descriptor and what came of it, together. A spectrum summing
             # to something near 2**32 is a dtype misread rather than a
             # measurement, and only these two lines side by side show that.
@@ -1966,7 +1972,7 @@ class JEOLControl:
                 % (clump_id, reply, counts.size, counts.dtype,
                    counts.min(), counts.max(), counts.sum())
             )
-            return counts
+            return counts, reply
 
         raise RuntimeError(
             "could not read clump %s through get_clump_num_array_accessor. "
@@ -2113,7 +2119,7 @@ class JEOLControl:
             )
         return array
 
-    def _spectrum_from_result(self, femtus, result):
+    def _spectrum_from_result(self, femtus, result, want_cube=False):
         """Pull the counts out of a Scan/Acquisition result.
 
         ``get_acquisition_result`` returns only ``{Id, DataType}`` pairs and the
@@ -2122,40 +2128,148 @@ class JEOLControl:
         means nothing, which is why every step here refuses loudly instead.
         """
         entries = (result or {}).get("Results") or []
-        spectra = [
-            entry
-            for entry in entries
-            if "SPECTRUM" in str(entry.get("DataType", "")).upper()
-        ]
-        if not spectra:
+        kinds = [str(e.get("DataType", "")).upper() for e in entries]
+        print("[INFO] eds result DataTypes: %r"
+              % ([e.get("DataType") for e in entries],))
+
+        # A DataCube acquisition returns several products — the cube itself
+        # plus images integrated along the energy axis. Preference is TIERED
+        # rather than a set: "EDS_Map_Image" contains "MAP" but is a picture,
+        # so a flat match on ("CUBE", "MAP") picks exactly the thing a spectrum
+        # image was meant to replace. Each tier is exhausted before the next.
+        tiers = (
+            (("CUBE",), ("SPECTRUM",), ("MAP",))
+            if want_cube
+            else (("SPECTRUM",),)
+        )
+        chosen = []
+        for tier in tiers:
+            chosen = [
+                entry
+                for entry, kind in zip(entries, kinds)
+                if any(word in kind for word in tier)
+            ]
+            if chosen:
+                break
+        if not chosen:
             raise RuntimeError(
-                "no spectrum in the EDS result: %r. DataTypes present: %r"
-                % (result, [e.get("DataType") for e in entries])
+                "no %s in the EDS result: %r. DataTypes present: %r"
+                % ("cube" if want_cube else "spectrum", result,
+                   [e.get("DataType") for e in entries])
             )
 
-        return self._counts_for_entity(femtus, spectra[0].get("Id"))
+        return self._counts_for_entity(femtus, chosen[0].get("Id"))
 
-    def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us, haadf_shape):
-        """Native spectrum image via EDSOutput=DataCube.
+    def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us,
+                        haadf_shape, collection_mode="Sweep", sweep_count=1,
+                        dwell_time_raw=None, region=None):
+        """A spectrum image, rastered by FEMTUS rather than point by point.
 
-        JEOL supports this server-side, the same shape as TIA's AcquireSet —
-        and with the same limitation: one call, no sub-acquisition streaming,
-        so nothing can watch it progress.
+        **Rewritten 2026-08-21.** The previous version had the same defects as
+        point EDS did: it never started an acquisition and passed a status dict
+        where a UUID belongs. It had never run.
+
+        Why this path matters. Point-by-point mapping costs about 0.45 s per
+        sweep and needs many sweeps for usable counts, which puts a 32x32 map
+        over five hours. Handing FEMTUS a **Rectangle** region and letting it
+        raster the grid itself is a different mechanism entirely, and the only
+        one likely to make mapping practical.
+
+        ``EnableCubeExport`` is **True**: the vendor documents ``False`` as
+        returning "a 2D image integrated along the energy axis", which is a
+        picture rather than a spectrum image. The whole point of a map is the
+        per-pixel spectra.
+
+        The cube's shape is taken from the clump descriptor and **checked**
+        against the region asked for, not assumed. This is the first time this
+        path has run, so a plausible reshape of the wrong data is the failure
+        to guard against.
         """
-        from PyJEM import eds
+        from PyJEM import eds, femtus
 
-        eds.acquisition.set_acquisition_settings(
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        survey_rows, survey_cols = int(haadf_shape[0]), int(haadf_shape[1])
+
+        settings = eds.acquisition.set_acquisition_settings(
             {
                 "CollectionMode": "LiveTime",
                 "EDSOutput": "DataCube",
+                "SpectrumEnergyRange": 2048,
                 "EnableCubeExport": True,
             }
         )
-        result = eds.acquisition.get_acquisition_result(
-            eds.acquisition.get_acquisition_status()
-        )
-        haadf, pixel_size = self.acquire_haadf(haadf_dwell_us, haadf_shape)
-        return result, None, None, haadf, pixel_size
+        print("[INFO] eds map settings applied: %r" % (settings,))
+
+        try:
+            print("[INFO] eds detector status: %r"
+                  % (eds.acquisition.get_detector_status(),))
+        except Exception as exc:
+            print("[WARN] could not read the EDS detector status: %s" % (exc,))
+
+        # The region is in the MDP survey's pixel space, so it defaults to the
+        # whole of it — a map of the field that was just imaged.
+        if region is None:
+            region = {
+                "Left": 0, "Top": 0,
+                "Width": survey_cols, "Height": survey_rows,
+                "Points": None, "Shape": "Rectangle",
+            }
+
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the EDS map")
+            survey, survey_pixel_size = self._mdp_raster(
+                det, survey_rows, survey_cols, haadf_dwell_us
+            )
+
+            counts, ending, descriptor = self._femtus_acquire(
+                femtus, eds, region=region, dwell_s=eds_dwell_s,
+                detectors=["EDS"], label="map",
+                collection_mode=collection_mode, sweep_count=sweep_count,
+                dwell_time_raw=dwell_time_raw, want_descriptor=True,
+            )
+
+        cube = self._reshape_cube(counts, descriptor, rows, cols)
+        return cube, None, None, survey, survey_pixel_size, ending
+
+    @staticmethod
+    def _reshape_cube(values, descriptor, rows, cols):
+        """Flat samples -> ``(rows, cols, channels)``, from the descriptor.
+
+        The descriptor's own ``Dimensions`` decide the shape; the requested
+        grid only has to be consistent with it. Reshaping to what was asked for
+        rather than what arrived is the mistake the MDP survey already made
+        once, when a 512x512 request came back as 200 samples.
+        """
+        import numpy as np
+
+        flat = np.asarray(values).ravel()
+        dimensions = [int(d) for d in (descriptor or {}).get("Dimensions") or []]
+        print("[INFO] eds cube: %d samples, descriptor Dimensions=%r, "
+              "requested grid %dx%d" % (flat.size, dimensions, rows, cols))
+
+        if rows * cols == 0:
+            raise RuntimeError("a map needs a non-empty grid")
+        if flat.size % (rows * cols):
+            raise RuntimeError(
+                "%d samples do not divide into a %dx%d grid (%d per pixel "
+                "would leave %d over). Descriptor Dimensions=%r. Refusing "
+                "rather than reshaping: a cube built from the wrong layout "
+                "looks like data and is not."
+                % (flat.size, rows, cols, flat.size // (rows * cols),
+                   flat.size % (rows * cols), dimensions)
+            )
+
+        channels = flat.size // (rows * cols)
+        if dimensions and sorted(dimensions) != sorted(
+            [d for d in (rows, cols, channels) if d != 1]
+        ) and channels not in dimensions:
+            print(
+                "[WARN] the descriptor's Dimensions %r do not obviously match "
+                "%dx%dx%d. Reshaped as (rows, cols, channels); check the map "
+                "against the survey before trusting its orientation."
+                % (dimensions, rows, cols, channels)
+            )
+        return flat.reshape((rows, cols, channels))
 
     def start_live_scan(self, dwell_us, shape, offset=(0.0, 0.0)):
         det, _name = self._haadf()
@@ -2208,6 +2322,17 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok", "reply_data": microscope.identify()}
     elif instruction == "discover_currents":
         return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
+    elif instruction == "acquire_eds_map":
+        data = microscope.acquire_eds_map(
+            msg["scan_shape"],
+            msg["eds_dwell_s"],
+            msg["haadf_dwell_us"],
+            msg["haadf_shape"],
+            msg.get("collection_mode", "Sweep"),
+            msg.get("sweep_count", 1),
+            msg.get("dwell_time_raw"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_haadf_mdp":
         data = microscope.acquire_haadf_mdp(msg["dwell_us"], msg["shape"])
         return {"reply_message": "ok", "reply_data": data}

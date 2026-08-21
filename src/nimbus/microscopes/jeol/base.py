@@ -33,7 +33,13 @@ import numpy as np
 
 from ...metadata.fields import empty_state
 from ..transport import Transport
-from ..types import EDSSpectrum, HAADFFrame, ScreenPosition, StagePosition
+from ..types import (
+    EDSMap,
+    EDSSpectrum,
+    HAADFFrame,
+    ScreenPosition,
+    StagePosition,
+)
 from .models import ModelSpec, emitter_type_for, gun_name_for, model_spec
 
 # --- boundary conversions ------------------------------------------------
@@ -148,6 +154,76 @@ class JEOLMicroscopeBase:
             self.verify_model()
 
     # --- transport ------------------------------------------------------
+
+    def acquire_eds_map(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+        collection_mode: str = "Sweep",
+        sweep_count: int = 1,
+        dwell_time_raw: int | None = None,
+    ) -> EDSMap:
+        """A spectrum image rastered by the external scan controller.
+
+        The alternative to point-by-point mapping, which on this instrument
+        costs roughly 0.45 s per sweep and needs many sweeps for usable counts
+        — over five hours for a 32x32. Here FEMTUS is handed a rectangle and
+        rasters the grid itself.
+
+        ``offset`` is accepted for the ``EDSMapper`` protocol and **ignored**:
+        the region is expressed in the controller's own survey pixels, and the
+        survey is acquired as part of this call, so there is nothing for a
+        field offset to be relative to. Silently honouring it against the TEM
+        raster's coordinates would place the map somewhere else entirely.
+
+        ``beam_positions_m`` comes back **empty**. The controller's pixel
+        calibration is its own and the map's positions are its grid, not
+        metres; fabricating metre coordinates from the TEM raster's scale would
+        register the map to the wrong field.
+        """
+        data = self._call(
+            "acquire_eds_map",
+            scan_shape=(int(scan_shape[0]), int(scan_shape[1])),
+            eds_dwell_s=eds_dwell,
+            haadf_dwell_us=s_to_us(haadf_dwell),
+            haadf_shape=(int(haadf_shape[0]), int(haadf_shape[1])),
+            collection_mode=collection_mode,
+            sweep_count=sweep_count,
+            dwell_time_raw=dwell_time_raw,
+        )
+        if data is None:
+            raise RuntimeError(
+                "the EDS map returned no data — check the server console."
+            )
+
+        cube, dispersion_ev, offset_ev, survey, survey_pixel_size, ending = data
+        if ending == "stopped":
+            warnings.warn(
+                "the EDS map did not end on its own and was stopped after its "
+                "budget elapsed; the cube is what had been collected by then",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        return EDSMap(
+            cube=np.asarray(cube),
+            dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
+            offset_ev=offset_ev if offset_ev is not None else 0.0,
+            haadf=HAADFFrame(
+                image=np.rot90(survey, k=self.HAADF_ROT90_K),
+                pixel_size_m=survey_pixel_size,
+                unit="m",
+                rot90_k=self.HAADF_ROT90_K,
+            ),
+            beam_positions_m=np.empty((rows, cols, 2), dtype=float) * np.nan,
+            scan_shape=(rows, cols),
+        )
 
     def acquire_haadf_mdp(
         self, dwell: float, shape: tuple[int, int] = (512, 512)
