@@ -36,6 +36,7 @@ Run on the Themis PC:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import pickle
 import signal
 import sys
@@ -57,6 +58,40 @@ except ImportError:  # pragma: no cover — server is Windows-only
     _HAS_COMTYPES = False
 
 import zmq
+
+from ..runlock import RunLock
+
+
+# --- Instrument-state field set ------------------------------------------
+#
+# Duplicated from ``nimbus.metadata.fields.INSTRUMENT_STATE_FIELDS`` and it has
+# to be: this server runs standalone on the microscope PC and deliberately
+# imports nothing from the nimbus package, so it cannot share the constant.
+#
+# The duplication is made safe rather than tidy — ``test_themis.py`` asserts
+# the two lists are identical, so they cannot drift apart silently. If you add
+# a field in one place the test fails until you add it in the other.
+_INSTRUMENT_STATE_FIELDS = (
+    "defocus",
+    "magnification",
+    "camera_length",
+    "semi_convergence_angle",
+    "field_of_view",
+    "probe",
+    "probe_current",
+    "emission_current",
+    "rotation",
+    "imaging_mode",
+    "function_mode",
+    "high_tension",
+    "screen_current",
+    "dwell_time",
+    "detector_gain",
+    "detector_offset",
+    "eds_dead_time",
+    "eds_input_count_rate",
+    "eds_output_count_rate",
+)
 
 
 # --- Stage axis mask constants (TEMScripting StageAxes enum) -------------
@@ -241,6 +276,93 @@ class TIAControl:
         self._proj.Defocus = float(df)
         return float(self._proj.Defocus)
 
+    def get_defocus(self) -> float:
+        """Current defocus, metres.
+
+        Same COM property the setters below already read to return their new
+        value, so this read is proven; only the RPC surface is new.
+        """
+        return float(self._proj.Defocus)
+
+    def get_instrument_state(self) -> dict:
+        """Every scalar in one COM sweep, read as close together as possible.
+
+        Per-field isolation is deliberate. These are COM property reads whose
+        availability varies with instrument configuration, mode and installed
+        options: camera length is meaningless outside diffraction/STEM mode,
+        EDS counters only exist while the detector is live. A single try block
+        would mean one unsupported property nulls the whole snapshot, which is
+        exactly the failure the null list is meant to prevent.
+
+        Each field therefore fails independently and records **why** in
+        ``_unavailable``, so a caller can distinguish "this instrument does not
+        have it" from "nobody looked" from "the property name is wrong".
+
+        UNVERIFIED: the property names below other than Defocus and
+        Magnification have not been exercised against the instrument. Run the
+        on-scope check before trusting any value, and expect some to move.
+        """
+        state = {name: None for name in _INSTRUMENT_STATE_FIELDS}
+        unavailable = {}
+
+        def read(field, getter):
+            try:
+                state[field] = getter()
+            except Exception as exc:  # COMError and friends
+                unavailable[field] = "%s: %s" % (type(exc).__name__, exc)
+
+        # Proven: already read by the existing setters.
+        read("defocus", lambda: float(self._proj.Defocus))
+        read("magnification", lambda: float(self._proj.Magnification))
+        # UNVERIFIED from here down.
+        read("camera_length", lambda: float(self._proj.CameraLength))
+        read("semi_convergence_angle", lambda: float(self._ill.ConvergenceAngle))
+        read("field_of_view", lambda: float(self._ill.StemFullScanFieldOfView))
+        read("probe", lambda: int(self._ill.SpotsizeIndex))
+        # TFS exposes a real beam current at the specimen, so probe_current
+        # here means what the schema says it means. The JEOL side does not:
+        # its only current reading is gun emission, which is a different
+        # quantity by orders of magnitude and is recorded as emission_current.
+        # The asymmetry is real — dose is derivable on Themis and not yet on
+        # the F200 — and worth not papering over.
+        read("probe_current", lambda: float(self._ill.BeamCurrent))
+        read("high_tension", lambda: float(self._scope.Gun.HTValue))
+        read("screen_current", lambda: float(self._cam.ScreenCurrent))
+        read("rotation", lambda: float(self._scan.ScanRotation))
+
+        # Imaging mode. NXem has no term for this, so it is written into our
+        # own collection — but it is what makes magnification and camera_length
+        # interpretable, since camera_length still reads outside STEM where it
+        # means nothing.
+        #
+        # Reading InstrumentMode is safe. Only the *setter* is on the DO NOT
+        # TOUCH list (switching mode mid-acquisition), and nothing here writes.
+        # TEMScripting InstrumentMode: 0 = TEM, 1 = STEM.
+        read(
+            "imaging_mode",
+            lambda: ("TEM", "STEM")[int(self._scope.InstrumentModeControl.InstrumentMode)],
+        )
+        # TFS names the projection sub-mode differently from JEOL's function
+        # mode, but it answers the same question: imaging or diffraction.
+        # ProjectionSubMode: 1 = LM, 2 = Mi, 3 = SA, 4 = Mh, 5 = LAD, 6 = D.
+        read("function_mode", lambda: str(self._proj.SubModeString))
+        # Dwell time and detector gain/offset are TIA scan/detector settings
+        # rather than scope properties; the exact accessor is unconfirmed.
+        # EDS counters live on the XrayServer and are only meaningful while an
+        # acquisition is running. Left as explicit nulls rather than guessed.
+        for field in (
+            "dwell_time",
+            "detector_gain",
+            "detector_offset",
+            "eds_dead_time",
+            "eds_input_count_rate",
+            "eds_output_count_rate",
+        ):
+            unavailable[field] = "not yet mapped to a TIA accessor"
+
+        state["_unavailable"] = unavailable
+        return state
+
     def set_stem_magnification(self, mag: float) -> float:
         self._ill.StemMagnification = float(mag)
         return float(self._proj.Magnification)
@@ -270,8 +392,7 @@ class TIAControl:
         is either confirmed blanked or explicitly unknown — never assumed.
         """
         try:
-            self._ill.BeamBlanked = True
-            if _variant_bool(self._ill.BeamBlanked, "beam blank state") is True:
+            if self.set_beam_blanked(True) is True:
                 return "beam re-blanked, final state CONFIRMED BLANKED"
             return (
                 "re-blank attempted but final state is UNKNOWN "
@@ -306,8 +427,7 @@ class TIAControl:
         if not isinstance(on, bool):
             raise TypeError(f"blank_beam 'on' must be a bool, got {on!r}")
         try:
-            self._ill.BeamBlanked = on
-            actual = _variant_bool(self._ill.BeamBlanked, "beam blank state")
+            actual = self.set_beam_blanked(on)
         except Exception as exc:  # noqa: BLE001 — COM error or unknown state
             # We do not know where the beam is. This is worst on an unblank
             # (the sample may be under an unverified beam), so blank first and
@@ -324,12 +444,11 @@ class TIAControl:
         return actual
 
     def get_beam_blank(self) -> bool:
-        """Read ``Instrument.Illumination.BeamBlanked`` as a plain bool.
-
-        Raises rather than guessing if the property does not read as a
-        recognised VARIANT_BOOL — see :func:`_variant_bool`.
+        """The ``get_beam_blank`` wire route; delegates to
+        :meth:`get_beam_blanked`, which raises rather than guessing if the
+        property does not read as a recognised VARIANT_BOOL.
         """
-        return _variant_bool(self._ill.BeamBlanked, "beam blank state")
+        return self.get_beam_blanked()
 
     def rotation_center(self, new_center=None) -> dict[str, float]:
         rc = self._ill.RotationCenter
@@ -372,6 +491,43 @@ class TIAControl:
 
     # ----- HAADF ---------------------------------------------------------
 
+    # --- beam blanker -----------------------------------------------------
+    # The single COM reader/writer for the blanker: the acquisition
+    # bracketing (_beam_unblanked), the blank_beam route, and _force_blank
+    # all funnel through these two methods, so the fail-closed VARIANT_BOOL
+    # read-back ("unknown is an error", see _variant_bool) holds on every
+    # path. A structural test enforces that no other line assigns
+    # Illumination.BeamBlanked.
+
+    def get_beam_blanked(self) -> bool:
+        return _variant_bool(self._ill.BeamBlanked, "beam blank state")
+
+    def set_beam_blanked(self, blanked) -> bool:
+        self._ill.BeamBlanked = bool(blanked)
+        return _variant_bool(self._ill.BeamBlanked, "beam blank state")
+
+    @contextlib.contextmanager
+    def _beam_unblanked(self):
+        """Unblank for the acquisition, then restore what was found.
+
+        Until 2026-08-19 every acquisition here unblanked before and blanked
+        **unconditionally** after, so a session that had the beam unblanked got
+        it silently blanked by taking a picture. An acquisition should not
+        change instrument state it was not asked to change, and the JEOL side
+        restores, so both vendors now behave the same way.
+
+        Restoration runs on the failure path too: that is when leaving the beam
+        on matters most, because nobody is watching a run that already failed.
+        """
+        was_blanked = self.get_beam_blanked()
+        if was_blanked:
+            self.set_beam_blanked(False)
+        try:
+            yield was_blanked
+        finally:
+            if was_blanked:
+                self.set_beam_blanked(True)
+
     def acquire_haadf(self, dwell, shape, offset=(0, 0)):
         self._acq.AddAcqDevice(self._detector_by_name("HAADF"))
         sizeX, sizeY = int(shape[0]), int(shape[1])
@@ -397,11 +553,10 @@ class TIAControl:
         self._scan.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
         self._scan.ScanMode = TIA_SCAN_MODE_FRAME
         self._acq_manager.LinkSignal("Analog3", self._d1.Image)
-        self._ill.BeamBlanked = False
-        self._acq_manager.Start()
-        while self._acq_manager.IsAcquiring:
-            pass
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            self._acq_manager.Start()
+            while self._acq_manager.IsAcquiring:
+                pass
         image_data = np.array(self._disp.Data.Array)
         unit_name = self._d1.SpatialUnit.unitString
         self._acq_manager.unlinkAllSignals()
@@ -465,13 +620,22 @@ class TIAControl:
         self._scan.AcquireMode = TIA_ACQUIRE_MODE_CONTINUOUS
         self._scan.ScanMode = TIA_SCAN_MODE_FRAME
         self._acq_manager.LinkSignal("Analog3", self._d1.Image)
-        self._ill.BeamBlanked = False
+        # A start/stop pair cannot use the context manager: the beam stays
+        # unblanked between two separate calls. The state found at start is
+        # remembered so stop restores it, rather than blanking unconditionally
+        # and changing what the operator had set.
+        self._blank_state_before_live = self.get_beam_blanked()
+        if self._blank_state_before_live:
+            self.set_beam_blanked(False)
         self._acq_manager.Start()
 
     def stop_haadf_live_scan(self) -> None:
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
-        self._ill.BeamBlanked = True
+        # Defaults to True if stop is called without a matching start: a live
+        # scan that nobody started is not a reason to leave the beam on.
+        if getattr(self, "_blank_state_before_live", True):
+            self.set_beam_blanked(True)
         self._acq_manager.unlinkAllSignals()
         self._acq.RemoveAllAcqDevices()
 
@@ -499,11 +663,10 @@ class TIAControl:
         self._acq_manager.Reset()
         pos = self._tia.PositionCollection()
         pos.AddPosition(beamposition[0], beamposition[1])
-        self._ill.BeamBlanked = False
-        self._acq_manager.AcquireSet(pos, eds_dwell)
-        while self._acq_manager.IsAcquiring:
-            pass
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            self._acq_manager.AcquireSet(pos, eds_dwell)
+            while self._acq_manager.IsAcquiring:
+                pass
         edx = np.array(self._pr1.Data.Array)
         dispersion = self._pr1.Calibration.Delta
         self._ill.SpotsizeIndex = prev_spotnumber
@@ -589,11 +752,10 @@ class TIAControl:
                 beam_positions[r, c] = (bx, by)
 
         # One acquisition over the whole grid.
-        self._ill.BeamBlanked = False
-        self._acq_manager.AcquireSet(pos, eds_dwell)
-        while self._acq_manager.IsAcquiring:
-            pass
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            self._acq_manager.AcquireSet(pos, eds_dwell)
+            while self._acq_manager.IsAcquiring:
+                pass
 
         # Read back per-position spectra into a cube. ``AcquireSet`` stores one
         # spectrum per position as a SERIES on the linked spectrum object — it
@@ -658,9 +820,8 @@ class TIAControl:
         params.ExposureTime = float(ExposureTime)
         ceta.AcqParams = params
 
-        self._ill.BeamBlanked = False
-        acquired = self._acq.AcquireImages()
-        self._ill.BeamBlanked = True
+        with self._beam_unblanked():
+            acquired = self._acq.AcquireImages()
 
         with safearray_as_ndarray:
             ed_data = np.array(acquired(0).AsSafeArray)
@@ -704,8 +865,41 @@ class TIAControl:
 # --- ZMQ server loop -----------------------------------------------------
 
 
-def _dispatch(microscope: TIAControl, msg: dict) -> dict:
+#: Instructions that only read state. Everything else drives the instrument —
+#: acquisitions included, since they move the beam and occupy a detector — and
+#: so requires ownership.
+_READ_ONLY = frozenset(
+    {
+        "ping",
+        "get_stage_pos",
+        "get_screen_position",
+        "get_defocus",
+        "get_instrument_state",
+        "get_beam_blank",
+        "get_stem_magnification",
+        "probe_spec",
+        "lock_status",
+    }
+)
+
+
+def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
     instruction = msg.get("type")
+    client_id = msg.get("client_id")
+
+    if lock is not None:
+        if instruction == "acquire_lock":
+            return {
+                "reply_message": "ok",
+                "reply_data": lock.acquire(client_id, msg.get("info")),
+            }
+        if instruction == "release_lock":
+            return {"reply_message": "ok", "reply_data": lock.release(client_id)}
+        if instruction == "lock_status":
+            return {"reply_message": "ok", "reply_data": lock.status()}
+        if instruction not in _READ_ONLY:
+            lock.require(client_id)
+
     if instruction == "ping":
         return {"reply_message": "pinged", "reply_data": None}
     elif instruction == "get_stage_pos":
@@ -779,6 +973,11 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
     elif instruction == "set_defocus":
         df = microscope.set_defocus(msg["df"])
         return {"reply_message": "ok", "reply_data": df}
+    elif instruction == "get_defocus":
+        return {"reply_message": "ok", "reply_data": microscope.get_defocus()}
+    elif instruction == "get_instrument_state":
+        data = microscope.get_instrument_state()
+        return {"reply_message": "ok", "reply_data": data}
     elif instruction == "set_stem_magnification":
         mag = microscope.set_stem_magnification(msg["magIndex"])
         return {"reply_message": "ok", "reply_data": mag}
@@ -821,6 +1020,7 @@ def _dispatch(microscope: TIAControl, msg: dict) -> dict:
 
 def main(port: int = 7001) -> None:
     microscope = TIAControl()
+    lock = RunLock()
     ctx = zmq.Context()
     socket = ctx.socket(zmq.REP)
     socket.setsockopt(zmq.LINGER, 0)
@@ -853,7 +1053,7 @@ def main(port: int = 7001) -> None:
         instruction = message.get("type")
         print(f"[INFO] {instruction}")
         try:
-            reply = _dispatch(microscope, message)
+            reply = _dispatch(microscope, message, lock)
         except Exception as exc:  # noqa: BLE001 — wrap any COM error into reply
             reply = {"reply_message": f"error: {exc!r}", "reply_data": None}
             print(f"[ERROR] {instruction}: {exc!r}")

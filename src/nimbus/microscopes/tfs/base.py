@@ -4,6 +4,7 @@ from typing import Any
 
 import numpy as np
 
+from ...metadata.fields import empty_state
 from ..transport import Transport
 from ..types import (
     DiffractionFrame,
@@ -43,6 +44,9 @@ class TFSMicroscopeBase:
     # in the README ("apply np.rot90 where needed"); we apply it
     # uniformly here so downstream code (particle finding, plotting,
     # pixel→beam mapping) doesn't have to think about it.
+    #: Convention block for archives from this vendor.
+    VENDOR: str = "tfs"
+
     HAADF_ROT90_K: int = 0
 
     def __init__(self, transport: Transport):
@@ -58,7 +62,7 @@ class TFSMicroscopeBase:
         if isinstance(message, str) and (
             message.startswith("error:") or message.startswith("Unknown instruction")
         ):
-            raise RuntimeError(f"themis_server rejected {msg_type!r}: {message}")
+            raise RuntimeError(f"instrument server rejected {msg_type!r}: {message}")
         return reply.get("reply_data")
 
     def get_stage_position(self) -> StagePosition:
@@ -102,6 +106,29 @@ class TFSMicroscopeBase:
     def change_defocus(self, df_m: float) -> float:
         return float(self._call("change_defocus", df=df_m))
 
+    def get_defocus(self) -> float:
+        """Current defocus in metres.
+
+        Reads ``Projection.Defocus``, the same COM property the two setters
+        already read in order to return their new value — so this path is
+        proven against the instrument even though the getter is new.
+        """
+        return float(self._call("get_defocus"))
+
+    def get_instrument_state(self) -> dict[str, object]:
+        """Full scalar state in one round trip.
+
+        One call rather than a dozen: the snapshot must describe a single
+        moment, and each round trip is a different moment. The server fills
+        what it can read and returns ``None`` for the rest, so the reply always
+        carries every key in ``INSTRUMENT_STATE_FIELDS``.
+        """
+        state = empty_state()
+        reply = self._call("get_instrument_state")
+        if reply:
+            state.update(reply)
+        return state
+
     def set_stem_magnification(self, mag: float) -> float:
         """Set the STEM magnification (server writes ``Illumination.StemMagnification``).
 
@@ -142,33 +169,33 @@ class TFSMicroscopeBase:
             )
         return data
 
-    def set_beam_blank(self, on: bool) -> bool:
-        """Blank (``on=True``) or unblank the beam.
+    def set_beam_blanked(self, blanked: bool) -> bool:
+        """Blank (``blanked=True``) or unblank the beam.
 
         The server writes ``Illumination.BeamBlanked``, reads it back, and
         raises if it cannot confirm the requested state — so a value returned
         here is always a state the column actually reported.
 
-        Dose-safety constraints: ``on`` must be a real ``bool`` (``None`` must
+        Dose-safety constraints: ``blanked`` must be a real ``bool`` (``None`` must
         never coerce to ``False`` and silently unblank), and the reply must be
         a plain ``bool`` (also keeps numpy scalars off the pickle wire — the
         scope-side server runs numpy<2; see the numpy-wire-version-mismatch
         note).
         """
-        if not isinstance(on, bool):
+        if not isinstance(blanked, bool):
             raise TypeError(
-                f"set_beam_blank(on=...) requires a bool, got {on!r} "
-                f"({type(on).__name__})"
+                f"set_beam_blanked(blanked=...) requires a bool, got {blanked!r} "
+                f"({type(blanked).__name__})"
             )
-        data = self._call("blank_beam", on=on)
+        data = self._call("blank_beam", on=blanked)
         if type(data) is not bool:
             raise RuntimeError(
-                f"set_beam_blank: expected a plain bool from the server, got "
+                f"set_beam_blanked: expected a plain bool from the server, got "
                 f"{data!r} — beam blank state is UNKNOWN"
             )
         return data
 
-    def get_beam_blank(self) -> bool:
+    def get_beam_blanked(self) -> bool:
         """True when the beam is currently blanked (``Illumination.BeamBlanked``).
 
         Never reports a state it did not read: a non-bool reply (e.g. ``None``
@@ -178,7 +205,7 @@ class TFSMicroscopeBase:
         data = self._call("get_beam_blank")
         if type(data) is not bool:
             raise RuntimeError(
-                f"get_beam_blank: expected a plain bool from the server, got "
+                f"get_beam_blanked: expected a plain bool from the server, got "
                 f"{data!r} — beam blank state is UNKNOWN"
             )
         return data
@@ -192,13 +219,14 @@ class TFSMicroscopeBase:
     def probe_beam_blank(self) -> bool:
         """True when the connected server answers the beam-blanker routes.
 
-        One ``get_beam_blank`` round trip (a property read, no column motion).
+        One ``get_beam_blanked()`` call — a single ``get_beam_blank`` wire
+        round trip (a property read, no column motion).
         Returns ``False`` on any ``RuntimeError`` — an old server replying
         "Unknown instruction", a wrapped COM error, or a state the server
         could not confirm. All of those mean "do not offer blanker control".
         """
         try:
-            self.get_beam_blank()
+            self.get_beam_blanked()
         except RuntimeError:
             return False
         return True
@@ -236,7 +264,15 @@ class TFSMicroscopeBase:
         image, cal_x, _cal_y, unit = data
         if self.HAADF_ROT90_K:
             image = np.rot90(image, k=self.HAADF_ROT90_K)
-        return HAADFFrame(image=image, pixel_size_m=float(cal_x), unit=str(unit))
+        # Record the rotation on the frame, not just in the class constant:
+        # the array has been rotated, so the frame must be able to say so
+        # without anyone having to ask this client afterwards.
+        return HAADFFrame(
+            image=image,
+            pixel_size_m=float(cal_x),
+            unit=str(unit),
+            rot90_k=int(self.HAADF_ROT90_K),
+        )
 
     def pixel_to_beam_position_m(
         self,
@@ -435,6 +471,33 @@ class TFSMicroscopeBase:
 
     def screen_down(self) -> None:
         self._call("screen_down")
+
+
+    # --- ownership --------------------------------------------------------
+
+    def close(self) -> None:
+        """Release the instrument and drop the connection.
+
+        **Not optional in practice.** ``RunLock.require`` claims a free
+        instrument implicitly on the first write, and the lease runs for five
+        minutes. Nothing released it until 2026-08-19, so every acquisition
+        locked the microscope for five minutes after it finished and a second
+        run in the same session was refused as an interleaving attempt — by the
+        same person, at the same machine, with a different process id.
+
+        Best-effort by way of the transport, which releases before closing the
+        socket. Safe to call twice, and safe on a transport that has no lock.
+        """
+        transport = getattr(self, "_transport", None)
+        closer = getattr(transport, "close", None)
+        if closer is not None:
+            closer()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.close()
 
     def get_screen_position(self) -> ScreenPosition:
         data = self._call("get_screen_position")

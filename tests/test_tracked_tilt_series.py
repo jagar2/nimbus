@@ -66,6 +66,7 @@ class _SynthScope:
     def add_beam_shift(self, dx, dy): return self.set_beam_shift(self.bsx + dx, self.bsy + dy)
     def set_defocus(self, d): self.df = float(d); return self.df
     def change_defocus(self, d): self.df += float(d); return self.df
+    def get_defocus(self): return self.df
     def start_live_scan(self, dwell, shape, offset=(0, 0)): pass
     def stop_live_scan(self): pass
 

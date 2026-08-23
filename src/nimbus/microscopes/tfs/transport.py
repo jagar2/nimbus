@@ -1,9 +1,35 @@
 from __future__ import annotations
 
+import getpass
+import os
 import pickle
+import socket
+import uuid
 from typing import Any
 
 import zmq
+
+
+class InstrumentBusyError(RuntimeError):
+    """Someone else owns the instrument.
+
+    Its own type so a caller can distinguish "wait for a colleague" from a
+    genuine fault — the first is a scheduling problem, the second is not.
+    """
+
+
+def _default_client_id() -> str:
+    """Identify this process to the instrument server.
+
+    Carries who and where as well as a unique token, because the useful part
+    of a refusal message is not "client a3f9 holds it" but "tara on
+    analysis-pc holds it".
+    """
+    try:
+        user = getpass.getuser()
+    except Exception:  # pragma: no cover - unusual environments
+        user = "unknown"
+    return f"{user}@{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
 
 
 class ZMQTransport:
@@ -25,9 +51,14 @@ class ZMQTransport:
         connect_timeout_ms: int = 2_000,
         send_timeout_ms: int = -1,
         recover_timeout_ms: int = 1_000,
+        client_id: str | None = None,
     ):
         self.host = host
         self.port = port
+        # Identity travels with every message. ``zmq.REP`` fair-queues requests
+        # from all peers, so without it the server cannot tell two clients
+        # apart and their requests interleave into one another's runs.
+        self.client_id = client_id or _default_client_id()
         self._context = zmq.Context.instance()
         self._socket = self._context.socket(zmq.REQ)
         self._socket.setsockopt(zmq.LINGER, 0)
@@ -58,10 +89,17 @@ class ZMQTransport:
     def send(self, message: dict[str, Any]) -> dict[str, Any]:
         if self._awaiting_reply:
             self._recover()
+        # Protocol 4 is the newest every supported Python can read. PyJEM
+        # documents 3.5-3.12, and leaving the default would emit protocol 5
+        # from a modern client that an older server cannot load.
+        payload = {"client_id": self.client_id, **message}
         self._awaiting_reply = True
-        self._socket.send(pickle.dumps(message))
+        self._socket.send(pickle.dumps(payload, protocol=4))
         reply = pickle.loads(self._socket.recv())
         self._awaiting_reply = False
+        message_text = reply.get("reply_message", "")
+        if isinstance(message_text, str) and message_text.startswith("error: LockError"):
+            raise InstrumentBusyError(message_text[len("error: ") :])
         return reply
 
     def _recover(self) -> None:
@@ -93,7 +131,21 @@ class ZMQTransport:
         self._socket.setsockopt(zmq.RCVTIMEO, self._send_timeout_ms)
         self._socket.connect(f"tcp://{self.host}:{self.port}")
 
+    def release(self) -> None:
+        """Give up ownership of the instrument, if we hold it.
+
+        Best-effort: a server that predates the lock answers "unknown
+        instruction", and a socket already gone cannot be told anything. Either
+        way the lease expires on its own, so failing here must not stop a
+        client shutting down.
+        """
+        try:
+            self.send({"type": "release_lock"})
+        except Exception:
+            pass
+
     def close(self) -> None:
+        self.release()
         self._socket.close(linger=0)
 
     def __enter__(self) -> "ZMQTransport":

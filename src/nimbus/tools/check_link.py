@@ -1,0 +1,269 @@
+"""Bring-up check for the control PC → microscope PC link.
+
+The deployment is two machines and an isolated cable:
+
+    JEOL PC (Windows)                 control PC (Linux)
+    PyJEM, TEM Center, FEMTUS         nimbus, Kadi, MinIO client
+    server.py + runlock.py            NIC 1 ─── private link ─── (no gateway)
+    no route to the institute net     NIC 2 ─── institute network
+
+When something does not work on a link like that, "it didn't connect" is not a
+useful answer, because five different things can produce it: no cable or wrong
+NIC, a firewall, the server not running, PyJEM not responding, or the
+instrument being held by someone else. Each needs a different person to fix it.
+
+So this walks the layers in order and reports **each one separately**, stopping
+at the first that fails, because every later check would fail for the same
+reason and reporting five failures for one cause is how bring-up turns into
+guesswork.
+
+Read-only throughout: it resolves, connects, pings, identifies, asks who holds
+the lock, and reads state. It sets nothing and moves nothing, so it is safe to
+run against an instrument someone else is using — it will say so.
+
+    nimbus check-link
+    nimbus check-link --host <microscope-pc-address> --port 7002
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..microscopes.transport import HOST_ENV_VAR
+
+
+@dataclass
+class Check:
+    """One layer, and what it found."""
+
+    name: str
+    ok: bool
+    detail: str = ""
+    #: Who fixes it, when it fails. Naming this is most of the value: a
+    #: firewall rule and a dead PyJEM look identical from here otherwise.
+    remedy: str = ""
+    extra: list[str] = field(default_factory=list)
+
+
+def _resolve(host: str) -> Check:
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        return Check(
+            "resolve host",
+            False,
+            f"{host!r} does not resolve: {exc}",
+            "Use the microscope PC's IP address on the private link rather "
+            "than a name — an isolated segment usually has no DNS.",
+        )
+    addresses = sorted({info[4][0] for info in infos})
+    return Check("resolve host", True, f"{host} -> {', '.join(addresses)}")
+
+
+def _tcp(host: str, port: int, timeout_s: float) -> Check:
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            pass
+    except OSError as exc:
+        return Check(
+            "TCP reachable",
+            False,
+            f"cannot open {host}:{port} — {exc}",
+            "In order: is the cable in the right NIC; are both ends on the "
+            "same subnet with static addresses; is the server running; and on "
+            "Windows, does the firewall allow inbound TCP on this port? A "
+            "refused connection means the host is up and nothing is "
+            "listening; a timeout usually means the packet never arrived.",
+        )
+    elapsed = (time.monotonic() - started) * 1000
+    return Check("TCP reachable", True, f"{host}:{port} in {elapsed:.0f} ms")
+
+
+def _rpc(host: str, port: int, timeout_ms: int) -> tuple[Check, Any]:
+    """Ping over ZMQ, and hand back the transport for the later checks."""
+    from ..microscopes.tfs.transport import ZMQTransport
+
+    try:
+        transport = ZMQTransport(host=host, port=port, connect_timeout_ms=timeout_ms)
+    except ConnectionError as exc:
+        return (
+            Check(
+                "server responds",
+                False,
+                str(exc),
+                "The port accepted a connection but nothing answered the "
+                "ping. Something else may be listening on this port, or the "
+                "server is wedged — check its console on the microscope PC.",
+            ),
+            None,
+        )
+    return Check("server responds", True, "ping acknowledged"), transport
+
+
+def _identify(transport: Any) -> Check:
+    reply = transport.send({"type": "identify"})
+    info = reply.get("reply_data") or {}
+    if not info:
+        return Check(
+            "instrument identifies",
+            False,
+            f"empty identify reply: {reply!r}",
+            "The server is running but returned nothing. It may have started "
+            "before PyJEM was available.",
+        )
+
+    gun = info.get("gun_type")
+    lines = [
+        f"model    : {info.get('model')!r}",
+        f"gun type : {gun!r}",
+        f"offline  : {info.get('offline')!r}",
+    ]
+    if info.get("gun_type_error"):
+        lines.append(f"gun read FAILED: {info['gun_type_error']}")
+
+    if info.get("offline"):
+        lines.append("")
+        lines.append("NOTE: the server is in --offline mode, so every value")
+        lines.append("below is a PyJEM stub and not this instrument.")
+
+    ok = gun is not None or bool(info.get("offline"))
+    return Check(
+        "instrument identifies",
+        ok,
+        f"{info.get('model')}",
+        "" if ok else "PyJEM answered but could not read the gun — check TEM "
+        "Center is running and the server has permission to talk to it.",
+        extra=lines,
+    )
+
+
+def _lock(transport: Any) -> Check:
+    reply = transport.send({"type": "lock_status"})
+    holder = (reply.get("reply_data") or {}) if isinstance(reply.get("reply_data"), dict) else {}
+    owner = holder.get("client_id") or holder.get("owner")
+    if owner:
+        return Check(
+            "instrument free",
+            False,
+            f"held by {owner}",
+            "Someone else owns the instrument. This is a scheduling problem, "
+            "not a fault — the lease expires on its own.",
+        )
+    return Check("instrument free", True, "no run lock held")
+
+
+def _state(transport: Any) -> Check:
+    reply = transport.send({"type": "get_instrument_state"})
+    state = reply.get("reply_data") or {}
+    unavailable = dict(state.pop("_unavailable", {}) or {})
+    readable = sorted(k for k, v in state.items() if v is not None)
+
+    lines = [f"{len(readable)} readable, {len(unavailable)} unavailable"]
+    for name in readable:
+        lines.append(f"  {name:24} = {state[name]!r}")
+    for name, reason in sorted(unavailable.items()):
+        lines.append(f"  {name:24} - {reason}")
+
+    return Check(
+        "state readable",
+        bool(readable),
+        f"{len(readable)} field(s)",
+        "" if readable else "Every accessor failed. PyJEM is reachable but "
+        "not talking to the instrument.",
+        extra=lines,
+    )
+
+
+def run_checks(host: str, port: int, timeout_ms: int = 2000) -> list[Check]:
+    """Walk the layers, stopping at the first failure."""
+    checks = [_resolve(host)]
+    if not checks[-1].ok:
+        return checks
+
+    checks.append(_tcp(host, port, timeout_ms / 1000.0))
+    if not checks[-1].ok:
+        return checks
+
+    rpc, transport = _rpc(host, port, timeout_ms)
+    checks.append(rpc)
+    if transport is None:
+        return checks
+
+    try:
+        for probe in (_identify, _lock, _state):
+            try:
+                checks.append(probe(transport))
+            except Exception as exc:  # noqa: BLE001 - a failure is the finding
+                checks.append(
+                    Check(probe.__name__.strip("_"), False, f"{type(exc).__name__}: {exc}")
+                )
+    finally:
+        # Release rather than leave a lease behind: this is a diagnostic, and a
+        # check that locks the instrument it was run to test would be its own
+        # worst finding.
+        try:
+            transport.close()
+        except Exception:
+            pass
+    return checks
+
+
+def format_report(checks: list[Check], host: str, port: int) -> str:
+    lines = [f"nimbus link check -> {host}:{port}", "=" * 58, ""]
+    for check in checks:
+        lines.append(f"[{'ok' if check.ok else 'FAIL'}] {check.name}")
+        if check.detail:
+            lines.append(f"       {check.detail}")
+        lines.extend(f"       {line}" for line in check.extra)
+        if not check.ok and check.remedy:
+            lines.append("")
+            lines.append(f"       -> {check.remedy}")
+        lines.append("")
+
+    failed = [c for c in checks if not c.ok]
+    lines.append("=" * 58)
+    if failed:
+        lines.append(f"STOPPED at: {failed[0].name}")
+        lines.append("Later layers were not tried — they would fail for the")
+        lines.append("same reason and tell you nothing new.")
+    else:
+        lines.append("All layers passed. The control PC can drive the microscope.")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check the link from this machine to a microscope server."
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help=f"microscope PC address; defaults to ${HOST_ENV_VAR}",
+    )
+    parser.add_argument("--port", type=int, default=7002)
+    parser.add_argument("--timeout-ms", type=int, default=2000)
+    args = parser.parse_args(argv)
+
+    host = args.host or os.environ.get(HOST_ENV_VAR)
+    if not host:
+        print(
+            f"No host given and {HOST_ENV_VAR} is not set.\n"
+            f"  export {HOST_ENV_VAR}=<microscope PC address on the private link>\n"
+            "There is no default: no address is correct at more than one "
+            "installation."
+        )
+        return 2
+
+    checks = run_checks(host, args.port, args.timeout_ms)
+    print(format_report(checks, host, args.port))
+    return 0 if all(c.ok for c in checks) else 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -5,23 +5,70 @@ build-backend = "hatchling.build"
 [project]
 name = "nimbus"
 version = "0.1.0"
-description = "Multi-modal acquisition and analysis for TFS electron microscopes."
+description = "Multi-modal acquisition and analysis for TFS and JEOL electron microscopes."
 requires-python = ">=3.10"
+# Core is what ACQUISITION needs, and nothing else: client, transport,
+# snapshot, Zarr sink. Verified by AST walk over src/ — no module on that path
+# imports cv2, sklearn, skimage or scipy.
+#
+# This is a deployment constraint, not tidiness. A microscope PC is a machine
+# you often cannot pip-install onto freely: it may be offline, locked down, or
+# simply not yours to change. Making opencv and the sklearn stack mandatory to
+# move one HAADF frame put the whole package out of reach of exactly the
+# machines it exists to talk to.
 dependencies = [
     "numpy>=1.24",
+    "pyzmq>=25",
+    "tqdm>=4.65",
+    # Archiving is the default for every experiment as of 2026-08-19, so the
+    # working store and the archival container are no longer optional: a
+    # package whose default path raises ImportError is broken.
+    #
+    # This does not undo the analysis split. That was about the *microscope
+    # PC*, which cannot pip-install nimbus at all — the server is a five-file
+    # copy importing neither zarr nor the package. Core weight has never
+    # applied to the constrained machine, so it costs nothing there.
+    "zarr>=3",
+    "h5py>=3",
+]
+
+# One command with subcommands, not four binaries and not `python -m`.
+# `python -m nimbus.tools.acquire` leaks the module path, so moving tools/
+# would break every script written against it.
+[project.scripts]
+nimbus = "nimbus.tools.__main__:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+# Image analysis: particle finding, autofocus fitting, cross-correlation
+# alignment. Needed to *decide where to point the beam*, never to acquire.
+# Install with `pip install nimbus[analysis]` on the machine doing the
+# analysis, which need not be the one attached to the instrument.
+analysis = [
     "scikit-learn>=1.3",
     "scipy>=1.10",
     "scikit-image>=0.22",
     "opencv-python>=4.8",
-    "pyzmq>=25",
-    "tqdm>=4.65",
 ]
-
-[project.optional-dependencies]
-dev = ["pytest>=7"]
 companion = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
+# NeXus/NXem writing and validation.
+#
+# Pinned exactly, and deliberately BARE. Do not change this to pynxtools[em]:
+# that extra pulls pyxem, which pins zarr<3.0.0, and zarr 2 has no sharding and
+# a different store format — it would silently break the v3 working store the
+# acquisition path writes. The `em` plugin is a reader for converting vendor EM
+# formats into NXem; we write NXem directly, so we are not its use case.
+#
+# Bare pynxtools supplies everything needed: the `pynx` CLI (validate,
+# inspect-appdef, generate-eln) and the ratified NXem application definition.
+nxem = ["pynxtools==0.15.0"]
+# Live working store. Note zarr>=3: v2 lacks sharding and uses a different
+# store format, and the append-during-read behaviour differs.
+# Retained as an alias so `pip install nimbus[zarr]` keeps working; both are
+# core now.
+zarr = ["zarr>=3", "h5py>=3"]
 
 # The built companion web app is vendored into the wheel: the scope PC has no
 # Node toolchain, so `pip install nimbus[companion]` has to be the whole

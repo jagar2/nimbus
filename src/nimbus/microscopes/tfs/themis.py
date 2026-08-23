@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ..transport import Transport
+from ..transport import Transport, resolve_host
 from .base import TFSMicroscopeBase
 from .transport import ZMQTransport
 
@@ -34,17 +34,25 @@ class ThemisMicroscope(TFSMicroscopeBase):
     # "apply np.rot90 where needed"). Rotate +90° CCW (k=1) so that
     # plt.imshow shows it the right way up and pixel→beam mapping is
     # correct for particle-loop EDS parking.
+    #: NXem fabrication/model. Required by the application definition.
+    MODEL_NAME: str = "themis"
+
     HAADF_ROT90_K: int = 1
 
     @classmethod
     def connect(
         cls,
-        host: str = "192.168.0.24",
+        host: str | None = None,
         port: int = 7001,
     ) -> "ThemisMicroscope":
         """Connect to a running ``themis_server.py`` over ZMQ and return a
-        ready-to-use ``ThemisMicroscope``."""
-        return cls(ZMQTransport(host=host, port=port))
+        ready-to-use ``ThemisMicroscope``.
+
+        ``host`` falls back to ``NIMBUS_MICROSCOPE_HOST`` and raises if neither
+        is given. It previously defaulted to a specific machine's address,
+        which was wrong at every installation but one.
+        """
+        return cls(ZMQTransport(host=resolve_host(host), port=port))
 
     def __init__(self, transport: Transport):
         super().__init__(transport)

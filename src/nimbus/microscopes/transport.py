@@ -33,3 +33,36 @@ class InProcessTransport:
         return {"reply_message": "ok", "reply_data": reply_data}
 
 
+
+
+#: Environment variable holding the microscope PC's address.
+#:
+#: There is deliberately **no default host anywhere in this package.** No
+#: address is correct at more than one installation, so a baked-in one is wrong
+#: everywhere except the machine it was written on — and it also publishes the
+#: network layout of whichever lab shipped it. Same reasoning as
+#: ``catalog.config.PAT_ENV_VAR``: site facts come from the environment, not
+#: from source.
+HOST_ENV_VAR = "NIMBUS_MICROSCOPE_HOST"
+
+
+def resolve_host(host: str | None = None) -> str:
+    """The microscope PC's address, explicit or from the environment.
+
+    Raises rather than guessing. A wrong-but-plausible default is worse than a
+    refusal here: connecting to the wrong machine on a shared subnet is a
+    failure that looks like success until the data is inspected.
+    """
+    if host:
+        return host
+    import os
+
+    value = os.environ.get(HOST_ENV_VAR)
+    if not value:
+        raise RuntimeError(
+            f"No microscope host given and {HOST_ENV_VAR} is not set. Pass "
+            f"host= explicitly, or set {HOST_ENV_VAR} to the address of the "
+            "PC running the server. There is no default: no address is "
+            "correct at more than one installation."
+        )
+    return value

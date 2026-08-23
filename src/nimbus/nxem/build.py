@@ -1,0 +1,384 @@
+"""Snapshot + arrays -> an NXem tree.
+
+The mapping is against the **ratified** NXem in NeXus v2025.11, which lives
+under ``classes/applications/`` and ships with ``pynxtools`` 0.15.0. Field
+names and the two-tier instrument split come from reading that definition
+directly (Phase 0 item 2), not from the older contributed drafts.
+
+Two things learned by actually running the validator, which are easy to miss
+from the schema alone:
+
+* **Attributes are required as well as fields** — ``identifier_sample/@type``,
+  ``@AXISNAME_indices`` and ``@long_name`` on every signal and axis.
+* **Creating the per-event ``instrument`` group obliges you to fill it.** The
+  validator demands ``ebeam_column`` inside it. So it is only created when
+  there is something to put there, rather than as an empty shell for ``optics``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from .tree import Group, collection, nxdata
+
+#: NXem requires these and nothing else can supply them. Named here so a
+#: missing one is a recognisable condition rather than a validator surprise.
+ELN_REQUIRED = ("atom_types", "preparation_date")
+
+#: Identifier schemes NeXus knows by name. Anything else is legal but must
+#: declare ``custom=True`` alongside it.
+_REGISTERED_IDENTIFIER_SCHEMES = frozenset(
+    {
+        "ARK", "DOI", "Hdl", "IGSN", "ISNI", "ISSN",
+        "ISSN-L", "ORCID", "PURL", "ROR", "URL", "URN",
+    }
+)
+
+
+def _instrument_group(parent: Group, snapshot: dict[str, Any]) -> Group:
+    """The static, session-invariant instrument facts.
+
+    ``fabrication/vendor`` and ``fabrication/model`` are both **required**, so
+    they are filled from the snapshot's vendor with a placeholder model rather
+    than left out — an absent required field fails validation, and the point of
+    this phase is to find out what else fails.
+    """
+    instrument = parent.group("instrument", "NXem_instrument")
+    fabrication = instrument.group("fabrication", "NXfabrication")
+    fabrication.field("vendor", snapshot.get("vendor", "unknown"))
+    fabrication.field("model", snapshot.get("instrument_model", "unknown"))
+
+    column = instrument.group("ebeam_column", "NXebeam_column")
+    source = column.group("electron_source", "NXsource")
+    # Required. On JEOL this comes from GUN3.GetGunTypeEx() rather than
+    # configuration, so it cannot drift out of step with the hardware.
+    source.field("emitter_type", snapshot.get("emitter_type", "field_emission"))
+    # .get throughout: a partial snapshot must produce a partial tree, not an
+    # exception. The sink builds the static half before any acquisition has
+    # happened, so this is called with less than a full snapshot by design.
+    state = snapshot.get("instrument_state") or {}
+    source.field("voltage", state.get("high_tension"), units="V")
+    return instrument
+
+
+def _optics_group(parent: Group, state: dict[str, Any]) -> None:
+    """Per-event optical state, using NXem_optical_system's own field names.
+
+    Every one of these is optional in NXem — the definition declares ``optics``
+    as an empty group and constrains nothing inside it — so none of this is
+    needed to validate. It is written because an archive without defocus and
+    camera length is not quantitatively reusable, which is the whole point.
+    """
+    optics = parent.group("optics", "NXem_optical_system")
+    for name, units in (
+        ("defocus", "m"),
+        ("magnification", None),
+        ("camera_length", "m"),
+        ("semi_convergence_angle", "rad"),
+        ("field_of_view", "m"),
+        ("probe_current", "A"),
+        ("rotation", "rad"),
+        ("probe", None),
+    ):
+        optics.field(name, state.get(name), units=units)
+
+    dose = state.get("_dose") or {}
+    optics.field("dose_management", dose.get("dose_management"))
+
+
+def _stage_group(parent: Group, snapshot: dict[str, Any]) -> None:
+    """Where the stage was, per event.
+
+    NXem models the stage as an ``NXmanipulator`` and requires nothing inside
+    it, so this is written for our own sake rather than the validator's — and
+    it is not optional in practice: **resume restores from this**. A run that
+    dies at step 40 needs the absolute position of step 39, because replaying
+    the relative tilt schedule from wherever the stage now sits compounds the
+    error that caused the crash.
+    """
+    position = snapshot.get("stage_position") or {}
+    if not position:
+        return
+    stage = parent.group("stage", "NXmanipulator")
+    # NXmanipulator names these `position` and `rotation` — vectors, not
+    # per-axis fields. Writing x/y/z/alpha/beta drew "has no documentation" for
+    # every one of them plus "required field position hasn't been supplied",
+    # which is the validator saying the shape is wrong rather than the values.
+    stage.field(
+        "position",
+        [position.get(axis, 0.0) for axis in ("x", "y", "z")],
+        units="m",
+    )
+    # tilt1/tilt2 are the two tilt axes; `rotation` is the in-plane rotation
+    # axis, which a five-axis stage does not have. Mapping alpha/beta onto
+    # `rotation` would satisfy the validator's presence check while saying
+    # something false about the geometry, so they go where they belong and
+    # rotation is written as zero.
+    stage.field("tilt1", position.get("alpha"), units="rad")
+    stage.field("tilt2", position.get("beta"), units="rad")
+    stage.field("rotation", 0.0, units="rad")
+
+
+def _sample_group(root: Group, snapshot: dict[str, Any]) -> Group:
+    sample_info = snapshot.get("sample", {})
+    sample = root.group("sample", "NXsample")
+
+    # Required by NXem.
+    sample.field("is_simulation", False)
+    sample.field("atom_types", sample_info.get("atom_types"))
+    sample.field("preparation_date", sample_info.get("preparation_date"))
+
+    # identifier_sample and identifier_parent each carry a required @type
+    # naming the scheme, so a later move to a globally resolvable identifier
+    # stays interpretable.
+    #
+    # @type is an *open enumeration* — ARK, DOI, Hdl, IGSN, ISNI, ISSN,
+    # ISSN-L, ORCID, PURL, ROR, URL, URN — and NeXus requires a companion
+    # ``custom=True`` for anything outside it. Our scheme is deliberately
+    # local (see the sample-id decision: minting a public DOI per specimen
+    # puts a network round trip in an automated loop and publishes an
+    # identifier for data that must stay on institute infrastructure), so
+    # custom=True is the correct declaration rather than a workaround. Found
+    # by running the validator, not by reading the schema.
+    # The companion attribute is named ``<attribute>_custom``, so for ``@type``
+    # it is ``@type_custom`` — NOT a bare ``@custom``, which is what this wrote
+    # until 2026-08-17 and which the validator ignores entirely.
+    #
+    # The bug came from implementing the validator's *message* ("a boolean
+    # 'custom=True' attribute must be added") instead of its behaviour; the
+    # name it actually looks for comes from
+    # ``pynxtools.dataconverter.helpers.get_custom_attr_path``. Writing the
+    # attribute was not enough — it has to be the name the reader looks up, and
+    # the file validated no better for having a plausible one.
+    scheme = sample_info.get("identifier_sample_type", "local")
+    custom = (
+        {"type_custom": True} if scheme not in _REGISTERED_IDENTIFIER_SCHEMES else {}
+    )
+    sample.field(
+        "identifier_sample",
+        sample_info.get("identifier_sample"),
+        type=scheme,
+        **custom,
+    )
+    sample.field(
+        "identifier_parent",
+        sample_info.get("identifier_parent"),
+        type=scheme,
+        **custom,
+    )
+    return sample
+
+
+def _eds_indexing(entry: Group, snapshot: dict[str, Any]) -> None:
+    """The ``eds`` branch: which elements this acquisition was configured for.
+
+    NXem requires ``eds/indexing/atom_types`` when the group is present. That
+    is **not** an analysis result nimbus has to produce — element
+    identification lives downstream on the dataset — it is operator knowledge
+    supplied before the run, the same as ``sample_id``.
+
+    Distinct from ``sample/atom_types`` on purpose. The sample field says what
+    the specimen is made of; this says what the acquisition looked for, and EDS
+    cannot find an element nobody configured it to seek. A reader who sees no
+    Fe peak needs to know whether Fe was absent or simply unsought. They are
+    the same list unless the operator says otherwise.
+    """
+    elements = snapshot.get("elements") or snapshot.get("sample", {}).get("atom_types")
+    if not elements:
+        # No element list means no valid eds branch, and an empty one would be
+        # a claim we cannot support. Omitted rather than half-written.
+        return
+    # NXem places eds under a region of interest — /NXentry/roiID/eds — not at
+    # entry level. Putting it directly under entry drew "has no documentation"
+    # for the whole branch, which is the validator's way of saying the group
+    # does not belong there.
+    roi = entry.group("roi1", "NXroi_process")
+    eds = roi.group("eds", "NXem_eds")
+    indexing = eds.group("indexing", "NXprocess")
+    indexing.field("atom_types", elements)
+
+
+def build_nxem_tree(
+    snapshot: dict[str, Any],
+    *,
+    haadf: Any = None,
+    eds_spectrum: Any = None,
+    eds_cube: Any = None,
+    diffraction: Any = None,
+) -> Group:
+    """Assemble one NXentry from a snapshot and whichever arrays were acquired.
+
+    Only the modalities passed in are written; NXem does not require any of
+    them, and inventing an empty one to look complete would be worse than an
+    honest omission.
+    """
+    root = Group(nx_class="NXroot")
+    entry = root.group("entry", "NXentry")
+
+    entry.field("definition", "NXem")
+    entry.field("start_time", snapshot.get("timestamp_utc"))
+
+    # The operator's own words, in the NXentry slot NeXus already defines for
+    # them. Written only when there is one: an empty experiment_description
+    # reads as "the operator had nothing to say", which is a different claim
+    # from "nobody was asked".
+    if snapshot.get("note"):
+        entry.field("experiment_description", snapshot["note"])
+
+    _sample_group(entry, snapshot)
+
+    measurement = entry.group("measurement", "NXem_measurement")
+    _instrument_group(measurement, snapshot)
+
+    event = measurement.group("event", "NXem_event_data")
+    event.field("start_time", snapshot.get("timestamp_utc"))
+    event.field(
+        "identifier_sample", snapshot.get("sample", {}).get("identifier_sample")
+    )
+
+    state = dict(snapshot.get("instrument_state", {}))
+    state["_dose"] = snapshot.get("dose", {})
+
+    # The per-event instrument group is only created when it will be filled:
+    # the validator demands ebeam_column inside it, so an empty shell built
+    # just to hold optics fails where writing nothing passes.
+    if any(state.get(k) is not None for k in ("defocus", "magnification")):
+        event_instrument = event.group("instrument", "NXem_instrument")
+        event_instrument.group("ebeam_column", "NXebeam_column")
+        _optics_group(event_instrument, state)
+        _stage_group(event_instrument, snapshot)
+
+    if haadf is not None:
+        image = event.group("image", "NXimage")
+        image.children["image_2d"] = _image_2d(haadf)
+
+    if diffraction is not None:
+        pattern = event.group("diffraction", "NXimage")
+        pattern.children["image_2d"] = _image_2d(diffraction)
+
+    if eds_spectrum is not None:
+        spectrum = event.group("spectrum", "NXspectrum")
+        spectrum.children["spectrum_0d"] = _spectrum_0d(eds_spectrum)
+
+    if eds_cube is not None:
+        cube = event.group("spectrum_image", "NXspectrum")
+        cube.children["spectrum_2d"] = _spectrum_2d(eds_cube)
+
+    if eds_spectrum is not None or eds_cube is not None:
+        _eds_indexing(entry, snapshot)
+
+    # Everything NeXus has no name for. Verified silent to the validator,
+    # unlike the same fields loose in a group.
+    entry.children["nimbus"] = collection(
+        conventions_version=snapshot.get("conventions_version"),
+        vendor=snapshot.get("vendor"),
+        rot90_k=snapshot.get("rot90_k"),
+        run_id=snapshot.get("run_id"),
+        # Mode lives here, not under `optics`, because NXem genuinely has no
+        # term for it — checked against the ratified definition and against
+        # NXem_optical_system's fifteen fields, none of which describe a mode.
+        # NXem expects TEM-vs-STEM to be inferred from which components are
+        # configured, and that inference is not available to a reader of this
+        # file. Writing it under `optics` would mint a term_iri pointing at a
+        # concept that does not exist, which is worse than having none.
+        #
+        # Without it, `optics/camera_length` is uninterpretable: it still reads
+        # in TEM mode, where it means nothing.
+        imaging_mode=state.get("imaging_mode"),
+        function_mode=state.get("function_mode"),
+        # The honest-nulls record. Kept in the file, not only in the log,
+        # because a reader years later needs to distinguish "not measured"
+        # from "not recorded".
+        unavailable_fields=sorted(snapshot.get("nulls", [])),
+        unverified_conventions=sorted(snapshot.get("unverified_conventions", [])),
+    )
+    return root
+
+
+def _image_2d(frame: Any) -> Group:
+    """An NXdata for a 2D image.
+
+    The signal is named ``real`` because the validator asks for it by that
+    name — a hand-built NXdata calling it ``intensity`` draws
+    "The required field .../image_2d/real hasn't been supplied".
+    """
+    image = np.asarray(getattr(frame, "image", frame))
+    pixel_size = float(getattr(frame, "pixel_size_m", 1.0))
+    rows, cols = image.shape[:2]
+    return nxdata(
+        "real",
+        image,
+        {
+            "axis_j": np.arange(rows, dtype=float) * pixel_size,
+            "axis_i": np.arange(cols, dtype=float) * pixel_size,
+        },
+        axis_units="m",
+        long_names={
+            "real": "HAADF intensity",
+            "axis_j": "row position",
+            "axis_i": "column position",
+        },
+    )
+
+
+def _energy_axis(spectrum: Any, channels: int) -> tuple[Any, str | None]:
+    """Energy axis in eV, or channel index when there is no calibration.
+
+    On JEOL there is no calibration to be had — PyJEM exposes no eV-per-channel
+    or offset anywhere — so this returns bare channel numbers and no units
+    rather than a fabricated energy scale. A wrong energy axis is worse than an
+    absent one: it looks usable.
+    """
+    dispersion = float(getattr(spectrum, "dispersion_ev", 0.0) or 0.0)
+    offset = float(getattr(spectrum, "offset_ev", 0.0) or 0.0)
+    if dispersion <= 0.0:
+        return np.arange(channels, dtype=float), None
+    return offset + np.arange(channels, dtype=float) * dispersion, "eV"
+
+
+def _spectrum_0d(spectrum: Any) -> Group:
+    counts = np.asarray(getattr(spectrum, "counts", spectrum))
+    energy, units = _energy_axis(spectrum, counts.shape[-1])
+    return nxdata(
+        "intensity",
+        counts,
+        {"axis_energy": energy},
+        axis_units=units,
+        long_names={"intensity": "X-ray counts", "axis_energy": "photon energy"},
+    )
+
+
+def _spectrum_2d(eds_map: Any) -> Group:
+    cube = np.asarray(getattr(eds_map, "cube", eds_map))
+    rows, cols, channels = cube.shape
+    energy, units = _energy_axis(eds_map, channels)
+    pixel_size = float(
+        getattr(getattr(eds_map, "haadf", None), "pixel_size_m", 1.0) or 1.0
+    )
+    # Mixed units: two spatial axes and one energy axis. The validator checks
+    # unit category per axis, so a single shared unit fails whichever axis it
+    # does not describe.
+    return nxdata(
+        "intensity",
+        cube,
+        {
+            "axis_j": np.arange(rows, dtype=float) * pixel_size,
+            "axis_i": np.arange(cols, dtype=float) * pixel_size,
+            "axis_energy": energy,
+        },
+        axis_units={
+            "axis_j": "m",
+            "axis_i": "m",
+            # Omitted when there is no calibration, so an uncalibrated axis
+            # carries channel numbers and says so rather than claiming eV.
+            **({"axis_energy": units} if units else {}),
+        },
+        long_names={
+            "intensity": "X-ray counts",
+            "axis_j": "row position",
+            "axis_i": "column position",
+            "axis_energy": "photon energy",
+        },
+    )

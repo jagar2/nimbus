@@ -105,6 +105,16 @@ class FocusControl(Protocol):
 
     def change_defocus(self, df_m: float) -> float: ...
 
+    def get_defocus(self) -> float:
+        """Current defocus in metres.
+
+        Read-only companion to the two setters, which already had to read the
+        value in order to return it. Note the unit: NXem types ``defocus`` as
+        NX_LENGTH, so a vendor exposing only a raw lens DAC cannot satisfy this
+        without a calibration.
+        """
+        ...
+
 
 @runtime_checkable
 class BeamShiftable(Protocol):
@@ -123,26 +133,6 @@ class BeamShiftable(Protocol):
 
 
 @runtime_checkable
-class BeamBlankable(Protocol):
-    """Explicit beam-blanker control via ``Illumination.BeamBlanked``.
-
-    Blanking deflects the beam off the sample without closing the column
-    valves — the cheap dose guard between acquisitions. Instruments that only
-    blank implicitly around exposures do not satisfy this protocol.
-
-    Scope: this is a **client-side shape check only**. ``isinstance`` against a
-    remote wrapper (``TFSMicroscopeBase``) passes as soon as the methods exist
-    locally — including when the server at the other end of the socket predates
-    the ``blank_beam`` route. For remote truth call
-    ``TFSMicroscopeBase.probe_beam_blank()``, which makes one real round trip.
-    """
-
-    def set_beam_blank(self, on: bool) -> bool: ...
-
-    def get_beam_blank(self) -> bool: ...
-
-
-@runtime_checkable
 class MagnificationReadable(Protocol):
     """STEM magnification read-back (``Illumination.StemMagnification``).
 
@@ -150,7 +140,7 @@ class MagnificationReadable(Protocol):
     a magnification on a server that predates the read-back route, so the
     remote view can't assume one implies the other.
 
-    Scope: client-side shape check only, as for :class:`BeamBlankable` — the
+    Scope: client-side shape check only, as for :class:`BeamBlanker` — the
     remote answer comes from
     ``TFSMicroscopeBase.probe_stem_magnification()``.
     """
@@ -159,9 +149,105 @@ class MagnificationReadable(Protocol):
 
 
 @runtime_checkable
-class ScreenControl(Protocol):
+class InstrumentState(Protocol):
+    """Read the instrument's scalar state in a **single** round trip.
+
+    Deliberately one method returning a dict rather than a dozen individual
+    getters, for two reasons.
+
+    *Clock skew.* The hard constraint is one full snapshot per acquisition,
+    taken at acquisition time and never reconciled from separate logs. Twelve
+    getters over a network transport are twelve round trips at twelve different
+    moments; one call is one moment. On JEOL this matters more still, because
+    column state, detector settings and EDS status live behind three separate
+    services.
+
+    *Partial support is the norm.* Vendors differ per field, not per group —
+    JEOL exposes high tension but may expose no beam current at all, and its
+    defocus is a raw DAC. A twelve-method protocol nobody can fully implement
+    is not a contract. Implementations return every key in
+    ``INSTRUMENT_STATE_FIELDS`` and set unavailable ones to ``None``, so a gap
+    is visible rather than absent.
+    """
+
+    def get_instrument_state(self) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class ScreenReadable(Protocol):
+    """Can report where the fluorescent screen is.
+
+    Split out from ``ScreenControl`` when JEOL arrived, because the two are
+    genuinely separate capabilities and bundling them made the metadata lie.
+    JEOL can read the screen position but must never move it —
+    ``Detector3.SetScreen`` is on the ``SAFETY.md`` DO NOT TOUCH list — so an
+    instrument that satisfied only half of a combined protocol was recorded by
+    ``acquisition_snapshot`` as unable to read it at all.
+
+    Read capability is what the snapshot needs; drive capability is a
+    different question and belongs to ``ScreenControl`` below.
+    """
+
+    def get_screen_position(self) -> ScreenPosition: ...
+
+
+@runtime_checkable
+class ScreenControl(ScreenReadable, Protocol):
+    """Can also drive the screen. Strictly stronger than ``ScreenReadable``.
+
+    TFS satisfies this; JEOL deliberately does not.
+    """
+
     def screen_up(self) -> None: ...
 
     def screen_down(self) -> None: ...
 
-    def get_screen_position(self) -> ScreenPosition: ...
+
+@runtime_checkable
+class BeamBlanker(Protocol):
+    """Read and set the beam blanker.
+
+    Optional: not every instrument exposes it, and an acquisition on one that
+    does not is still valid. Gate with ``isinstance`` like the other
+    capabilities.
+
+    The contract is **state-restoring**, and that is the whole design. A
+    caller unblanks to acquire and puts back what it found, so an operator who
+    blanked deliberately — a beam-sensitive specimen, or stepping away — does
+    not return to an irradiated sample. Leaving the beam on is the risk;
+    reading the blanker never was.
+
+    ``isinstance`` here is a client-side shape check only: it passes even when
+    the server on the other end of the socket predates the blanker routes.
+    The remote truth comes from ``TFSMicroscopeBase.probe_beam_blank()``.
+    """
+
+    def get_beam_blanked(self) -> bool: ...
+
+    def set_beam_blanked(self, blanked: bool) -> bool: ...
+
+
+@runtime_checkable
+class DetectorMechanics(Protocol):
+    """Can move the HAADF detector in and out of the beam path.
+
+    Optional and vendor-specific: JEOL exposes it, TFS does not. Gate with
+    ``isinstance`` like every other optional capability here.
+
+    Separate from ``STEMImager`` on purpose. Acquiring a HAADF frame and moving
+    the detector that acquires it are different powers, and a vendor may have
+    the first without the second — the same reason ``ScreenReadable`` was split
+    from ``ScreenControl`` when JEOL arrived.
+
+    **This exists because the modalities conflict.** An inserted HAADF sits in
+    the beam path, so the camera cannot see past it and diffraction requires
+    retracting it first. Any workflow acquiring both has to sequence that, and
+    sequencing is the workflow's decision — this protocol only provides the
+    means.
+    """
+
+    def get_detector_inserted(self) -> bool: ...
+
+    def insert_detector(self) -> bool: ...
+
+    def retract_detector(self) -> bool: ...

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..metadata.fields import empty_state
 from .types import (
     DiffractionFrame,
     EDSMap,
@@ -25,7 +26,14 @@ class MockMicroscope:
     to ``FOCUS_OPTIMUM`` under any reasonable optimiser.
 
     Every call appends ``(name, kwargs)`` to ``self.calls`` for inspection.
+
+    Declares itself as a ``mock`` model so an archive produced in testing says
+    so. NXem requires ``fabrication/model``, and a test file that claimed to
+    come from a real instrument would be worse than one that admits what it is.
     """
+
+    #: NXem fabrication/model.
+    MODEL_NAME: str = "mock"
 
     FOCUS_OPTIMUM: float = 0.0
     FOCUS_SIGMA: float = 2e-7
@@ -73,6 +81,46 @@ class MockMicroscope:
         self._defocus += float(df_m)
         return self._defocus
 
+    def get_defocus(self) -> float:
+        self._record("get_defocus")
+        return self._defocus
+
+    def get_instrument_state(self) -> dict[str, object]:
+        """Every field in the canonical set, in one call.
+
+        The mock supplies plausible values for everything, which makes it the
+        *upper bound* on what a snapshot can contain — real instruments will
+        return ``None`` for some of these, and that difference is the point of
+        the Phase 1 null list. ``eds_*`` stay ``None`` here because the mock has
+        no EDS analyser state to report; that models a real partial case rather
+        than pretending completeness.
+        """
+        self._record("get_instrument_state")
+        state = empty_state()
+        state.update(
+            {
+                "defocus": self._defocus,
+                "magnification": self._mag,
+                "camera_length": 0.115,
+                "semi_convergence_angle": 0.0177,
+                "field_of_view": 1.2e-7,
+                "probe": 3,
+                "probe_current": 5.0e-11,
+                "rotation": 0.0,
+                # STEM, because that is what the mock's HAADF and EDS imply.
+                # A camera_length above without a mode beside it would be
+                # exactly the ambiguity these two fields exist to remove.
+                "imaging_mode": "STEM",
+                "function_mode": "SM-MAG",
+                "high_tension": 300_000.0,
+                "screen_current": 1.0e-9,
+                "dwell_time": 3e-6,
+                "detector_gain": 1000,
+                "detector_offset": 2000,
+            }
+        )
+        return state
+
     def set_stem_magnification(self, mag: float) -> float:
         self._record("set_stem_magnification", mag=mag)
         self._mag = float(mag)
@@ -82,20 +130,20 @@ class MockMicroscope:
         self._record("get_stem_magnification")
         return float(self._mag)
 
-    def set_beam_blank(self, on: bool) -> bool:
+    def set_beam_blanked(self, blanked: bool) -> bool:
         # Same fail-closed contract as the real client wrapper: a non-bool
         # (notably None) must not coerce to False and "unblank".
-        if not isinstance(on, bool):
+        if not isinstance(blanked, bool):
             raise TypeError(
-                f"set_beam_blank(on=...) requires a bool, got {on!r} "
-                f"({type(on).__name__})"
+                f"set_beam_blanked(blanked=...) requires a bool, got {blanked!r} "
+                f"({type(blanked).__name__})"
             )
-        self._record("set_beam_blank", on=on)
-        self._blanked = on
+        self._record("set_beam_blanked", blanked=blanked)
+        self._blanked = blanked
         return self._blanked
 
-    def get_beam_blank(self) -> bool:
-        self._record("get_beam_blank")
+    def get_beam_blanked(self) -> bool:
+        self._record("get_beam_blanked")
         return self._blanked
 
     # Capability probes: the mock implements both routes natively, so these
@@ -135,7 +183,12 @@ class MockMicroscope:
             1.0
             + 0.5 * np.sqrt(q) * self._rng.standard_normal(shape).astype(np.float32)
         )
-        return HAADFFrame(image=image, pixel_size_m=1e-9, unit="m")
+        return HAADFFrame(
+            image=image,
+            pixel_size_m=1e-9,
+            unit="m",
+            rot90_k=int(getattr(self, "HAADF_ROT90_K", 0)),
+        )
 
     def start_live_scan(
         self,

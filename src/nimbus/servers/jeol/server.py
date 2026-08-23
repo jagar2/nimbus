@@ -1,0 +1,1061 @@
+"""JEOL RPC shim. Runs on the TEM PC, next to PyJEM.
+
+Model-agnostic: the instrument is declared once at startup with ``--model``,
+because PyJEM exposes no instrument-model getter and the machine the microscope
+is physically attached to is the only place that fact is unambiguous.
+
+    python -m nimbus.servers.jeol.server --model f200 --port 7002
+
+Deliberately thin, and deliberately importing **nothing** from nimbus — same
+rule as ``servers/tfs/themis_server.py``, so it can run on whatever Python the
+TEM PC has. Capability tables live on the client. This shim reads what it is
+asked for, reports vendor units verbatim, and never converts: conversion in two
+places is conversion that disagrees.
+
+Two things it must never do, and does not: touch anything on the DO NOT TOUCH
+list (see ``microscopes/jeol/models.py::EXCLUDED_CALLS``), or pretend a failed
+read succeeded.
+
+PyJEM is licensed software. It is not vendored here, not redistributed, and
+this module only imports it — on the machine where it is installed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import pickle
+import signal
+import sys
+
+import zmq
+
+from ..runlock import RunLock
+
+# PyJEM imports are guarded so this module stays importable on a development
+# machine, exactly as the TFS server guards comtypes. Constructing JEOLControl
+# still fails without PyJEM, which is correct: only the TEM PC should.
+try:  # pragma: no cover - depends on a licensed install
+    from PyJEM import TEM3, detector
+
+    _HAS_PYJEM = True
+except ImportError:  # pragma: no cover
+    TEM3 = None
+    detector = None
+    _HAS_PYJEM = False
+
+# Offline stubs, for development without an instrument. Same API surface,
+# canned values. Selected with --offline.
+try:  # pragma: no cover
+    from PyJEM.offline import TEM3 as OFFLINE_TEM3
+    from PyJEM.offline import detector as OFFLINE_DETECTOR
+
+    _HAS_PYJEM_OFFLINE = True
+except ImportError:  # pragma: no cover
+    OFFLINE_TEM3 = None
+    OFFLINE_DETECTOR = None
+    _HAS_PYJEM_OFFLINE = False
+
+
+#: Declared models. Kept in step with
+#: ``nimbus/microscopes/jeol/models.py::MODELS`` by a test, because this
+#: module cannot import it: same forced duplication as the TFS server's
+#: instrument-state field list, made safe the same way.
+_MODELS = ("f200", "arm200f")
+
+#: Instrument-state fields, duplicated from
+#: ``nimbus/metadata/fields.py::INSTRUMENT_STATE_FIELDS`` for the same reason
+#: and held equal by the same test.
+_INSTRUMENT_STATE_FIELDS = (
+    "defocus",
+    "magnification",
+    "camera_length",
+    "semi_convergence_angle",
+    "field_of_view",
+    "probe",
+    "probe_current",
+    "emission_current",
+    "rotation",
+    "imaging_mode",
+    "function_mode",
+    "high_tension",
+    "screen_current",
+    "dwell_time",
+    "detector_gain",
+    "detector_offset",
+    "eds_dead_time",
+    "eds_input_count_rate",
+    "eds_output_count_rate",
+)
+
+
+class JEOLControl:
+    """Thin wrapper over PyJEM. One instance per server process."""
+
+    def __init__(self, model, offline=False):
+        if offline:
+            if not _HAS_PYJEM_OFFLINE:
+                raise RuntimeError(
+                    "PyJEM.offline is unavailable — a licensed PyJEM install is "
+                    "required even for offline development."
+                )
+            tem3, det = OFFLINE_TEM3, OFFLINE_DETECTOR
+        else:
+            if not _HAS_PYJEM:
+                raise RuntimeError(
+                    "PyJEM is unavailable — this server can only run on the "
+                    "TEM PC. Use --offline for development."
+                )
+            tem3, det = TEM3, detector
+
+        self.model = model
+        self.offline = offline
+        self._tem3 = tem3
+        self._detector_mod = det
+
+        self._stage = tem3.Stage3()
+        self._eos = tem3.EOS3()
+        self._lens = tem3.Lens3()
+        self._ht = tem3.HT3()
+        self._gun = tem3.GUN3()
+        self._scan = tem3.Scan3()
+        self._det3 = tem3.Detector3()
+        self._def3 = tem3.Def3()
+
+    # --- identity -------------------------------------------------------
+
+    def identify(self):
+        """What this server is attached to.
+
+        The model is what the operator declared at startup; the gun type is
+        read from the instrument. The client compares them and refuses to
+        proceed if they disagree.
+        """
+        gun_type = None
+        error = None
+        try:
+            gun_type = int(self._gun.GetGunTypeEx())
+        except Exception as exc:
+            error = "%s: %s" % (type(exc).__name__, exc)
+        return {
+            "model": self.model,
+            "gun_type": gun_type,
+            "gun_type_error": error,
+            "offline": self.offline,
+        }
+
+    # --- stage ----------------------------------------------------------
+
+    def get_stage_pos(self):
+        """Raw PyJEM units: nanometres and degrees. The client converts."""
+        return list(self._stage.GetPos())
+
+    def move_stage_delta(self, dX=0.0, dY=0.0, dZ=0.0, dA=0.0, dB=0.0, speed=None):
+        """Relative move in nanometres and degrees, then poll to rest.
+
+        JEOL stage setters return immediately, so without polling the next
+        acquisition happens mid-move. GetStatus reports per axis:
+        0 = Rest, 1 = Moving, 2 = hardware limiter error. A limiter is raised
+        rather than ignored — a stage stopped against a limit mid-series
+        invalidates every step after it, and silence there is worse than a
+        failed run.
+        """
+        if dX:
+            self._stage.SetXRel(dX)
+        if dY:
+            self._stage.SetYRel(dY)
+        if dZ:
+            self._stage.SetZRel(dZ)
+        if dA:
+            self._stage.SetTXRel(dA)
+        if dB:
+            self._stage.SetTYRel(dB)
+
+        self._wait_for_stage()
+        return list(self._stage.GetPos())
+
+    def _wait_for_stage(self, timeout_s=120.0, poll_s=0.05):
+        import time
+
+        deadline = time.time() + timeout_s
+        axes = ("x", "y", "z", "tilt-x", "tilt-y")
+        while time.time() < deadline:
+            status = list(self._stage.GetStatus())
+            limited = [axes[i] for i, s in enumerate(status[:5]) if int(s) == 2]
+            if limited:
+                raise RuntimeError(
+                    "stage hardware limiter on axis/axes: %s (GetStatus=%r). "
+                    "The move did not complete." % (", ".join(limited), status)
+                )
+            if all(int(s) == 0 for s in status[:5]):
+                return
+            time.sleep(poll_s)
+        raise RuntimeError(
+            "stage did not come to rest within %.0fs (GetStatus=%r)"
+            % (timeout_s, list(self._stage.GetStatus()))
+        )
+
+    # --- state ----------------------------------------------------------
+
+    def get_instrument_state(self):
+        """One sweep of every scalar, each field failing independently.
+
+        Availability varies with model, gun and mode — camera length is
+        meaningless outside STEM/diffraction, EDS counters only exist while an
+        acquisition runs. A single try block would let one unsupported call
+        null the whole snapshot, which is the failure the null list exists to
+        prevent. Each field records why it is missing instead.
+
+        Values are reported in **PyJEM's own units**, named accordingly
+        (``_nm``, ``_us``, ``_deg``, ``_ua``, ``_raw``). The client converts.
+        """
+        state = dict((name, None) for name in _INSTRUMENT_STATE_FIELDS)
+        unavailable = {}
+
+        def read(field, getter):
+            try:
+                state[field] = getter()
+            except Exception as exc:
+                unavailable[field] = "%s: %s" % (type(exc).__name__, exc)
+
+        read("magnification", lambda: float(self._eos.GetMagValue()[0]))
+        read("probe", lambda: int(self._eos.GetSpotSize()))
+        read("high_tension", lambda: float(self._ht.GetHtValue()))
+
+        # Mode, and why both halves are needed.
+        #
+        # **Use GetTemStemMode, never GetProbeMode.** On the F200 in STEM,
+        # GetTemStemMode() returned 1 (STEM) while GetProbeMode() returned
+        # [0, 'TEM'] at the same instant — they answer different questions and
+        # only the former identifies the imaging mode. Observed 2026-08-11.
+        #
+        # GetFunctionMode() returns [index, name] and *neither half stands
+        # alone*: it gave [0, 'MAG'] in TEM and [2, 'MAG'] in STEM, so the
+        # index is mode-dependent and the name is not unique across modes. The
+        # name is recorded because it is the readable half; it is only
+        # interpretable next to imaging_mode, which is why both are read here
+        # and why a failure of either is worth noticing.
+        read(
+            "imaging_mode",
+            lambda: ("TEM", "STEM")[int(self._eos.GetTemStemMode())],
+        )
+        read("function_mode", lambda: str(self._eos.GetFunctionMode()[1]))
+
+        # Vendor units, converted client-side.
+        read("camera_length_nm", lambda: float(self._eos.GetStemCamValue()[0]) * 1e6)
+        read("rotation_deg", lambda: float(self._scan.GetRotationAngleEx()))
+        read("defocus_raw", lambda: int(self._eos.GetDefocus()))
+        # EMISSION current, and named as such.
+        #
+        # This filled ``probe_current`` until 2026-08-19, which was wrong by
+        # several orders of magnitude: GetEmissionCurrentValue reports what
+        # leaves the gun, and the condenser apertures, spot-size selection and
+        # objective aperture all sit between there and the specimen. ~120 uA
+        # emitted against a probe current in the tens of picoamps.
+        #
+        # It is still worth recording - it tracks gun health and stability -
+        # but it is not a beam current and cannot carry a dose calculation.
+        # Caught by the microscopist, not by the code: 119.7 uA is a perfectly
+        # plausible number for a current, which is exactly why nothing
+        # downstream flagged it.
+        read(
+            "emission_current_ua",
+            lambda: float(self._gun.GetEmissionCurrentValue()),
+        )
+
+        # Detector gain/offset are indices, not physical values; recorded
+        # as-is rather than relabelled into units they do not have.
+        #
+        # Read from the DETECTOR SERVICE, not from Detector3.GetCont/GetBrt.
+        # Those returned 0 in every on-scope run (2026-08-11 through -08-17)
+        # while the HAADF's real gain was 49168 and later 64259, so this field
+        # was being archived as zero on every acquisition. They appear to
+        # address a different detector channel; whichever it is, it is not the
+        # HAADF the frame came from.
+        #
+        # Confirmed against FEMTUS, which reports the same quantity as a
+        # percentage: 49168/65535 = 75.0255588617%, and FEMTUS said
+        # 75.0255588617. Two independent readings of one number, so the source
+        # is settled rather than assumed.
+        def _detector_setting(key, cast=int):
+            det, _name = self._haadf()
+            value = det.get_detectorsetting().get(key)
+            if value is None:
+                raise KeyError("%s absent from get_detectorsetting()" % (key,))
+            return cast(value)
+
+        read("detector_gain", lambda: _detector_setting("GainIndex"))
+        read("detector_offset", lambda: _detector_setting("OffsetIndex"))
+
+        # Dwell, read back rather than assumed from what was commanded.
+        #
+        # This was reported as "not yet mapped to a PyJEM accessor" while
+        # sitting in the same settings dict as the gain, two keys away:
+        # ``ExposureTimeValue`` in microseconds, with ``ExposureTimeString``
+        # carrying the same number as text ('7.00 usec'). Observed at 5.0 and
+        # 7.0 across sessions, each matching what had been set.
+        #
+        # It matters more than most fields because **dose_rate cannot be
+        # computed without it**. Recording the commanded dwell instead would be
+        # claiming a measurement nobody made; this is the instrument's own
+        # answer, which is what an archive should carry.
+        read("dwell_time_us", lambda: _detector_setting("ExposureTimeValue", float))
+
+        # probe_current has no accessor: it is a measurement, not a readout.
+        # The usual route is screen current with the beam in a hole, so the
+        # screen acts as a Faraday cup. Whether PyJEM exposes that at all is
+        # an open on-scope question (checklist 13).
+        unavailable.setdefault(
+            "probe_current",
+            "no PyJEM accessor for beam current at the specimen. "
+            "GetEmissionCurrentValue reports GUN EMISSION, which apertures and "
+            "spot-size selection reduce by orders of magnitude, and is "
+            "recorded separately as emission_current. Measure via screen "
+            "current or a Faraday cup.",
+        )
+
+        for field in (
+            "semi_convergence_angle",
+            "field_of_view",
+            "screen_current",
+            "eds_dead_time",
+            "eds_input_count_rate",
+            "eds_output_count_rate",
+        ):
+            unavailable.setdefault(field, "not yet mapped to a PyJEM accessor")
+
+        state["_unavailable"] = unavailable
+        return state
+
+    def get_screen_position(self):
+        """Screen angle index: 0 = 0 deg, 1 = 7 deg, 2 = 90 deg."""
+        return int(self._det3.GetScreen())
+
+    # --- detector mechanics ---------------------------------------------
+    #
+    # Insert and retract were on the DO NOT TOUCH list until 2026-08-14. They
+    # arrived by porting the TFS list, where the equivalent call drives an EDS
+    # detector into the column beside the specimen; a HAADF sits below it and
+    # moving it is routine STEM operation. The EDS detector is still excluded.
+    #
+    # Exposed as capability only. **When** to move is a workflow decision, not
+    # this layer's: the camera cannot see past an inserted HAADF, so anything
+    # acquiring diffraction has to retract it first, and that sequencing
+    # belongs where the modalities are ordered.
+    #
+    # Every motion is logged. An uncommanded physical movement that leaves no
+    # trace is the reason these were excluded in the first place, and exposing
+    # them without a record would concede the point.
+
+    @staticmethod
+    def _require_ok(result, call):
+        """Raise unless a detector setter actually applied.
+
+        PyJEM's detector setters report refusal **in band**: they return
+        ``{'status': 'FAILED'}`` and do not raise. Measured on the F200,
+        2026-08-17 — ``set_imaging_area`` fails this way whenever the scan is
+        in Ronchigram mode, and succeeds on the identical arguments once the
+        scan is switched to full Scan.
+
+        Discarding that return value is what turned a refused setting into an
+        apparent hang: the imaging area was never applied, and the
+        ``snapshot_rawdata()`` several lines later waited on a raster that was
+        never configured. Two on-scope sessions went into that, first blamed on
+        the scan shape and then on dwell time.
+
+        The mode cannot be changed from here — PyJEM documents no setter for it
+        — so the only useful thing this can do is fail immediately and name the
+        likely cause, rather than continue and stall.
+        """
+        if isinstance(result, dict):
+            status = str(result.get("status", "")).upper()
+            if status and status != "OK":
+                raise RuntimeError(
+                    "%s was refused by the instrument: %r. The scan is most "
+                    "likely in Ronchigram mode, where the imaging area cannot "
+                    "be set; switch it to Scan. Continuing would block on "
+                    "snapshot_rawdata with no raster configured." % (call, result)
+                )
+        return result
+
+    @staticmethod
+    def _coerce_bool(value):
+        """Interpret a PyJEM boolean-ish reply, whatever shape it arrives in.
+
+        This API reports booleans as at least three different things:
+        ``get_insert_state`` returns the **string** ``'True'``/``'False'``,
+        and the blanker is documented as an int (0 = off, 1 = on). So neither
+        ``bool(value)`` nor ``int(value)`` is safe on its own — ``bool('False')``
+        is ``True`` and ``bool('0')`` is ``True``, both in the direction that
+        makes a safety check report the reassuring answer.
+
+        Strings are matched on content, not truthiness, which is the whole
+        point: that was a real defect on this instrument.
+        """
+        if isinstance(value, dict):
+            for key in ("Inserted", "inserted", "status", "Status"):
+                if key in value:
+                    value = value[key]
+                    break
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "1", "yes", "on", "inserted", "in"}
+        return bool(value)
+
+    @staticmethod
+    def _coerce_inserted(state):
+        """Interpret ``get_insert_state()``, whatever shape it arrives in.
+
+        **Measured on the F200, 2026-08-17: it returns the STRING ``'True'``
+        or ``'False'``.** Not a bool, and not the ``{'Inserted': ...}`` dict
+        this code originally assumed. Both values were captured back to back
+        with the detector physically in and then physically out, so the shape
+        is established rather than inferred.
+
+        The obvious version — ``bool(state)`` — is wrong in the dangerous
+        direction: ``bool('False')`` is ``True``, because a non-empty string is
+        truthy. So a retracted detector read as inserted, confidently, and
+        ``retract_detector()`` returned ``True`` immediately after retracting.
+        Any caller trusting that would acquire a diffraction pattern through a
+        detector it had been told was out of the way.
+
+        Every shape is handled rather than only the observed one, since the
+        cost of guessing wrong here is silent and physical.
+        """
+        return JEOLControl._coerce_bool(state)
+
+    # --- beam blanker ----------------------------------------------------
+    #
+    # Def3.SetBeamBlank was on the DO NOT TOUCH list until 2026-08-19. See
+    # microscopes/jeol/models.py for why removing it makes the instrument
+    # safer rather than less safe: a HAADF cannot be acquired through a
+    # blanked beam, and excluding the setter only stopped nimbus noticing.
+
+    def get_beam_blanked(self):
+        """Whether the beam is currently blanked."""
+        blanked = self._coerce_bool(self._def3.GetBeamBlank())
+        return blanked
+
+    def set_beam_blanked(self, blanked):
+        """Blank or unblank, and report the state afterwards.
+
+        The reply is the state **read back**, not the request's success. A
+        service that answers "OK" to a request it merely received is not
+        evidence the beam moved, and for the blanker that distinction is the
+        difference between an irradiated specimen and a safe one.
+        """
+        self._def3.SetBeamBlank(1 if blanked else 0)
+        state = self.get_beam_blanked()
+        print("[INFO] beam blanked=%r (requested %r)" % (state, bool(blanked)))
+        return state
+
+    @contextlib.contextmanager
+    def _beam_unblanked(self):
+        """Unblank for the duration of an acquisition, then restore.
+
+        Restores what was found rather than always blanking: an operator who
+        left the beam unblanked gets it back unblanked, and one who blanked
+        deliberately gets it blanked again. An acquisition that silently
+        changes instrument state is the thing this avoids.
+
+        Refuses rather than continuing if the blanker cannot be read or will
+        not move. A frame taken through a blanked beam is noise that archives
+        exactly like a real acquisition — the silent failure is worse than a
+        stopped run.
+        """
+        try:
+            was_blanked = self.get_beam_blanked()
+        except Exception as exc:
+            raise RuntimeError(
+                "cannot read the beam blanker (%s: %s), so whether this frame "
+                "would be exposed is unknown. Refusing: a HAADF acquired "
+                "through a blanked beam is noise that archives like a real "
+                "frame." % (type(exc).__name__, exc)
+            ) from exc
+
+        if was_blanked:
+            if self.set_beam_blanked(False) is not False:
+                raise RuntimeError(
+                    "asked to unblank the beam and it is still blanked. "
+                    "Refusing rather than acquiring a blank frame."
+                )
+        try:
+            yield was_blanked
+        finally:
+            # Restoring must happen even if the acquisition raised — that is
+            # the case where leaving the beam on matters most, because nobody
+            # is watching a run that has already failed.
+            if was_blanked:
+                try:
+                    self.set_beam_blanked(True)
+                except Exception as exc:
+                    print("[WARN] could not re-blank the beam: %r" % (exc,))
+
+    def get_detector_inserted(self):
+        """Whether the HAADF is in the beam path.
+
+        A read, and it was never made before: two on-scope sessions failed with
+        ``Select Detector is not Active!`` and the cause was assumed rather
+        than established. This is the call that settles it.
+        """
+        det, name = self._haadf()
+        state = det.get_insert_state()
+        inserted = self._coerce_inserted(state)
+        print("[INFO] detector %s inserted=%r (raw=%r)" % (name, inserted, state))
+        return inserted
+
+    def insert_detector(self):
+        """Insert the HAADF. Returns the resulting state, not the call's status.
+
+        Reports what is *true afterwards* rather than whether the request was
+        accepted, so a caller cannot conclude the detector moved because the
+        service said OK.
+        """
+        det, name = self._haadf()
+        print("[INFO] inserting detector %s" % (name,))
+        det.insert()
+        return self.get_detector_inserted()
+
+    def retract_detector(self):
+        """Retract the HAADF. Returns the resulting state.
+
+        Required before any camera acquisition: the detector is in the beam
+        path and diffraction cannot be recorded through it.
+        """
+        det, name = self._haadf()
+        print("[INFO] retracting detector %s" % (name,))
+        det.retract()
+        return self.get_detector_inserted()
+
+    # --- imaging --------------------------------------------------------
+    #
+    # UNVERIFIED against an instrument. The call *names* below come from the
+    # PyJEM API; the sequencing, the dtype and above all the array orientation
+    # are this author's reading and must be checked on the scope before any of
+    # it is trusted. See the reshape note in _decode_frame.
+
+    def _haadf(self):
+        """The HAADF detector handle.
+
+        Chosen by name from the attached list rather than by index: index 0 is
+        whatever happens to be first, which differs between installations.
+        """
+        names = list(self._detector_mod.get_attached_detector())
+        for wanted in ("HAADF", "ADF", "DF"):
+            if wanted in names:
+                return self._detector_mod.Detector(wanted), wanted
+        raise RuntimeError(
+            "no HAADF-like detector among attached detectors: %r" % (names,)
+        )
+
+    #: Plausible bounds on a STEM scan pixel, in metres. Generous: 0.1 nm is
+    #: finer than any real probe step, and 0.1 mm across 512 pixels would be a
+    #: 5 cm field, i.e. a magnification below 5x. Anything outside this means
+    #: the model below is being applied to the wrong quantity — most likely
+    #: PixelsPerMeter read as a specimen scale rather than an image-plane one,
+    #: which lands at ~4e-4 m and is caught here.
+    _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
+
+
+    def _pixel_size_m(self, shape):
+        """Metres per scan pixel, or None if it cannot be established.
+
+        Derived from ``OutputImageInformation.PixelsPerMeter`` and the
+        magnification, both of which come from calls this server already makes:
+
+            pixel_m = 1 / (PixelsPerMeter x magnification)
+
+        **Agrees EXACTLY with the calibration FEMTUS reports** for the same
+        acquisition (JEM-F200, 2026-08-17):
+
+            HAADF  @  50 000x, ppm 5120    -> 3.90625 nm      FEMTUS: 3.90625
+            camera @ 600 000x, ppm 188583  -> 0.008837839 nm  FEMTUS: 0.008837839
+
+        Exact to every digit reported, at two magnifications an order of
+        magnitude apart, on two different detectors. An earlier note here cited
+        0.11% agreement against a **hand-measured** FEMTUS scale bar; that
+        figure is superseded. The 0.11% was the error of measuring a bar by eye,
+        not a property of the instrument, and quoting it gave a machine-reported
+        constant the precision of a manual reading. Prefer the value the
+        instrument reports.
+
+        **But exact agreement here is weaker evidence than it appears**, and
+        this is the thing to keep hold of. FEMTUS's ``Scale`` and PyJEM's
+        ``PixelsPerMeter`` are not independent sources: both are
+        ``1/(ppm x mag)``. Their agreement establishes that the two programs
+        implement one convention consistently. It does not establish that the
+        convention gives the distance on the **specimen**.
+
+        The first physical test of that was a stage displacement (2026-08-17):
+        a commanded 195.3 nm move at 120 000x produced 27 px of image shift
+        where this formula predicts 60 — a factor of 2.2. Whether that is stage
+        backlash at a small step or a genuine scale error is what check 7c in
+        ``tests/test_instrument_discovery.py`` separates. **Until it is
+        settled, treat this pixel size as the instrument's declared scale
+        rather than as a verified specimen-plane distance.**
+
+        **Compare fields of view, never pixel sizes.** A pixel size is
+        meaningless without the pixel count it belongs to. At 50 000x PyJEM
+        reports 2560 px/m at ``ImageSize`` 512 and FEMTUS 5120 px/m at 1024 —
+        differing by exactly 1024/512 = 2, which is not a discrepancy but the
+        same 4.000 um field cut into twice as many pixels. Reading that factor
+        of two as physics, and inventing a 0.100 m reference plane to explain
+        it, is a mistake that was actually made here; it survived because 1.998
+        looks like a real constant. It is a sampling ratio.
+
+        This is also why ``PixelsPerMeter`` must be **read live** rather than
+        cached. It is reported alongside the ``ImageSize`` it describes, so the
+        formula yields the pixel size for *that* image size. Change the imaging
+        area and the reported value should change with it.
+
+        **[verify] Confirmed at ONE magnification** (50 000x, 200 mm camera
+        length). A second point would confirm the *form* — that pixel size
+        really does scale as 1/magnification.
+
+        Read live rather than cached, so it stays correct whether the driver
+        holds PixelsPerMeter fixed when the imaging area changes (smaller scan
+        = smaller field) or rescales it (same field, coarser pixels). Both
+        call sites configure the imaging area before asking.
+
+        Returns None rather than raising, on absent data or on a value outside
+        _PIXEL_SIZE_BOUNDS_M. A plain HAADF frame is still valid data when its
+        scale is unknown, so this records an honest null; it is
+        _beam_m_to_scan_px that refuses, because parking the beam on a guess
+        acquires from the wrong place while looking successful.
+        """
+        try:
+            det, _name = self._haadf()
+            settings = det.get_detectorsetting()
+            info = settings.get("OutputImageInformation") or {}
+            per_metre = info.get("PixelsPerMeter") or {}
+            horizontal = float(per_metre.get("Horizontal"))
+            vertical = float(per_metre.get("Vertical"))
+            magnification = float(self._eos.GetMagValue()[0])
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            return None
+        except Exception:
+            # A vendor transport error is a missing value here, not a crash.
+            return None
+
+        if horizontal <= 0 or magnification <= 0:
+            return None
+
+        # Non-square pixels cannot be expressed as one scalar, and quietly
+        # using the horizontal would put the beam in the wrong place along one
+        # axis only - the hardest kind of error to see in an image.
+        if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
+            return None
+
+        pixel_size = 1.0 / (horizontal * magnification)
+        low, high = self._PIXEL_SIZE_BOUNDS_M
+        if not (low < pixel_size < high):
+            return None
+        return pixel_size
+
+    def _beam_m_to_scan_px(self, beam_m, shape):
+        """Metres from the image centre -> scan pixel (row, col).
+
+        Inverts ``geometry.pixel_to_beam_position_m``: beam_x runs along rows,
+        beam_y along columns, origin at the image centre. Done here rather than
+        client-side because only this process knows the live imaging area and
+        pixel calibration.
+
+        Refuses when the pixel size is unknown. Parking the beam at a guessed
+        position is worse than not parking it: the acquisition would look
+        successful and the spectrum would come from the wrong place.
+        """
+        pixel_size = self._pixel_size_m(shape)
+        if not pixel_size:
+            raise RuntimeError(
+                "cannot convert a beam position to scan pixels: pixel size is "
+                "not established on this instrument yet (see _pixel_size_m). "
+                "Parking the beam at a guessed position would silently "
+                "acquire from the wrong place."
+            )
+        rows, cols = int(shape[0]), int(shape[1])
+        beam_x_m, beam_y_m = beam_m
+        row = int(round(beam_x_m / pixel_size + rows / 2.0))
+        col = int(round(beam_y_m / pixel_size + cols / 2.0))
+        return row, col
+
+    def _current_scan_shape(self):
+        """(rows, cols) of the live imaging area, for calls that carry none."""
+        det, _name = self._haadf()
+        area = det.get_detectorsetting().get("ImagingArea", {})
+        return int(area.get("Height")), int(area.get("Width"))
+
+    def _decode_frame(self, raw, width, height):
+        """Bytes -> 2D array.
+
+        **The orientation hazard.** JEOL's own shipped detector code reshapes
+        ``(width, height)`` — width first — which for a non-square scan is a
+        transpose relative to the row-major ``(rows, cols)`` nimbus assumes
+        everywhere else. Reproduced here deliberately so this server matches
+        the vendor's own convention, and flagged loudly so the conventions
+        test settles it on hardware rather than anyone guessing later.
+
+        If the on-scope test shows this is wrong, fix it *here*, at the
+        boundary, not in a workflow.
+
+        **``snapshot_rawdata`` does not always return bytes.** On the F200 it
+        returned ``{'status': 'Select Detector is not Active!'}`` when the
+        HAADF was not active (observed 2026-08-11, TEM mode). It reports the
+        failure in-band and does not raise, so without this check the caller
+        sees ``TypeError: a bytes-like object is required, not 'dict'`` from
+        somewhere inside numpy — which says nothing about the detector being
+        off. The vendor's own documented example has the same blind spot.
+        """
+        import numpy as np
+
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "detector returned a status instead of image data: "
+                f"{raw.get('status', raw)!r}. The detector is most likely not "
+                "active, or the instrument is in TEM rather than STEM mode."
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                f"snapshot_rawdata returned {type(raw).__name__}, expected bytes: {raw!r}"
+            )
+
+        return np.frombuffer(raw, dtype=np.dtype("<i2")).reshape((width, height))
+
+    def acquire_haadf(self, dwell_us, shape, offset=(0.0, 0.0), beam_m=None):
+        """One HAADF frame.
+
+        ``beam_m`` parks the beam before acquiring, in metres from the image
+        centre. JEOL addresses the beam in scan pixels; the conversion happens
+        here because it needs the live pixel calibration.
+        """
+        det, _name = self._haadf()
+        rows, cols = int(shape[0]), int(shape[1])
+
+        # SQUARE ONLY, by operational decision (2026-08-17).
+        #
+        # **Correcting an earlier claim in this file:** the apparent freeze at
+        # 256x128 was first attributed to the non-square shape. It was not.
+        # ``set_imaging_area`` returns ``{'status': 'FAILED'}`` when the scan
+        # is in **Ronchigram mode**, and that return value was being discarded
+        # (see below) — so the area was never set, the following
+        # ``snapshot_rawdata()`` had no raster, and it looked like a hang. The
+        # same 256x128 call succeeds once the scan is in full Scan mode.
+        #
+        # The restriction stays anyway, for a reason that does not depend on
+        # the freeze: JEOL's detector code reshapes width-first, which for an
+        # unequal buffer is a transpose relative to the (rows, cols) nimbus
+        # assumes everywhere else, and nothing has ever settled which is right.
+        # While frames are square the two readings are the same array and the
+        # ambiguity cannot bite. Square scans are what this instrument is used
+        # for, so refusing costs nothing and retires the question.
+        if rows != cols:
+            raise ValueError(
+                "non-square scans are not supported on JEOL: asked for "
+                "%dx%d (rows x cols). The width-first reshape in _decode_frame "
+                "has never been verified against a non-square buffer, so a "
+                "frame that came back could be transposed with nothing to "
+                "reveal it — and a transposed frame puts the beam on the wrong "
+                "feature. Use a square shape." % (rows, cols)
+            )
+
+        det.set_exposuretime_value(float(dwell_us))
+
+        # Detector setters report failure IN BAND, as {'status': 'FAILED'},
+        # rather than raising — measured on the F200, 2026-08-17, with the
+        # scan in Ronchigram mode. Dropping the return value turns a refused
+        # setting into a hung acquisition several calls later, which is
+        # precisely how two on-scope sessions were spent.
+        #
+        # Same defect class as snapshot_rawdata's error envelope, and the same
+        # remedy: this API reports failure as data, so a return value that is
+        # ignored is an error that is ignored.
+        self._require_ok(
+            det.set_imaging_area(Width=cols, Height=rows),
+            "set_imaging_area(%d, %d)" % (cols, rows),
+        )
+
+        if beam_m is None:
+            det.set_scanmode(0)  # 0 = Scan
+        else:
+            row, col = self._beam_m_to_scan_px(beam_m, (rows, cols))
+            det.set_scanmode(1)  # 1 = Spot
+            det.set_spotposition(X=col, Y=row)
+
+        # Unblank only if blanked, and restore afterwards. A HAADF cannot be
+        # acquired through a blanked beam, and a frame of noise archives
+        # exactly like a real one.
+        with self._beam_unblanked():
+            raw = det.snapshot_rawdata()
+
+        image = self._decode_frame(raw, cols, rows)
+        return image, self._pixel_size_m(shape)
+
+    # --- EDS ------------------------------------------------------------
+
+    def acquire_eds(self, beam_m, dwell_s, dispersion_index=None, spot_size=None):
+        """Point EDS at a beam position.
+
+        Energy calibration is returned as ``None``: PyJEM exposes no
+        eV-per-channel or offset anywhere in its eds tree, so there is nothing
+        to read. Inventing one would put a plausible, wrong energy axis on
+        every spectrum.
+        """
+        from PyJEM import eds  # local: only needed on the EDS path
+
+        shape = self._current_scan_shape()
+        row, col = self._beam_m_to_scan_px(beam_m, shape)
+        det, _name = self._haadf()
+        det.set_scanmode(1)
+        det.set_spotposition(X=col, Y=row)
+
+        eds.acquisition.set_acquisition_settings(
+            {"CollectionMode": "LiveTime", "EDSOutput": "Spectrum"}
+        )
+        result = eds.acquisition.get_acquisition_result(
+            eds.acquisition.get_acquisition_status()
+        )
+        return result, None, None
+
+    def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us, haadf_shape):
+        """Native spectrum image via EDSOutput=DataCube.
+
+        JEOL supports this server-side, the same shape as TIA's AcquireSet —
+        and with the same limitation: one call, no sub-acquisition streaming,
+        so nothing can watch it progress.
+        """
+        from PyJEM import eds
+
+        eds.acquisition.set_acquisition_settings(
+            {
+                "CollectionMode": "LiveTime",
+                "EDSOutput": "DataCube",
+                "EnableCubeExport": True,
+            }
+        )
+        result = eds.acquisition.get_acquisition_result(
+            eds.acquisition.get_acquisition_status()
+        )
+        haadf, pixel_size = self.acquire_haadf(haadf_dwell_us, haadf_shape)
+        return result, None, None, haadf, pixel_size
+
+    def start_live_scan(self, dwell_us, shape, offset=(0.0, 0.0)):
+        det, _name = self._haadf()
+        det.set_exposuretime_value(float(dwell_us))
+        det.set_imaging_area(Width=int(shape[1]), Height=int(shape[0]))
+        det.livestart()
+
+    def stop_live_scan(self):
+        det, _name = self._haadf()
+        det.livestop()
+
+
+#: Instructions that only read state. Everything else drives the instrument —
+#: including acquisitions, which move the beam and occupy the detector — and so
+#: requires ownership.
+_READ_ONLY = frozenset(
+    {
+        "ping",
+        "identify",
+        "get_stage_pos",
+        "get_instrument_state",
+        "get_screen_position",
+        "get_beam_blanked",
+        "lock_status",
+    }
+)
+
+
+def _dispatch(microscope, msg, lock=None):
+    instruction = msg.get("type")
+    client_id = msg.get("client_id")
+
+    if lock is not None:
+        if instruction == "acquire_lock":
+            return {
+                "reply_message": "ok",
+                "reply_data": lock.acquire(client_id, msg.get("info")),
+            }
+        if instruction == "release_lock":
+            return {"reply_message": "ok", "reply_data": lock.release(client_id)}
+        if instruction == "lock_status":
+            return {"reply_message": "ok", "reply_data": lock.status()}
+        if instruction not in _READ_ONLY:
+            lock.require(client_id)
+
+    if instruction == "ping":
+        return {"reply_message": "pinged", "reply_data": None}
+    elif instruction == "identify":
+        return {"reply_message": "ok", "reply_data": microscope.identify()}
+    elif instruction == "get_stage_pos":
+        return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
+    elif instruction == "move_stage_delta":
+        data = microscope.move_stage_delta(
+            msg.get("dX", 0.0),
+            msg.get("dY", 0.0),
+            msg.get("dZ", 0.0),
+            msg.get("dA", 0.0),
+            msg.get("dB", 0.0),
+            msg.get("speed"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "get_instrument_state":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_instrument_state(),
+        }
+    elif instruction == "get_screen_position":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_screen_position(),
+        }
+    elif instruction == "get_beam_blanked":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_beam_blanked(),
+        }
+    elif instruction == "set_beam_blanked":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.set_beam_blanked(msg["blanked"]),
+        }
+    elif instruction == "get_detector_inserted":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_detector_inserted(),
+        }
+    elif instruction == "insert_detector":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.insert_detector(),
+        }
+    elif instruction == "retract_detector":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.retract_detector(),
+        }
+    elif instruction == "acquire_haadf":
+        data = microscope.acquire_haadf(
+            msg["dwell_us"],
+            msg["shape"],
+            msg.get("offset", (0.0, 0.0)),
+            msg.get("beam_m"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_eds":
+        data = microscope.acquire_eds(
+            msg["beam_m"],
+            msg["dwell_s"],
+            msg.get("dispersion_index"),
+            msg.get("spot_size"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "start_live_scan":
+        microscope.start_live_scan(
+            msg["dwell_us"], msg["shape"], msg.get("offset", (0.0, 0.0))
+        )
+        return {"reply_message": "ok", "reply_data": None}
+    elif instruction == "stop_live_scan":
+        microscope.stop_live_scan()
+        return {"reply_message": "ok", "reply_data": None}
+    else:
+        return {
+            "reply_message": "Unknown instruction: %s" % (instruction,),
+            "reply_data": None,
+        }
+
+
+def main(model, port=7002, offline=False, bind="*"):
+    """Serve one instrument.
+
+    ``bind`` is the interface to listen on. It defaults to ``*`` (every
+    interface) for compatibility, but on a real microscope PC that is rarely
+    what you want: the JEM-F200's FEMTUS machine sits on four networks at once
+    — a VME bus, a camera fibre link, a control leg and the general switch —
+    and binding to all of them exposes the server on buses that have no reason
+    to reach it. Passing the switch-facing address makes the exposure a
+    decision rather than a default.
+    """
+    if model not in _MODELS:
+        raise SystemExit(
+            "unknown --model %r; declared models: %s" % (model, ", ".join(_MODELS))
+        )
+
+    microscope = JEOLControl(model, offline=offline)
+    lock = RunLock()
+    info = microscope.identify()
+    ctx = zmq.Context()
+    socket = ctx.socket(zmq.REP)
+    socket.setsockopt(zmq.LINGER, 0)
+    address = "tcp://%s:%d" % (bind, port)
+    try:
+        socket.bind(address)
+    except zmq.ZMQError as exc:
+        if getattr(exc, "errno", None) in (zmq.EADDRNOTAVAIL, 99, 10049):
+            print(
+                "[ERROR] Cannot bind %s — this machine has no interface with "
+                "that address. Check ipconfig; --bind takes an address this "
+                "PC holds, not the address of the client." % (address,)
+            )
+            socket.close(0)
+            ctx.term()
+            sys.exit(1)
+        if getattr(exc, "errno", None) in (zmq.EADDRINUSE, 98, 10048):
+            print("[ERROR] Port %d is still in use." % (port,))
+            socket.close(0)
+            ctx.term()
+            sys.exit(1)
+        raise
+
+    print("[INFO] JEOL server online at %s" % (address,))
+    print("[INFO] declared model: %s%s" % (model, " (offline)" if offline else ""))
+    print("[INFO] reported gun type: %r" % (info.get("gun_type"),))
+    if info.get("gun_type_error"):
+        print("[WARN] gun type unreadable: %s" % (info["gun_type_error"],))
+
+    def shutdown(_signum, _frame):
+        print("\n[INFO] Shutting down JEOL server.")
+        socket.close(0)
+        ctx.term()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    while True:
+        message = pickle.loads(socket.recv())
+        try:
+            reply = _dispatch(microscope, message, lock)
+        except Exception as exc:
+            reply = {
+                "reply_message": "error: %s: %s" % (type(exc).__name__, exc),
+                "reply_data": None,
+            }
+        # Protocol 4 is the newest every supported Python can read; PyJEM
+        # documents 3.5-3.12, and an unpinned default would emit protocol 5
+        # from a modern client that an older server cannot load.
+        socket.send(pickle.dumps(reply, protocol=4))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="nimbus JEOL RPC server")
+    parser.add_argument(
+        "--model",
+        required=True,
+        choices=_MODELS,
+        help="which instrument this server is attached to",
+    )
+    parser.add_argument("--port", type=int, default=7002, help="ZMQ REP port")
+    parser.add_argument(
+        "--bind",
+        default="*",
+        help=(
+            "interface address to listen on. Default '*' is every interface; "
+            "on a multi-homed microscope PC give the address facing the "
+            "control network so the server is not offered on instrument buses."
+        ),
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="use PyJEM.offline stubs instead of the instrument",
+    )
+    args = parser.parse_args()
+    main(args.model, port=args.port, offline=args.offline, bind=args.bind)

@@ -58,6 +58,7 @@ def test_tilt_series_uses_sliding_reference_by_default():
         mic = MockMicroscope(rng=np.random.default_rng(0))
         result = run_tilt_series(
             mic,
+            sample_id="fkf-test-20260808-01",
             tilt_steps_radians=np.deg2rad([0, 2, 2]).tolist(),
             shape=(32, 32),
             use_live_scan=False,
@@ -85,6 +86,7 @@ def test_tilt_series_anchor_on_return_to_zero():
         mic = MockMicroscope(rng=np.random.default_rng(0))
         result = run_tilt_series(
             mic,
+            sample_id="fkf-test-20260808-01",
             tilt_steps_radians=np.deg2rad([0, 2, 2, -4]).tolist(),
             shape=(32, 32),
             use_live_scan=False,
@@ -118,6 +120,7 @@ def test_tilt_series_anchor_disabled_uses_sliding_even_at_zero():
         mic = MockMicroscope(rng=np.random.default_rng(0))
         result = run_tilt_series(
             mic,
+            sample_id="fkf-test-20260808-01",
             tilt_steps_radians=np.deg2rad([0, 2, 2, -4]).tolist(),
             shape=(32, 32),
             use_live_scan=False,

@@ -23,7 +23,7 @@ import pickle
 import numpy as np
 import pytest
 
-from nimbus.microscopes.capabilities import BeamBlankable, MagnificationReadable
+from nimbus.microscopes.capabilities import BeamBlanker, MagnificationReadable
 from nimbus.microscopes.mock import MockMicroscope
 from nimbus.microscopes.tfs.base import TFSMicroscopeBase
 from nimbus.servers.tfs.themis_server import TIAControl, _dispatch, _variant_bool
@@ -34,28 +34,28 @@ from nimbus.servers.tfs.themis_server import TIAControl, _dispatch, _variant_boo
 
 def test_mock_starts_unblanked_and_toggles():
     m = MockMicroscope()
-    assert m.get_beam_blank() is False
-    assert m.set_beam_blank(True) is True
-    assert m.get_beam_blank() is True
-    assert m.set_beam_blank(False) is False
-    assert m.get_beam_blank() is False
+    assert m.get_beam_blanked() is False
+    assert m.set_beam_blanked(True) is True
+    assert m.get_beam_blanked() is True
+    assert m.set_beam_blanked(False) is False
+    assert m.get_beam_blanked() is False
 
 
 def test_mock_rejects_non_bool_blank_request():
     m = MockMicroscope()
-    m.set_beam_blank(True)
+    m.set_beam_blanked(True)
     with pytest.raises(TypeError):
-        m.set_beam_blank(None)  # must not coerce to False and unblank
-    assert m.get_beam_blank() is True
+        m.set_beam_blanked(None)  # must not coerce to False and unblank
+    assert m.get_beam_blanked() is True
 
 
 def test_mock_logs_blank_calls():
     m = MockMicroscope()
-    m.set_beam_blank(True)
-    m.get_beam_blank()
+    m.set_beam_blanked(True)
+    m.get_beam_blanked()
     m.get_stem_magnification()
-    assert ("set_beam_blank", {"on": True}) in m.calls
-    assert ("get_beam_blank", {}) in m.calls
+    assert ("set_beam_blanked", {"blanked": True}) in m.calls
+    assert ("get_beam_blanked", {}) in m.calls
     assert ("get_stem_magnification", {}) in m.calls
 
 
@@ -75,7 +75,7 @@ def test_mock_magnification_follows_setter():
 
 def test_mock_satisfies_the_new_protocols():
     m = MockMicroscope()
-    assert isinstance(m, BeamBlankable)
+    assert isinstance(m, BeamBlanker)
     assert isinstance(m, MagnificationReadable)
 
 
@@ -120,7 +120,7 @@ def _old_server_client(*routes):
 
 def test_client_set_beam_blank_sends_route_and_plain_bool():
     mic = _client({"blank_beam": {"reply_message": "ok", "reply_data": True}})
-    assert mic.set_beam_blank(True) is True
+    assert mic.set_beam_blanked(True) is True
     (msg,) = mic._transport.sent
     assert msg["type"] == "blank_beam"
     assert msg["on"] is True
@@ -129,7 +129,7 @@ def test_client_set_beam_blank_sends_route_and_plain_bool():
 
 def test_client_unblank_reply_is_not_treated_as_an_error():
     mic = _client({"blank_beam": {"reply_message": "ok", "reply_data": False}})
-    assert mic.set_beam_blank(False) is False
+    assert mic.set_beam_blanked(False) is False
 
 
 @pytest.mark.parametrize("bad", [None, 1, 0, "True", np.bool_(True)])
@@ -138,7 +138,7 @@ def test_client_set_beam_blank_requires_a_real_bool(bad):
     too: they do not survive the numpy<2 pickle boundary."""
     mic = _client({"blank_beam": {"reply_message": "ok", "reply_data": True}})
     with pytest.raises(TypeError):
-        mic.set_beam_blank(bad)
+        mic.set_beam_blanked(bad)
     assert mic._transport.sent == []  # nothing reached the column
 
 
@@ -146,19 +146,19 @@ def test_client_set_beam_blank_requires_a_real_bool(bad):
 def test_client_rejects_non_bool_blank_reply(bad):
     mic = _client({"blank_beam": {"reply_message": "ok", "reply_data": bad}})
     with pytest.raises(RuntimeError, match="UNKNOWN"):
-        mic.set_beam_blank(True)
+        mic.set_beam_blanked(True)
 
 
 @pytest.mark.parametrize("bad", [None, 1, "True", np.bool_(True)])
 def test_client_rejects_non_bool_get_blank_reply(bad):
     mic = _client({"get_beam_blank": {"reply_message": "ok", "reply_data": bad}})
     with pytest.raises(RuntimeError, match="UNKNOWN"):
-        mic.get_beam_blank()
+        mic.get_beam_blanked()
 
 
 def test_client_get_beam_blank():
     mic = _client({"get_beam_blank": {"reply_message": "ok", "reply_data": True}})
-    assert mic.get_beam_blank() is True
+    assert mic.get_beam_blanked() is True
     assert mic._transport.sent[0] == {"type": "get_beam_blank"}
 
 
@@ -190,7 +190,7 @@ def test_client_surfaces_a_server_side_error_reply():
         }
     )
     with pytest.raises(RuntimeError, match="state unknown"):
-        mic.set_beam_blank(False)
+        mic.set_beam_blanked(False)
 
 
 # --- old-server (pre-NIMB-10) release gate ---------------------------------
@@ -202,13 +202,13 @@ def test_client_surfaces_a_server_side_error_reply():
 def test_old_server_get_beam_blank_raises():
     mic = _old_server_client("get_beam_blank")
     with pytest.raises(RuntimeError, match="Unknown instruction"):
-        mic.get_beam_blank()
+        mic.get_beam_blanked()
 
 
 def test_old_server_blank_beam_raises():
     mic = _old_server_client("blank_beam")
     with pytest.raises(RuntimeError, match="Unknown instruction"):
-        mic.set_beam_blank(True)
+        mic.set_beam_blanked(True)
 
 
 def test_old_server_get_stem_magnification_raises():
@@ -221,7 +221,7 @@ def test_old_server_probes_report_unavailable():
     """The Protocols pass structurally against any client; the probes are what
     tell the truth about the remote."""
     mic = _old_server_client("get_beam_blank", "get_stem_magnification")
-    assert isinstance(mic, BeamBlankable)
+    assert isinstance(mic, BeamBlanker)
     assert isinstance(mic, MagnificationReadable)
     assert mic.probe_beam_blank() is False
     assert mic.probe_stem_magnification() is False
@@ -240,7 +240,7 @@ def test_probes_report_available_against_a_patched_server():
 
 def test_client_satisfies_the_new_protocols():
     mic = _client({})
-    assert isinstance(mic, BeamBlankable)
+    assert isinstance(mic, BeamBlanker)
     assert isinstance(mic, MagnificationReadable)
 
 
@@ -440,9 +440,9 @@ def test_dispatch_round_trips_through_the_client_call_path():
             return _dispatch(scope, dict(message))
 
     mic = TFSMicroscopeBase(_LoopbackTransport())
-    assert mic.get_beam_blank() is False
-    assert mic.set_beam_blank(True) is True
-    assert mic.get_beam_blank() is True
+    assert mic.get_beam_blanked() is False
+    assert mic.set_beam_blanked(True) is True
+    assert mic.get_beam_blanked() is True
     assert mic.get_stem_magnification() == 56_000.0
     assert mic.probe_beam_blank() is True
     assert mic.probe_stem_magnification() is True
@@ -476,6 +476,6 @@ def test_pickle_round_trip_keeps_the_three_routes_on_builtin_types():
             return pickle.loads(pickle.dumps(reply))
 
     mic = TFSMicroscopeBase(_PickleTransport())
-    assert mic.set_beam_blank(True) is True
-    assert mic.get_beam_blank() is True
+    assert mic.set_beam_blanked(True) is True
+    assert mic.get_beam_blanked() is True
     assert type(mic.get_stem_magnification()) is float

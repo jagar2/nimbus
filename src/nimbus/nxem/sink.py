@@ -1,0 +1,248 @@
+"""A Zarr working store behind the Phase 2A sink protocol.
+
+``open`` writes the session-invariant part of the tree; each ``append`` adds one
+event group; ``close`` consolidates. Teardown already guarantees ``close``, so a
+run that dies leaves a store whose completed steps are intact — the reason the
+seam landed before the writer.
+
+**The store outlives the run**, so it must be self-describing: the snapshot goes
+into its attributes at acquire time, not only into the packaged file. A store
+retained for months and then found next to no ``.nxs`` should still say what
+instrument wrote it, under which conventions, and what it could not measure.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .build import build_nxem_tree
+from .tree import Group
+from .zarr_store import STORE_ATTRS, consolidate, _write_group
+
+
+#: Every key a payload may carry. Four modalities, plus two sink-control keys.
+#:
+#: ``metadata`` is the per-step snapshot; ``_filename`` is ``QuantemSink``'s
+#: naming hint, which every experiment passes to whichever sink it has and this
+#: one ignores. Both are tolerated so a payload works unchanged across sinks.
+#: Prefix for a per-acquisition event group, and its parent.
+#:
+#: NXem declares ``measurement/eventID`` with ``nameType="partial"`` — groups
+#: **directly under measurement** whose names begin with ``event``. Until
+#: 2026-08-17 these were nested one level deeper, inside an ``events``
+#: NXcollection, which is not an NXem concept: the validator reported every
+#: group beneath it as undocumented and refused the whole entry. The store was
+#: shaped like NXem without being NXem, and only running the validator on a
+#: real file showed the difference.
+EVENTS_PARENT = "entry/measurement"
+EVENT_PREFIX = "event_"
+
+
+def event_group_name(step_index: int) -> str:
+    """Name for step ``step_index``'s event group. Zero-padded so lexical order
+    is acquisition order — a store read back with sorted keys must not put step
+    10 before step 2."""
+    return "%s%05d" % (EVENT_PREFIX, step_index)
+
+
+KNOWN_PAYLOAD_KEYS = frozenset(
+    {"haadf", "eds", "eds_map", "diffraction", "metadata", "_filename"}
+)
+
+
+class ZarrSink:
+    """Writes an NXem-layout Zarr store, one event group per acquisition."""
+
+    def __init__(self, store_dir: str | Path, *, resume: bool = False):
+        self.path = Path(store_dir)
+        #: Reopen an existing store and continue it, rather than starting over.
+        #: Separate from ``open()`` because the Sink protocol is fixed and this
+        #: is a property of *this* sink, not of the run.
+        self.resume = resume
+        self.run_id: str | None = None
+        self.snapshot: dict[str, Any] | None = None
+        #: The first snapshot actually written, whichever event carried it.
+        #: The run manifest is built from this rather than from a field each
+        #: experiment has to remember to set: only ``single_frame`` ever did,
+        #: so four of five wrote a ``run.json`` with a null vendor, model and
+        #: start time — the exact fields a catalog sweep reads. Derived from
+        #: what reached the store, so it cannot disagree with the archive.
+        self.first_snapshot: dict[str, Any] | None = None
+        self._static_written = False
+        self.steps_written = 0
+        self.closed = False
+        self._failed = False
+        self._root: Any = None
+
+    # --- protocol -------------------------------------------------------
+
+    def open(self, run_id: str, snapshot: dict[str, Any]) -> None:
+        import zarr
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.run_id = run_id
+        self.snapshot = snapshot
+        self.closed = False
+
+        if self.resume and self.path.exists():
+            # Reopen and continue. Numbering picks up from what is already
+            # there, so a resumed step cannot overwrite a completed one — the
+            # data that survived the crash is the data worth protecting.
+            self._root = zarr.open_group(str(self.path), mode="a")
+            try:
+                parent = self._root[EVENTS_PARENT]
+                self.steps_written = sum(
+                    1 for k in parent.group_keys() if k.startswith(EVENT_PREFIX)
+                )
+            except (KeyError, AttributeError):
+                self.steps_written = 0
+            self._root.attrs["complete"] = False
+            self._root.attrs["resumed_run_id"] = run_id
+            self._static_written = True   # already on disk from the first run
+            return
+
+        self.steps_written = 0
+        self._root = zarr.open_group(str(self.path), mode="w")
+        for key, value in STORE_ATTRS.items():
+            self._root.attrs[key] = value
+        self._root.attrs["run_id"] = run_id
+
+        # The static half of the tree — sample identity, instrument
+        # fabrication, start time — written once, through the same IR the HDF5
+        # writer uses so the two containers cannot describe the instrument
+        # differently.
+        #
+        # **Deferred when the caller has no snapshot yet.** Three experiments
+        # opened their run before taking one and passed nothing, so this built
+        # the static half from ``{}``: their archives carried no
+        # identifier_sample and no start_time, and could not be tied to the
+        # sample they came from. Nothing reads the store between open() and the
+        # first append, so waiting for a real snapshot costs nothing and does
+        # not oblige every experiment to pre-build one.
+        self._static_written = False
+        self._write_static_half(snapshot)
+
+    def _write_static_half(
+        self, snapshot: dict[str, Any] | None, *, force: bool = False
+    ) -> None:
+        if self._static_written or self._root is None:
+            return
+        if not snapshot and not force:
+            return
+        static = build_nxem_tree(snapshot or {})
+        entry = static.get("/entry")
+        if isinstance(entry, Group):
+            _write_group(self._root.require_group("entry"), entry)
+        self._static_written = True
+
+    def record_discontinuity(self, record: dict[str, Any]) -> None:
+        """Write the seam where a resumed run rejoins.
+
+        In an ``NXcollection`` under the entry, because NeXus has no name for
+        "this run was interrupted" — and it has to be *in the file*, not only
+        in a log. A resumed run and an uninterrupted one produce
+        indistinguishable frames; the archive is the only place the difference
+        can survive.
+        """
+        if self._root is None:
+            raise RuntimeError("record_discontinuity() before open()")
+        group = self._root.require_group("entry/nimbus_discontinuity")
+        for key, value in record.items():
+            group.attrs[key] = list(value) if isinstance(value, list) else value
+
+    def append(self, step_index: int, payload: dict[str, Any]) -> None:
+        if self.closed:
+            raise RuntimeError("append() after close() — the run is finished")
+        if self._root is None:
+            raise RuntimeError("append() before open()")
+
+        # Unknown keys are refused rather than ignored, and this is the whole
+        # point. A misspelled or stale modality key used to read as ``None``,
+        # so the event was written with no data, the store still consolidated,
+        # ``package()`` still succeeded and the ``.nxs`` still validated —
+        # because NXem requires no modality. Silence there cost an entire
+        # acquisition. QuantemSink already fails loudly on a bad key, since it
+        # splats into ``save_quantem``; this makes the two agree.
+        #
+        # Only *unknown* keys are rejected, never *absent* ones: a step that
+        # acquired nothing is legitimate, and ``append(i, {})`` stays valid.
+        unknown = set(payload) - KNOWN_PAYLOAD_KEYS
+        if unknown:
+            raise ValueError(
+                "unknown payload key(s) %s — a modality the sink does not know "
+                "would be silently dropped and the run would archive no data. "
+                "Accepted keys: %s"
+                % (sorted(unknown), sorted(KNOWN_PAYLOAD_KEYS))
+            )
+
+        # Per-step snapshot when the caller supplied one, so an event group
+        # describes the instrument at *its* moment rather than the run's start.
+        step_snapshot = payload.get("metadata") or self.snapshot or {}
+        if self.first_snapshot is None and step_snapshot:
+            self.first_snapshot = step_snapshot
+
+        # Before the event, so entry/measurement exists and the entry describes
+        # the sample rather than nothing.
+        self._write_static_half(step_snapshot)
+
+        # Modalities are keyed by name and carry the **typed objects** from
+        # microscopes/types.py, which are self-describing: HAADFFrame knows its
+        # own pixel size, EDSSpectrum its own dispersion. Flat kwargs would
+        # split one acquisition into pieces that can drift apart — an image
+        # from one step with a calibration from another is a silent error that
+        # a typed object cannot express.
+        #
+        # No leading underscore: this is the public contract between an
+        # experiment and any sink, not sink-internal state. Underscores are
+        # reserved for genuine sink control (``_filename``). The underscored
+        # names this replaced were read here and set nowhere, so every real run
+        # wrote metadata and no data at all.
+        step_tree = build_nxem_tree(
+            step_snapshot,
+            haadf=payload.get("haadf"),
+            eds_spectrum=payload.get("eds"),
+            eds_cube=payload.get("eds_map"),
+            diffraction=payload.get("diffraction"),
+        )
+        event = step_tree.get("/entry/measurement/event")
+        if not isinstance(event, Group):
+            return
+
+        parent = self._root.require_group(EVENTS_PARENT)
+        _write_group(parent.create_group(event_group_name(step_index)), event)
+        self.steps_written += 1
+
+    def mark_incomplete(self) -> None:
+        """Record that this run did not finish.
+
+        Called by the run context on the failure path *before* teardown closes
+        the store. Without it ``close()`` would mark a crashed run complete —
+        teardown runs on both paths — and a store that claims it finished is
+        one nothing will offer to resume. That is the difference between
+        losing 40 steps and keeping them.
+        """
+        self._failed = True
+
+    def close(self) -> None:
+        """Finish the run and consolidate — the only place consolidation happens.
+
+        Consolidation happens either way: a partial store still benefits from
+        it, and the ``complete`` flag rather than the presence of consolidated
+        metadata is what says whether the run finished.
+
+        Guarded so a double close, which teardown can produce when a run fails
+        during its own cleanup, does not raise.
+        """
+        if self.closed or self._root is None:
+            self.closed = True
+            return
+        # A run that appended nothing still gets its entry, so an aborted or
+        # empty run produces a well-formed store rather than a rootless one.
+        # Forced, because there may be no snapshot to build it from.
+        self._write_static_half(self.snapshot or self.first_snapshot, force=True)
+
+        self._root.attrs["steps"] = self.steps_written
+        self._root.attrs["complete"] = not self._failed
+        consolidate(self.path)
+        self.closed = True

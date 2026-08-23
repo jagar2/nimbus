@@ -248,7 +248,7 @@ def probe_capabilities(microscope: Any) -> dict[str, bool]:
     and one command late rather than never.
     """
     return {
-        "beam_blank": callable(getattr(microscope, "set_beam_blank", None)),
+        "beam_blank": callable(getattr(microscope, "set_beam_blanked", None)),
         "mag_read": callable(getattr(microscope, "get_stem_magnification", None)),
     }
 
@@ -258,7 +258,7 @@ class _LoopState:
 
     ``live`` is whether the loop is acquiring. ``blanked`` is what this loop
     believes the beam blanker is set to — a belief, not a readback: the client
-    has no ``get_beam_blank``, and asking the scope every second for something
+    has no ``get_beam_blanked``, and asking the scope every second for something
     only this loop changes would cost a COM round trip per iteration. It starts
     ``False`` (a loop is started with the beam on the sample by definition) and
     is updated by every path that drives the blanker, including a manual
@@ -691,7 +691,7 @@ def _dispatch(
     elif kind == "set_blank":
         if not caps.get("beam_blank"):
             return "rejected", "this microscope client has no beam blanker"
-        microscope.set_beam_blank(params["on"])
+        microscope.set_beam_blanked(params["on"])
         state.blanked = bool(params["on"])
     elif kind == "set_live":
         _set_live(microscope, params, caps=caps, state=state)
@@ -757,7 +757,7 @@ def _blank(microscope: Any, caps: dict[str, bool], state: "_LoopState") -> None:
     """Close the blanker, if this client has one. Raises what the scope raises."""
     if not caps.get("beam_blank"):
         return
-    microscope.set_beam_blank(True)
+    microscope.set_beam_blanked(True)
     state.blanked = True
 
 
@@ -796,7 +796,7 @@ def _set_live(
     on = bool(params["on"])
     if on:
         if caps.get("beam_blank") and state.blanked:
-            microscope.set_beam_blank(False)
+            microscope.set_beam_blanked(False)
             state.blanked = False
         state.live = True
     else:

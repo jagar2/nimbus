@@ -514,7 +514,7 @@ class StubScope:
         self.delay = delay
         self.frames = 0
         if not blank:
-            self.set_beam_blank = None
+            self.set_beam_blanked = None
         if not mag:
             self.get_stem_magnification = None
 
@@ -543,8 +543,8 @@ class StubScope:
     def add_beam_shift(self, dx, dy):
         self._record("add_beam_shift", dx=dx, dy=dy)
 
-    def set_beam_blank(self, on):
-        self._record("set_beam_blank", on=on)
+    def set_beam_blanked(self, blanked):
+        self._record("set_beam_blanked", on=blanked)
 
     def get_stem_magnification(self):
         self._record("get_stem_magnification")
@@ -599,7 +599,7 @@ class TestAttend:
             # acquire_frame blanks the beam behind itself, then cmd 5 blanks
             # again on the operator's own say-so.
             "move_stage_by", "change_defocus", "add_beam_shift",
-            "set_beam_blank", "set_beam_blank",
+            "set_beam_blanked", "set_beam_blanked",
         ]
         assert [r[1] for r in relay.results] == ["done"] * 5
         # The loop's own frames plus the one the command asked for.
@@ -905,7 +905,7 @@ class TestStrictParameters:
         assert "delta_m" in relay.results[2][2]
         # Nothing was executed on a coerced default.
         assert [name for name, _ in scope.calls if name.startswith("move")] == []
-        assert [name for name, _ in scope.calls if name == "set_beam_blank"] == []
+        assert [name for name, _ in scope.calls if name == "set_beam_blanked"] == []
 
 
 class TestKernelIdentity:
@@ -1760,7 +1760,7 @@ class TestLiveLoop:
         names = [n for n, _ in scope.calls if n != "get_stem_magnification"]
         # One loop frame, then the commanded one, then the blanker — and
         # nothing after it.
-        assert names == ["acquire_haadf", "acquire_haadf", "set_beam_blank"]
+        assert names == ["acquire_haadf", "acquire_haadf", "set_beam_blanked"]
         assert scope.calls[-1][1] == {"on": True}
         assert scope.frames == 2
         assert relay.results[0] == ("cmd_1", "done", None)
@@ -1785,11 +1785,11 @@ class TestLiveLoop:
         cmd_id, status, reason = link.results[0]
         assert (cmd_id, status) == ("cmd_1", "error")
         assert "themis_server rejected" in reason
-        assert ("set_beam_blank", {"on": True}) in scope.calls
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
         assert state.live is False and state.blanked is True
 
     def test_a_blanker_failure_after_a_good_acquire_is_reported(self, fast_pause):
-        scope = StubScope(raises_on="set_beam_blank")
+        scope = StubScope(raises_on="set_beam_blanked")
         state = fast_pause._LoopState()
         link = StubRelay()
         view = _View()
@@ -1827,7 +1827,7 @@ class TestLiveLoop:
         attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
                max_seconds=0.5, poll_wait=0.0, publish_stage=False)
 
-        blanks = [kw["on"] for name, kw in scope.calls if name == "set_beam_blank"]
+        blanks = [kw["on"] for name, kw in scope.calls if name == "set_beam_blanked"]
         assert blanks == [True, False]  # blanked by the acquire, undone by the resume
         assert [r[1] for r in relay.results] == ["done", "done"]
         # Scanning again: more frames than the two the acquire accounted for.
@@ -1840,7 +1840,7 @@ class TestLiveLoop:
                max_seconds=0.4, poll_wait=0.0, publish_stage=False)
 
         assert scope.frames == 1  # the one taken before the command arrived
-        assert ("set_beam_blank", {"on": True}) in scope.calls
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
         assert relay.results[0] == ("cmd_1", "done", None)
 
     def test_resuming_an_unblanked_beam_does_not_touch_the_blanker(self, fast_pause):
@@ -1855,7 +1855,7 @@ class TestLiveLoop:
         attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
                max_seconds=0.6, poll_wait=0.0, publish_stage=False)
 
-        blanks = [kw["on"] for name, kw in scope.calls if name == "set_beam_blank"]
+        blanks = [kw["on"] for name, kw in scope.calls if name == "set_beam_blanked"]
         assert blanks == [True, False]  # the pause, then the manual unblank
         assert [r[1] for r in relay.results] == ["done"] * 3
 

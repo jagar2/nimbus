@@ -29,6 +29,9 @@ class _Scope:
         self._df = float(df)
         return self._df
 
+    def get_defocus(self):
+        return self._df
+
     def get_beam_shift(self):
         return dict(self._bs)
 

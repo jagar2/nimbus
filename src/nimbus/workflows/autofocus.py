@@ -4,11 +4,16 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
-from scipy.signal import argrelextrema
-from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Matern
 
+from .._optional import missing
 from ..microscopes.types import HAADFFrame
+
+try:
+    from scipy.signal import argrelextrema
+    from sklearn.gaussian_process import GaussianProcessRegressor
+    from sklearn.gaussian_process.kernels import ConstantKernel, Matern
+except ImportError as exc:  # pragma: no cover - covered by a sys.modules test
+    raise missing("Autofocus", exc) from exc
 
 
 class _Focusable(Protocol):

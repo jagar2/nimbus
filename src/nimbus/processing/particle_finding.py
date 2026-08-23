@@ -6,10 +6,16 @@ PR 3 with light cleanup (variable shadowing in ``find_centers_of_mass``).
 
 from __future__ import annotations
 
-import cv2
 import numpy as np
-from scipy.ndimage import center_of_mass
-from skimage.feature import blob_log
+
+from .._optional import missing
+
+try:
+    import cv2
+    from scipy.ndimage import center_of_mass
+    from skimage.feature import blob_log
+except ImportError as exc:  # pragma: no cover - covered by a sys.modules test
+    raise missing("Particle finding", exc) from exc
 
 
 class ParticleFinding:

@@ -1,0 +1,553 @@
+"""Frozen, versioned conventions: reference frames, and sample identity.
+
+Two kinds of thing live here, and they are together deliberately: both are
+*conventions* that downstream archives depend on, and both must be versioned as
+one unit so a later correction is detectable rather than silent.
+
+Field names mirror the ratified NeXus ``NXem`` application definition
+(``pynxtools`` 0.15.0, ``definitions/applications/NXem.nxdl.xml``) rather than
+inventing a parallel vocabulary — ``consistent_rotations`` for the rotation
+conventions, and the ``NXcoordinate_system`` field shape for reference frames.
+That way the Phase 2B writer maps these straight across.
+
+Values are keyed per vendor from the start. Only ``tfs`` is populated; a second
+vendor adds a key rather than requiring surgery here.
+
+**What this module can and cannot assert.** The values below are derived from
+the code as it stands (``microscopes/geometry.py``, ``microscopes/tfs/base.py``)
+and the accompanying test proves the code is *internally* consistent with them.
+It does **not** prove they match the physical instrument — only a commanded
+shift on real hardware can do that. Entries that could not be determined from
+the source are marked ``UNVERIFIED`` and must be resolved on the microscope.
+Do not "tidy" an ``UNVERIFIED`` into a concrete value without that measurement.
+
+**What does NOT belong here — three lifetimes, kept apart deliberately.**
+
+1. *Convention semantics* (this module): what the mapping means — axis
+   assignment, origin, the rotation-convention vocabulary. Properties of the
+   **code**, identical at every installation. Changing one is a
+   ``CONVENTIONS_VERSION`` bump. **Installing a new microscope does not edit
+   this file.**
+2. *Per-instrument-model facts*: ``HAADF_ROT90_K``, magnification lists and
+   similar already live as class constants on the concrete client, e.g.
+   ``microscopes/tfs/themis.py::ThemisMicroscope``. A new instrument is a new
+   subclass. This module **reads** those off the microscope at snapshot time
+   rather than restating them, because a restated constant is one that can
+   silently disagree.
+3. *Per-instrument-instance state*: pixel-size calibration and its date, scan
+   rotation, and everything else that changes when someone recalibrates.
+   That is acquisition state, captured per acquisition by
+   ``metadata/snapshot.py`` — **not** frozen here. Freezing it would mean a
+   recalibration either goes unrecorded or forces a version bump of something
+   that did not change.
+
+The only site-scoped values here are ``INSTITUTE_CODE`` and
+``MATERIAL_VOCABULARY``, marked as such below.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timezone
+from typing import Final
+
+# =========================================================================
+#  SITE CONFIGURATION — the only two values to change at a new installation
+# =========================================================================
+#
+#  Everything else in this module describes how the *code* behaves and is the
+#  same at every site. These two describe the *lab*.
+#
+#  Deploying nimbus at another institute or microscopy facility:
+#
+#    1. Set INSTITUTE_CODE to that facility's short code.
+#    2. Replace MATERIAL_VOCABULARY with the materials that lab actually works
+#       on. Do not simply extend this list — it is ours, and inheriting it
+#       would make another lab's archives claim materials nobody there studies.
+#
+#  Both are validated at import (see _check_site_configuration below), so a
+#  malformed edit fails immediately rather than at the first acquisition.
+#
+#  Changing INSTITUTE_CODE does NOT rewrite existing sample ids: identifiers
+#  already minted keep the old code, which is correct — they were prepared at
+#  the old institute. Do not retrofit them.
+#
+#  Installing a new *microscope* changes neither of these. That is a new
+#  client subclass; see the lifetime note in the module docstring above.
+
+#: Short, stable code for the institute or facility operating this instance.
+#: Institute-level rather than group or project: those get renamed and
+#: reorganised, institutes do not. Must satisfy Kadi's identifier rule.
+INSTITUTE_CODE: Final[str] = "fkf"  # Max Planck Institute for Solid State Research
+
+#: Controlled vocabulary for the material token, validated at acquisition time
+#: so a typo fails fast instead of silently minting a new material. Adding a
+#: material is a deliberate edit, which is the point — a free-form token drifts
+#: (tio2 / TiO2 / titania / tio2-anatase) and makes the archive un-greppable
+#: within a year. Grows with the lab's work; unrelated to which microscopes are
+#: installed.
+MATERIAL_VOCABULARY: Final[frozenset[str]] = frozenset(
+    {
+        "tio2",
+        "au",
+        "aupd",
+        "si",
+        "sio2",
+        "steel",
+        "test",  # for mock runs and test fixtures; never real data
+    }
+)
+
+# ================== end of site configuration ============================
+
+
+CONVENTIONS_VERSION: Final[str] = "nimbus.conventions/v1"
+
+#: Marker for a value that cannot be established off-hardware. Resolving these
+#: is a Phase 3B deliverable; a value here is a question, not a fact.
+UNVERIFIED: Final[str] = "UNVERIFIED"
+
+
+# --- sample identity -----------------------------------------------------
+#
+# Format: <institute>-<material>-<yyyymmdd>-<nn>   e.g. fkf-tio2-20260808-01
+#
+# Sub-samples append a hierarchical suffix: ``-l3`` (lamella), ``-g2`` (grid).
+# The date is the sample *preparation* date, not the acquisition date: a sample
+# is measured many times but prepared once, and NXem requires
+# ``preparation_date`` regardless.
+#
+# Two hard external constraints, both verified 2026-08-08:
+#   * Kadi4Mat identifiers match ``^[a-z0-9-_]+$`` and are capped at 50 chars.
+#     Phase 5 derives the Kadi record identifier from this string, so it must
+#     satisfy that regex directly — no lossy normalisation, no collision risk.
+#   * NXem ``identifier_sample`` is NX_CHAR with a free-form ``@type``; we set
+#     ``@type="local"``. It is *not* a human-readable alias — that is ``name``.
+
+# (INSTITUTE_CODE and MATERIAL_VOCABULARY are defined in the SITE
+# CONFIGURATION block at the top of this module.)
+
+#: Budget, not Kadi's limit. Kadi allows 50; Phase 5 appends a run suffix to
+#: build the record identifier, so the sample part must leave room:
+#:
+#:     50 (Kadi cap) - 18 (run suffix, e.g. "-r20260810t143022") = 32
+#:
+#: Set to 24 initially, which was wrong: it rejected legitimate nested
+#: sub-samples such as ``fkf-tio2-20260808-01-g2-l1`` (a lamella cut from a
+#: named grid, 26 chars) and longer material tokens like ``steel``. Caught by
+#: the conventions test rather than by an archive a year from now.
+SAMPLE_ID_MAX_LEN: Final[int] = 32
+
+#: Characters Phase 5 must leave itself for the run part of a record
+#: identifier. Kept explicit so the two numbers cannot drift apart.
+RUN_SUFFIX_BUDGET: Final[int] = 18
+
+#: Kadi4Mat's own rule, reproduced exactly (verified against
+#: ``kadi.lib.validation.validate_identifier``, 2026-08-08).
+_KADI_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-_]+$")
+
+#: Kadi4Mat's hard cap on an identifier. Ours, plus RUN_SUFFIX_BUDGET, must fit.
+KADI_IDENTIFIER_MAX_LEN: Final[int] = 50
+
+#: Structural rule: institute-material-yyyymmdd-nn, plus optional suffixes.
+_SAMPLE_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<institute>[a-z0-9]+)"
+    r"-(?P<material>[a-z0-9]+)"
+    r"-(?P<date>\d{8})"
+    r"-(?P<serial>\d{2})"
+    r"(?P<suffix>(?:-[a-z]\d+)*)$"
+)
+
+#: Value for the NXem ``identifier_sample/@type`` attribute. Becomes ``"IGSN"``
+#: if globally resolvable identifiers are ever minted; older records stay
+#: interpretable because the attribute names the scheme.
+SAMPLE_ID_TYPE: Final[str] = "local"
+
+#: What NXem specifies for a sample with no parent — the literal string.
+NO_PARENT: Final[str] = "None"
+
+
+def validate_sample_id(sample_id: str) -> None:
+    """Raise ``ValueError`` unless *sample_id* satisfies every constraint.
+
+    Checked in this order so the error names the most specific problem:
+    Kadi's character rule, the length budget, the structural format, then the
+    material vocabulary.
+    """
+    if not isinstance(sample_id, str) or not sample_id:
+        raise ValueError("sample_id must be a non-empty string")
+
+    if not _KADI_IDENTIFIER_RE.match(sample_id):
+        raise ValueError(
+            f"sample_id {sample_id!r} is not a valid Kadi identifier: valid are "
+            "lower case alphanumeric characters, hyphens and underscores"
+        )
+
+    if len(sample_id) > SAMPLE_ID_MAX_LEN:
+        raise ValueError(
+            f"sample_id {sample_id!r} is {len(sample_id)} characters; the budget "
+            f"is {SAMPLE_ID_MAX_LEN} so a run suffix still fits Kadi's 50-char cap"
+        )
+
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if match is None:
+        raise ValueError(
+            f"sample_id {sample_id!r} does not match "
+            "<institute>-<material>-<yyyymmdd>-<nn>[-<suffix>], "
+            "e.g. 'fkf-tio2-20260808-01' or 'fkf-tio2-20260808-01-l3'"
+        )
+
+    material = match.group("material")
+    if material not in MATERIAL_VOCABULARY:
+        raise ValueError(
+            f"material {material!r} is not in MATERIAL_VOCABULARY. Add it to "
+            f"{__name__} deliberately rather than passing a free-form token; "
+            f"known materials: {sorted(MATERIAL_VOCABULARY)}"
+        )
+
+    raw_date = match.group("date")
+    try:
+        date(int(raw_date[0:4]), int(raw_date[4:6]), int(raw_date[6:8]))
+    except ValueError as exc:
+        raise ValueError(
+            f"sample_id {sample_id!r} has an invalid preparation date {raw_date!r}"
+        ) from exc
+
+
+def make_sample_id(
+    material: str,
+    preparation_date: date,
+    serial: int,
+    *,
+    institute: str = INSTITUTE_CODE,
+    suffix: str = "",
+) -> str:
+    """Build and validate a sample id.
+
+    ``suffix`` carries the sub-sample part without its leading hyphen, e.g.
+    ``"l3"`` for lamella 3 cut from this sample.
+    """
+    parts = f"{institute}-{material}-{preparation_date:%Y%m%d}-{serial:02d}"
+    if suffix:
+        parts = f"{parts}-{suffix}"
+    validate_sample_id(parts)
+    return parts
+
+
+#: Element symbols for each material token, where the token is an unambiguous
+#: chemical formula. NXem **requires** ``sample/atom_types``, and the sample id
+#: already carries the material — so leaving the field null while the answer sat
+#: in the identifier made every archive fail validation for want of information
+#: it already had.
+#:
+#: Deliberately partial. ``steel`` is an alloy whose composition varies by grade
+#: and ``test`` is not a material at all; neither has an honest expansion, so
+#: neither gets one. A wrong composition in an archive is worse than an absent
+#: one, because nothing downstream can tell it is wrong. Those come from the
+#: sample source or from the operator.
+MATERIAL_ATOM_TYPES: Final[dict[str, tuple[str, ...]]] = {
+    "tio2": ("Ti", "O"),
+    "au": ("Au",),
+    "aupd": ("Au", "Pd"),
+    "si": ("Si",),
+    "sio2": ("Si", "O"),
+}
+
+
+def atom_types_for_sample_id(sample_id: str) -> list[str] | None:
+    """Element symbols implied by the material token, or ``None``.
+
+    ``None`` where the token is not an unambiguous formula — see
+    ``MATERIAL_ATOM_TYPES``. The caller then has to supply it or leave the
+    required field empty, which is the honest pair of options.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if not match:
+        return None
+    symbols = MATERIAL_ATOM_TYPES.get(match.group("material"))
+    return list(symbols) if symbols else None
+
+
+def preparation_date_for_sample_id(sample_id: str) -> str | None:
+    """ISO-8601 preparation date, read out of the sample id.
+
+    The identifier format *defines* its date field as the sample's preparation
+    date — "a sample is measured many times but prepared once" — so this is
+    reading a value that is already there, not inferring one. NXem requires
+    ``sample/preparation_date``, and it was being written as null while the
+    date sat in the identifier three fields away.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if not match:
+        return None
+    raw = match.group("date")
+    try:
+        # Timezone-aware, which NXem requires of every date field: a bare
+        # "2026-08-17" is rejected. The identifier carries a calendar date with
+        # no time, so midnight UTC is the only defensible reading of it - and
+        # it is stated explicitly rather than left to whoever parses the file.
+        return datetime(
+            int(raw[:4]), int(raw[4:6]), int(raw[6:8]), tzinfo=timezone.utc
+        ).isoformat()
+    except ValueError:
+        return None
+
+
+def parent_sample_id(sample_id: str) -> str:
+    """Return the parent of a sub-sample, or ``NO_PARENT`` for a top-level one.
+
+    Feeds NXem ``identifier_parent`` directly, including its convention that a
+    sample with no parent carries the literal string ``"None"``.
+    """
+    validate_sample_id(sample_id)
+    head, _, tail = sample_id.rpartition("-")
+    if re.fullmatch(r"[a-z]\d+", tail):
+        return head
+    return NO_PARENT
+
+
+# --- rotation conventions ------------------------------------------------
+#
+# Mirrors NXem ``consistent_rotations`` (NXparameters). NXem requires all five
+# of these fields when the group is present, so all five are named here even
+# where the answer is currently UNVERIFIED.
+
+ROTATION_CONVENTIONS: Final[dict[str, str]] = {
+    # Whether a positive angle turns counter-clockwise looking down +z.
+    # Not determinable from geometry.py, which only maps pixels to beam
+    # coordinates and never applies a rotation of its own.
+    "rotation_handedness": UNVERIFIED,
+    # Active (rotate the object) vs passive (rotate the frame).
+    "rotation_convention": UNVERIFIED,
+    "euler_angle_convention": UNVERIFIED,
+    "axis_angle_convention": UNVERIFIED,
+    "sign_convention": UNVERIFIED,
+}
+
+
+# --- reference frames, per vendor ----------------------------------------
+#
+# Field names follow NXcoordinate_system: type, origin, x/y/z and the matching
+# *_direction fields. ``rot90_k`` and the scan-rotation entries have no
+# NXcoordinate_system equivalent and are carried alongside; the Phase 2B writer
+# puts those in an NXcollection rather than inventing NXem field names for them.
+
+TFS_BEAM_FRAME: Final[dict[str, object]] = {
+    "type": "cartesian",
+    # geometry.py:44-45 subtracts rows/2 and cols/2, so the origin is the
+    # image centre, not a corner.
+    "origin": "image_centre",
+    # geometry.py:44 — beam_x_m is computed from the ROW index.
+    "x": "row",
+    "x_direction": UNVERIFIED,
+    # geometry.py:45 — beam_y_m is computed from the COLUMN index.
+    "y": "col",
+    "y_direction": UNVERIFIED,
+    "z": "beam",
+    "z_direction": UNVERIFIED,
+    # NOTE on what is deliberately absent here.
+    #
+    # rot90_k is NOT recorded in this block. It is a per-instrument-model
+    # constant (``ThemisMicroscope.HAADF_ROT90_K``), and restating it here
+    # would create a second source of truth that can silently disagree with
+    # the client actually rotating the array. ``rot90_k_for(microscope)``
+    # below reads it off the instrument instead; the snapshot records the
+    # value it read.
+    #
+    # scan rotation is also NOT here: it is instrument *state* that changes
+    # between acquisitions, so it belongs in the per-acquisition snapshot, not
+    # in a frozen block. No TFS getter exists yet (Phase 1 item 2 adds one).
+    #
+    # Three things share the word "rotation" and must not be conflated:
+    #   * scan rotation      - instrument state, per acquisition
+    #   * rot90_k            - client-side display rotation of the array
+    #   * rotation_center    - beam-TILT pivot alignment
+    #                          (servers/tfs/themis_server.py), unrelated
+    # Recording one under another's name is the most likely way the frame
+    # silently becomes wrong.
+}
+
+JEOL_BEAM_FRAME: Final[dict[str, object]] = {
+    # Structurally identical to TFS, and not by assumption: both vendors reach
+    # beam coordinates through the same helper, geometry.pixel_to_beam_position_m,
+    # so origin and axis assignment are properties of that function rather than
+    # of either instrument. Restating them per vendor keeps the archive
+    # self-describing without implying they were measured separately.
+    "type": "cartesian",
+    "origin": "image_centre",
+    "x": "row",
+    "x_direction": UNVERIFIED,
+    "y": "col",
+    "y_direction": UNVERIFIED,
+    "z": "beam",
+    "z_direction": UNVERIFIED,
+    # MEASURED on the JEM-F200, 2026-08-17, and recorded because it is the one
+    # spatial relation that has been established on this instrument rather than
+    # inherited from the code. Two acquisitions either side of a commanded
+    # stage move, correlated: the image content shifted purely along columns
+    # with a row component of exactly zero, repeated at two step sizes.
+    #
+    # This constrains the STAGE-to-image relation. It does NOT settle
+    # x_direction/y_direction above, which describe the BEAM-to-image relation
+    # used for parking — a different mapping, through the scan generator rather
+    # than the specimen holder, and not measurable by moving the stage. Keeping
+    # them UNVERIFIED while this is known is the honest position, not an
+    # oversight.
+    "stage_x_axis_in_image": "col",
+    "stage_x_sign_in_image": "+",
+    "stage_axis_measured": "2026-08-17, phase/NCC correlation across a "
+                           "commanded stage displacement",
+}
+
+VENDOR_FRAMES: Final[dict[str, dict[str, object]]] = {
+    "tfs": {
+        "beam_frame": TFS_BEAM_FRAME,
+        "rotation_conventions": ROTATION_CONVENTIONS,
+    },
+    "jeol": {
+        "beam_frame": JEOL_BEAM_FRAME,
+        "rotation_conventions": ROTATION_CONVENTIONS,
+    },
+}
+
+#: Microscope class attribute naming its vendor, and the fallback.
+#:
+#: Before this existed every experiment took the ``vendor="tfs"`` default, so a
+#: JEOL acquisition would have been archived under the TFS convention block —
+#: recording sign conventions that were never measured on it, in a field
+#: nothing downstream could check. The clients now declare what they are.
+VENDOR_ATTRIBUTE: Final[str] = "VENDOR"
+DEFAULT_VENDOR: Final[str] = "tfs"
+
+
+def model_for(microscope: object) -> str:
+    """Which instrument model this is, for NXem ``fabrication/model``.
+
+    NXem **requires** the field, and until 2026-08-17 nothing populated it:
+    ``build.py`` read ``snapshot["instrument_model"]`` and no snapshot ever set
+    it, so every archive this package has produced — both vendors — declared
+    its instrument as ``"unknown"``. A required identity field, filled with a
+    placeholder, in files whose whole purpose is to stay interpretable.
+
+    JEOL carries the answer already, in the ``ModelSpec`` the client is
+    verified against on connect; others declare ``MODEL_NAME``. Anything that
+    declares neither stays ``"unknown"`` rather than being guessed, since a
+    wrong model in an archive is worse than an absent one.
+    """
+    spec = getattr(microscope, "MODEL", None)
+    name = getattr(spec, "name", None)
+    if name:
+        return str(name)
+    return str(getattr(microscope, "MODEL_NAME", "unknown"))
+
+
+def vendor_for(microscope: object) -> str:
+    """Which convention block describes this microscope.
+
+    Falls back to ``tfs`` for anything that does not declare itself — the mock
+    included, since it emulates a TFS-shaped instrument and every existing
+    archive was written under that block.
+    """
+    return str(getattr(microscope, VENDOR_ATTRIBUTE, DEFAULT_VENDOR))
+
+#: Where a pixel-size calibration came from. This is *not* a frozen constant —
+#: it is per-instrument state recorded at acquisition time, because a
+#: recalibration must be visible in the archive without bumping
+#: CONVENTIONS_VERSION. ``pixel_size_m`` converts pixels to metres in
+#: geometry.py, in workflows/stage_alignment.py and in every saved archive, so
+#: every spatial quantity inherits it; an archive meant for reuse years later
+#: cannot leave it unattributed.
+PIXEL_CALIBRATION_SOURCES: Final[frozenset[str]] = frozenset(
+    {
+        "vendor_reported",  # taken from the instrument/TIA as-is
+        "measured",  # established against a calibration standard
+        "unknown",
+    }
+)
+
+
+def _check_site_configuration() -> None:
+    """Validate the SITE CONFIGURATION block at import.
+
+    Runs at import rather than at first acquisition on purpose: someone
+    deploying at a new institute finds out immediately, not after a run has
+    produced identifiers Kadi will later refuse.
+    """
+    if not _KADI_IDENTIFIER_RE.match(INSTITUTE_CODE):
+        raise ValueError(
+            f"INSTITUTE_CODE {INSTITUTE_CODE!r} is not a valid Kadi identifier: "
+            "valid are lower case alphanumeric characters, hyphens and "
+            "underscores. See the SITE CONFIGURATION block in "
+            f"{__name__}."
+        )
+    if "-" in INSTITUTE_CODE:
+        raise ValueError(
+            f"INSTITUTE_CODE {INSTITUTE_CODE!r} must not contain a hyphen: it "
+            "would be ambiguous with the field separator in "
+            "<institute>-<material>-<yyyymmdd>-<nn>."
+        )
+    if not MATERIAL_VOCABULARY:
+        raise ValueError(
+            "MATERIAL_VOCABULARY is empty; no sample id can be minted. See the "
+            f"SITE CONFIGURATION block in {__name__}."
+        )
+    for material in MATERIAL_VOCABULARY:
+        if not _KADI_IDENTIFIER_RE.match(material) or "-" in material:
+            raise ValueError(
+                f"material {material!r} in MATERIAL_VOCABULARY must be lower "
+                "case alphanumeric with no hyphen."
+            )
+
+
+_check_site_configuration()
+
+
+def rot90_k_for(microscope: object) -> int:
+    """Display rotation the *microscope* is configured to apply.
+
+    **Prefer ``frame.rot90_k``.** The rotation is baked into the pixel array at
+    acquire time, so the frame is the thing that knows; asking the instrument
+    afterwards gives the wrong answer for any frame that was saved, passed
+    between clients, or acquired before a reconfiguration.
+
+    This remains only for the case where no frame exists yet — e.g. reporting
+    the configured value in a pre-acquisition snapshot. If you have a
+    ``HAADFFrame``, use its field.
+    """
+    return int(getattr(microscope, "HAADF_ROT90_K", 0))
+
+
+def conventions_for(vendor: str) -> dict[str, object]:
+    """Return the frozen convention block for *vendor*.
+
+    Raises ``KeyError`` with the known vendors rather than returning a silent
+    default: an acquisition recorded under the wrong frame is worse than one
+    that refuses to start.
+    """
+    try:
+        block = VENDOR_FRAMES[vendor]
+    except KeyError:
+        raise KeyError(
+            f"no conventions recorded for vendor {vendor!r}; "
+            f"known vendors: {sorted(VENDOR_FRAMES)}"
+        ) from None
+    return {"conventions_version": CONVENTIONS_VERSION, "vendor": vendor, **block}
+
+
+def unverified_fields(vendor: str) -> list[str]:
+    """List the dotted paths still marked ``UNVERIFIED`` for *vendor*.
+
+    Used by the acquisition snapshot to record honestly what is not yet known,
+    and by Phase 3B as its worklist.
+    """
+    out: list[str] = []
+
+    def walk(node: object, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                walk(value, f"{path}.{key}" if path else str(key))
+        elif node == UNVERIFIED:
+            out.append(path)
+
+    walk(VENDOR_FRAMES[vendor], "")
+    return sorted(out)

@@ -21,7 +21,7 @@ def test_call_raises_on_server_error():
     mic = TFSMicroscopeBase(_FakeTransport(
         {"reply_message": "error: RuntimeError('Axis A is not idle')", "reply_data": None}
     ))
-    with pytest.raises(RuntimeError, match="themis_server rejected 'get_stage_pos'"):
+    with pytest.raises(RuntimeError, match="instrument server rejected 'get_stage_pos'"):
         mic.get_stage_position()
 
 
