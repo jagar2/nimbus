@@ -51,8 +51,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
+
+from ..microscopes.capabilities import EDSMapper, EDSSpectrometer, STEMImager
+from ..microscopes.geometry import pixel_to_beam_position_m
 from ..microscopes.tfs.transport import InstrumentBusyError
-from .control import is_number, validate_params
+from .control import is_number, normalize_roi, scan_shape_for, validate_params
 from .publisher import DEFAULT_ADDRESS, CompanionView
 from .tokens import KERNEL_TOKEN_HEADER, read_kernel_token
 
@@ -103,6 +107,26 @@ _BUSY_HOLDER = re.compile(r"(?:in use|held) by '([^']+)'")
 NOT_ARCHIVED_REASON = (
     "not archived — attend() was started without a sample_id"
 )
+
+# EDS refuses outright where acquire_frame merely degrades: a spectrum or
+# map with no sample identity is exactly the unarchived orphan the runs
+# machinery exists to prevent, and minutes of dose deserve a record.
+EDS_NEEDS_SAMPLE_ID_REASON = (
+    "refused — attend() was started without a sample_id, and an EDS study is "
+    "archived by definition"
+)
+
+# Pixel coordinates mean nothing without the frame they were clicked on —
+# its shape, pixel size and rotation are the conversion to metres.
+NO_FRAME_REASON = (
+    "no frame to aim at — the live view has not published one yet"
+)
+
+# Taken verbatim from the experiments' own defaults. 50 s of beam on one
+# spot is a real dose commitment for one click — the browser shows the
+# dwell before arming, and the operator owns the number.
+DEFAULT_POINT_EDS_DWELL_S = 50.0
+DEFAULT_MAP_EDS_DWELL_S = 1.0
 
 
 class KernelRelay:
@@ -255,15 +279,21 @@ class KernelRelay:
 def probe_capabilities(microscope: Any) -> dict[str, bool]:
     """What this microscope client can do, as the browser needs to know it.
 
-    ``hasattr`` only: the alternative is a probe call per capability at loop
+    Shape checks only — ``hasattr``, plus ``isinstance`` against the
+    runtime-checkable EDS Protocols, which for single-method protocols is
+    the same check with a name. The alternative is a probe call per capability at loop
     start, and calling the beam blanker to find out whether it exists is not a
     reasonable thing to do to someone's sample. A method that exists but whose
     server route does not will surface as a command error instead — visible,
     and one command late rather than never.
     """
+    images = isinstance(microscope, STEMImager)
+    spectra = isinstance(microscope, EDSSpectrometer)
     return {
         "beam_blank": callable(getattr(microscope, "set_beam_blanked", None)),
         "mag_read": callable(getattr(microscope, "get_stem_magnification", None)),
+        "eds_point": images and spectra,
+        "eds_map": isinstance(microscope, EDSMapper) or (images and spectra),
     }
 
 
@@ -474,7 +504,7 @@ def attend(
                     microscope, view, link, dwell=dwell, shape=shape,
                     offset=offset, caps=caps, state=state, budget=budget,
                     t0=t0, poll_wait=poll_wait, caps_unheard=caps_unheard,
-                    sample_id=sample_id, data_root=data_root,
+                    sample_id=sample_id, data_root=data_root, frame=frame,
                 )
             if state.live != announced_live:
                 # A command flipped it; the browser hears about it before the
@@ -513,6 +543,7 @@ def _relay_once(
     caps_unheard: bool,
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    frame: Any = None,
 ) -> tuple[bool, bool]:
     """One poll-and-execute pass. Returns ``(still relaying, caps unheard)``.
 
@@ -561,7 +592,7 @@ def _relay_once(
             continue
         _run_one(microscope, view, link, row, dwell=dwell, shape=shape,
                  offset=offset, caps=caps, state=state, sample_id=sample_id,
-                 data_root=data_root)
+                 data_root=data_root, frame=frame)
     return True, caps_unheard
 
 
@@ -646,6 +677,7 @@ def _run_one(
     state: "_LoopState",
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    frame: Any = None,
 ) -> None:
     """Execute one command row and report the outcome.
 
@@ -666,6 +698,7 @@ def _run_one(
         status, reason = _dispatch(
             microscope, view, row, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+            frame=frame,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -709,6 +742,7 @@ def _dispatch(
     state: "_LoopState",
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    frame: Any = None,
 ) -> tuple[str, Optional[str]]:
     """Map one command row onto microscope calls. Raises on instrument errors;
     the caller turns those into ``status: 'error'`` — except
@@ -728,8 +762,8 @@ def _dispatch(
     if not isinstance(params, dict):
         params = {}
     if kind not in ("move_stage_by", "move_stage_z", "change_defocus",
-                    "add_beam_shift", "acquire_frame", "set_blank",
-                    "set_live", "restore_bookmark"):
+                    "add_beam_shift", "acquire_frame", "point_eds", "eds_map",
+                    "set_blank", "set_live", "restore_bookmark"):
         return "rejected", f"unknown command kind {kind!r}"
     bad = validate_params(str(kind), params)
     if bad is not None:
@@ -754,6 +788,22 @@ def _dispatch(
         return "done", _acquire_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+        )
+    elif kind == "point_eds":
+        if not caps.get("eds_point"):
+            return "rejected", "this microscope client has no EDS spectrometer"
+        return _point_eds_on_request(
+            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+            caps=caps, state=state, frame=frame, sample_id=sample_id,
+            data_root=data_root,
+        )
+    elif kind == "eds_map":
+        if not caps.get("eds_map"):
+            return "rejected", "this microscope client cannot acquire an EDS map"
+        return _eds_map_on_request(
+            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+            caps=caps, state=state, frame=frame, sample_id=sample_id,
+            data_root=data_root,
         )
     elif kind == "set_blank":
         if not caps.get("beam_blank"):
@@ -857,6 +907,201 @@ def _acquire_on_request(
         # only the commanded one is labelled with the override.
         view.dwell_us = previous
     return archived
+
+
+def _point_eds_on_request(
+    microscope: Any,
+    view: CompanionView,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    frame: Any = None,
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+) -> tuple[str, Optional[str]]:
+    """One spectrum at the clicked pixel, archived as a run.
+
+    The click converts to metres from the PUBLISHED frame's geometry —
+    shape, pixel size, ``rot90_k`` — because rotation is a property of the
+    array the operator saw, not of the client. Pause-then-blank discipline
+    and busy handling follow :func:`_acquire_on_request`; the survey HAADF
+    the experiment takes is published so the view is not left stale.
+    """
+    if sample_id is None:
+        return "rejected", EDS_NEEDS_SAMPLE_ID_REASON
+    if frame is None:
+        return "rejected", NO_FRAME_REASON
+    state.live = False
+    state.busy = None
+    x_px = float(params["x_px"])
+    y_px = float(params["y_px"])
+    eds_dwell = params.get("eds_dwell_s")
+    eds_dwell = (
+        DEFAULT_POINT_EDS_DWELL_S if eds_dwell is None else float(eds_dwell)
+    )
+    note = params.get("note")
+    note = note if isinstance(note, str) and note.strip() else None
+    beam_position_m = _beam_position_m(frame, x_px, y_px)
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    try:
+        from ..experiments.point_eds import run_point_eds
+
+        result = run_point_eds(
+            microscope,
+            sample_id=sample_id,
+            note=note,
+            beam_position_m=beam_position_m,
+            haadf_dwell=dwell,
+            shape=shape,
+            offset=offset,
+            eds_dwell=eds_dwell,
+            data_root=data_root,
+            run_id=run_id,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        _blank_quietly(microscope, caps, state)
+        raise
+    _blank(microscope, caps, state)
+    view.publish_frame(result.haadf, title="attend · point EDS")
+    view.publish_state(
+        "eds_spectrum",
+        run_id=run_id,
+        x_px=x_px,
+        y_px=y_px,
+        eds_dwell_s=eds_dwell,
+        counts=_counts(getattr(result.eds, "counts", ())),
+        energy_start_ev=_energy(getattr(result.eds, "offset_ev", None)),
+        energy_per_channel_ev=_energy(
+            getattr(result.eds, "dispersion_ev", None)
+        ),
+    )
+    return "done", f"archived as run {run_id}"
+
+
+def _eds_map_on_request(
+    microscope: Any,
+    view: CompanionView,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    frame: Any = None,
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+) -> tuple[str, Optional[str]]:
+    """One EDS map, archived as a run; blocks the loop while it runs.
+
+    Single-threaded on purpose — the "running" state message published
+    before the acquisition and the audit row's executing status are the
+    whole progress story, and the staleness ladder says why frames paused.
+    """
+    if sample_id is None:
+        return "rejected", EDS_NEEDS_SAMPLE_ID_REASON
+    if frame is None:
+        return "rejected", NO_FRAME_REASON
+    state.live = False
+    state.busy = None
+    x0_px, y0_px, x1_px, y1_px = normalize_roi(params)
+    rows, cols = scan_shape_for(params)
+    eds_dwell = params.get("eds_dwell_s")
+    eds_dwell = (
+        DEFAULT_MAP_EDS_DWELL_S if eds_dwell is None else float(eds_dwell)
+    )
+    note = params.get("note")
+    note = note if isinstance(note, str) and note.strip() else None
+    # ASPIRATIONAL: neither map mechanism crops to the ROI today — the
+    # rastered grid spans the whole HAADF and the server ignores offset —
+    # so the acquisition covers the full field of view. The centre is
+    # passed anyway and the corners ride the done message, recording the
+    # operator's intent for when the server honours offset.
+    roi_offset_m = _beam_position_m(
+        frame, (x0_px + x1_px) / 2.0, (y0_px + y1_px) / 2.0
+    )
+    method = "native" if isinstance(microscope, EDSMapper) else "rastered"
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    view.publish_state(
+        "eds_map",
+        status="running",
+        scan_w=cols,
+        scan_h=rows,
+        eta_s=cols * rows * eds_dwell,
+    )
+    try:
+        from ..experiments.eds_map import run_eds_map
+
+        eds_map = run_eds_map(
+            microscope,
+            sample_id=sample_id,
+            note=note,
+            method=method,
+            scan_shape=(rows, cols),
+            eds_dwell=eds_dwell,
+            haadf_dwell=dwell,
+            haadf_shape=shape,
+            offset=roi_offset_m,
+            data_root=data_root,
+            run_id=run_id,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        _blank_quietly(microscope, caps, state)
+        raise
+    _blank(microscope, caps, state)
+    view.publish_frame(eds_map.haadf, title="attend · EDS map survey")
+    view.publish_state(
+        "eds_map",
+        status="done",
+        run_id=run_id,
+        scan_w=cols,
+        scan_h=rows,
+        total_counts=_total_counts(eds_map),
+        x0_px=x0_px,
+        y0_px=y0_px,
+        x1_px=x1_px,
+        y1_px=y1_px,
+    )
+    return "done", f"archived as run {run_id}"
+
+
+def _beam_position_m(frame: Any, x_px: float, y_px: float) -> tuple[float, float]:
+    return pixel_to_beam_position_m(
+        (int(round(y_px)), int(round(x_px))),
+        tuple(int(n) for n in frame.image.shape),
+        float(frame.pixel_size_m),
+        rot90_k=int(getattr(frame, "rot90_k", 0) or 0),
+    )
+
+
+def _counts(values: Any) -> list[int]:
+    return np.asarray(values).ravel().round().astype(np.int64).tolist()
+
+
+def _total_counts(eds_map: Any) -> list[int]:
+    cube = np.asarray(eds_map.cube)
+    return cube.sum(axis=-1).round().astype(np.int64).ravel().tolist()
+
+
+def _energy(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _blank(microscope: Any, caps: dict[str, bool], state: "_LoopState") -> None:

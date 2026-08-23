@@ -17,6 +17,18 @@ import {
   type Mask,
   type PromptPoint,
 } from '../segment';
+import {
+  beginRoi,
+  canMapNow,
+  canPointNow,
+  edsState,
+  endRoi,
+  requestPointEds,
+  updateRoi,
+  useEds,
+  type EdsRoi,
+  type PendingPoint,
+} from '../eds';
 import { renderFrame } from './render';
 import { scaleBar } from './scalebar';
 import { formatAge, useFrameAge } from './staleness';
@@ -44,6 +56,9 @@ const SAM2_HUE = '#14bbc2'; // oklch(0.72 0.12 200)
 const POSITIVE_POINT = '#9792ec'; // --accent
 const NEGATIVE_POINT = '#f47b74'; // --stale
 const PLATE_INK = '#f4f2fb';
+// Alias, not a copy: canvas cannot parse oklch(), so the accent token lives
+// here once as sRGB — if the token moves, both uses move together.
+const EDS_ACCENT = POSITIVE_POINT;
 
 interface View {
   zoom: number;
@@ -174,6 +189,81 @@ function drawOverlay(
   }
 }
 
+function roundedPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function drawEdsOverlay(
+  canvas: HTMLCanvasElement,
+  srcW: number,
+  srcH: number,
+  roi: EdsRoi | null,
+  point: PendingPoint | null,
+  unit: number,
+): void {
+  if (canvas.width !== srcW) canvas.width = srcW;
+  if (canvas.height !== srcH) canvas.height = srcH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, srcW, srcH);
+
+  if (roi) {
+    const x = Math.min(roi.x0, roi.x1);
+    const y = Math.min(roi.y0, roi.y1);
+    const w = Math.abs(roi.x1 - roi.x0);
+    const h = Math.abs(roi.y1 - roi.y0);
+    ctx.save();
+    ctx.setLineDash([5 * unit, 4 * unit]);
+    ctx.lineWidth = 1.5 * unit;
+    ctx.strokeStyle = EDS_ACCENT;
+    roundedPath(ctx, x, y, w, h, 2 * unit);
+    ctx.stroke();
+    ctx.restore();
+
+    const fontPx = 9.5 * unit;
+    ctx.font = `600 ${fontPx}px ui-monospace, monospace`;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = EDS_ACCENT;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+    ctx.shadowBlur = 4 * unit;
+    ctx.fillText('EDS ROI', x, Math.max(fontPx, y - 4 * unit));
+    ctx.shadowBlur = 0;
+  }
+
+  if (point) {
+    const r = 6 * unit;
+    ctx.lineWidth = 1.5 * unit;
+    ctx.strokeStyle = EDS_ACCENT;
+    ctx.beginPath();
+    ctx.arc(point.x + 0.5, point.y + 0.5, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(point.x + 0.5 - r * 2, point.y + 0.5);
+    ctx.lineTo(point.x + 0.5 - r * 0.55, point.y + 0.5);
+    ctx.moveTo(point.x + 0.5 + r * 0.55, point.y + 0.5);
+    ctx.lineTo(point.x + 0.5 + r * 2, point.y + 0.5);
+    ctx.moveTo(point.x + 0.5, point.y + 0.5 - r * 2);
+    ctx.lineTo(point.x + 0.5, point.y + 0.5 - r * 0.55);
+    ctx.moveTo(point.x + 0.5, point.y + 0.5 + r * 0.55);
+    ctx.lineTo(point.x + 0.5, point.y + 0.5 + r * 2);
+    ctx.stroke();
+  }
+}
+
 /**
  * LIVE / PAUSED — the only control in the header, and the one place the app says
  * out loud whether the beam is on the sample.
@@ -233,9 +323,11 @@ export default function Viewport() {
   const { ageSec, level } = useFrameAge();
 
   const seg = useSegment();
+  const eds = useEds();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
+  const edsRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const squareRef = useRef<HTMLDivElement | null>(null);
 
@@ -249,6 +341,7 @@ export default function Viewport() {
   // changes every render is read through a ref rather than a dependency.
   const segRef = useRef(seg);
   segRef.current = seg;
+  const roiDragRef = useRef(false);
   const shapeRef = useRef<[number, number] | null>(null);
   shapeRef.current = frame ? frame.meta.shape : null;
 
@@ -295,6 +388,14 @@ export default function Viewport() {
       seg.frameId === null || seg.frameId === frame.meta.frameId,
     );
   }, [frame, seg.masks, seg.points, seg.frameId, boxWidth, view.zoom]);
+
+  useEffect(() => {
+    const canvas = edsRef.current;
+    if (!canvas || !frame) return;
+    const [h, w] = frame.meta.shape;
+    const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
+    drawEdsOverlay(canvas, w, h, eds.drawing ?? eds.roi, eds.pending, unit);
+  }, [frame, eds.drawing, eds.roi, eds.pending, boxWidth, view.zoom]);
 
   // Track the on-screen size of the image box so the scale bar is honest.
   useLayoutEffect(() => {
@@ -366,8 +467,51 @@ export default function Viewport() {
     return [Math.floor(x), Math.floor(y)];
   }, []);
 
+  const toSourcePixelClamped = useCallback(
+    (clientX: number, clientY: number): [number, number] | null => {
+      const square = squareRef.current;
+      const shape = shapeRef.current;
+      if (!square || !shape) return null;
+      const rect = square.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const [srcH, srcW] = shape;
+      const v = viewRef.current;
+
+      const mx = clientX - (rect.left + rect.width / 2);
+      const my = clientY - (rect.top + rect.height / 2);
+      const ux = (mx - v.panX) / v.zoom + rect.width / 2;
+      const uy = (my - v.panY) / v.zoom + rect.height / 2;
+
+      const x = (ux / rect.width) * srcW;
+      const y = (uy / rect.height) * srcH;
+      return [
+        Math.min(srcW, Math.max(0, Math.round(x))),
+        Math.min(srcH, Math.max(0, Math.round(y))),
+      ];
+    },
+    [],
+  );
+
   const onPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+
+    const mode = edsState().mode;
+
+    if (mode === 'point') {
+      const at = toSourcePixel(e.clientX, e.clientY);
+      if (at && canPointNow()) requestPointEds(at[0], at[1]);
+      return;
+    }
+
+    if (mode === 'map') {
+      if (!canMapNow()) return;
+      const at = toSourcePixelClamped(e.clientX, e.clientY);
+      if (!at) return;
+      beginRoi(at[0], at[1]);
+      roiDragRef.current = true;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
 
     // Segment mode owns the left button: a click places a prompt, and panning
     // is off for as long as it is on, so a click can never be half a drag.
@@ -382,9 +526,14 @@ export default function Viewport() {
     dragRef.current = { x: e.clientX, y: e.clientY, panX: current.panX, panY: current.panY };
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
-  }, [toSourcePixel]);
+  }, [toSourcePixel, toSourcePixelClamped]);
 
   const onPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (roiDragRef.current) {
+      const at = toSourcePixelClamped(e.clientX, e.clientY);
+      if (at) updateRoi(at[0], at[1]);
+      return;
+    }
     const start = dragRef.current;
     if (!start) return;
     setView((v) => ({
@@ -392,9 +541,17 @@ export default function Viewport() {
       panX: start.panX + (e.clientX - start.x),
       panY: start.panY + (e.clientY - start.y),
     }));
-  }, []);
+  }, [toSourcePixelClamped]);
 
   const endDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (roiDragRef.current) {
+      roiDragRef.current = false;
+      endRoi();
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      return;
+    }
     if (!dragRef.current) return;
     dragRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -406,6 +563,11 @@ export default function Viewport() {
   // Losing the capture (browser gesture, device removal) never fires pointerup,
   // so without this the stage would stay stuck in grabbing mode.
   const onLostCapture = useCallback(() => {
+    if (roiDragRef.current) {
+      roiDragRef.current = false;
+      endRoi();
+      return;
+    }
     if (!dragRef.current) return;
     dragRef.current = null;
     setDragging(false);
@@ -415,7 +577,7 @@ export default function Viewport() {
   // click is just another prompt point and yanking the view out from under the
   // operator mid-prompt would be the opposite of helpful.
   const onDoubleClick = useCallback(() => {
-    if (segRef.current.enabled) return;
+    if (segRef.current.enabled || edsState().mode !== 'off') return;
     setView(FIT);
   }, []);
 
@@ -556,6 +718,7 @@ export default function Viewport() {
         className="vp-stage vp-grab"
         data-dragging={dragging ? 'true' : 'false'}
         data-segment={seg.enabled ? 'true' : 'false'}
+        data-eds={eds.mode}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
@@ -579,6 +742,7 @@ export default function Viewport() {
             {/* Overlay layer: same panned box, same source grid, never part of
                 the image repaint. */}
             <canvas ref={overlayRef} className="vp-overlay-canvas" />
+            <canvas ref={edsRef} className="vp-overlay-canvas vp-eds-canvas" />
           </div>
 
           <div className="vp-ring" data-level={viewLevel} />

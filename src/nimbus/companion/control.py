@@ -59,11 +59,17 @@ COMMAND_KINDS = (
     "change_defocus",
     "add_beam_shift",
     "acquire_frame",
+    "point_eds",
+    "eds_map",
     "set_blank",
     "set_live",
     "restore_bookmark",
 )
-CAPABILITY_FOR: dict[str, str] = {"set_blank": "beam_blank"}
+CAPABILITY_FOR: dict[str, str] = {
+    "set_blank": "beam_blank",
+    "point_eds": "eds_point",
+    "eds_map": "eds_map",
+}
 
 # Numeric parameters per kind: (required, optional). Anything else a caller
 # sends is ignored, but a listed field that is present and not a finite number
@@ -74,6 +80,11 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "change_defocus": (("delta_m",), ()),
     "add_beam_shift": (("dx_m", "dy_m"), ()),
     "acquire_frame": ((), ("dwell_us", "size")),
+    "point_eds": (("x_px", "y_px"), ("eds_dwell_s",)),
+    "eds_map": (
+        ("x0_px", "y0_px", "x1_px", "y1_px"),
+        ("eds_dwell_s", "scan_w", "scan_h"),
+    ),
     "set_blank": ((), ()),
     "set_live": ((), ()),
     # The pose is *not* required here: at intake the browser has only sent a
@@ -97,6 +108,17 @@ RESTORE_POSE_PARAMS = ("x", "y", "z", "alpha", "beta")
 # error one frame later, which is a worse way to learn it.
 DWELL_US_RANGE = (0.1, 64.0)
 FRAME_SIZES = (256, 512, 1024, 2048)
+
+# Dose bounds, same argument as DWELL_US_RANGE: 300 s is already five
+# minutes of beam on one spot, and a map side past 256 at even the minimum
+# dwell is hours nobody should start from a browser click. Below the
+# minima the detector records noise and the run is a wasted archive.
+EDS_POINT_DWELL_RANGE = (0.001, 300.0)
+EDS_MAP_DWELL_RANGE = (0.0001, 60.0)
+SCAN_SIDE_RANGE = (4, 256)
+DEFAULT_SCAN_SIDE = 32
+
+ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
 
 # ``move_stage_by`` with no axis at all is not a move; rejecting it here is
 # cheaper than a round trip that does nothing.
@@ -225,6 +247,36 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"size must be one of {', '.join(str(n) for n in FRAME_SIZES)}, "
                     f"got {size!r}"
                 )
+    if kind in ("point_eds", "eds_map"):
+        low, high = (
+            EDS_POINT_DWELL_RANGE if kind == "point_eds" else EDS_MAP_DWELL_RANGE
+        )
+        if "eds_dwell_s" in params and not (
+            low <= float(params["eds_dwell_s"]) <= high
+        ):
+            return (
+                f"eds_dwell_s must be between {low:g} and {high:g} s, got "
+                f"{params['eds_dwell_s']!r}"
+            )
+    if kind == "eds_map":
+        low, high = SCAN_SIDE_RANGE
+        for field in ("scan_w", "scan_h"):
+            if field not in params:
+                continue
+            side = params[field]
+            if not isinstance(side, int) or isinstance(side, bool):
+                return f"{field} must be an integer, got {side!r}"
+            if not (low <= side <= high):
+                return f"{field} must be between {low} and {high}, got {side!r}"
+        for axis in ("x", "y"):
+            span = abs(
+                float(params[f"{axis}1_px"]) - float(params[f"{axis}0_px"])
+            )
+            if span < 1.0:
+                return (
+                    f"{axis}0_px and {axis}1_px must be at least one pixel "
+                    f"apart, got a span of {span:g}"
+                )
     if kind == "restore_bookmark":
         bookmark_id = params.get("bookmark_id")
         if not isinstance(bookmark_id, str) or not bookmark_id.strip():
@@ -237,6 +289,25 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             if field in params and not is_number(params[field]):
                 return f"{field} must be a finite number, got {params[field]!r}"
     return None
+
+
+def normalize_roi(params: dict[str, Any]) -> tuple[float, float, float, float]:
+    x0, x1 = float(params["x0_px"]), float(params["x1_px"])
+    y0, y1 = float(params["y0_px"]), float(params["y1_px"])
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return x0, y0, x1, y1
+
+
+def scan_shape_for(params: dict[str, Any]) -> tuple[int, int]:
+    width = params.get("scan_w")
+    height = params.get("scan_h")
+    return (
+        DEFAULT_SCAN_SIDE if height is None else int(height),
+        DEFAULT_SCAN_SIDE if width is None else int(width),
+    )
 
 
 def clip_params(params: Any, _depth: int = 0) -> dict[str, Any]:

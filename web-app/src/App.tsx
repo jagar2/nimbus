@@ -4,6 +4,7 @@ import ShortcutOverlay from './ShortcutOverlay';
 import Viewport from './viewport/Viewport';
 import RightRail from './panels/RightRail';
 import AuditLog from './panels/AuditLog';
+import EdsPanel from './panels/EdsPanel';
 import { installKeyboard } from './keyboard';
 import { useAppState } from './store';
 import './shell.css';
@@ -32,6 +33,7 @@ export default function App() {
           <RightRail />
         </aside>
       </main>
+      <EdsPanel />
       <AuditLog />
       {ambient && <div className={ambient} aria-hidden="true" />}
       <ShortcutOverlay />

@@ -296,7 +296,11 @@
 /* Segment mode: the cursor says "this click places a point", because in this
    mode it no longer drags. */
 .vp-grab[data-segment="true"],
-.vp-grab[data-segment="true"][data-dragging="true"] {
+.vp-grab[data-segment="true"][data-dragging="true"],
+.vp-grab[data-eds="point"],
+.vp-grab[data-eds="map"],
+.vp-grab[data-eds="point"][data-dragging="true"],
+.vp-grab[data-eds="map"][data-dragging="true"] {
   cursor: crosshair;
 }
 

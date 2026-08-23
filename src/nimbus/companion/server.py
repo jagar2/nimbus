@@ -100,6 +100,10 @@ DEFAULT_PUBLISHER_TIMEOUT = 15.0
 # Payload sizes the browser can unpack, and the only dtypes we forward.
 ITEMSIZE = {"uint8": 1, "uint16": 2, "int32": 4, "float32": 4, "float64": 8}
 
+# Broadcast but never cached: writing these into last_state would evict
+# the stage pose that stage_pose() and bookmark saves read back.
+UNCACHED_STATE_KINDS = ("eds_spectrum", "eds_map")
+
 log = logging.getLogger("nimbus.companion")
 
 
@@ -572,8 +576,9 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
                 hub.control.set_capabilities(state.get("capabilities"))
             return
         state["type"] = "state"
-        hub.last_state = state
-        hub.last_state_mono = time.monotonic()
+        if kind not in UNCACHED_STATE_KINDS:
+            hub.last_state = state
+            hub.last_state_mono = time.monotonic()
         hub.broadcast_text(state)
     elif topic == b"hello" and len(parts) >= 2:
         info = json.loads(parts[1].decode("utf-8"))

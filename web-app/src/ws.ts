@@ -20,6 +20,7 @@ import {
   type PenKind,
   type TypedArray,
 } from './store';
+import { pushSpectrum, setMapDone, setMapRunning, type EdsRoi, type EdsSpectrum } from './eds';
 
 /**
  * The single WebSocket to the companion process.
@@ -254,6 +255,82 @@ export function toBookmarks(value: unknown): Bookmark[] | null {
   return out;
 }
 
+function numberOr(value: unknown, fallback: number | null): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function toCounts(value: unknown): number[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: number[] = [];
+  for (const raw of value) {
+    const n = Number(raw);
+    out.push(Number.isFinite(n) ? n : 0);
+  }
+  return out;
+}
+
+function toRoi(m: Record<string, unknown>): EdsRoi | null {
+  const x0 = numberOr(pick(m, 'x0Px', 'x0_px'), null);
+  const y0 = numberOr(pick(m, 'y0Px', 'y0_px'), null);
+  const x1 = numberOr(pick(m, 'x1Px', 'x1_px'), null);
+  const y1 = numberOr(pick(m, 'y1Px', 'y1_px'), null);
+  if (x0 === null || y0 === null || x1 === null || y1 === null) return null;
+  return { x0, y0, x1, y1 };
+}
+
+function toSpectrum(m: Record<string, unknown>): EdsSpectrum | null {
+  const counts = toCounts(m.counts);
+  if (!counts || counts.length === 0) return null;
+  const runId = pick(m, 'runId', 'run_id');
+  return {
+    runId: typeof runId === 'string' ? runId : null,
+    x: numberOr(pick(m, 'xPx', 'x_px'), 0) ?? 0,
+    y: numberOr(pick(m, 'yPx', 'y_px'), 0) ?? 0,
+    dwellS: numberOr(pick(m, 'edsDwellS', 'eds_dwell_s'), null),
+    counts,
+    energyStartEv: numberOr(pick(m, 'energyStartEv', 'energy_start_ev'), null),
+    energyPerChannelEv: numberOr(pick(m, 'energyPerChannelEv', 'energy_per_channel_ev'), null),
+    at: Date.now() / 1000,
+  };
+}
+
+function handleEdsMap(m: Record<string, unknown>): void {
+  const scanW = numberOr(pick(m, 'scanW', 'scan_w'), null);
+  const scanH = numberOr(pick(m, 'scanH', 'scan_h'), null);
+  if (scanW === null || scanH === null || scanW <= 0 || scanH <= 0) return;
+
+  if (m.status === 'running') {
+    setMapRunning(Math.round(scanW), Math.round(scanH), numberOr(pick(m, 'etaS', 'eta_s'), null));
+    return;
+  }
+  if (m.status !== 'done') return;
+
+  const counts = toCounts(pick(m, 'totalCounts', 'total_counts'));
+  if (!counts || counts.length < scanW * scanH) return;
+  const runId = pick(m, 'runId', 'run_id');
+  setMapDone({
+    runId: typeof runId === 'string' ? runId : null,
+    scanW: Math.round(scanW),
+    scanH: Math.round(scanH),
+    totalCounts: counts,
+    roi: toRoi(m),
+    at: Date.now() / 1000,
+  });
+}
+
+function handleEds(tag: string, m: Record<string, unknown>): boolean {
+  if (tag === 'eds_spectrum') {
+    const spectrum = toSpectrum(m);
+    if (spectrum) pushSpectrum(spectrum);
+    return true;
+  }
+  if (tag === 'eds_map') {
+    handleEdsMap(m);
+    return true;
+  }
+  return false;
+}
+
 function handleText(raw: string): void {
   let msg: TextMessage;
   try {
@@ -263,7 +340,13 @@ function handleText(raw: string): void {
     return;
   }
 
-  switch (msg.type) {
+  // EDS messages ride the state topic ({type:'state', kind:'eds_spectrum'}),
+  // but the wire contract was speced as a bare kind — accept both until the
+  // backend settles on one, then drop the fallback.
+  const tag = typeof msg.type === 'string' && msg.type ? msg.type : (msg.kind as string) ?? '';
+  if (handleEds(tag, msg)) return;
+
+  switch (tag) {
     case 'hello':
       // { type: 'hello', mode: 'mirror' } — only mirror mode exists in v1.
       break;
@@ -273,7 +356,9 @@ function handleText(raw: string): void {
       break;
     }
     case 'state': {
-      if ((msg.kind as string | undefined) === 'stage' && msg.stage) {
+      const kind = msg.kind as string | undefined;
+      if (kind && handleEds(kind, msg)) break;
+      if (kind === 'stage' && msg.stage) {
         const s = msg.stage as Record<string, number>;
         setStage(
           { x: s.x, y: s.y, z: s.z, alpha: s.alpha, beta: s.beta },
