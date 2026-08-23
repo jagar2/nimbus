@@ -10,7 +10,7 @@ only difference.
 
 from __future__ import annotations
 
-from ..transport import Transport, resolve_host
+from ..transport import resolve_host
 from .autoscript import AutoScriptTransport
 from .base import TFSMicroscopeBase
 from .transport import ZMQTransport
@@ -59,6 +59,3 @@ class SpectraMicroscope(TFSMicroscopeBase):
         default).
         """
         return cls(AutoScriptTransport(resolve_host(host)))
-
-    def __init__(self, transport: Transport):
-        super().__init__(transport)

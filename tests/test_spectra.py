@@ -238,3 +238,54 @@ def test_connect_autoscript_fails_loudly_without_the_sdk():
 
 def test_close_is_safe_without_a_client():
     _bare_transport().close()
+
+
+# --- the forced duplications stay in step ---------------------------------
+
+
+def _spectra_server_routes() -> set[str]:
+    import nimbus.servers.tfs.spectra_server as server
+
+    text = Path(server.__file__).read_text()
+    return set(re.findall(r'instruction == "([A-Za-z_]+)"', text))
+
+
+_TRANSPORT_ROUTES = {"ping", "acquire_lock", "release_lock", "lock_status"}
+
+# Server routes with no _call caller by design: probe_spec is the on-scope
+# discovery hook, invoked by hand before any client code trusts the
+# instrument. Not a transport route, hence its own set.
+_DISCOVERY_ROUTES = {"probe_spec"}
+
+
+def test_every_route_the_client_calls_is_served_by_the_spectra_server():
+    missing = _base_routes() - _spectra_server_routes()
+    assert not missing, (
+        f"the client calls routes the server does not implement: "
+        f"{sorted(missing)}. Add a handler in "
+        f"servers/tfs/spectra_server.py::_dispatch."
+    )
+
+
+def test_no_dead_routes_on_the_spectra_server():
+    unused = (
+        _spectra_server_routes()
+        - _base_routes()
+        - _TRANSPORT_ROUTES
+        - _DISCOVERY_ROUTES
+    )
+    assert not unused, f"server implements routes nothing calls: {sorted(unused)}"
+
+
+def test_spectra_server_state_fields_match_the_canonical_list():
+    from nimbus.metadata.fields import INSTRUMENT_STATE_FIELDS
+    from nimbus.servers.tfs.spectra_server import _INSTRUMENT_STATE_FIELDS
+
+    assert _INSTRUMENT_STATE_FIELDS == INSTRUMENT_STATE_FIELDS
+
+
+def test_spectra_server_read_only_set_matches_the_themis_server():
+    from nimbus.servers.tfs.spectra_server import _READ_ONLY
+    from nimbus.servers.tfs.themis_server import _READ_ONLY as THEMIS_READ_ONLY
+
+    assert _READ_ONLY == THEMIS_READ_ONLY
