@@ -7,7 +7,7 @@
   padding: var(--page-pad);
   display: grid;
   /* top bar · the console · the audit strip, which takes what it asks for. */
-  grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto;
+  grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto auto;
   gap: var(--gap);
   background: var(--bg);
 }

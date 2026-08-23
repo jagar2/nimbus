@@ -21,10 +21,12 @@ from nimbus.companion.control import (
     KERNEL_LOST_REASON,
     STALE_AFTER,
     ControlPlane,
+    normalize_roi,
+    scan_shape_for,
     validate_params,
 )
 from nimbus.microscopes.tfs.transport import InstrumentBusyError
-from nimbus.microscopes.types import HAADFFrame, StagePosition
+from nimbus.microscopes.types import EDSSpectrum, HAADFFrame, StagePosition
 
 from .portutils import closed_port, reserved_port
 
@@ -539,11 +541,20 @@ class StubScope:
             raise InstrumentBusyError(BUSY_MESSAGE)
 
     def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
-        self._record("acquire_haadf", dwell=dwell, shape=shape)
+        self._record("acquire_haadf", dwell=dwell, shape=shape, offset=offset)
         self.frames += 1
         time.sleep(self.delay)  # a frame takes time; the loop is not a spin
         return HAADFFrame(
             image=np.zeros(shape, dtype=np.float32), pixel_size_m=1e-9, unit="m"
+        )
+
+    def acquire_eds(self, beam_position, dwell, dispersion_index=None,
+                    spot_size=None):
+        self._record("acquire_eds", beam_position=beam_position, dwell=dwell)
+        return EDSSpectrum(
+            counts=np.arange(8, dtype=np.float32),
+            dispersion_ev=10.0,
+            offset_ev=-5.0,
         )
 
     def get_stage_position(self) -> StagePosition:
@@ -564,6 +575,13 @@ class StubScope:
     def get_stem_magnification(self):
         self._record("get_stem_magnification")
         return 160000.0
+
+
+# isinstance against a runtime-checkable Protocol consults the CLASS, so
+# StubScope's instance-shadowing idiom (self.acquire_eds = None) cannot
+# disprove EDSSpectrometer — a subclass with the attribute nulled can.
+class NoEDSScope(StubScope):
+    acquire_eds = None
 
 
 def _cmd(n: int, kind: str, **params) -> dict:
@@ -591,9 +609,13 @@ class TestAttend:
 
     def test_probe_capabilities_reflects_the_client(self):
         assert probe_capabilities(StubScope()) == {
-            "beam_blank": True, "mag_read": True}
-        assert probe_capabilities(StubScope(blank=False, mag=False)) == {
-            "beam_blank": False, "mag_read": False}
+            "beam_blank": True, "mag_read": True,
+            "eds_point": True, "eds_map": True}
+        assert probe_capabilities(
+            NoEDSScope(blank=False, mag=False)
+        ) == {
+            "beam_blank": False, "mag_read": False,
+            "eds_point": False, "eds_map": False}
 
     def test_commands_execute_in_order_and_are_reported(self):
         scope = StubScope()
@@ -1993,9 +2015,13 @@ class _View:
     def __init__(self) -> None:
         self.dwell_us = None
         self.frames: list = []
+        self.states: list[dict] = []
 
     def publish_frame(self, frame, *, title=None, info=None) -> None:
         self.frames.append((frame, title))
+
+    def publish_state(self, kind, **fields) -> None:
+        self.states.append({"kind": kind, **fields})
 
 
 ARCHIVE_SAMPLE = "fkf-au-20260823-01"
@@ -2081,8 +2107,8 @@ class TestAcquireArchives:
         assert link.results[0] == (
             "cmd_1", "done", fast_pause.NOT_ARCHIVED_REASON)
         assert len(view.frames) == 1
-        assert ("acquire_haadf", {"dwell": 1e-6, "shape": (32, 32)}) in (
-            scope.calls)
+        assert ("acquire_haadf", {"dwell": 1e-6, "shape": (32, 32),
+                                  "offset": (0.0, 0.0)}) in scope.calls
 
     def test_a_note_reaches_the_manifest(self, fast_pause, tmp_path):
         from nimbus.runs.storage import MANIFEST_NAME
@@ -2127,3 +2153,307 @@ class TestAcquireArchives:
         run = _one_run(tmp_path)
         assert not (run / ARCHIVE_NAME).exists()
         assert not (run / MANIFEST_NAME).exists()
+
+
+# -- EDS studies ------------------------------------------------------------
+
+
+ROI = {"x0_px": 4.0, "y0_px": 8.0, "x1_px": 20.0, "y1_px": 24.0}
+
+
+def _eds_frame(pixel_size_m: float = 1e-9, rot90_k: int = 0) -> HAADFFrame:
+    return HAADFFrame(
+        image=np.zeros((32, 32), dtype=np.float32),
+        pixel_size_m=pixel_size_m,
+        unit="m",
+        rot90_k=rot90_k,
+    )
+
+
+def _eds_command(module, scope, view, link, tmp_path, kind, params, **kw):
+    frame = kw.pop("frame", _eds_frame())
+    module._run_one(
+        scope, view, link, _cmd(1, kind, **params),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps=probe_capabilities(scope), state=module._LoopState(),
+        data_root=tmp_path, frame=frame, **kw,
+    )
+
+
+class TestEDSParameters:
+    def test_a_point_needs_both_pixel_coordinates(self):
+        assert validate_params("point_eds", {"x_px": 10, "y_px": 4}) is None
+        assert validate_params("point_eds", {"y_px": 4}) == "x_px is required"
+        assert validate_params("point_eds", {"x_px": 10}) == "y_px is required"
+
+    @pytest.mark.parametrize("dwell", [0.0005, 301.0])
+    def test_a_point_dwell_is_bounded(self, dwell):
+        reason = validate_params(
+            "point_eds", {"x_px": 1, "y_px": 1, "eds_dwell_s": dwell})
+        assert reason is not None and "eds_dwell_s must be between" in reason
+
+    def test_a_map_needs_four_corners(self):
+        assert validate_params("eds_map", dict(ROI)) is None
+        for field in ("x0_px", "y0_px", "x1_px", "y1_px"):
+            params = dict(ROI)
+            params.pop(field)
+            assert validate_params("eds_map", params) == f"{field} is required"
+
+    def test_a_scan_side_is_an_integer_in_range(self):
+        reason = validate_params("eds_map", dict(ROI, scan_w=8.5))
+        assert reason is not None and "scan_w must be an integer" in reason
+        reason = validate_params("eds_map", dict(ROI, scan_h=True))
+        assert reason is not None and reason.startswith("scan_h must be")
+        reason = validate_params("eds_map", dict(ROI, scan_w=2))
+        assert reason is not None and "scan_w must be between 4 and 256" in reason
+        assert validate_params("eds_map", dict(ROI, scan_w=4, scan_h=256)) is None
+
+    def test_a_map_dwell_is_bounded_tighter_than_a_point(self):
+        assert validate_params("eds_map", dict(ROI, eds_dwell_s=60.0)) is None
+        reason = validate_params("eds_map", dict(ROI, eds_dwell_s=61.0))
+        assert reason is not None and "eds_dwell_s must be between" in reason
+
+    def test_a_region_of_no_area_is_not_a_region(self):
+        reason = validate_params("eds_map", dict(ROI, x1_px=ROI["x0_px"]))
+        assert reason is not None and "at least one pixel apart" in reason
+
+    def test_corners_arrive_in_any_order_and_come_out_sorted(self):
+        rect = (4.0, 8.0, 20.0, 24.0)
+        assert normalize_roi(dict(ROI)) == rect
+        assert normalize_roi(
+            {"x0_px": 20, "y0_px": 24, "x1_px": 4, "y1_px": 8}) == rect
+        assert normalize_roi(
+            {"x0_px": 20, "y0_px": 8, "x1_px": 4, "y1_px": 24}) == rect
+
+    def test_a_grid_defaults_to_thirty_two_squared(self):
+        assert scan_shape_for({}) == (32, 32)
+        assert scan_shape_for({"scan_w": 8, "scan_h": 5}) == (5, 8)
+
+
+class TestEDSCapabilityGate:
+    def test_a_scope_without_a_spectrometer_advertises_neither_kind(self):
+        caps = probe_capabilities(NoEDSScope())
+        assert caps["eds_point"] is False and caps["eds_map"] is False
+
+    def test_the_control_plane_refuses_what_the_kernel_cannot_do(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"eds_point": False, "eds_map": False})
+        status, body = _submit(
+            plane, kind="point_eds", params={"x_px": 1.0, "y_px": 2.0})
+        assert status == 409 and "eds_point" in body["reason"]
+        status, body = _submit(plane, kind="eds_map", params=dict(ROI))
+        assert status == 409 and "eds_map" in body["reason"]
+
+        plane.set_capabilities({"eds_point": True, "eds_map": True})
+        assert _submit(
+            plane, kind="point_eds", params={"x_px": 1.0, "y_px": 2.0})[0] == 200
+        assert _submit(plane, kind="eds_map", params=dict(ROI))[0] == 200
+
+    def test_neither_kind_is_exempt_from_the_stale_guard(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"eds_point": True, "eds_map": True})
+        status, body = _submit(
+            plane, kind="point_eds", params={"x_px": 1.0, "y_px": 2.0},
+            frame_id=6, latest_frame_id=7,
+        )
+        assert status == 409 and "stale frame" in body["reason"]
+        status, body = _submit(
+            plane, kind="eds_map", params=dict(ROI),
+            latest_frame_age=STALE_AFTER + 1,
+        )
+        assert status == 409 and "stale frame" in body["reason"]
+
+    def test_the_kernel_refuses_it_too(self, fast_pause):
+        scope, view, link = NoEDSScope(), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, None, "point_eds",
+                     {"x_px": 1.0, "y_px": 2.0}, sample_id=ARCHIVE_SAMPLE)
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "rejected")
+        assert "no EDS spectrometer" in reason
+
+
+class TestPointEDSCommand:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_click_becomes_a_run_and_a_spectrum(self, fast_pause, tmp_path):
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "point_eds",
+                     {"x_px": 20.0, "y_px": 4.0, "eds_dwell_s": 0.01},
+                     sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        run = _one_run(tmp_path)
+        assert run.name in reason and reason.startswith("archived as run")
+        assert (run / ARCHIVE_NAME).is_file()
+        assert (run / MANIFEST_NAME).is_file()
+
+        spectrum = view.states[-1]
+        assert spectrum["kind"] == "eds_spectrum"
+        assert spectrum["run_id"] == run.name
+        assert (spectrum["x_px"], spectrum["y_px"]) == (20.0, 4.0)
+        assert spectrum["eds_dwell_s"] == 0.01
+        assert spectrum["counts"] == list(range(8))
+        assert spectrum["energy_start_ev"] == -5.0
+        assert spectrum["energy_per_channel_ev"] == 10.0
+        assert [title for _, title in view.frames] == ["attend · point EDS"]
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_the_clicked_pixel_is_where_the_beam_goes(self, fast_pause, tmp_path):
+        from nimbus.microscopes.geometry import pixel_to_beam_position_m
+
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "point_eds",
+                     {"x_px": 20.0, "y_px": 4.0, "eds_dwell_s": 0.01},
+                     sample_id=ARCHIVE_SAMPLE)
+
+        expected = pixel_to_beam_position_m((4, 20), (32, 32), 1e-9, rot90_k=0)
+        beam = [kw for name, kw in scope.calls if name == "acquire_eds"]
+        assert beam and beam[0]["beam_position"] == expected
+
+    def test_a_rotated_frame_rotates_the_beam_position(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.microscopes.geometry import pixel_to_beam_position_m
+
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "point_eds",
+                     {"x_px": 20.0, "y_px": 4.0, "eds_dwell_s": 0.01},
+                     sample_id=ARCHIVE_SAMPLE, frame=_eds_frame(rot90_k=1))
+
+        expected = pixel_to_beam_position_m((4, 20), (32, 32), 1e-9, rot90_k=1)
+        beam = [kw for name, kw in scope.calls if name == "acquire_eds"]
+        assert beam and beam[0]["beam_position"] == expected
+
+    def test_without_a_sample_id_nothing_is_acquired(self, fast_pause, tmp_path):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "point_eds",
+                     {"x_px": 1.0, "y_px": 2.0})
+
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.EDS_NEEDS_SAMPLE_ID_REASON)
+        assert list(tmp_path.iterdir()) == []
+        assert scope.calls == [] and view.states == []
+
+    def test_without_a_frame_there_is_no_pixel_to_aim_at(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "point_eds",
+                     {"x_px": 1.0, "y_px": 2.0}, sample_id=ARCHIVE_SAMPLE,
+                     frame=None)
+
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.NO_FRAME_REASON)
+        assert scope.calls == []
+
+    def test_a_busy_instrument_is_a_rejection_not_an_error(
+        self, fast_pause, tmp_path
+    ):
+        scope = StubScope(delay=0.0, busy_on="acquire_eds")
+        link = StubRelay()
+        _eds_command(fast_pause, scope, _View(), link, tmp_path, "point_eds",
+                     {"x_px": 1.0, "y_px": 2.0, "eds_dwell_s": 0.01},
+                     sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+
+
+class TestEDSMapCommand:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def _run(self, module, tmp_path, **params):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(module, scope, view, link, tmp_path, "eds_map",
+                     dict(ROI, scan_w=4, scan_h=5, eds_dwell_s=0.001, **params),
+                     sample_id=ARCHIVE_SAMPLE)
+        return scope, view, link
+
+    def test_it_says_it_started_then_says_what_it_found(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.runs.storage import ARCHIVE_NAME
+
+        _scope, view, link = self._run(fast_pause, tmp_path)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        run = _one_run(tmp_path)
+        assert run.name in reason
+        assert (run / ARCHIVE_NAME).is_file()
+
+        running, done = [s for s in view.states if s["kind"] == "eds_map"]
+        assert running == {
+            "kind": "eds_map", "status": "running",
+            "scan_w": 4, "scan_h": 5, "eta_s": pytest.approx(0.02),
+        }
+        assert done["status"] == "done" and done["run_id"] == run.name
+        assert (done["scan_w"], done["scan_h"]) == (4, 5)
+        assert (done["x0_px"], done["y0_px"]) == (4.0, 8.0)
+        assert (done["x1_px"], done["y1_px"]) == (20.0, 24.0)
+        assert len(done["total_counts"]) == 20
+        assert done["total_counts"] == [28] * 20
+        assert [title for _, title in view.frames] == [
+            "attend · EDS map survey"]
+
+    def test_the_running_message_precedes_the_acquisition(
+        self, fast_pause, tmp_path
+    ):
+        _scope, view, link = self._run(fast_pause, tmp_path)
+        assert view.states[0]["status"] == "running"
+        assert view.states[-1]["status"] == "done"
+
+    def test_the_region_centre_is_where_the_map_is_aimed(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.microscopes.geometry import pixel_to_beam_position_m
+
+        scope, _view, _link = self._run(fast_pause, tmp_path)
+        expected = pixel_to_beam_position_m((16, 12), (32, 32), 1e-9)
+        surveys = [kw for name, kw in scope.calls if name == "acquire_haadf"]
+        assert surveys and surveys[0]["offset"] == expected
+
+    def test_swapped_corners_map_to_the_same_region(self, fast_pause, tmp_path):
+        swapped, _view, _link = self._run(
+            fast_pause, tmp_path / "swapped",
+            x0_px=20.0, y0_px=24.0, x1_px=4.0, y1_px=8.0)
+        sorted_, _view2, _link2 = self._run(fast_pause, tmp_path / "sorted")
+
+        def offsets(scope):
+            return [kw["offset"] for name, kw in scope.calls
+                    if name == "acquire_haadf"]
+
+        assert offsets(swapped) == offsets(sorted_)
+
+    def test_without_a_sample_id_the_grid_is_never_started(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "eds_map",
+                     dict(ROI, scan_w=4, scan_h=4))
+
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.EDS_NEEDS_SAMPLE_ID_REASON)
+        assert view.states == [] and scope.calls == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_busy_instrument_is_a_rejection_not_an_error(
+        self, fast_pause, tmp_path
+    ):
+        scope = StubScope(delay=0.0, busy_on="acquire_eds")
+        link = StubRelay()
+        _eds_command(fast_pause, scope, _View(), link, tmp_path, "eds_map",
+                     dict(ROI, scan_w=4, scan_h=4, eds_dwell_s=0.001),
+                     sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)

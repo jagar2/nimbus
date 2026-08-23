@@ -337,6 +337,8 @@ class CompanionView:
                     payload[str(key)] = value
                 elif isinstance(value, (int, float)):
                     payload[str(key)] = _num(value)
+                elif isinstance(value, (list, tuple)):
+                    payload[str(key)] = [_wire_scalar(v) for v in value]
                 else:
                     payload[str(key)] = _text(value)
             parts = [b"state", _dumps(payload)]
@@ -423,6 +425,15 @@ def _wire_array(img: np.ndarray) -> np.ndarray:
     if str(img.dtype) not in ALLOWED_DTYPES:
         img = img.astype(np.float32)
     return np.ascontiguousarray(img)
+
+
+# Lists cross the wire whole (a 4096-channel spectrum must not be elided);
+# each element passes through here. Raw ndarrays still stringify — callers
+# convert with .tolist() first.
+def _wire_scalar(v: Any) -> Any:
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    return _num(v)
 
 
 def _num(v: Any) -> Optional[float]:

@@ -189,6 +189,47 @@ def test_publish_stage_passes_radians_through(sub, as_dict):
     view.close()
 
 
+def test_publish_state_sends_a_whole_spectrum(sub):
+    sock, addr = sub
+    view = CompanionView(addr)
+    _sync(view, sock)
+    counts = list(range(4096))
+    view.publish_state(
+        "eds_spectrum",
+        run_id="run-1",
+        x_px=10.0,
+        y_px=4.0,
+        counts=counts,
+        energy_start_ev=None,
+        energy_per_channel_ev=10.0,
+    )
+
+    msg = json.loads(_recv_topic(sock, b"state")[1])
+    assert msg["kind"] == "eds_spectrum"
+    assert msg["counts"] == counts
+    assert msg["energy_start_ev"] is None
+    assert msg["energy_per_channel_ev"] == 10.0
+    view.close()
+
+
+def test_publish_state_makes_a_numpy_list_json_safe(sub):
+    sock, addr = sub
+    view = CompanionView(addr)
+    _sync(view, sock)
+    view.publish_state(
+        "eds_map",
+        status="done",
+        total_counts=np.arange(4, dtype=np.float32).tolist(),
+        beam_positions=np.array([1.0, np.nan], dtype=np.float32),
+    )
+
+    msg = json.loads(_recv_topic(sock, b"state")[1])
+    assert msg["total_counts"] == [0.0, 1.0, 2.0, 3.0]
+    assert msg["status"] == "done"
+    assert isinstance(msg["beam_positions"], str)
+    view.close()
+
+
 def test_hello_is_sent_on_construction(monkeypatch):
     # hello leaves the socket before any subscriber can have handshaked, so
     # assert on what was sent rather than on what a SUB happens to receive.
@@ -509,6 +550,35 @@ class TestServer:
         _handle(hub, [b"frame", json.dumps(good).encode(), payload])
         assert hub.last_frame is not None
         assert hub.publisher_status == "connected"
+
+    def test_an_eds_message_reaches_the_browser_without_evicting_the_stage(
+        self,
+    ):
+        from nimbus.companion.server import _Client, _Hub, _handle
+
+        sent: list[str] = []
+
+        class _WS:
+            async def send_text(self, text):
+                sent.append(text)
+
+            async def send_bytes(self, payload):
+                pass
+
+        hub = _Hub()
+        client = _Client(_WS())
+        hub.clients.add(client)
+        stage = {"kind": "stage", "stage": {"x": 1e-6, "y": 0.0, "z": 0.0,
+                                            "alpha": 0.0, "beta": 0.0}}
+        _handle(hub, [b"state", json.dumps(stage).encode()])
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "eds_spectrum", "counts": [1, 2, 3]}).encode()])
+
+        assert hub.last_state["kind"] == "stage"
+        assert hub.stage_pose() is not None
+        messages = [json.loads(payload) for _, payload in client._out]
+        kinds = [m["kind"] for m in messages if "kind" in m]
+        assert kinds == ["stage", "eds_spectrum"]
 
     def test_one_stalled_client_does_not_stall_the_others(self):
         from nimbus.companion.server import _Client, _Hub
