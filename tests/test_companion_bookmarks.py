@@ -14,7 +14,6 @@ import time
 
 import numpy as np
 import pytest
-import zmq
 
 from nimbus.companion.bookmarks import (
     MAX_BOOKMARKS,
@@ -26,6 +25,8 @@ from nimbus.companion.bookmarks import (
 from nimbus.companion.control import ControlPlane, validate_params
 from nimbus.microscopes.types import HAADFFrame, StagePosition
 
+from .portutils import reserved_port
+
 PEN = {"holder": "Cedric", "kind": "web", "reason": "aligning"}
 POSE = {"x": 1.2e-6, "y": -3.1e-6, "z": 8.0e-7, "alpha": 0.21, "beta": 0.0}
 
@@ -33,11 +34,7 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def _free_address() -> str:
-    ctx = zmq.Context.instance()
-    probe = ctx.socket(zmq.PUB)
-    port = probe.bind_to_random_port("tcp://127.0.0.1")
-    probe.close(linger=0)
-    return f"tcp://127.0.0.1:{port}"
+    return f"tcp://127.0.0.1:{reserved_port()}"
 
 
 # -- the store --------------------------------------------------------------

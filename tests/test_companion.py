@@ -14,6 +14,12 @@ import zmq
 from nimbus.companion import CompanionView
 from nimbus.microscopes.types import HAADFFrame, StagePosition
 
+from .portutils import closed_port, reserved_port
+
+# Deliberately unlistened: drawn from closed_port() rather than written as a
+# literal so no other test file can pick the same number and start listening.
+VOID_ADDRESS = f"tcp://127.0.0.1:{closed_port()}"
+
 
 @pytest.fixture()
 def sub():
@@ -188,7 +194,7 @@ def test_hello_is_sent_on_construction(monkeypatch):
     # assert on what was sent rather than on what a SUB happens to receive.
     sent: list[list[bytes]] = []
     monkeypatch.setattr(CompanionView, "_send", lambda self, parts: sent.append(parts))
-    CompanionView("tcp://127.0.0.1:8699", source="hello-test")
+    CompanionView(VOID_ADDRESS, source="hello-test")
     assert sent[0][0] == b"hello"
     assert json.loads(sent[0][1])["source"] == "hello-test"
 
@@ -204,7 +210,7 @@ def test_bye_on_close(sub):
 
 def test_nobody_listening_never_raises():
     # Nothing is bound on this port; every send must be a silent no-op.
-    view = CompanionView("tcp://127.0.0.1:8699", source="void")
+    view = CompanionView(VOID_ADDRESS, source="void")
     for _ in range(50):
         view.update(np.zeros((64, 64), dtype=np.float32), title="x")
     view.publish_stage(StagePosition(0.0, 0.0, 0.0, 0.0, 0.0))
@@ -214,7 +220,7 @@ def test_nobody_listening_never_raises():
 
 
 def test_context_manager_closes():
-    with CompanionView("tcp://127.0.0.1:8699") as view:
+    with CompanionView(VOID_ADDRESS) as view:
         view.update(np.zeros((4, 4), dtype=np.float32))
     assert view._closed
 
@@ -284,7 +290,7 @@ def test_mirror_sleep_never_outlives_the_time_budget(sub):
 
 def _voidview(**kw) -> CompanionView:
     """A publisher pointed at a port nobody is bound to."""
-    return CompanionView("tcp://127.0.0.1:8699", source="void", **kw)
+    return CompanionView(VOID_ADDRESS, source="void", **kw)
 
 
 def test_object_dtype_array_is_dropped_not_raised(recwarn):
@@ -628,12 +634,8 @@ class TestServer:
 
 
 def _free_address() -> str:
-    """An address nothing is bound to (probe-and-release)."""
-    ctx = zmq.Context.instance()
-    probe = ctx.socket(zmq.PUB)
-    port = probe.bind_to_random_port("tcp://127.0.0.1")
-    probe.close(linger=0)
-    return f"tcp://127.0.0.1:{port}"
+    """An address nothing is bound to."""
+    return f"tcp://127.0.0.1:{reserved_port()}"
 
 
 def _first_binary(ws, tries: int = 20):

@@ -26,15 +26,18 @@ from nimbus.companion.control import (
 from nimbus.microscopes.tfs.transport import InstrumentBusyError
 from nimbus.microscopes.types import HAADFFrame, StagePosition
 
+from .portutils import closed_port, reserved_port
+
+# Both deliberately unlistened: drawn from closed_port() rather than written
+# as literals so no other test file can pick the same numbers and listen.
+VOID_ADDRESS = f"tcp://127.0.0.1:{closed_port()}"
+DEAD_KERNEL_URL = f"http://127.0.0.1:{closed_port()}"
+
 PEN = {"holder": "Cedric", "kind": "web", "reason": "aligning"}
 
 
 def _free_address() -> str:
-    ctx = zmq.Context.instance()
-    probe = ctx.socket(zmq.PUB)
-    port = probe.bind_to_random_port("tcp://127.0.0.1")
-    probe.close(linger=0)
-    return f"tcp://127.0.0.1:{port}"
+    return f"tcp://127.0.0.1:{reserved_port()}"
 
 
 # -- control plane, no server -----------------------------------------------
@@ -576,14 +579,14 @@ class TestAttend:
             CompanionView, "_send", lambda self, parts: sent.append(parts)
         )
         CompanionView(
-            "tcp://127.0.0.1:8699", source="caps",
+            VOID_ADDRESS, source="caps",
             capabilities={"beam_blank": True, "mag_read": 0},
         )
         info = json.loads(sent[0][1])
         assert info["capabilities"] == {"beam_blank": True, "mag_read": False}
         # Unchanged for a publisher that does not advertise any.
         sent.clear()
-        CompanionView("tcp://127.0.0.1:8699", source="plain")
+        CompanionView(VOID_ADDRESS, source="plain")
         assert "capabilities" not in json.loads(sent[0][1])
 
     def test_probe_capabilities_reflects_the_client(self):
@@ -705,9 +708,9 @@ class TestAttend:
 
     def test_a_dead_companion_is_survivable(self):
         # Nothing is listening on either port: the loop must still run.
-        relay = KernelRelay("http://127.0.0.1:8599", timeout=0.2)
+        relay = KernelRelay(DEAD_KERNEL_URL, timeout=0.2)
         scope = StubScope()
-        attend(scope, address="tcp://127.0.0.1:8699", relay=relay, shape=(8, 8),
+        attend(scope, address=VOID_ADDRESS, relay=relay, shape=(8, 8),
                max_seconds=0.3, poll_wait=0.0, publish_stage=False)
         assert scope.frames > 0
         assert relay.failures > 0
@@ -1057,7 +1060,7 @@ class TestPublisherIdentity:
         monkeypatch.setattr(
             CompanionView, "_send", lambda self, parts: sent.append(parts)
         )
-        view = CompanionView("tcp://127.0.0.1:8699", source="ids")
+        view = CompanionView(VOID_ADDRESS, source="ids")
         view.publish_state("dose", auto_stop_in_sec=1.0, beam_on=True)
         view.publish_capabilities({"beam_blank": True})
         view.publish_stage({"x": 0.0, "y": 0.0, "z": 0.0, "alpha": 0.0, "beta": 0.0})
@@ -1170,7 +1173,7 @@ class TestKernelToken:
         write_kernel_token("from-the-file")
 
         # The relay does not go looking on its own — attend() hands it over.
-        assert KernelRelay("http://127.0.0.1:8599").token is None
+        assert KernelRelay(DEAD_KERNEL_URL).token is None
 
         # ``nimbus.companion.attend`` the attribute is the *function*: the
         # package re-exports it. Reach the module through sys.modules.
@@ -1184,16 +1187,16 @@ class TestKernelToken:
             return made
 
         monkeypatch.setattr(module, "KernelRelay", spy)
-        # Nothing is listening on 8599, which is the point: the loop survives
+        # Nothing is listening on that URL, which is the point: the loop survives
         # that, and the token and identity are what we are asserting.
-        attend(StubScope(), address=_free_address(), http="http://127.0.0.1:8599",
+        attend(StubScope(), address=_free_address(), http=DEAD_KERNEL_URL,
                shape=(8, 8), max_seconds=0.05, poll_wait=0.0, publish_stage=False)
         assert seen and seen[0].token == "from-the-file"
         assert len(seen[0].kernel_id) > 16
 
         # An explicit token wins over the file, for a notebook on another host.
         seen.clear()
-        attend(StubScope(), address=_free_address(), http="http://127.0.0.1:8599",
+        attend(StubScope(), address=_free_address(), http=DEAD_KERNEL_URL,
                shape=(8, 8), max_seconds=0.05, poll_wait=0.0, publish_stage=False,
                token="typed-by-hand")
         assert seen[0].token == "typed-by-hand"
@@ -1407,7 +1410,7 @@ class TestRelayRobustness:
 
     def test_report_is_retried_once_then_dropped(self):
         attempts: list[dict] = []
-        link = KernelRelay("http://127.0.0.1:8599", timeout=0.1, kernel_id="k1")
+        link = KernelRelay(DEAD_KERNEL_URL, timeout=0.1, kernel_id="k1")
         real = link._request
 
         def counting(path, body=None, query=None, timeout=None):
@@ -1443,7 +1446,7 @@ class TestRelayRobustness:
             module.urllib.request, "urlopen",
             lambda *a, **kw: FakeResponse(huge),
         )
-        link = KernelRelay("http://127.0.0.1:8599", kernel_id="k1")
+        link = KernelRelay(DEAD_KERNEL_URL, kernel_id="k1")
         assert link.poll(0.0) == []
         assert link.failures == 1
 
