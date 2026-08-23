@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
@@ -107,6 +107,9 @@ class TrackedAcquisition:
 class TrackedSeriesResult:
     tilt_steps_rad: tuple[float, ...]
     acquisitions: list[TrackedAcquisition] = field(default_factory=list)
+    # True = the operator stopped it between tilts: the archive is
+    # deliberately partial, not failed.
+    aborted: bool = False
 
 
 def _require(microscope, use_live_scan: bool, autofocus: bool = False) -> None:
@@ -217,6 +220,8 @@ def run_tracked_tilt_series(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     live: Optional[LiveView] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    on_tilt: Optional[Callable[[int, float], None]] = None,
 ) -> TrackedSeriesResult:
     """Tracked tilt series: stage feed-forward + beam-shift residual + autofocus.
 
@@ -234,6 +239,11 @@ def run_tracked_tilt_series(
     residual-measurement frames — lower it to save dose. Warns when the beam
     shift magnitude (in image metres, via the calibration) exceeds
     ``beam_shift_warn_m`` — time for a manual stage re-center.
+
+    ``should_stop`` is consulted before each tilt — never mid-correction —
+    and a ``True`` breaks cleanly: the run archives what it has and the
+    result carries ``aborted=True``. ``on_tilt(completed, alpha_rad)`` fires
+    after each archived tilt; both default to absent with today's behaviour.
     """
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
@@ -286,6 +296,15 @@ def run_tracked_tilt_series(
                 )
 
             for i, delta in enumerate(tilt_steps_rad):
+                # Checked before the tilt, never mid-correction, so an abort
+                # lands at a step boundary. The break exits through the
+                # success path: the partial run packages fully and its
+                # manifest reads complete — the abort is visible only as
+                # fewer steps than the run log planned (mark_incomplete()
+                # here is the alternative if partials should say so).
+                if should_stop is not None and should_stop():
+                    result.aborted = True
+                    break
                 if use_live_scan:
                     microscope.start_live_scan(live_dwell, shape, offset)
                 if float(delta) != 0.0:
@@ -439,5 +458,7 @@ def run_tracked_tilt_series(
                     )
 
                 run.step_done()
+                if on_tilt is not None:
+                    on_tilt(len(result.acquisitions), float(pos.alpha))
 
     return result

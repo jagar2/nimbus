@@ -19,10 +19,12 @@ from nimbus.companion import CompanionView
 from nimbus.companion.attend import KernelRelay, attend, probe_capabilities
 from nimbus.companion.control import (
     KERNEL_LOST_REASON,
+    MAX_TILTS,
     STALE_AFTER,
     ControlPlane,
     normalize_roi,
     scan_shape_for,
+    tilt_alphas_deg,
     validate_params,
 )
 from nimbus.microscopes.tfs.transport import InstrumentBusyError
@@ -610,12 +612,12 @@ class TestAttend:
     def test_probe_capabilities_reflects_the_client(self):
         assert probe_capabilities(StubScope()) == {
             "beam_blank": True, "mag_read": True,
-            "eds_point": True, "eds_map": True}
+            "eds_point": True, "eds_map": True, "tilt_series": True}
         assert probe_capabilities(
             NoEDSScope(blank=False, mag=False)
         ) == {
             "beam_blank": False, "mag_read": False,
-            "eds_point": False, "eds_map": False}
+            "eds_point": False, "eds_map": False, "tilt_series": True}
 
     def test_commands_execute_in_order_and_are_reported(self):
         scope = StubScope()
@@ -2022,6 +2024,9 @@ class _View:
     def publish_frame(self, frame, *, title=None, info=None) -> None:
         self.frames.append((frame, title))
 
+    def update(self, image, *, title=None, info=None) -> None:
+        self.frames.append((image, title))
+
     def publish_state(self, kind, **fields) -> None:
         self.states.append({"kind": kind, **fields})
 
@@ -2459,3 +2464,313 @@ class TestEDSMapCommand:
                      sample_id=ARCHIVE_SAMPLE)
 
         assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+
+
+SERIES = {
+    "alpha_start_deg": -2.0,
+    "alpha_end_deg": 2.0,
+    "alpha_step_deg": 2.0,
+    "autofocus": False,
+}
+
+
+class TiltScope(StubScope):
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self.alpha = 0.0
+
+    def get_stage_position(self) -> StagePosition:
+        return StagePosition(0.0, 0.0, 0.0, self.alpha, 0.0)
+
+    def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0, speed=None):
+        self._record("move_stage_by", dx=dx, dy=dy, dz=dz, da=da)
+        self.alpha += float(da)
+        return self.get_stage_position()
+
+
+class NoFocusScope(TiltScope):
+    change_defocus = None
+
+
+@pytest.fixture()
+def instant_settle(monkeypatch):
+    import nimbus.experiments.tomography.tracked_tilt_series as tracked
+
+    monkeypatch.setattr(tracked.time, "sleep", lambda _s: None)
+    return tracked
+
+
+def _tilt_command(module, scope, view, link, tmp_path, params, **kw):
+    module._run_one(
+        scope, view, link, _cmd(1, "tilt_series", **params),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps=probe_capabilities(scope), state=module._LoopState(),
+        data_root=tmp_path, frame=_eds_frame(), **kw,
+    )
+
+
+class TestTiltSeriesParameters:
+    def test_a_series_needs_a_range_and_a_step(self):
+        assert validate_params("tilt_series", dict(SERIES)) is None
+        for field in ("alpha_start_deg", "alpha_end_deg", "alpha_step_deg"):
+            params = dict(SERIES)
+            params.pop(field)
+            assert validate_params("tilt_series", params) == f"{field} is required"
+
+    @pytest.mark.parametrize("step", [0.05, 15.5])
+    def test_a_step_is_bounded(self, step):
+        reason = validate_params("tilt_series", dict(SERIES, alpha_step_deg=step))
+        assert reason is not None and "alpha_step_deg must be between" in reason
+
+    @pytest.mark.parametrize("alpha", [-80.5, 80.5])
+    def test_a_tilt_past_the_holder_is_refused(self, alpha):
+        reason = validate_params(
+            "tilt_series", dict(SERIES, alpha_end_deg=alpha))
+        assert reason is not None and "alpha_end_deg must be between" in reason
+
+    def test_a_series_that_goes_nowhere_is_not_a_series(self):
+        reason = validate_params(
+            "tilt_series", dict(SERIES, alpha_end_deg=SERIES["alpha_start_deg"]))
+        assert reason is not None and "must differ" in reason
+
+    def test_the_tilt_count_is_capped(self):
+        params = dict(
+            SERIES, alpha_start_deg=-80.0, alpha_end_deg=80.0,
+            alpha_step_deg=0.4,
+        )
+        assert len(tilt_alphas_deg(params)) == MAX_TILTS
+        assert validate_params("tilt_series", params) is None
+
+        reason = validate_params("tilt_series", dict(params, alpha_step_deg=0.3))
+        assert reason is not None and f"at most {MAX_TILTS} allowed" in reason
+
+    def test_autofocus_is_a_bool_or_nothing(self):
+        assert validate_params("tilt_series", dict(SERIES, autofocus=True)) is None
+        reason = validate_params("tilt_series", dict(SERIES, autofocus=1))
+        assert reason is not None and reason.startswith("autofocus must be")
+
+    def test_the_dwell_is_the_same_bound_a_frame_gets(self):
+        assert validate_params("tilt_series", dict(SERIES, dwell_us=64.0)) is None
+        reason = validate_params("tilt_series", dict(SERIES, dwell_us=65.0))
+        assert reason is not None and "dwell_us must be between" in reason
+
+    def test_the_angles_step_toward_the_end_in_either_direction(self):
+        assert tilt_alphas_deg(dict(SERIES)) == [-2.0, 0.0, 2.0]
+        assert tilt_alphas_deg(
+            dict(SERIES, alpha_start_deg=2.0, alpha_end_deg=-2.0)
+        ) == [2.0, 0.0, -2.0]
+
+    def test_an_abort_takes_no_parameters(self):
+        assert validate_params("abort_workflow", {}) is None
+        assert validate_params("abort_workflow", {"anything": 1}) is None
+
+
+class TestTiltSeriesGate:
+    def test_a_scope_that_cannot_tilt_does_not_advertise_it(self):
+        class _Blind(StubScope):
+            acquire_haadf = None
+
+        assert probe_capabilities(_Blind())["tilt_series"] is False
+
+    def test_the_control_plane_refuses_what_the_kernel_cannot_do(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"tilt_series": False})
+        status, body = _submit(plane, kind="tilt_series", params=dict(SERIES))
+        assert status == 409 and "tilt_series" in body["reason"]
+
+        plane.set_capabilities({"tilt_series": True})
+        assert _submit(plane, kind="tilt_series", params=dict(SERIES))[0] == 200
+
+    def test_a_series_is_aimed_at_a_fresh_frame_but_an_abort_is_not(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"tilt_series": True})
+        status, body = _submit(
+            plane, kind="tilt_series", params=dict(SERIES),
+            frame_id=6, latest_frame_id=7,
+        )
+        assert status == 409 and "stale frame" in body["reason"]
+
+        status, _body = _submit(
+            plane, kind="abort_workflow", params={}, frame_id=3,
+            latest_frame_id=99, latest_frame_age=STALE_AFTER + 600,
+        )
+        assert status == 200
+        assert plane.commands[-1]["frameId"] == 3
+
+    def test_the_kernel_refuses_it_too(self, fast_pause, tmp_path):
+        class _Blind(StubScope):
+            acquire_haadf = None
+
+        scope, view, link = _Blind(), _View(), StubRelay()
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "rejected")
+        assert "cannot tilt and image" in reason
+
+    def test_an_abort_with_nothing_running_is_refused(self, fast_pause, tmp_path):
+        scope, view, link = TiltScope(delay=0.0), _View(), StubRelay()
+        fast_pause._run_one(
+            scope, view, link, _cmd(1, "abort_workflow"),
+            dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+            caps=probe_capabilities(scope), state=fast_pause._LoopState(),
+            data_root=tmp_path,
+        )
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.NO_WORKFLOW_REASON)
+        assert scope.calls == []
+
+
+class TestTiltSeriesCommand:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_series_is_a_run_with_a_step_per_tilt(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope, view, link = TiltScope(delay=0.0), _View(), StubRelay()
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        run = _one_run(tmp_path)
+        assert run.name in reason and reason.startswith("archived as run")
+        assert (run / ARCHIVE_NAME).is_file()
+        assert (run / MANIFEST_NAME).is_file()
+
+        states = [s for s in view.states if s["kind"] == "tilt_series"]
+        assert [s["i"] for s in states] == [0, 1, 2, 3, 3]
+        assert [s["status"] for s in states] == [
+            "running", "running", "running", "running", "done"]
+        assert all(s["n"] == 3 for s in states)
+        assert all(s["run_id"] == run.name for s in states)
+        assert [round(s["alpha_deg"], 6) for s in states[:4]] == [
+            -2.0, -2.0, 0.0, 2.0]
+        assert [title for _, title in view.frames] == [
+            "track 1/3", "track 2/3", "track 3/3"]
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_the_first_step_drives_the_stage_to_the_start_angle(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TiltScope(delay=0.0), _View(), StubRelay()
+        scope.alpha = np.deg2rad(10.0)
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+
+        tilts = [kw["da"] for name, kw in scope.calls if name == "move_stage_by"]
+        assert np.allclose(np.rad2deg(tilts), [-12.0, 2.0, 2.0])
+
+    def test_the_archive_holds_one_step_per_tilt(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        import json
+
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        scope, view, link = TiltScope(delay=0.0), _View(), StubRelay()
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        manifest = json.loads((run / MANIFEST_NAME).read_text())
+        assert manifest["experiment"] == "tracked_tilt_series"
+        assert manifest["complete"] is True
+        assert len([kw for name, kw in scope.calls
+                    if name == "acquire_haadf"]) == 3
+
+    def test_without_a_sample_id_no_tilt_happens(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TiltScope(delay=0.0), _View(), StubRelay()
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES))
+
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.TILT_SERIES_NEEDS_SAMPLE_ID_REASON)
+        assert view.states == [] and scope.calls == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_autofocus_without_a_focus_control_is_a_rejection(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = NoFocusScope(delay=0.0), _View(), StubRelay()
+        _tilt_command(fast_pause, scope, view, link, tmp_path,
+                      dict(SERIES, autofocus=True), sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "rejected")
+        assert reason == "autofocus=True requires a FocusControl microscope."
+        assert view.states[-1]["status"] == "error"
+
+    def test_a_busy_instrument_is_a_rejection_not_an_error(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope = TiltScope(delay=0.0, busy_on="acquire_haadf")
+        link = StubRelay()
+        _tilt_command(fast_pause, scope, _View(), link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+
+
+class TestTiltSeriesAbort:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_an_abort_between_tilts_leaves_a_partial_archive(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        import json
+
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope, view = TiltScope(delay=0.0), _View()
+        link = StubRelay([
+            [],
+            [_cmd(2, "move_stage_by", dx_m=1e-7),
+             _cmd(3, "abort_workflow")],
+        ])
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        assert (run / ARCHIVE_NAME).is_file()
+        assert len([kw for name, kw in scope.calls
+                    if name == "acquire_haadf"]) == 1
+        manifest = json.loads((run / MANIFEST_NAME).read_text())
+        assert manifest["complete"] is True
+
+        assert link.results == [
+            ("cmd_2", "rejected", fast_pause.WORKFLOW_RUNNING_REASON),
+            ("cmd_3", "done", "tilt series aborted at tilt 1/3"),
+            ("cmd_1", "done", f"aborted at tilt 1/3 — archived as run {run.name}"),
+        ]
+        states = [s for s in view.states if s["kind"] == "tilt_series"]
+        assert states[-1] == {
+            "kind": "tilt_series", "status": "aborted",
+            "run_id": run.name, "i": 1, "n": 3,
+        }
+
+    def test_a_displaced_relay_is_not_an_abort(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        class _Displaced(StubRelay):
+            displaced = True
+
+        scope, view, link = TiltScope(delay=0.0), _View(), _Displaced()
+        _tilt_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                      sample_id=ARCHIVE_SAMPLE)
+
+        assert link.polls == 0
+        assert view.states[-1]["status"] == "done"
+        assert len([kw for name, kw in scope.calls
+                    if name == "acquire_haadf"]) == 3

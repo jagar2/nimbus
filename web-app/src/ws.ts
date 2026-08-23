@@ -21,6 +21,7 @@ import {
   type TypedArray,
 } from './store';
 import { pushSpectrum, setMapDone, setMapRunning, type EdsRoi, type EdsSpectrum } from './eds';
+import { setTiltRunning, setTiltTerminal, type TiltStatus } from './tomo';
 
 /**
  * The single WebSocket to the companion process.
@@ -318,7 +319,37 @@ function handleEdsMap(m: Record<string, unknown>): void {
   });
 }
 
-function handleEds(tag: string, m: Record<string, unknown>): boolean {
+const TILT_TERMINALS: TiltStatus[] = ['done', 'aborted', 'error'];
+
+function handleTiltSeries(m: Record<string, unknown>): void {
+  const n = numberOr(m.n, null);
+  const i = numberOr(m.i, null);
+  if (n === null || i === null || n <= 0 || i < 0) return;
+  const runIdRaw = pick(m, 'runId', 'run_id');
+  const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
+  const status = m.status;
+
+  if (status === 'running') {
+    setTiltRunning({
+      i: Math.round(i),
+      n: Math.round(n),
+      alphaDeg: numberOr(pick(m, 'alphaDeg', 'alpha_deg'), null),
+      runId,
+      startedAt: Date.now() / 1000,
+    });
+    return;
+  }
+  if (!TILT_TERMINALS.includes(status as TiltStatus)) return;
+  setTiltTerminal({
+    status: status as TiltStatus,
+    i: Math.round(i),
+    n: Math.round(n),
+    runId,
+    at: Date.now() / 1000,
+  });
+}
+
+function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   if (tag === 'eds_spectrum') {
     const spectrum = toSpectrum(m);
     if (spectrum) pushSpectrum(spectrum);
@@ -326,6 +357,10 @@ function handleEds(tag: string, m: Record<string, unknown>): boolean {
   }
   if (tag === 'eds_map') {
     handleEdsMap(m);
+    return true;
+  }
+  if (tag === 'tilt_series') {
+    handleTiltSeries(m);
     return true;
   }
   return false;
@@ -340,11 +375,11 @@ function handleText(raw: string): void {
     return;
   }
 
-  // EDS messages ride the state topic ({type:'state', kind:'eds_spectrum'}),
-  // but the wire contract was speced as a bare kind — accept both until the
-  // backend settles on one, then drop the fallback.
+  // EDS and workflow messages ride the state topic ({type:'state',
+  // kind:'eds_spectrum'}), but the wire contract was speced as a bare kind —
+  // accept both until the backend settles on one, then drop the fallback.
   const tag = typeof msg.type === 'string' && msg.type ? msg.type : (msg.kind as string) ?? '';
-  if (handleEds(tag, msg)) return;
+  if (handleWorkflowState(tag, msg)) return;
 
   switch (tag) {
     case 'hello':
@@ -357,7 +392,7 @@ function handleText(raw: string): void {
     }
     case 'state': {
       const kind = msg.kind as string | undefined;
-      if (kind && handleEds(kind, msg)) break;
+      if (kind && handleWorkflowState(kind, msg)) break;
       if (kind === 'stage' && msg.stage) {
         const s = msg.stage as Record<string, number>;
         setStage(
