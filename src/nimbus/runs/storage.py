@@ -255,7 +255,7 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
         return None
 
     # Falls back to what the sink actually wrote. An experiment may set
-    # ``archive.snapshot`` explicitly, but only one of five ever did, and the
+    # ``archive.snapshot`` explicitly, but historically only one ever did, and the
     # silent result was a manifest whose vendor, model and start time were all
     # null — readable as "an instrument nobody identified". Deriving it from
     # the store removes the step somebody has to remember.
@@ -296,8 +296,10 @@ def warn_save_dir_deprecated(experiment: str) -> None:
     dictionary holds, no sample identity usable as a catalog key, no
     conventions block, and nothing a NeXus reader can open.
 
-    Kept working rather than removed — something outside this repository may
-    depend on it, and the cost of keeping it is one warning. Emitted from the
+    Kept working rather than removed in the experiments that shipped with it
+    — something outside this repository may depend on it, and the cost of
+    keeping it is one warning. Experiments that adopted archiving later
+    (``tracked_tilt_series``) never expose ``save_dir`` at all. Emitted from the
     experiment entry point rather than at each write, so a particle loop over
     two hundred particles says this once.
     """

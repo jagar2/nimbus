@@ -3,6 +3,7 @@ against a synthetic scope that couples tilt/stage/beam-shift/focus to the image.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from scipy.ndimage import shift as ndshift
 
 from nimbus.experiments.tomography import (
@@ -20,6 +21,7 @@ from nimbus.microscopes.capabilities import (
 from nimbus.microscopes.types import HAADFFrame, StagePosition
 from nimbus.workflows.beam_shift import calibrate_beam_shift
 
+SAMPLE = "fkf-test-20260808-01"
 PX = 1e-9
 M_TRUE = np.eye(2) * 1.05
 TRUE_FOCUS = -70e-9
@@ -96,7 +98,7 @@ def test_tracked_loop_keeps_residual_and_focus_small():
     ])
     steps = [0.0] + [np.deg2rad(10)] * 12
     res = run_tracked_tilt_series(
-        m, tilt_steps_rad=steps, calibration=cal, model=teach,
+        m, sample_id=SAMPLE, tilt_steps_rad=steps, calibration=cal, model=teach,
         dwell=1e-6, shape=(256, 256), align_dwell=1e-6,
         residual_iters=3, residual_tol_m=2e-9, autofocus=True,
         af_kwargs=dict(coarse_half_range=120e-9, coarse_step=20e-9, fine_step=5e-9),
@@ -129,8 +131,49 @@ def test_tracked_loop_streams_to_live_view():
     spy = _SpyView()
     steps = [0.0] + [np.deg2rad(20)] * 3
     res = run_tracked_tilt_series(
-        m, tilt_steps_rad=steps, calibration=cal, model=None,
+        m, sample_id=SAMPLE, tilt_steps_rad=steps, calibration=cal, model=None,
         dwell=1e-6, shape=(256, 256), align_dwell=1e-6, autofocus=False,
         use_live_scan=False, settle_seconds=0.0, live=spy,
     )
     assert spy.updates == len(res.acquisitions) == 4
+
+
+def test_tracked_run_records_its_corrections_in_the_step_metadata():
+    """The differentiators have to survive into the archive, not just the
+    result object: beam shift and residual are what a reconstruction needs to
+    undo, and nothing else in the store records them."""
+    from nimbus.runs import MemorySink
+
+    m = _SynthScope()
+    m.x = m.h * np.sin(m.alpha)
+    cal = calibrate_beam_shift(m, dwell=1e-6, shape=(256, 256), x_step=1e-7, y_step=1e-7)
+    sink = MemorySink()
+    steps = [0.0] + [np.deg2rad(20)] * 2
+    run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_steps_rad=steps, calibration=cal, model=None,
+        dwell=1e-6, shape=(256, 256), align_dwell=1e-6, autofocus=False,
+        use_live_scan=False, settle_seconds=0.0, sink=sink,
+    )
+
+    assert sink.closed
+    assert sink.snapshot["sample"]["identifier_sample"] == SAMPLE
+    assert [index for index, _ in sink.steps] == [0, 1, 2]
+
+    params = [payload["metadata"]["parameters"] for _, payload in sink.steps]
+    assert all(p["mode"] == "teach_and_track" for p in params)
+    assert all("beam_shift_x" in p and "beam_shift_y" in p for p in params)
+    assert params[0]["residual_m"] is None
+    assert params[-1]["residual_m"] is not None
+    assert all(payload["haadf"].image.shape == (256, 256) for _, payload in sink.steps)
+
+
+def test_save_dir_is_gone():
+    """Removed rather than deprecated: the archive supersedes it, and a shim
+    would keep writing a second, weaker copy of every tracked series."""
+    m = _SynthScope()
+    with pytest.raises(TypeError, match="save_dir"):
+        run_tracked_tilt_series(
+            m, sample_id=SAMPLE, tilt_steps_rad=[0.0], shape=(32, 32),
+            autofocus=False, use_live_scan=False, settle_seconds=0.0,
+            save_dir="/tmp/nope",
+        )

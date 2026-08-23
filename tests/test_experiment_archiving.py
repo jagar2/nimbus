@@ -23,7 +23,7 @@ from nimbus.experiments.eds_map import run_eds_map
 from nimbus.experiments.multi_modal_particle import run_particle_loop
 from nimbus.experiments.point_eds import run_point_eds
 from nimbus.experiments.single_frame import run_single_frame
-from nimbus.experiments.tomography import run_tilt_series
+from nimbus.experiments.tomography import run_tilt_series, run_tracked_tilt_series
 from nimbus.microscopes.mock import MockMicroscope
 from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME, STORE_NAME
 
@@ -39,7 +39,7 @@ def _mock():
 
 #: One call per experiment, kept minimal. Each returns a callable taking the
 #: microscope and any extra kwargs, so the shared assertions below can drive
-#: all five without knowing their signatures.
+#: all of them without knowing their signatures.
 EXPERIMENTS = {
     "single_frame": lambda mic, **kw: run_single_frame(
         mic, sample_id=SAMPLE, shape=(32, 32), **kw
@@ -58,6 +58,16 @@ EXPERIMENTS = {
         sample_id=SAMPLE,
         tilt_steps_radians=[math.radians(a) for a in (-2, 0, 2)],
         shape=(32, 32),
+        **kw
+    ),
+    "tracked_tilt_series": lambda mic, **kw: run_tracked_tilt_series(
+        mic,
+        sample_id=SAMPLE,
+        tilt_steps_rad=[math.radians(a) for a in (-2, 0, 2)],
+        shape=(32, 32),
+        autofocus=False,
+        use_live_scan=False,
+        settle_seconds=0.0,
         **kw
     ),
 }
@@ -156,7 +166,8 @@ def test_a_supplied_sink_takes_over_completely(name, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name", sorted(set(EXPERIMENTS) - {"single_frame"})  # single_frame never had it
+    # single_frame never had it; tracked_tilt_series never grew one
+    "name", sorted(set(EXPERIMENTS) - {"single_frame", "tracked_tilt_series"})
 )
 def test_save_dir_still_works_but_warns(name, tmp_path):
     """Kept working, because something outside this repo may depend on it.
@@ -195,7 +206,13 @@ def test_no_warning_when_save_dir_is_not_used(name, tmp_path):
 
 @pytest.mark.parametrize(
     "name, expected",
-    [("tilt_series", 3), ("single_frame", 1), ("point_eds", 1), ("eds_map", 1)],
+    [
+        ("tilt_series", 3),
+        ("tracked_tilt_series", 3),
+        ("single_frame", 1),
+        ("point_eds", 1),
+        ("eds_map", 1),
+    ],
 )
 def test_events_are_one_per_step(name, expected, tmp_path):
     """A series writes one event per angle into a single archive.
