@@ -1775,7 +1775,8 @@ class TestLiveLoop:
         assert names == ["acquire_haadf", "acquire_haadf", "set_beam_blanked"]
         assert scope.calls[-1][1] == {"on": True}
         assert scope.frames == 2
-        assert relay.results[0] == ("cmd_1", "done", None)
+        assert relay.results[0] == (
+            "cmd_1", "done", fast_pause.NOT_ARCHIVED_REASON)
         # The browser is told the view has stopped, not left to guess from a
         # frame that simply stops arriving.
         live = [s for s in states if s["kind"] == "live"]
@@ -1992,3 +1993,134 @@ class _View:
 
     def publish_frame(self, frame, *, title=None, info=None) -> None:
         self.frames.append((frame, title))
+
+
+ARCHIVE_SAMPLE = "fkf-au-20260823-01"
+
+
+def _one_run(root, sample_id=ARCHIVE_SAMPLE):
+    runs = list((root / sample_id).iterdir())
+    assert len(runs) == 1, f"expected one run, found {[r.name for r in runs]}"
+    return runs[0]
+
+
+def _acquire(module, scope, view, link, tmp_path, **kw):
+    module._run_one(
+        scope, view, link, _cmd(1, "acquire_frame", **kw.pop("params", {})),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps={"beam_blank": True}, state=module._LoopState(),
+        data_root=tmp_path, **kw,
+    )
+
+
+class TestAcquireArchives:
+    """A browser-commanded frame is a run, not just pixels.
+
+    With ``attend(sample_id=...)`` an ``acquire_frame`` goes through
+    ``run_single_frame`` and leaves a run directory, manifest and ``.nxs``;
+    without one it is publish-only and the reported reason says so. The
+    run id landing in the report reason matters more than it looks: that
+    reason becomes the audit row, which is the only click→record link the
+    operator ever gets.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_sample_id_turns_the_command_into_a_run(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME, STORE_NAME
+
+        scope, view, link = StubScope(), _View(), StubRelay()
+        _acquire(fast_pause, scope, view, link, tmp_path,
+                 sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        run = _one_run(tmp_path)
+        assert run.name in reason
+        assert (run / STORE_NAME).is_dir()
+        assert (run / MANIFEST_NAME).is_file()
+        assert (run / ARCHIVE_NAME).is_file()
+        assert [title for _, title in view.frames] == [
+            "attend · acquired on request"]
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_the_archive_holds_the_image(self, fast_pause, tmp_path):
+        import h5py
+
+        from nimbus.runs.storage import ARCHIVE_NAME
+
+        _acquire(fast_pause, StubScope(), _View(), StubRelay(), tmp_path,
+                 sample_id=ARCHIVE_SAMPLE)
+
+        frames = []
+
+        def collect(_name, obj):
+            shape = getattr(obj, "shape", ())
+            if isinstance(obj, h5py.Dataset) and len(shape) >= 2:
+                frames.append(obj[...])
+
+        with h5py.File(_one_run(tmp_path) / ARCHIVE_NAME, "r") as handle:
+            handle.visititems(collect)
+        assert any(f.shape == (32, 32) for f in frames)
+
+    def test_without_a_sample_id_nothing_is_written_and_the_row_says_so(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(), _View(), StubRelay()
+        _acquire(fast_pause, scope, view, link, tmp_path)
+
+        assert list(tmp_path.iterdir()) == []
+        assert link.results[0] == (
+            "cmd_1", "done", fast_pause.NOT_ARCHIVED_REASON)
+        assert len(view.frames) == 1
+        assert ("acquire_haadf", {"dwell": 1e-6, "shape": (32, 32)}) in (
+            scope.calls)
+
+    def test_a_note_reaches_the_manifest(self, fast_pause, tmp_path):
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        _acquire(fast_pause, StubScope(), _View(), StubRelay(), tmp_path,
+                 sample_id=ARCHIVE_SAMPLE, params={"note": "  the good one  "})
+
+        manifest = json.loads(
+            (_one_run(tmp_path) / MANIFEST_NAME).read_text())
+        assert manifest["note"] == "the good one"
+
+    def test_a_whitespace_only_note_is_absence_not_an_empty_note(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        _acquire(fast_pause, StubScope(), _View(), StubRelay(), tmp_path,
+                 sample_id=ARCHIVE_SAMPLE, params={"note": "   "})
+
+        manifest = json.loads(
+            (_one_run(tmp_path) / MANIFEST_NAME).read_text())
+        assert "note" in manifest and manifest["note"] is None
+
+    def test_a_busy_instrument_is_a_rejection_with_no_finished_archive(
+        self, fast_pause, tmp_path
+    ):
+        """The run directory exists but nothing in it claims success.
+
+        The runs machinery creates the directory before the instrument is
+        touched and, on failure, marks the store incomplete and skips the
+        ``.nxs`` and manifest — the intended half-run state, resumable and
+        visibly unfinished, not a leak from attend.
+        """
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope = StubScope(busy_on="acquire_haadf")
+        link = StubRelay()
+        _acquire(fast_pause, scope, _View(), link, tmp_path,
+                 sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+        run = _one_run(tmp_path)
+        assert not (run / ARCHIVE_NAME).exists()
+        assert not (run / MANIFEST_NAME).exists()

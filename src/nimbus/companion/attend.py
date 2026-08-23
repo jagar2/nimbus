@@ -48,6 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 from ..microscopes.tfs.transport import InstrumentBusyError
@@ -98,6 +99,10 @@ PAUSED_PERIOD = 1.0
 BEAM_SHIFT_UNITS_PER_M = 1.0
 
 _BUSY_HOLDER = re.compile(r"(?:in use|held) by '([^']+)'")
+
+NOT_ARCHIVED_REASON = (
+    "not archived — attend() was started without a sample_id"
+)
 
 
 class KernelRelay:
@@ -303,6 +308,8 @@ def attend(
     relay: Optional[KernelRelay] = None,
     token: Optional[str] = None,
     source: str = "attend",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
 ):
     """Stream frames to the companion and execute the commands it queues.
 
@@ -332,6 +339,13 @@ def attend(
     on the sample to count down against. So the guardrail bounds the session,
     and the number in the browser only ever counts time the beam was actually
     on. It does not "bank" paused time for later.
+
+    ``sample_id`` is what decides whether a commanded ``acquire_frame`` is a
+    *run* or just pixels: with it set, every browser-commanded frame is
+    archived through ``run_single_frame`` (under ``data_root``, with any
+    ``note`` the browser sent); without it, commanded frames are published
+    and lost, and the audit row says so. Set it whenever the session is about
+    a sample — which is to say, almost always.
 
     ``capabilities`` overrides the probe (see :func:`probe_capabilities`) if
     you know better than ``hasattr`` — for example when a client method exists
@@ -460,6 +474,7 @@ def attend(
                     microscope, view, link, dwell=dwell, shape=shape,
                     offset=offset, caps=caps, state=state, budget=budget,
                     t0=t0, poll_wait=poll_wait, caps_unheard=caps_unheard,
+                    sample_id=sample_id, data_root=data_root,
                 )
             if state.live != announced_live:
                 # A command flipped it; the browser hears about it before the
@@ -496,6 +511,8 @@ def _relay_once(
     t0: float,
     poll_wait: float,
     caps_unheard: bool,
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
 ) -> tuple[bool, bool]:
     """One poll-and-execute pass. Returns ``(still relaying, caps unheard)``.
 
@@ -543,7 +560,8 @@ def _relay_once(
             _report(link, row, "rejected", "dose budget exhausted")
             continue
         _run_one(microscope, view, link, row, dwell=dwell, shape=shape,
-                 offset=offset, caps=caps, state=state)
+                 offset=offset, caps=caps, state=state, sample_id=sample_id,
+                 data_root=data_root)
     return True, caps_unheard
 
 
@@ -626,6 +644,8 @@ def _run_one(
     offset: tuple[float, float],
     caps: dict[str, bool],
     state: "_LoopState",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
 ) -> None:
     """Execute one command row and report the outcome.
 
@@ -645,7 +665,7 @@ def _run_one(
     try:
         status, reason = _dispatch(
             microscope, view, row, dwell=dwell, shape=shape, offset=offset,
-            caps=caps, state=state,
+            caps=caps, state=state, sample_id=sample_id, data_root=data_root,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -687,6 +707,8 @@ def _dispatch(
     offset: tuple[float, float],
     caps: dict[str, bool],
     state: "_LoopState",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
 ) -> tuple[str, Optional[str]]:
     """Map one command row onto microscope calls. Raises on instrument errors;
     the caller turns those into ``status: 'error'`` — except
@@ -729,9 +751,9 @@ def _dispatch(
             float(params["dy_m"]) * BEAM_SHIFT_UNITS_PER_M,
         )
     elif kind == "acquire_frame":
-        _acquire_on_request(
+        return "done", _acquire_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
-            caps=caps, state=state,
+            caps=caps, state=state, sample_id=sample_id, data_root=data_root,
         )
     elif kind == "set_blank":
         if not caps.get("beam_blank"):
@@ -755,7 +777,9 @@ def _acquire_on_request(
     offset: tuple[float, float],
     caps: dict[str, bool],
     state: "_LoopState",
-) -> None:
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+) -> Optional[str]:
     """One frame at the settings the operator asked for, then stop.
 
     ``dwell_us`` and ``size`` are optional overrides of whatever the loop was
@@ -771,6 +795,16 @@ def _acquire_on_request(
     — an acquire that errored is exactly the case where nobody knows what the
     beam is doing — but a blank that fails on top of a failed acquire does not
     replace the error the operator needs to read.
+
+    A commanded frame is also a *record*. When ``attend()`` was started with a
+    ``sample_id``, the acquisition goes through ``run_single_frame`` — run
+    directory, ``run.json``, NXem archive, quick-look preview — with the
+    optional ``note`` from the command params attached (whitespace-only means
+    absent, the repo-wide rule). Without one, it is today's publish-only
+    behaviour. Either way the returned reason string says which happened —
+    ``"archived as run <id> …"`` or :data:`NOT_ARCHIVED_REASON` — and rides
+    the command report into the audit row: the only click→record link the
+    operator gets.
     """
     state.live = False
     state.busy = None
@@ -778,11 +812,36 @@ def _acquire_on_request(
     seconds = dwell if dwell_us is None else float(dwell_us) * 1e-6
     size = params.get("size")
     frame_shape = shape if size is None else (int(size), int(size))
+    note = params.get("note")
+    note = note if isinstance(note, str) and note.strip() else None
     previous = view.dwell_us
     view.dwell_us = seconds * 1e6
     try:
         try:
-            frame = microscope.acquire_haadf(seconds, frame_shape, offset)
+            if sample_id is None:
+                frame = microscope.acquire_haadf(seconds, frame_shape, offset)
+                archived = NOT_ARCHIVED_REASON
+            else:
+                from ..experiments.single_frame import run_single_frame
+
+                result = run_single_frame(
+                    microscope,
+                    sample_id=sample_id,
+                    note=note,
+                    dwell=seconds,
+                    shape=frame_shape,
+                    offset=offset,
+                    # A live loop's detector is already in; if someone
+                    # retracted it, re-inserting on a browser click would be
+                    # unrequested physical motion. The loop's optical state
+                    # stays the operator's; the archive records the readback.
+                    insert_detector=False,
+                    data_root=data_root,
+                )
+                frame = result.haadf
+                archived = f"archived as run {result.run_id}"
+                if result.directory is not None:
+                    archived = f"{archived} in {result.directory}"
             view.publish_frame(frame, title="attend · acquired on request")
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -797,6 +856,7 @@ def _acquire_on_request(
         # The live view goes back to its own dwell for the frames that follow;
         # only the commanded one is labelled with the override.
         view.dwell_us = previous
+    return archived
 
 
 def _blank(microscope: Any, caps: dict[str, bool], state: "_LoopState") -> None:
