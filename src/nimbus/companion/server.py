@@ -49,9 +49,14 @@ from typing import Any, Callable, Optional
 import zmq
 import zmq.asyncio
 
-from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from .._optional import missing
+
+try:
+    from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
+    from fastapi.responses import HTMLResponse, JSONResponse
+    from fastapi.staticfiles import StaticFiles
+except ImportError as exc:  # pragma: no cover - covered by a sys.modules test
+    raise missing("The companion server", exc, extra="companion") from exc
 
 from .bookmarks import (
     MAX_BOOKMARKS,

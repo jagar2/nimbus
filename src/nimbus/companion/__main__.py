@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .._optional import missing
+
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
@@ -84,15 +86,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         import uvicorn
-
-        from .server import create_app, generate_kernel_token, write_kernel_token
     except ImportError as exc:
-        print(
-            f"[companion] missing dependency ({exc.name}). "
-            "Install the server extra:\n\n    pip install nimbus[companion]\n",
-            file=sys.stderr,
-        )
-        return 1
+        raise missing("The companion server", exc, extra="companion") from exc
+
+    from .server import create_app, generate_kernel_token, write_kernel_token
 
     token = generate_kernel_token() if args.kernel_auth else None
     frames_address = f"tcp://127.0.0.1:{args.frames_port}"
