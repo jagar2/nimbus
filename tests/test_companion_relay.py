@@ -23,6 +23,7 @@ from nimbus.companion.control import (
     ControlPlane,
     validate_params,
 )
+from nimbus.microscopes.tfs.transport import InstrumentBusyError
 from nimbus.microscopes.types import HAADFFrame, StagePosition
 
 PEN = {"holder": "Cedric", "kind": "web", "reason": "aligning"}
@@ -499,6 +500,13 @@ class StubRelay:
         self.results.append((cmd_id, status, reason))
 
 
+BUSY_MESSAGE = (
+    "LockError: instrument is in use by 'tara@analysis-pc:1234:ab12ef' (tara). "
+    "This request was refused so it cannot interleave with their run."
+)
+BUSY_REASON = "instrument held by tara@analysis-pc:1234:ab12ef"
+
+
 class StubScope:
     """Minimal microscope: records calls, can be told to raise on one.
 
@@ -508,9 +516,11 @@ class StubScope:
     """
 
     def __init__(self, *, blank: bool = True, mag: bool = True,
-                 raises_on: str | None = None, delay: float = 0.05) -> None:
+                 raises_on: str | None = None, busy_on: str | None = None,
+                 delay: float = 0.05) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.raises_on = raises_on
+        self.busy_on = busy_on
         self.delay = delay
         self.frames = 0
         if not blank:
@@ -522,6 +532,8 @@ class StubScope:
         self.calls.append((name, kw))
         if self.raises_on == name:
             raise RuntimeError("themis_server rejected the move")
+        if self.busy_on == name:
+            raise InstrumentBusyError(BUSY_MESSAGE)
 
     def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
         self._record("acquire_haadf", dwell=dwell, shape=shape)
@@ -1917,6 +1929,58 @@ class TestLiveLoop:
         # without waiting for the next one.
         assert len(caps) >= 2
         assert len([s for s in states if s["kind"] == "live"]) >= len(caps)
+
+
+class TestInstrumentBusy:
+    def test_a_locked_out_command_is_rejected_not_errored(self, fast_pause):
+        scope = StubScope(busy_on="move_stage_by")
+        relay = StubRelay([[
+            _cmd(1, "move_stage_by", dx_m=1e-7),
+            _cmd(2, "change_defocus", delta_m=1e-8),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+
+        assert relay.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+        assert relay.results[1] == ("cmd_2", "done", None)
+        assert scope.frames > 1
+
+    def test_a_refusal_without_a_holder_still_names_the_situation(self, fast_pause):
+        reason = fast_pause._busy_reason(
+            InstrumentBusyError("LockError: this request would drive the instrument")
+        )
+        assert reason == "instrument held by another client"
+
+    def test_a_busy_acquire_pauses_the_view_and_resumes_when_freed(
+        self, monkeypatch, fast_pause
+    ):
+        class Contended(StubScope):
+            def __init__(self) -> None:
+                super().__init__(busy_on="acquire_haadf", delay=0.0)
+                self.refusals = 0
+
+            def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0),
+                              park_beam_at=None):
+                if self.refusals >= 2:
+                    self.busy_on = None
+                else:
+                    self.refusals += 1
+                return super().acquire_haadf(dwell, shape, offset, park_beam_at)
+
+        states = _states(monkeypatch)
+        scope = Contended()
+        relay = StubRelay([[], [], [], [_cmd(1, "change_defocus", delta_m=1e-8)]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.4, poll_wait=0.0, publish_stage=False)
+
+        assert scope.refusals == 2
+        assert scope.frames > 0
+        live = [s for s in states if s["kind"] == "live"]
+        assert live[0] == {"kind": "live", "on": False, "reason": BUSY_REASON}
+        assert [s for s in live if "reason" in s] == [live[0]]
+        assert any(s["on"] is True for s in live)
+        assert len([s for s in states if s["kind"] == "dose"]) > 2
+        assert relay.results[-1] == ("cmd_1", "done", None)
 
 
 class _View:

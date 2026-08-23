@@ -38,6 +38,7 @@ from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import (
     BeamShiftable,
+    FocusControl,
     LiveScannable,
     STEMImager,
     Tiltable,
@@ -108,12 +109,14 @@ class TrackedSeriesResult:
     acquisitions: list[TrackedAcquisition] = field(default_factory=list)
 
 
-def _require(microscope, use_live_scan: bool) -> None:
+def _require(microscope, use_live_scan: bool, autofocus: bool = False) -> None:
     for cap, name in ((Tiltable, "Tiltable"), (STEMImager, "STEMImager")):
         if not isinstance(microscope, cap):
             raise TypeError(f"tracked tilt series requires a {name} microscope.")
     if use_live_scan and not isinstance(microscope, LiveScannable):
         raise TypeError("use_live_scan=True requires a LiveScannable microscope.")
+    if autofocus and not isinstance(microscope, FocusControl):
+        raise TypeError("autofocus=True requires a FocusControl microscope.")
 
 
 def teach_recenter(
@@ -168,7 +171,7 @@ def teach_recenter(
 
         pos = microscope.get_stage_position()
         df = None
-        if record_focus and isinstance(microscope, object):
+        if record_focus and isinstance(microscope, FocusControl):
             try:
                 df = float(microscope.change_defocus(0.0))  # no-op read
             except Exception:  # noqa: BLE001 — focus read optional
@@ -224,7 +227,9 @@ def run_tracked_tilt_series(
     ``residual_tol_m``; acquire + save the final frame with full bookkeeping.
 
     Degrades gracefully: without ``calibration`` no beam-shift correction is
-    applied; without ``model`` no feed-forward; without ``autofocus`` focus is
+    applied; without ``model`` no feed-forward; ``autofocus=True`` requires a
+    ``FocusControl`` microscope (refused up front in ``_require``, like
+    ``use_live_scan``); without ``autofocus`` focus is
     left alone. ``align_dwell`` (default = ``dwell``) sets the dwell for the
     residual-measurement frames — lower it to save dose. Warns when the beam
     shift magnitude (in image metres, via the calibration) exceeds
@@ -234,9 +239,7 @@ def run_tracked_tilt_series(
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
-    _require(microscope, use_live_scan)
-    if autofocus and not isinstance(microscope, object):  # pragma: no cover
-        pass
+    _require(microscope, use_live_scan, autofocus)
     align_dwell = float(align_dwell) if align_dwell is not None else float(dwell)
     af_dwell = float(af_dwell) if af_dwell is not None else align_dwell
     af_kwargs = dict(af_kwargs or {})

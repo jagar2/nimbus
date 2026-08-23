@@ -25,7 +25,12 @@ Failure rules, all of them deliberate:
   command execution are caught per command and reported back as
   ``status: 'error'`` with the message, so the operator sees it in the browser
   and the loop keeps acquiring. Acquisition failures are *not* caught — those
-  mean the scope or the server is broken and the notebook should say so.
+  mean the scope or the server is broken and the notebook should say so. The
+  one exception is ``InstrumentBusyError``: another process holding the run
+  lock is a state to wait out, not a breakage, so the loop pauses, says who
+  holds the instrument, and retries at the paused cadence. A busy *command*
+  is reported as ``status: 'rejected'`` rather than ``'error'`` — nothing
+  went wrong; someone else has the instrument.
 * **KeyboardInterrupt always wins.** It is never converted into a command
   error; it propagates out of ``attend()`` after the loop has published
   ``beam_on: false`` and said goodbye.
@@ -37,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -44,6 +50,7 @@ import urllib.request
 import uuid
 from typing import Any, Optional
 
+from ..microscopes.tfs.transport import InstrumentBusyError
 from .control import is_number, validate_params
 from .publisher import DEFAULT_ADDRESS, CompanionView
 from .tokens import KERNEL_TOKEN_HEADER, read_kernel_token
@@ -89,6 +96,8 @@ PAUSED_PERIOD = 1.0
 # 105 nm per 1e-7 units on the Themis), so beam-shift deltas cross the wire in
 # metres and are passed through unscaled. Revisit if a calibration lands.
 BEAM_SHIFT_UNITS_PER_M = 1.0
+
+_BUSY_HOLDER = re.compile(r"(?:in use|held) by '([^']+)'")
 
 
 class KernelRelay:
@@ -254,9 +263,13 @@ def probe_capabilities(microscope: Any) -> dict[str, bool]:
 
 
 class _LoopState:
-    """The two bits of the loop a command may flip.
+    """The loop's mutable state; ``live`` and ``blanked`` are command-driven.
 
-    ``live`` is whether the loop is acquiring. ``blanked`` is what this loop
+    ``live`` is whether the loop is acquiring. ``busy`` is set by the loop
+    itself, not by commands: the reason string while another RunLock client
+    holds the instrument, ``None`` otherwise — it keeps acquisition retrying
+    at the paused cadence without overriding an operator-commanded pause
+    (``_set_live`` and ``_acquire_on_request`` clear it). ``blanked`` is what this loop
     believes the beam blanker is set to — a belief, not a readback: the client
     has no ``get_beam_blanked``, and asking the scope every second for something
     only this loop changes would cost a COM round trip per iteration. It starts
@@ -266,11 +279,12 @@ class _LoopState:
     unblanked twice on the next resume.
     """
 
-    __slots__ = ("live", "blanked")
+    __slots__ = ("live", "blanked", "busy")
 
     def __init__(self, live: bool = True, blanked: bool = False) -> None:
         self.live = bool(live)
         self.blanked = bool(blanked)
+        self.busy: Optional[str] = None
 
 
 def attend(
@@ -379,7 +393,7 @@ def attend(
                 break
             ticks += 1
 
-            if state.live:
+            if state.live or state.busy is not None:
                 if read_mag and n % MAG_REFRESH_EVERY == 0:
                     # Before the acquisition it labels, so the frame meta
                     # carries the magnification the pixels were taken at.
@@ -392,15 +406,30 @@ def attend(
                         view.mag_kx = None
                         view.publish_capabilities(caps)
 
-                frame = microscope.acquire_haadf(dwell, shape, offset)
-                n += 1
-                elapsed = time.monotonic() - t0
-                fps = n / elapsed if elapsed > 0 else 0.0
-                view.publish_frame(
-                    frame,
-                    title=f"attend · frame {n}",
-                    info=f"{elapsed:5.1f}s · {fps:4.1f} fps",
-                )
+                try:
+                    frame = microscope.acquire_haadf(dwell, shape, offset)
+                except InstrumentBusyError as exc:
+                    reason = _busy_reason(exc)
+                    if reason != state.busy:
+                        log.warning(
+                            "companion paused live acquisition: %s", reason
+                        )
+                        _publish_live(view, False, reason)
+                        announced_live = False
+                    state.busy = reason
+                    state.live = False
+                else:
+                    if state.busy is not None:
+                        state.busy = None
+                        state.live = True
+                    n += 1
+                    elapsed = time.monotonic() - t0
+                    fps = n / elapsed if elapsed > 0 else 0.0
+                    view.publish_frame(
+                        frame,
+                        title=f"attend · frame {n}",
+                        info=f"{elapsed:5.1f}s · {fps:4.1f} fps",
+                    )
 
             if publish_stage:
                 try:
@@ -528,8 +557,20 @@ def _pause_sleep(t0: float, budget: Optional[float], tick: float) -> None:
         time.sleep(slack)
 
 
-def _publish_live(view: CompanionView, on: bool) -> None:
-    view.publish_state("live", on=bool(on))
+def _publish_live(
+    view: CompanionView, on: bool, reason: Optional[str] = None
+) -> None:
+    if reason is None:
+        view.publish_state("live", on=bool(on))
+    else:
+        view.publish_state("live", on=bool(on), reason=reason)
+
+
+def _busy_reason(exc: BaseException) -> str:
+    found = _BUSY_HOLDER.search(str(exc))
+    if found:
+        return f"instrument held by {found.group(1)}"
+    return "instrument held by another client"
 
 
 def _failures(link: Any) -> int:
@@ -608,6 +649,8 @@ def _run_one(
         )
     except (KeyboardInterrupt, SystemExit):
         raise
+    except InstrumentBusyError as exc:
+        status, reason = "rejected", _busy_reason(exc)
     except Exception as exc:  # noqa: BLE001 — surfaced to the operator, not raised
         status, reason = "error", f"{type(exc).__name__}: {exc}"
     _report(link, row, status, reason, ms=(time.monotonic() - started) * 1000.0)
@@ -646,7 +689,9 @@ def _dispatch(
     state: "_LoopState",
 ) -> tuple[str, Optional[str]]:
     """Map one command row onto microscope calls. Raises on instrument errors;
-    the caller turns those into ``status: 'error'``.
+    the caller turns those into ``status: 'error'`` — except
+    ``InstrumentBusyError``, which it reports as ``'rejected'`` naming the
+    lock holder.
 
     Parameters are *parsed*, never coerced. The companion validates the same
     rules at intake, but it is a separate process on a separate release
@@ -728,6 +773,7 @@ def _acquire_on_request(
     replace the error the operator needs to read.
     """
     state.live = False
+    state.busy = None
     dwell_us = params.get("dwell_us")
     seconds = dwell if dwell_us is None else float(dwell_us) * 1e-6
     size = params.get("size")
@@ -794,6 +840,7 @@ def _set_live(
     underneath them, and a scope with no blanker at all simply resumes.
     """
     on = bool(params["on"])
+    state.busy = None
     if on:
         if caps.get("beam_blank") and state.blanked:
             microscope.set_beam_blanked(False)

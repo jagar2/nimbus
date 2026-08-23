@@ -175,3 +175,4 @@ def test_companion_help_costs_nothing_to_print():
 
     assert done.returncode == 0, done.stderr
     assert "--frames-port" in done.stdout
+    assert "usage: nimbus companion" in done.stdout

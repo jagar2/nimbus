@@ -12,9 +12,14 @@ import sys
 from .._optional import missing
 
 
+def _prog() -> str:
+    argv0 = sys.argv[0] if sys.argv else ""
+    return argv0 if argv0.startswith("nimbus ") else "python -m nimbus.companion"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        prog="python -m nimbus.companion",
+        prog=_prog(),
         description=(
             "Serve the NIMBUS Companion: live view, control pen and the "
             "command relay the notebook's attend() loop polls."
