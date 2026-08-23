@@ -177,3 +177,63 @@ def test_save_dir_is_gone():
             autofocus=False, use_live_scan=False, settle_seconds=0.0,
             save_dir="/tmp/nope",
         )
+
+
+def _plain_steps(n: int) -> list[float]:
+    return [0.0] + [np.deg2rad(20)] * (n - 1)
+
+
+def test_hooks_are_optional_and_absent_changes_nothing():
+    m = _SynthScope()
+    res = run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_steps_rad=_plain_steps(3), model=None,
+        dwell=1e-6, shape=(64, 64), autofocus=False, use_live_scan=False,
+        settle_seconds=0.0,
+    )
+    assert len(res.acquisitions) == 3
+    assert res.aborted is False
+
+
+def test_on_tilt_reports_every_completed_tilt():
+    m = _SynthScope()
+    seen: list[tuple[int, float]] = []
+    res = run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_steps_rad=_plain_steps(3), model=None,
+        dwell=1e-6, shape=(64, 64), autofocus=False, use_live_scan=False,
+        settle_seconds=0.0, on_tilt=lambda i, a: seen.append((i, a)),
+    )
+    assert [i for i, _ in seen] == [1, 2, 3]
+    assert [a for _, a in seen] == [a.alpha_rad for a in res.acquisitions]
+
+
+def test_should_stop_breaks_at_the_tilt_boundary():
+    from nimbus.runs import MemorySink
+
+    m = _SynthScope()
+    sink = MemorySink()
+    calls = {"n": 0}
+
+    def stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 2
+
+    res = run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_steps_rad=_plain_steps(5), model=None,
+        dwell=1e-6, shape=(64, 64), autofocus=False, use_live_scan=False,
+        settle_seconds=0.0, sink=sink, should_stop=stop,
+    )
+    assert res.aborted is True
+    assert len(res.acquisitions) == 2
+    assert [index for index, _ in sink.steps] == [0, 1]
+    assert sink.closed
+
+
+def test_stopping_before_the_first_tilt_acquires_nothing():
+    m = _SynthScope()
+    res = run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_steps_rad=_plain_steps(3), model=None,
+        dwell=1e-6, shape=(64, 64), autofocus=False, use_live_scan=False,
+        settle_seconds=0.0, should_stop=lambda: True,
+    )
+    assert res.aborted is True
+    assert res.acquisitions == []

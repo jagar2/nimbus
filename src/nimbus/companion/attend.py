@@ -53,10 +53,22 @@ from typing import Any, Optional
 
 import numpy as np
 
-from ..microscopes.capabilities import EDSMapper, EDSSpectrometer, STEMImager
+from ..microscopes.capabilities import (
+    EDSMapper,
+    EDSSpectrometer,
+    LiveScannable,
+    STEMImager,
+    Tiltable,
+)
 from ..microscopes.geometry import pixel_to_beam_position_m
 from ..microscopes.tfs.transport import InstrumentBusyError
-from .control import is_number, normalize_roi, scan_shape_for, validate_params
+from .control import (
+    is_number,
+    normalize_roi,
+    scan_shape_for,
+    tilt_alphas_deg,
+    validate_params,
+)
 from .publisher import DEFAULT_ADDRESS, CompanionView
 from .tokens import KERNEL_TOKEN_HEADER, read_kernel_token
 
@@ -127,6 +139,15 @@ NO_FRAME_REASON = (
 # dwell before arming, and the operator owns the number.
 DEFAULT_POINT_EDS_DWELL_S = 50.0
 DEFAULT_MAP_EDS_DWELL_S = 1.0
+
+TILT_SERIES_NEEDS_SAMPLE_ID_REASON = (
+    "refused — attend() was started without a sample_id, and a tilt series is "
+    "archived by definition"
+)
+
+WORKFLOW_RUNNING_REASON = "a tilt series is running — abort it first"
+
+NO_WORKFLOW_REASON = "no workflow is running"
 
 
 class KernelRelay:
@@ -294,6 +315,7 @@ def probe_capabilities(microscope: Any) -> dict[str, bool]:
         "mag_read": callable(getattr(microscope, "get_stem_magnification", None)),
         "eds_point": images and spectra,
         "eds_map": isinstance(microscope, EDSMapper) or (images and spectra),
+        "tilt_series": images and isinstance(microscope, Tiltable),
     }
 
 
@@ -696,9 +718,9 @@ def _run_one(
     started = time.monotonic()
     try:
         status, reason = _dispatch(
-            microscope, view, row, dwell=dwell, shape=shape, offset=offset,
-            caps=caps, state=state, sample_id=sample_id, data_root=data_root,
-            frame=frame,
+            microscope, view, link, row, dwell=dwell, shape=shape,
+            offset=offset, caps=caps, state=state, sample_id=sample_id,
+            data_root=data_root, frame=frame,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -733,6 +755,7 @@ def _report(
 def _dispatch(
     microscope: Any,
     view: CompanionView,
+    link: KernelRelay,
     row: dict[str, Any],
     *,
     dwell: float,
@@ -763,7 +786,8 @@ def _dispatch(
         params = {}
     if kind not in ("move_stage_by", "move_stage_z", "change_defocus",
                     "add_beam_shift", "acquire_frame", "point_eds", "eds_map",
-                    "set_blank", "set_live", "restore_bookmark"):
+                    "set_blank", "set_live", "restore_bookmark",
+                    "tilt_series", "abort_workflow"):
         return "rejected", f"unknown command kind {kind!r}"
     bad = validate_params(str(kind), params)
     if bad is not None:
@@ -805,6 +829,16 @@ def _dispatch(
             caps=caps, state=state, frame=frame, sample_id=sample_id,
             data_root=data_root,
         )
+    elif kind == "tilt_series":
+        if not caps.get("tilt_series"):
+            return "rejected", "this microscope client cannot tilt and image"
+        return _tilt_series_on_request(
+            microscope, view, link, params, dwell=dwell, shape=shape,
+            offset=offset, caps=caps, state=state, sample_id=sample_id,
+            data_root=data_root,
+        )
+    elif kind == "abort_workflow":
+        return "rejected", NO_WORKFLOW_REASON
     elif kind == "set_blank":
         if not caps.get("beam_blank"):
             return "rejected", "this microscope client has no beam blanker"
@@ -1076,6 +1110,153 @@ def _eds_map_on_request(
         x1_px=x1_px,
         y1_px=y1_px,
     )
+    return "done", f"archived as run {run_id}"
+
+
+def _tilt_series_on_request(
+    microscope: Any,
+    view: CompanionView,
+    link: KernelRelay,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+) -> tuple[str, Optional[str]]:
+    """One tracked tilt series, archived as a run; blocks the loop throughout.
+
+    Absolute degrees off the wire become the experiment's delta-radian steps,
+    anchored on a stage read so the series starts at ``alpha_start_deg``
+    rather than wherever the stage sat. ``live=view`` streams every tilt's
+    frame with the experiment's own "track i/n" titles; the between-tilt
+    relay poll inside ``should_stop`` is the entire abort mechanism — an
+    ``abort_workflow`` row stops at the next step boundary and anything else
+    polled mid-run is rejected with the running reason.
+    """
+    if sample_id is None:
+        return "rejected", TILT_SERIES_NEEDS_SAMPLE_ID_REASON
+    state.live = False
+    state.busy = None
+    alphas_deg = tilt_alphas_deg(params)
+    total = len(alphas_deg)
+    dwell_us = params.get("dwell_us")
+    seconds = dwell if dwell_us is None else float(dwell_us) * 1e-6
+    autofocus = params.get("autofocus")
+    autofocus = True if autofocus is None else bool(autofocus)
+    note = params.get("note")
+    note = note if isinstance(note, str) and note.strip() else None
+
+    start = microscope.get_stage_position()
+    step_rad = (
+        float(np.deg2rad(alphas_deg[1] - alphas_deg[0])) if total > 1 else 0.0
+    )
+    first_rad = float(np.deg2rad(alphas_deg[0]) - float(start.alpha))
+    tilt_steps_rad = [first_rad] + [step_rad] * (total - 1)
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    progress = {"done": 0}
+
+    def on_tilt(completed: int, alpha_rad: float) -> None:
+        progress["done"] = int(completed)
+        view.publish_state(
+            "tilt_series",
+            status="running",
+            i=int(completed),
+            n=total,
+            alpha_deg=float(np.rad2deg(alpha_rad)),
+            run_id=run_id,
+        )
+
+    def should_stop() -> bool:
+        # A displaced relay can neither receive a real abort nor honestly
+        # refuse other rows — letting the series finish and archive beats
+        # killing an hour of dose on a relay handover.
+        if getattr(link, "displaced", False):
+            return False
+        try:
+            rows = link.poll(0.0)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 — an injected relay may be anything
+            return False
+        stop = False
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            if row.get("kind") == "abort_workflow":
+                _report(
+                    link, row, "done",
+                    f"tilt series aborted at tilt {progress['done']}/{total}",
+                )
+                stop = True
+            else:
+                _report(link, row, "rejected", WORKFLOW_RUNNING_REASON)
+        return stop
+
+    view.publish_state(
+        "tilt_series",
+        status="running",
+        i=0,
+        n=total,
+        alpha_deg=float(alphas_deg[0]),
+        run_id=run_id,
+    )
+    try:
+        from ..experiments.tomography import run_tracked_tilt_series
+
+        result = run_tracked_tilt_series(
+            microscope,
+            sample_id=sample_id,
+            note=note,
+            tilt_steps_rad=tilt_steps_rad,
+            dwell=seconds,
+            shape=shape,
+            offset=offset,
+            use_live_scan=isinstance(microscope, LiveScannable),
+            autofocus=autofocus,
+            data_root=data_root,
+            run_id=run_id,
+            live=view,
+            should_stop=should_stop,
+            on_tilt=on_tilt,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    # Deliberately broad: _require refuses with TypeError and that refusal
+    # must reach the browser verbatim — accepting that a genuine TypeError
+    # bug inside the experiment would be mislabelled as a rejection.
+    except TypeError as exc:
+        view.publish_state(
+            "tilt_series", status="error", run_id=run_id,
+            i=progress["done"], n=total,
+        )
+        return "rejected", str(exc)
+    except BaseException:
+        view.publish_state(
+            "tilt_series", status="error", run_id=run_id,
+            i=progress["done"], n=total,
+        )
+        _blank_quietly(microscope, caps, state)
+        raise
+    _blank(microscope, caps, state)
+    frames = len(result.acquisitions)
+    view.publish_state(
+        "tilt_series",
+        status="aborted" if result.aborted else "done",
+        run_id=run_id,
+        i=frames,
+        n=total,
+    )
+    if result.aborted:
+        return "done", (
+            f"aborted at tilt {frames}/{total} — archived as run {run_id}"
+        )
     return "done", f"archived as run {run_id}"
 
 

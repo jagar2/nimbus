@@ -64,11 +64,14 @@ COMMAND_KINDS = (
     "set_blank",
     "set_live",
     "restore_bookmark",
+    "tilt_series",
+    "abort_workflow",
 )
 CAPABILITY_FOR: dict[str, str] = {
     "set_blank": "beam_blank",
     "point_eds": "eds_point",
     "eds_map": "eds_map",
+    "tilt_series": "tilt_series",
 }
 
 # Numeric parameters per kind: (required, optional). Anything else a caller
@@ -93,6 +96,11 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # :data:`RESTORE_POSE_PARAMS` below and the kind-specific block in
     # :func:`validate_params`.
     "restore_bookmark": ((), ()),
+    "tilt_series": (
+        ("alpha_start_deg", "alpha_end_deg", "alpha_step_deg"),
+        ("dwell_us",),
+    ),
+    "abort_workflow": ((), ()),
 }
 
 # The pose ``restore_bookmark`` carries once the companion has resolved the id.
@@ -119,6 +127,13 @@ SCAN_SIDE_RANGE = (4, 256)
 DEFAULT_SCAN_SIDE = 32
 
 ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
+
+# Holder shadowing sets the hard tilt wall near ±80°; a step under 0.1°
+# is below what recentering can resolve and one over 15° is not a series;
+# 401 = a full ±80° sweep at 0.4°, the densest run worth a browser click.
+ALPHA_DEG_RANGE = (-80.0, 80.0)
+ALPHA_STEP_DEG_RANGE = (0.1, 15.0)
+MAX_TILTS = 401
 
 # ``move_stage_by`` with no axis at all is not a move; rejecting it here is
 # cheaper than a round trip that does nothing.
@@ -158,7 +173,12 @@ KERNEL_LOST_REASON = (
 # ``set_live`` joins them for the same reason as unblanking: a paused view ages
 # out by design, and the button that restarts it is the one thing that must
 # still work against a view nobody has refreshed in an hour.
-STALE_EXEMPT = ("acquire_frame", "set_blank", "set_live")
+#
+# ``abort_workflow`` is the strongest case of all: a running series pauses
+# the live loop, so the view is stale precisely when aborting matters most.
+STALE_EXEMPT = (
+    "acquire_frame", "set_blank", "set_live", "abort_workflow",
+)
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
 
@@ -277,6 +297,46 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"{axis}0_px and {axis}1_px must be at least one pixel "
                     f"apart, got a span of {span:g}"
                 )
+    if kind == "tilt_series":
+        low, high = ALPHA_DEG_RANGE
+        for field in ("alpha_start_deg", "alpha_end_deg"):
+            if not (low <= float(params[field]) <= high):
+                return (
+                    f"{field} must be between {low:g} and {high:g} deg, got "
+                    f"{params[field]!r}"
+                )
+        step_low, step_high = ALPHA_STEP_DEG_RANGE
+        step = float(params["alpha_step_deg"])
+        if not (step_low <= step <= step_high):
+            return (
+                f"alpha_step_deg must be between {step_low:g} and "
+                f"{step_high:g} deg, got {params['alpha_step_deg']!r}"
+            )
+        span = abs(
+            float(params["alpha_end_deg"]) - float(params["alpha_start_deg"])
+        )
+        if span == 0.0:
+            return (
+                "alpha_start_deg and alpha_end_deg must differ, got "
+                f"{params['alpha_start_deg']!r} for both"
+            )
+        count = len(tilt_alphas_deg(params))
+        if count > MAX_TILTS:
+            return (
+                f"that is {count} tilts, at most {MAX_TILTS} allowed — "
+                "widen alpha_step_deg or narrow the range"
+            )
+        if "dwell_us" in params:
+            low, high = DWELL_US_RANGE
+            if not (low <= float(params["dwell_us"]) <= high):
+                return (
+                    f"dwell_us must be between {low:g} and {high:g} µs, got "
+                    f"{params['dwell_us']!r}"
+                )
+        if "autofocus" in params and not isinstance(params["autofocus"], bool):
+            return (
+                f"autofocus must be true or false, got {params['autofocus']!r}"
+            )
     if kind == "restore_bookmark":
         bookmark_id = params.get("bookmark_id")
         if not isinstance(bookmark_id, str) or not bookmark_id.strip():
@@ -289,6 +349,20 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             if field in params and not is_number(params[field]):
                 return f"{field} must be a finite number, got {params[field]!r}"
     return None
+
+
+def tilt_alphas_deg(params: dict[str, Any]) -> list[float]:
+    """The absolute tilt targets a ``tilt_series`` command asks for, degrees.
+
+    The single source of the tilt count: validation and the kernel both call
+    this, so what was accepted is exactly what runs.
+    """
+    start = float(params["alpha_start_deg"])
+    end = float(params["alpha_end_deg"])
+    step = abs(float(params["alpha_step_deg"]))
+    count = int(math.floor(abs(end - start) / step)) + 1
+    direction = 1.0 if end >= start else -1.0
+    return [start + direction * step * k for k in range(count)]
 
 
 def normalize_roi(params: dict[str, Any]) -> tuple[float, float, float, float]:
