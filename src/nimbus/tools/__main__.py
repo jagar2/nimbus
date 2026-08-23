@@ -19,9 +19,11 @@ points the beam, is a Python script — it has parameters, branching and analysi
 between steps, none of which a flag expresses well. This covers bring-up and
 the single-frame case; anything real imports from ``nimbus.experiments``.
 
-Each subcommand is the existing tool's ``main(argv)``, imported lazily so that
-``nimbus --help`` does not pay for pyzmq, zarr and h5py just to print four
-lines.
+Each subcommand is an existing ``main(argv)`` — usually a module in
+``tools/``, though a subcommand may live elsewhere in the package when it is
+a long-running service rather than a tool (``companion``). Imported lazily so
+that ``nimbus --help`` does not pay for pyzmq, zarr and h5py just to print a
+few lines.
 """
 
 from __future__ import annotations
@@ -48,6 +50,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
     "import-capture": (
         "nimbus.tools.import_capture",
         "replay an on-scope capture into an archive",
+    ),
+    "companion": (
+        "nimbus.companion.__main__",
+        "serve the companion web app: live view, control pen, relay",
     ),
 }
 
