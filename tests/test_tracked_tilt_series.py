@@ -242,6 +242,167 @@ def test_stopping_before_the_first_tilt_acquires_nothing():
     assert res.acquisitions == []
 
 
+# --- taught start, operator hold, absolute targets ------------------------
+
+
+class _OrderScope(_SynthScope):
+    """Records the order of everything the loop does to the instrument."""
+
+    def __init__(self):
+        super().__init__()
+        self.events: list[tuple] = []
+        self.blanked = False
+
+    def get_beam_blanked(self):
+        return self.blanked
+
+    def set_beam_blanked(self, blanked):
+        self.blanked = bool(blanked)
+        self.events.append(("blank",) if self.blanked else ("unblank",))
+        return self.blanked
+
+    def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0, speed=None):
+        if dx or dy:
+            self.events.append(("move", float(dx), float(dy)))
+        if da:
+            self.events.append(("tilt", float(da)))
+        return super().move_stage_by(dx=dx, dy=dy, dz=dz, da=da, db=db, speed=speed)
+
+    def set_defocus(self, d):
+        self.events.append(("defocus", float(d)))
+        return super().set_defocus(d)
+
+    def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
+        self.events.append(("acquire",))
+        return super().acquire_haadf(dwell, shape, offset, park_beam_at)
+
+
+def _flat_model(x_m: float, y_m: float = 0.0, defocus_m=None) -> RecenterModel:
+    return RecenterModel(samples=[
+        RecenterSample(alpha_rad=np.deg2rad(a), x_m=x_m, y_m=y_m,
+                       defocus_m=defocus_m)
+        for a in (-60, 0, 60)
+    ])
+
+
+def _one_tilt(m, **kwargs):
+    params = dict(sample_id=SAMPLE, tilt_steps_rad=[0.0], dwell=1e-6,
+                  shape=(64, 64), autofocus=False, use_live_scan=False,
+                  settle_seconds=0.0)
+    params.update(kwargs)
+    return run_tracked_tilt_series(m, **params)
+
+
+def test_a_taught_series_drives_to_the_taught_pose_before_the_first_frame():
+    m = _OrderScope()
+    _one_tilt(m, model=_flat_model(200e-9, 40e-9, defocus_m=-90e-9))
+
+    assert m.events[0] == ("move", 200e-9, 40e-9)
+    assert ("defocus", -90e-9) in m.events
+    assert m.events.index(("acquire",)) > m.events.index(("defocus", -90e-9))
+    assert np.isclose(m.x, m.stage_gain * 200e-9)
+    assert np.isclose(m.df, -90e-9)
+
+
+def test_an_over_cap_taught_start_leaves_the_stage_alone():
+    m = _OrderScope()
+    _one_tilt(m, model=_flat_model(5e-6), feedforward_max_m=2e-6)
+
+    assert [e for e in m.events if e[0] == "move"] == []
+    assert m.x == 0.0
+
+
+def test_start_at_taught_off_keeps_the_old_relative_feed_forward():
+    m = _OrderScope()
+    _one_tilt(m, model=_flat_model(200e-9), start_at_taught=False)
+
+    assert [e for e in m.events if e[0] == "move"] == []
+    assert m.x == 0.0
+
+
+def test_start_at_taught_does_nothing_without_a_model():
+    m = _OrderScope()
+    _one_tilt(m, model=None, start_at_taught=True)
+    assert [e for e in m.events if e[0] == "move"] == []
+
+
+def test_on_ready_holds_once_before_the_first_frame_with_the_beam_blanked():
+    m = _OrderScope()
+    calls = {"n": 0}
+
+    def ready() -> None:
+        calls["n"] += 1
+        m.events.append(("ready",))
+
+    res = run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_steps_rad=_plain_steps(3), model=None,
+        dwell=1e-6, shape=(64, 64), autofocus=False, use_live_scan=False,
+        settle_seconds=0.0, on_ready=ready,
+    )
+
+    assert calls["n"] == 1
+    at = m.events.index(("ready",))
+    assert m.events[at - 1] == ("blank",)
+    assert m.events[at + 1] == ("unblank",)
+    assert at < m.events.index(("acquire",))
+    assert m.blanked is False
+    assert len(res.acquisitions) == 3
+
+
+def test_on_ready_puts_a_deliberately_blanked_beam_back():
+    m = _OrderScope()
+    m.blanked = True
+    _one_tilt(m, on_ready=lambda: m.events.append(("ready",)))
+    assert m.blanked is True
+
+
+def test_on_ready_runs_after_the_taught_start():
+    m = _OrderScope()
+    _one_tilt(m, model=_flat_model(200e-9),
+              on_ready=lambda: m.events.append(("ready",)))
+    assert m.events.index(("move", 200e-9, 0.0)) < m.events.index(("ready",))
+
+
+def test_without_on_ready_the_beam_is_never_touched():
+    m = _OrderScope()
+    _one_tilt(m)
+    assert [e for e in m.events if e[0] in ("blank", "unblank")] == []
+
+
+def test_absolute_targets_land_the_series_on_the_targets():
+    m = _SynthScope()
+    m.alpha = np.deg2rad(-13.7)
+    targets = [float(np.deg2rad(a)) for a in (-60, -40, -20, 0)]
+    res = run_tracked_tilt_series(
+        m, sample_id=SAMPLE, tilt_targets_rad=targets, model=None,
+        dwell=1e-6, shape=(64, 64), autofocus=False, use_live_scan=False,
+        settle_seconds=0.0,
+    )
+
+    assert np.allclose([a.alpha_rad for a in res.acquisitions], targets)
+    assert np.allclose(
+        res.tilt_steps_rad,
+        [targets[0] - np.deg2rad(-13.7)] + [np.deg2rad(20)] * 3,
+    )
+
+
+def test_a_schedule_given_both_ways_or_neither_is_refused_by_name():
+    m = _SynthScope()
+    with pytest.raises(ValueError) as both:
+        run_tracked_tilt_series(
+            m, sample_id=SAMPLE, tilt_steps_rad=[0.0], tilt_targets_rad=[0.0],
+            shape=(32, 32), autofocus=False, use_live_scan=False,
+        )
+    with pytest.raises(ValueError) as neither:
+        run_tracked_tilt_series(
+            m, sample_id=SAMPLE, shape=(32, 32), autofocus=False,
+            use_live_scan=False,
+        )
+    for exc in (both, neither):
+        assert "tilt_steps_rad" in str(exc.value)
+        assert "tilt_targets_rad" in str(exc.value)
+
+
 # --- the unattended teach pass -------------------------------------------
 
 
@@ -347,8 +508,79 @@ def test_an_uncorrelatable_anchor_leaves_the_stage_alone_and_the_pass_running():
 
     assert len(res.anchors) == len(model.samples) == 3
     assert [a["correlated"] for a in res.anchors] == [None, False, False]
+    assert sum(1 for a in res.anchors if a["correlated"] is False) == 2
     assert all(a["measured_shift_m"] is not None for a in res.anchors[1:])
     assert m.xy_moves == []
+
+
+def test_a_gate_tripped_on_a_later_iteration_still_reads_as_uncorrelated():
+    """The warning and the flag have to agree. A first iteration that
+    correlates and a second that has lost the feature is still a lost
+    feature — counting it as correlated is how a bad anchor reaches the
+    model unnoticed."""
+    import nimbus.experiments.tomography.tracked_tilt_series as mod
+
+    m = _centered_scope(_RecordingScope)
+    real = mod.measure_actual_displacement
+    calls = {"n": 0}
+
+    def spy(microscope, *, reference, **kwargs):
+        _dx, _dy, probe = real(microscope, reference=reference, **kwargs)
+        calls["n"] += 1
+        return (1e-6, 0.0, probe) if calls["n"] % 2 == 0 else (1e-12, 0.0, probe)
+
+    mod.measure_actual_displacement = spy
+    try:
+        _model, res = run_teach_pass(
+            m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40),
+            dwell=1e-6, shape=(64, 64), settle_seconds=0.0,
+            recenter_iters=2, correlation_max_m=10e-9,
+        )
+    finally:
+        mod.measure_actual_displacement = real
+
+    assert calls["n"] == 2
+    assert res.anchors[1]["correlated"] is False
+    assert sum(1 for a in res.anchors if a["correlated"] is False) == 1
+    assert res.anchors[1]["measured_shift_m"] == [1e-12, 0.0]
+
+
+def test_a_completed_teach_pass_tilts_back_to_its_first_anchor():
+    m = _centered_scope(_RecordingScope)
+    _model, res = run_teach_pass(
+        m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40, -20),
+        dwell=1e-6, shape=(64, 64), settle_seconds=0.0,
+    )
+    assert res.aborted is False
+    assert np.isclose(m.alpha, res.anchors[0]["alpha_rad"])
+
+
+def test_return_to_start_off_leaves_the_stage_at_the_last_anchor():
+    m = _centered_scope(_RecordingScope)
+    _model, res = run_teach_pass(
+        m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40, -20),
+        dwell=1e-6, shape=(64, 64), settle_seconds=0.0, return_to_start=False,
+    )
+    assert np.isclose(m.alpha, res.anchors[-1]["alpha_rad"])
+
+
+def test_an_aborted_teach_pass_stays_where_it_stopped():
+    """Coming home is a courtesy of a finished pass; an abort is a stop, and
+    driving the stage after one is the last thing an operator wants."""
+    m = _centered_scope(_RecordingScope)
+    calls = {"n": 0}
+
+    def stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 2
+
+    _model, res = run_teach_pass(
+        m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40, -20, 0),
+        dwell=1e-6, shape=(64, 64), settle_seconds=0.0, should_stop=stop,
+    )
+    assert res.aborted is True
+    assert np.isclose(m.alpha, res.anchors[-1]["alpha_rad"])
+    assert not np.isclose(m.alpha, res.anchors[0]["alpha_rad"])
 
 
 def test_teach_pass_aborts_at_an_anchor_boundary_and_says_so_in_the_archive(tmp_path):

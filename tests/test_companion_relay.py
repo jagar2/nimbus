@@ -3381,7 +3381,28 @@ class TestTeachThenTrack:
         feed_forward = [round(kw["dx"] * 1e9)
                         for name, kw in scope.calls
                         if name == "move_stage_by" and kw["da"] == 0.0]
-        assert feed_forward == pytest.approx([200, 200], abs=5)
+        assert feed_forward == pytest.approx([-200, 200, 200], abs=5)
+
+    def test_a_taught_series_starts_on_the_taught_position(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(drift_m_per_deg=1e-7, delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+        scope.drift_m_per_deg = 0.0
+        scope.alpha = 0.0
+        scope.x = scope.y = 0.0
+        scope.calls.clear()
+        _track_command(fast_pause, scope, view, link, tmp_path,
+                       dict(SERIES, use_teach=True), state=state,
+                       sample_id=ARCHIVE_SAMPLE)
+
+        names = [name for name, _kw in scope.calls]
+        first_xy = next(k for k, (name, kw) in enumerate(scope.calls)
+                        if name == "move_stage_by" and kw["da"] == 0.0)
+        assert first_xy < names.index("acquire_haadf")
+        assert round(scope.calls[first_xy][1]["dx"] * 1e9) == pytest.approx(
+            -200, abs=5)
 
     def test_a_plain_series_never_feeds_forward(
         self, fast_pause, instant_settle, tmp_path

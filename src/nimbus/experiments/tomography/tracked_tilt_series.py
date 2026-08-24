@@ -191,15 +191,31 @@ def teach_recenter(
     return model
 
 
+def _operator_hold(microscope, on_ready: Callable[[], None]) -> None:
+    """Block on the operator with the beam blanked, restoring what was found."""
+    blanker = microscope if isinstance(microscope, BeamBlanker) else None
+    found_blanked: Optional[bool] = None
+    try:
+        if blanker is not None:
+            found_blanked = bool(blanker.get_beam_blanked())
+            blanker.set_beam_blanked(True)
+        on_ready()
+    finally:
+        if blanker is not None and found_blanked is not None:
+            blanker.set_beam_blanked(found_blanked)
+
+
 def run_tracked_tilt_series(
     microscope,
     *,
     sample_id: str,
     note: str | None = None,
     sample_source: SampleSource | None = None,
-    tilt_steps_rad: Sequence[float],
+    tilt_steps_rad: Optional[Sequence[float]] = None,
+    tilt_targets_rad: Optional[Sequence[float]] = None,
     calibration: Optional[BeamShiftCalibration] = None,
     model: Optional[RecenterModel] = None,
+    start_at_taught: bool = True,
     dwell: float = 3e-6,
     shape: tuple[int, int] = (1024, 1024),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -223,6 +239,7 @@ def run_tracked_tilt_series(
     live: Optional[LiveView] = None,
     should_stop: Optional[Callable[[], bool]] = None,
     on_tilt: Optional[Callable[[int, float], None]] = None,
+    on_ready: Optional[Callable[[], None]] = None,
 ) -> TrackedSeriesResult:
     """Tracked tilt series: stage feed-forward + beam-shift residual + autofocus.
 
@@ -245,12 +262,43 @@ def run_tracked_tilt_series(
     and a ``True`` breaks cleanly: the run archives what it has and the
     result carries ``aborted=True``. ``on_tilt(completed, alpha_rad)`` fires
     after each archived tilt; both default to absent with today's behaviour.
+
+    The schedule is given exactly one way: ``tilt_steps_rad`` (relative
+    increments, each a da) or ``tilt_targets_rad`` (absolute stage alphas,
+    the first reached from wherever the stage sits). The two coexist because
+    feeding absolute angles as deltas once marched a live series 13 degrees
+    past its range — refuse both-or-neither by name rather than guess.
+
+    The first tilt is where a taught series inherits its accuracy:
+    ``start_at_taught`` (default, needs ``model``) drives the stage to the
+    model's predicted pose before the first frame, so the feed-forward origin
+    is the taught position rather than wherever the drive-back landed —
+    capped like every feed-forward move. ``on_ready`` then holds once, beam
+    blanked, for a manual recenter; the stage is re-read after it, because
+    the operator's hands are the point of the hold.
     """
+    if (tilt_steps_rad is None) == (tilt_targets_rad is None):
+        raise ValueError(
+            "run_tracked_tilt_series needs exactly one of tilt_steps_rad "
+            "(deltas between tilts) or tilt_targets_rad (absolute stage "
+            "alphas), not both and not neither."
+        )
+
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
     _require(microscope, use_live_scan, autofocus)
+
+    if tilt_targets_rad is not None:
+        targets = [float(t) for t in tilt_targets_rad]
+        previous = float(microscope.get_stage_position().alpha)
+        deltas: list[float] = []
+        for target in targets:
+            deltas.append(target - previous)
+            previous = target
+        tilt_steps_rad = deltas
+
     align_dwell = float(align_dwell) if align_dwell is not None else float(dwell)
     af_dwell = float(af_dwell) if af_dwell is not None else align_dwell
     af_kwargs = dict(af_kwargs or {})
@@ -316,6 +364,29 @@ def run_tracked_tilt_series(
 
                 pos = microscope.get_stage_position()
                 cum_alpha = float(pos.alpha)
+
+                # --- taught start: land the first tilt on the taught pose ------------
+                if i == 0 and start_at_taught and model is not None and model.samples:
+                    tx0, ty0 = model.predict_xy(cum_alpha)
+                    dx0, dy0 = tx0 - float(pos.x), ty0 - float(pos.y)
+                    start_mag = float(np.hypot(dx0, dy0))
+                    if start_mag > feedforward_max_m:
+                        print(f"  [warn] taught start {start_mag * 1e9:.0f} nm exceeds cap "
+                              f"{feedforward_max_m * 1e9:.0f} nm — skipping (check teach model / eucentric).")
+                    elif start_mag > 1e-12:
+                        microscope.move_stage_by(dx=dx0, dy=dy0)
+                        pos = microscope.get_stage_position()
+                    if isinstance(microscope, FocusControl):
+                        taught_df = model.predict_defocus(cum_alpha)
+                        if taught_df is not None:
+                            microscope.set_defocus(float(taught_df))
+                            running_df = float(taught_df)
+
+                # --- operator hold before the first frame ----------------------------
+                if i == 0 and on_ready is not None:
+                    _operator_hold(microscope, on_ready)
+                    pos = microscope.get_stage_position()
+                    cum_alpha = float(pos.alpha)
 
                 # --- coarse feed-forward: command stage toward taught position -------
                 # Feed-forward is RELATIVE to the start: the taught samples are absolute
@@ -627,6 +698,7 @@ def run_teach_pass(
     autofocus_kwargs: Optional[dict] = None,
     correlation_max_m: Optional[float] = None,
     recenter_iters: int = 2,
+    return_to_start: bool = True,
     data_root: Optional[str] = None,
     run_id: Optional[str] = None,
     note: Optional[str] = None,
@@ -747,8 +819,9 @@ def run_teach_pass(
                         gate = _correlation_gate(probe, correlation_max_m)
                         if it == 0:
                             measured = (float(dx), float(dy))
-                            correlated = magnitude <= gate
+                            correlated = True
                         if magnitude > gate:
+                            correlated = False
                             print(
                                 f"  [warn] anchor {i + 1}/{n} correlates at "
                                 f"{magnitude * 1e9:.0f} nm, beyond the "
@@ -875,5 +948,11 @@ def run_teach_pass(
                 run.step_done()
                 if on_anchor is not None:
                     on_anchor(i, n, float(pos.alpha), pos)
+
+    if return_to_start and not result.aborted and result.anchors:
+        home = float(result.anchors[0]["alpha_rad"])
+        back = home - float(microscope.get_stage_position().alpha)
+        if back != 0.0:
+            microscope.move_stage_by(da=back, speed=tilt_speed)
 
     return model, result
