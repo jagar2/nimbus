@@ -252,3 +252,40 @@ def test_the_checker_never_sends_a_setter():
     forbidden = {"acquire_haadf", "move_stage_delta", "insert_detector",
                  "retract_detector", "acquire_lock", "set_defocus"}
     assert not (types & forbidden) and not (sent & forbidden)
+
+
+def test_the_report_shows_what_the_instrument_says_it_has():
+    """An operator checking the link before a long run wants to know the
+    spectrometer is in *now*, not after a survey has been rastered."""
+    from nimbus.tools.check_link import _identify
+
+    class _T:
+        def send(self, message):
+            return {"reply_data": {
+                "model": "f200", "gun_type": 3, "offline": False,
+                "capabilities": {
+                    "present": {"eds": True, "eds_inserted": False,
+                                "external_scan_controller": None},
+                    "undetermined": {"external_scan_controller": "no detectorext"},
+                },
+            }}
+
+    detail = "\n".join(_identify(_T()).extra)
+    assert "eds_inserted" in detail and "NO" in detail
+    assert "unknown" in detail, "an undetermined capability must not read as absent"
+    assert "no detectorext" in detail, "must say why it could not be determined"
+
+
+def test_a_server_predating_capabilities_says_so():
+    """Not 'no capabilities' — which would read as an instrument with no
+    hardware rather than a server that was never asked."""
+    from nimbus.tools.check_link import _identify
+
+    class _T:
+        def send(self, message):
+            return {"reply_data": {"model": "f200", "gun_type": 3,
+                                   "offline": False}}
+
+    detail = "\n".join(_identify(_T()).extra)
+    assert "not declared by this server" in detail
+    assert "nothing is refused" in detail

@@ -104,17 +104,65 @@ src/nimbus/
 
 ### Install
 
+On the **control PC** — the machine that runs experiments and writes archives:
+
 ```bash
-pip install -e ".[dev]"           # core + pytest
-pip install -e ".[dev,nxem]"      # add NeXus/NXem writing + validation
-pip install -e ".[dev,quantem]"   # add quantem support
-pip install -e ".[dev,hyperspy]"  # add HyperSpy support
+pip install -e ".[dev,nxem]"      # what an instrument session needs
 ```
+
+That is the one to use unless you know otherwise. `zarr` and `h5py` are **core
+dependencies**, not extras: every experiment archives by default, so a plain
+install that could not write NXem would fail on the first acquisition with a
+bare `No module named 'zarr'`.
+
+Other combinations:
+
+```bash
+pip install -e ".[dev]"           # core + pytest, no NXem validation
+pip install -e ".[dev,analysis]"  # + drift correction and particle finding
+pip install -e ".[dev,quantem]"   # + quantem support (legacy save_dir)
+pip install -e ".[dev,hyperspy]"  # + HyperSpy support
+```
+
+`analysis` is for deciding *where to look* — cross-correlating tilts, detecting
+blobs. Acquisition and archiving never need it; `tilt_series` and
+`particle_loop` do.
+
+**Re-run the install after pulling a change that adds a command.** Console
+scripts are generated at install time, so a new subcommand needs one
+`pip install -e .` — an editable install picks up ordinary source changes on a
+`git pull` without it. Do not `pip uninstall` first: that drops the extras
+unless you retype them exactly.
 
 `nxem` installs `pynxtools` **bare, and pinned**. Do not change it to
 `pynxtools[em]`: that extra pulls `pyxem`, which pins `zarr<3.0.0`, and zarr 2
 has no sharding and a different store format — it would silently break the v3
 working store the acquisition path writes.
+
+> **Known: the pinned validator reports one false failure.** `pynxtools` 0.15.0
+> reports
+> `The required attribute .../@AXISNAME_indices hasn't been supplied` for an
+> `NXdata` group that supplies it correctly. `AXISNAME_indices` is a NeXus
+> *template* — the real attribute is `axis_i_indices` — and the 0.15.0 validator
+> matches the template literally.
+>
+> This is [pynxtools #813](https://github.com/FAIRmat-NFDI/pynxtools/issues/813),
+> fixed by [#814](https://github.com/FAIRmat-NFDI/pynxtools/pull/814) on
+> 2026-07-17 — after the 0.15.0 release of 29 June. Archives written by nimbus
+> validate **`True`** against `master`; confirmed on a real JEM-F200 archive,
+> 2026-08-24.
+>
+> The pin stays at 0.15.0 until a release containing the fix exists, because
+> the alternative is depending on a moving branch. To check conformance
+> yourself before then:
+>
+> ```bash
+> pip install "git+https://github.com/FAIRmat-NFDI/pynxtools.git@master"
+> ```
+>
+> **Writing a literal `AXISNAME_indices` attribute would make 0.15.0 pass.**
+> nimbus deliberately does not: it would corrupt the file to satisfy a broken
+> check, and the file is the thing that has to outlive the tool.
 
 PyJEM is **not** a dependency and is never vendored: the JEOL licence forbids
 reproduction and bars the software from leaving the country of installation.
@@ -142,6 +190,44 @@ not an edit here.
 Sample identifiers are `<institute>-<material>-<yyyymmdd>-<nn>`, e.g.
 `fkf-tio2-20260808-01`, where the date is the sample's *preparation* date.
 Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
+
+#### Environment
+
+Three site facts come from the environment, never from source:
+
+| Variable | What it is |
+|---|---|
+| `NIMBUS_DATA_ROOT` | Where runs are written. **Required** — experiments refuse to start without it |
+| `NIMBUS_MICROSCOPE_HOST` | The microscope PC's address. `--host` overrides it |
+| `NIMBUS_CATALOG_PAT` | Catalog token, when deposition is configured |
+
+```bash
+export NIMBUS_DATA_ROOT=/scratch/nimbus_data
+export NIMBUS_MICROSCOPE_HOST=<the microscope PC on the private link>
+```
+
+**There is deliberately no default for any of them.** No address or path is
+correct at more than one installation, so a baked-in one is wrong everywhere
+except the machine it was written on — and it publishes the network layout of
+whichever lab shipped it.
+
+The data root refuses rather than falling back for a sharper reason: a wrong
+microscope address fails immediately, whereas a wrong or absent data root
+*succeeds*. The run completes, the files are written, and the mistake surfaces
+when somebody cannot find their data. Refusing is the cheaper failure.
+
+Each run lands at `<NIMBUS_DATA_ROOT>/<sample_id>/<run_id>/`:
+
+```
+store.zarr/         resumable working store
+acquisition.nxs     the archive
+preview.png         quick look, with a scale bar where there is a pixel size
+run.json            enumerable without opening HDF5
+```
+
+One directory per acquisition, not per sample — a run is the unit of
+provenance, and appending a second acquisition to the first would leave one
+`run.json` describing two different sets of lens conditions.
 
 ### Deployment: two machines, one isolated link
 
@@ -192,17 +278,25 @@ nimbus/
 │       ├── servers/
 │       │   ├── __init__.py
 │       │   ├── runlock.py             <- stdlib only
+│       │   ├── lutscan.py             <- beam positions for the MDP scan
 │       │   └── jeol/
 │       │       ├── __init__.py
-│       │       └── server.py          <- the only real module
+│       │       └── server.py          <- the instrument shim
 ├── start-jeol-server.cmd
 └── README.txt
 ```
 
-Five Python files; two are code and three are package markers that import
-nothing. `server.py` has exactly one internal import (`..runlock`), and a test
-asserts it stays that way — one convenience import would end this property and
-it would surface at the next deployment.
+Six Python files; three are code and three are package markers that import
+nothing. `server.py`'s internal imports are checked against `SERVER_FILES`, so
+an import and the bundle cannot drift apart — importing something unstaged
+breaks the deployment, and staging a file for nothing is dead weight nobody
+removes.
+
+**Copying a single file is enough when only that file changed.** `server.py`
+alone is the common case, and the bundle is only needed when `SERVER_FILES`
+gains a module or a machine is being set up from scratch. Either way, **restart
+the server afterwards** — Python will not pick up the new file otherwise, and
+that is the easy mistake here.
 
 **2. Fetch the pyzmq wheel** matching the microscope PC's interpreter. It has
 no internet, so download elsewhere and carry it:
@@ -295,8 +389,7 @@ frame = mic.acquire_haadf(dwell=3e-6, shape=(512, 512))
 spectrum = mic.acquire_eds(beam_position=(0.0, 0.0), dwell=5.0)
 ```
 
-JEOL is the same interface behind a different client, so workflows and
-experiments are unchanged:
+JEOL is the same interface behind a different client:
 
 ```python
 from nimbus.microscopes.jeol.f200 import F200Microscope
@@ -304,9 +397,32 @@ from nimbus.microscopes.jeol.f200 import F200Microscope
 mic = F200Microscope.connect('jeol-pc.your-lab.example', port=7002)
 ```
 
-Units are SI at this boundary on both vendors — metres, radians, seconds. The
-JEOL client converts PyJEM's nm, degrees and microseconds on the way through,
-so nothing above it needs to know which vendor it is talking to.
+Units are SI at this boundary — metres, radians, seconds. The JEOL client
+converts PyJEM's nm, degrees and microseconds on the way through, so nothing
+above it needs to know which vendor it is talking to.
+
+**With one real exception, and it is not a wart to be tidied away.** On the
+F200, EDS is scanned by the **MDP controller**, which cannot run at the same
+time as the TEM raster and addresses its field as a fraction in `[-1, 1]`
+rather than in metres:
+
+```python
+spectrum, survey = mic.acquire_eds_with_survey(
+    (0.0, 0.0),      # a FRACTION of the field, not metres
+    dwell=45.0,      # a wall-clock budget, spent as sweeps
+)
+```
+
+Metres are not convertible there: the MDP has its own pixel calibration, and it
+is a separate quantity from the TEM raster's. `run_point_eds` therefore
+**refuses** metres on such an instrument rather than reinterpreting them — a
+value like `1e-7` metres is a perfectly valid fraction meaning "the centre", so
+a silent reinterpretation would put every spectrum in the middle of the field
+and archive it as the position that was asked for.
+
+The archive records which controller positioned the beam, so the two cases stay
+distinguishable after the fact. See Part 10 of the automation brief for how
+this was established.
 
 ### Run a workflow
 

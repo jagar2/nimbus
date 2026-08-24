@@ -238,8 +238,18 @@ def test_collection_helper_skips_nones():
 #:   ``axis_i_indices`` — and writing the literal template name would corrupt
 #:   the file to satisfy a broken check.
 #:
-#: Pinned so a *new* complaint is visible rather than lost in the noise. Revisit
-#: on the next pynxtools bump; if these disappear, delete them from here.
+#: **``AXISNAME_indices`` IS FIXED UPSTREAM and this entry is now a liability.**
+#: pynxtools issue #813, fixed by PR #814 on 2026-07-17, after the 0.15.0
+#: release of 29 June — which is why the pin still sees it. Verified on
+#: 2026-08-24: a real F200 archive validates `True` against ``master`` and
+#: fails only on this under 0.15.0.
+#:
+#: **Delete it the moment a release containing #814 is pinned.** Until then it
+#: tolerates a complaint that a fixed validator would not make, so a genuine
+#: recurrence would be silently swallowed — the entry protects against a bug
+#: that no longer exists while hiding any that replaces it.
+#:
+#: Pinned so a *new* complaint is visible rather than lost in the noise.
 KNOWN_VALIDATOR_ARTIFACTS = ("custom=True", "AXISNAME_indices")
 
 
