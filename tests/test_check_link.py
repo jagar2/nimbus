@@ -270,7 +270,7 @@ def test_the_report_shows_what_the_instrument_says_it_has():
                 },
             }}
 
-    detail = _identify(_T()).detail
+    detail = "\n".join(_identify(_T()).extra)
     assert "eds_inserted" in detail and "NO" in detail
     assert "unknown" in detail, "an undetermined capability must not read as absent"
     assert "no detectorext" in detail, "must say why it could not be determined"
@@ -286,6 +286,6 @@ def test_a_server_predating_capabilities_says_so():
             return {"reply_data": {"model": "f200", "gun_type": 3,
                                    "offline": False}}
 
-    detail = _identify(_T()).detail
+    detail = "\n".join(_identify(_T()).extra)
     assert "not declared by this server" in detail
     assert "nothing is refused" in detail
