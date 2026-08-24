@@ -467,6 +467,11 @@ def run_tracked_tilt_series(
 
 @dataclass(slots=True)
 class TeachResult:
+    """What a teach pass did: one record per landed anchor, and whether it
+    ran to the end. An aborted pass still returns its model; whether a
+    partial model is safe to track against is the caller's decision, not
+    this layer's."""
+
     aborted: bool = False
     anchors: list[dict] = field(default_factory=list)
 
@@ -499,6 +504,25 @@ def run_teach_pass(
     should_stop: Optional[Callable[[], bool]] = None,
     on_anchor: Optional[Callable[[int, int, float, StagePosition], None]] = None,
 ) -> tuple[RecenterModel, TeachResult]:
+    """Sweep the tilt range once, recording where the feature actually is.
+
+    The automated teach pass: at each anchor tilt, settle, optionally focus
+    (at ``af_dwell`` — the focusing dwell is the operator's own number,
+    separate from the acquisition ``dwell``), recenter the stage against the
+    previous anchor frame, and only then acquire the anchor frame — so every
+    anchor is taught in its recentered state and error does not compound. A
+    measured shift past ``correlation_max_m`` (default: a quarter of the
+    frame's field of view) is a failed correlation: the stage is left alone,
+    the anchor records ``correlated: False``, and the pass continues — a bad
+    correlation must degrade the model, never drive the stage.
+
+    Anchors archive as a ``teach_pass`` run; an abort via ``should_stop``
+    marks it ``complete: false``. Returns the RecenterModel built from the
+    landed anchors (the same structure ``teach_recenter`` builds, so
+    ``run_tracked_tilt_series`` can feed-forward from it) and a TeachResult.
+    Adjacent anchors must overlap within the correlation gate — space them
+    finely enough that the feature moves less than the gate between anchors.
+    """
     validate_sample_id(sample_id)
     _require(microscope, False, autofocus)
 
