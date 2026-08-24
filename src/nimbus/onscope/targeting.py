@@ -39,10 +39,10 @@ import numpy as np
 #: "vacuum" probe would return a confident wrong answer.
 MIN_CONTRAST = 0.2
 
-#: A vacuum probe must come back under this fraction of the film probe. Set
-#: loosely: the physical ratio is orders of magnitude, so anything near the film
-#: level means the beam is not where it was asked to be.
-VACUUM_FRACTION = 0.25
+#: How far apart the two probes must be, as a fraction of the survey's own
+#: separation between its vacuum and film targets. Below this the readings are
+#: not telling the two materials apart and no verdict is available.
+MIN_SEPARATION = 0.35
 
 
 class TargetingRefusal(RuntimeError):
@@ -219,56 +219,120 @@ def total_counts(spectrum: Any) -> float:
     return float(np.asarray(spectrum.counts, dtype=np.float64).sum())
 
 
+def classify(signal: float, vacuum_level: float, film_level: float) -> str:
+    """Is ``signal`` a vacuum reading or a film one?
+
+    **Against the survey's own two levels, not against zero.** HAADF carries a
+    large detector offset — on the F200 vacuum reads seven to nine thousand
+    counts, not nothing — so "near-silent" is an EDS notion that does not
+    transfer. An earlier version required the vacuum probe to come in under a
+    quarter of the film probe, which no correctly-mapped instrument with a
+    detector offset could ever satisfy.
+
+    The survey already measured both levels at the two chosen points. Whichever
+    a probe sits nearer is what it is looking at.
+    """
+    return (
+        "vacuum"
+        if abs(signal - vacuum_level) <= abs(signal - film_level)
+        else "film"
+    )
+
+
 def fast_path_verdict(
-    vacuum: float, film: float, *, vacuum_fraction: float = VACUUM_FRACTION
+    vacuum: float,
+    film: float,
+    *,
+    vacuum_level: float | None = None,
+    film_level: float | None = None,
+    min_separation: float = MIN_SEPARATION,
 ) -> Verdict:
-    """Two probes: did the hole read as a hole?"""
-    if film <= 0:
+    """Two probes: did each land on what the image said was there?
+
+    ``vacuum_level`` and ``film_level`` are the survey's own readings at the two
+    targets. Without them this falls back to comparing the probes with each
+    other, which still catches a beam that is not moving but cannot tell a
+    correct mapping from a shifted one.
+    """
+    if vacuum_level is None or film_level is None:
+        vacuum_level, film_level = min(vacuum, film), max(vacuum, film)
+
+    expected_span = abs(film_level - vacuum_level)
+    if expected_span <= 0:
         return Verdict(
             ok=False,
             transform=None,
             detail=(
-                f"the film probe returned {film:.0f} counts. Nothing was "
-                "detected anywhere, so this is an EDS problem rather than a "
-                "targeting one: check the detector is inserted and the beam is "
-                "unblanked before reading anything into the vacuum probe"
+                "the survey reports the same level at both targets "
+                f"({vacuum_level:.0f}), so there is nothing to tell them apart"
             ),
         )
-    ratio = vacuum / film
-    if ratio <= vacuum_fraction:
+
+    measured_span = abs(film - vacuum)
+    if measured_span < expected_span * min_separation:
+        return Verdict(
+            ok=False,
+            transform=None,
+            detail=(
+                f"the two probes read {vacuum:.0f} and {film:.0f}, a separation "
+                f"of {measured_span:.0f} against the {expected_span:.0f} the "
+                "survey measured between the same two points. The beam may not "
+                "be moving, or the detector may not be responding"
+            ),
+        )
+
+    at_vacuum = classify(vacuum, vacuum_level, film_level)
+    at_film = classify(film, vacuum_level, film_level)
+
+    if at_vacuum == "vacuum" and at_film == "film":
         return Verdict(
             ok=True,
             transform="identity",
             detail=(
-                f"vacuum {vacuum:.0f} counts vs film {film:.0f} "
-                f"({ratio:.1%}) — the beam lands where the image says"
+                f"vacuum target read {vacuum:.0f} (survey {vacuum_level:.0f}), "
+                f"film target read {film:.0f} (survey {film_level:.0f}) — "
+                "the beam lands where the image says"
             ),
         )
+
     return Verdict(
         ok=False,
         transform=None,
         detail=(
-            f"vacuum probe returned {vacuum:.0f} counts against film "
-            f"{film:.0f} ({ratio:.1%}); a hole should be near-silent. The "
-            "beam is not landing where the image says"
+            f"the vacuum target read {vacuum:.0f} and looks like {at_vacuum}; "
+            f"the film target read {film:.0f} and looks like {at_film}. The "
+            f"survey measured {vacuum_level:.0f} and {film_level:.0f} at those "
+            "points, so the beam is not landing where the image says"
         ),
     )
 
 
 def diagnose(
-    probes: list[Probe], film: float, *, vacuum_fraction: float = VACUUM_FRACTION
+    probes: list[Probe],
+    film: float,
+    *,
+    vacuum_level: float | None = None,
+    film_level: float | None = None,
 ) -> Verdict:
     """Which candidate transform actually reads as vacuum.
 
-    Exactly one should. Two would mean the candidates were not distinguishable,
-    which `_distinct_mask` exists to prevent; none means something other than a
-    coordinate convention is wrong, and saying so is more useful than naming the
-    least-bad candidate.
+    Exactly one should. Two means the candidates were not distinguishable on
+    this target — which happens when a mirrored position lands on another hole,
+    and on a lacey specimen that is common rather than exotic. Saying so beats
+    naming the first.
     """
-    if film <= 0:
-        return Verdict(False, None, "no film reference; cannot judge any probe")
+    if vacuum_level is None or film_level is None:
+        values = [p.total_counts for p in probes] + [film]
+        vacuum_level, film_level = min(values), max(values)
 
-    quiet = [p for p in probes if p.total_counts / film <= vacuum_fraction]
+    if film_level <= vacuum_level:
+        return Verdict(False, None, "no usable reference levels; cannot judge")
+
+    quiet = [
+        p for p in probes
+        if classify(p.total_counts, vacuum_level, film_level) == "vacuum"
+    ]
+    listing = ", ".join(f"{p.label}={p.total_counts:.0f}" for p in probes)
 
     if len(quiet) == 1:
         found = quiet[0]
@@ -277,30 +341,31 @@ def diagnose(
             transform=found.label,
             detail=(
                 f"only '{found.label}' reads as vacuum "
-                f"({found.total_counts:.0f} vs film {film:.0f}). Fix this in "
+                f"({found.total_counts:.0f}, against a survey vacuum of "
+                f"{vacuum_level:.0f} and film of {film_level:.0f}). Fix this in "
                 "servers/jeol/server.py::_beam_m_to_scan_px, at the boundary "
                 "where the convention is decided"
             ),
         )
 
-    listing = ", ".join(f"{p.label}={p.total_counts:.0f}" for p in probes)
     if not quiet:
         return Verdict(
             ok=False,
             transform=None,
             detail=(
-                f"no candidate reads as vacuum (film {film:.0f}; {listing}). "
-                "The beam may not be moving at all, or the chosen target is not "
-                "over a hole. Re-run on a field with clear holes before "
-                "concluding the mapping is wrong"
+                f"no candidate reads as vacuum ({listing}; survey vacuum "
+                f"{vacuum_level:.0f}, film {film_level:.0f}). The beam may not "
+                "be moving at all, or the chosen target is not over a hole"
             ),
         )
+
     return Verdict(
         ok=False,
         transform=None,
         detail=(
-            f"{len(quiet)} candidates read as vacuum ({listing}); they are not "
-            "distinguishable on this target. Re-run so a target further from "
-            "the axes and diagonals is chosen"
+            f"{len(quiet)} candidates read as vacuum ({listing}) — a mirrored "
+            "position landed on another hole, which on a lacey specimen is "
+            "common. Re-run: a different target, or a field where the holes are "
+            "less symmetric, will separate them"
         ),
     )

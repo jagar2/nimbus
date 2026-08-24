@@ -197,7 +197,15 @@ def _run(microscope, args, **deps) -> int:
     vacuum_signal, film_signal = readings[0], readings[1]
     print(f"  vacuum {vacuum_signal:.1f}   film {film_signal:.1f}")
 
-    verdict = deps["fast_path_verdict"](vacuum_signal, film_signal)
+    # The survey's own readings at the two points are the reference. HAADF
+    # carries a detector offset, so "vacuum is near zero" is false — on the
+    # F200 vacuum reads seven to nine thousand counts.
+    verdict = deps["fast_path_verdict"](
+        vacuum_signal,
+        film_signal,
+        vacuum_level=vacuum.window_mean,
+        film_level=film.window_mean,
+    )
     if verdict.ok:
         print(f"\nPASS: {verdict.detail}")
         return 0
@@ -228,7 +236,12 @@ def _run(microscope, args, **deps) -> int:
         print(f"  {name}: {value:.1f}")
         probes.append(deps["Probe"](name, candidates[name], value))
 
-    diagnosis = deps["diagnose"](probes, film_signal)
+    diagnosis = deps["diagnose"](
+        probes,
+        film_signal,
+        vacuum_level=vacuum.window_mean,
+        film_level=film.window_mean,
+    )
     print(f"\nFAIL: {diagnosis.detail}")
     return 1
 

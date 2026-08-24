@@ -169,24 +169,55 @@ def test_a_missing_spectrum_names_the_no_touch_rule():
 
 
 def test_a_quiet_hole_against_a_loud_film_passes():
-    verdict = fast_path_verdict(vacuum=120.0, film=48000.0)
+    verdict = fast_path_verdict(
+        vacuum=120.0, film=48000.0, vacuum_level=100.0, film_level=50000.0
+    )
     assert verdict.ok and verdict.transform == "identity"
 
 
 def test_signal_in_the_hole_fails():
-    verdict = fast_path_verdict(vacuum=40000.0, film=48000.0)
+    verdict = fast_path_verdict(
+        vacuum=47000.0, film=48000.0, vacuum_level=100.0, film_level=50000.0
+    )
     assert not verdict.ok and verdict.transform is None
 
 
+def test_a_detector_offset_does_not_read_as_a_mapping_error():
+    """Measured on the F200: survey vacuum 7232, film 19080; probes 9196 and
+    16178. Each landed nearer its own level, which is a pass.
+
+    The first version required vacuum under a quarter of film — an EDS notion,
+    where no X-rays really is no counts. HAADF carries a large detector offset,
+    so that criterion could not be satisfied by ANY correctly mapped instrument
+    and this real, correct run was reported as a failure.
+    """
+    verdict = fast_path_verdict(
+        vacuum=9195.7, film=16178.4, vacuum_level=7231.9, film_level=19079.9
+    )
+    assert verdict.ok, verdict.detail
+
+
+def test_probes_that_barely_differ_are_inconclusive():
+    """A beam that is not moving reads the same everywhere, and that is not a
+    mapping verdict."""
+    verdict = fast_path_verdict(
+        vacuum=12000.0, film=12400.0, vacuum_level=7000.0, film_level=19000.0
+    )
+    assert not verdict.ok
+    assert "not be moving" in verdict.detail
+
+
 def test_a_dead_detector_is_not_reported_as_a_targeting_fault():
-    """Zero everywhere means the EDS is not working, which is a different fix.
+    """One level everywhere is not a mapping verdict.
 
     Reporting "the beam is mis-aimed" here would send somebody to edit a
-    coordinate transform because a detector was retracted.
+    coordinate transform because a detector was not responding.
     """
-    verdict = fast_path_verdict(vacuum=0.0, film=0.0)
+    verdict = fast_path_verdict(
+        vacuum=0.0, film=0.0, vacuum_level=0.0, film_level=0.0
+    )
     assert not verdict.ok
-    assert "EDS problem" in verdict.detail and "detector is inserted" in verdict.detail
+    assert "nothing to tell them apart" in verdict.detail
 
 
 def test_diagnosis_names_the_transform_and_where_to_fix_it():
@@ -219,23 +250,29 @@ def test_diagnosis_confirms_identity_when_identity_is_the_quiet_one():
 
 
 def test_no_quiet_candidate_says_so_rather_than_naming_the_least_bad():
-    """Naming the smallest of five loud probes would be a fabricated answer."""
-    probes = [Probe(f"c{i}", (0.0, 0.0), 40000.0 + i) for i in range(5)]
-    verdict = diagnose(probes, film=48000.0)
+    """Naming the nearest of five film-level probes would be a fabricated
+    answer. All five sit at the film level, so none is a hole."""
+    probes = [Probe(f"c{i}", (0.0, 0.0), 47000.0 + i) for i in range(5)]
+    verdict = diagnose(probes, film=48000.0, vacuum_level=1000.0,
+                       film_level=48000.0)
 
     assert verdict.transform is None
     assert "no candidate" in verdict.detail
 
 
 def test_two_quiet_candidates_are_reported_as_ambiguous():
+    """On a lacey specimen a mirrored position often lands on another hole, so
+    this is the common case rather than an exotic one."""
     probes = [
         Probe("identity", (1e-7, 1e-7), 90.0),
         Probe("transpose", (1e-7, 1e-7), 95.0),
     ]
-    verdict = diagnose(probes, film=48000.0)
+    verdict = diagnose(probes, film=48000.0, vacuum_level=100.0,
+                       film_level=48000.0)
 
     assert verdict.transform is None
-    assert "not distinguishable" in verdict.detail
+    assert "2 candidates read as vacuum" in verdict.detail
+    assert "lacey" in verdict.detail, "must say why this happens"
 
 
 # --- end to end on synthetic data ----------------------------------------
