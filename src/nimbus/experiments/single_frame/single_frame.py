@@ -52,6 +52,11 @@ def run_single_frame(
     sample_source: SampleSource | None = None,
     dwell: float = 7e-6,
     shape: tuple[int, int] = (512, 512),
+    #: Which scan generator rasters the frame. "tem" is the microscope's own;
+    #: "mdp" is the external controller, where the instrument has one. They are
+    #: different acquisitions — own detector, gain, imaging area and pixel
+    #: calibration — so the archive records which produced the frame.
+    controller: str = "tem",
     offset: tuple[float, float] = (0.0, 0.0),
     insert_detector: bool = True,
     preview: str | None = "png",
@@ -103,6 +108,11 @@ def run_single_frame(
         "dwell_s": dwell,
         "shape": [rows, cols],
         "offset": list(offset),
+        # Which scan generator produced the frame. Two controllers on one
+        # instrument have different detectors, gain and pixel calibration, so
+        # an archive that does not say which one acquired it cannot be
+        # compared with another.
+        "scan_controller": controller,
         # Recorded so the archive says whether this run moved the detector.
         # An insertion that leaves no trace is the thing the exclusion list
         # existed to prevent.
@@ -135,9 +145,21 @@ def run_single_frame(
             run_id=run_files.run_id,
             sample_id=sample_id,
         ):
-            frame = microscope.acquire_haadf(
-                dwell=dwell, shape=(rows, cols), offset=offset
-            )
+            if controller == "mdp":
+                if not hasattr(microscope, "acquire_haadf_mdp"):
+                    raise TypeError(
+                        "controller='mdp' needs an instrument with an external "
+                        "scan controller; this one exposes no acquire_haadf_mdp"
+                    )
+                frame = microscope.acquire_haadf_mdp(dwell=dwell, shape=(rows, cols))
+            elif controller == "tem":
+                frame = microscope.acquire_haadf(
+                    dwell=dwell, shape=(rows, cols), offset=offset
+                )
+            else:
+                raise ValueError(
+                    f"unknown controller {controller!r}; expected 'tem' or 'mdp'"
+                )
 
             # Dose needs an area, and the area only exists once the frame
             # reports its own pixel size. Filled in place before the payload is
