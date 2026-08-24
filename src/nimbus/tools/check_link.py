@@ -127,6 +127,27 @@ def _identify(transport: Any) -> Check:
     if info.get("gun_type_error"):
         lines.append(f"gun read FAILED: {info['gun_type_error']}")
 
+    # What the instrument says it actually has. Worth showing here rather than
+    # only at the point of failure: an operator checking the link before a long
+    # run wants to know the spectrometer is in *now*, not after the beam has
+    # been taken and a survey rastered.
+    declared = info.get("capabilities") or {}
+    present = declared.get("present") or {}
+    if present:
+        lines.append("")
+        lines.append("capabilities")
+        for name in sorted(present):
+            value = present[name]
+            mark = {True: "yes", False: "NO", None: "unknown"}[value]
+            lines.append(f"  {name:<26} {mark}")
+        for name, reason in sorted((declared.get("undetermined") or {}).items()):
+            lines.append(f"  {name:<26} - {reason}")
+    else:
+        lines.append("")
+        lines.append("capabilities  : not declared by this server")
+        lines.append("  (a server predating capability negotiation; every")
+        lines.append("   capability reads as unknown and nothing is refused)")
+
     if info.get("offline"):
         lines.append("")
         lines.append("NOTE: the server is in --offline mode, so every value")
