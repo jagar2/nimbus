@@ -139,6 +139,31 @@ unless you retype them exactly.
 has no sharding and a different store format — it would silently break the v3
 working store the acquisition path writes.
 
+> **Known: the pinned validator reports one false failure.** `pynxtools` 0.15.0
+> reports
+> `The required attribute .../@AXISNAME_indices hasn't been supplied` for an
+> `NXdata` group that supplies it correctly. `AXISNAME_indices` is a NeXus
+> *template* — the real attribute is `axis_i_indices` — and the 0.15.0 validator
+> matches the template literally.
+>
+> This is [pynxtools #813](https://github.com/FAIRmat-NFDI/pynxtools/issues/813),
+> fixed by [#814](https://github.com/FAIRmat-NFDI/pynxtools/pull/814) on
+> 2026-07-17 — after the 0.15.0 release of 29 June. Archives written by nimbus
+> validate **`True`** against `master`; confirmed on a real JEM-F200 archive,
+> 2026-08-24.
+>
+> The pin stays at 0.15.0 until a release containing the fix exists, because
+> the alternative is depending on a moving branch. To check conformance
+> yourself before then:
+>
+> ```bash
+> pip install "git+https://github.com/FAIRmat-NFDI/pynxtools.git@master"
+> ```
+>
+> **Writing a literal `AXISNAME_indices` attribute would make 0.15.0 pass.**
+> nimbus deliberately does not: it would corrupt the file to satisfy a broken
+> check, and the file is the thing that has to outlive the tool.
+
 PyJEM is **not** a dependency and is never vendored: the JEOL licence forbids
 reproduction and bars the software from leaving the country of installation.
 Tests import it optionally and skip when it is absent.
