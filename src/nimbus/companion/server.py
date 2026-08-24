@@ -404,6 +404,7 @@ class _Hub:
             control.kernel_message(),
             control.dose_message(),
             control.live_message(),
+            control.busy_message(),
             self.bookmarks_message(),
         ]
         # The audit ring, oldest first, one message per row exactly as live
@@ -508,6 +509,7 @@ async def _zmq_pump(
             if (
                 hub.publisher_status == "connected"
                 and time.monotonic() - hub.last_message_at > publisher_timeout
+                and not hub.control.busy_holds()
             ):
                 # A kernel killed with -9 never sends ``bye``; silence is the
                 # only signal that the badge is stale.
@@ -554,7 +556,7 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
             return
         _note_publisher_alive(hub, hub.publisher_source)
         kind = state.get("kind")
-        if kind in ("dose", "capabilities", "live"):
+        if kind in ("dose", "capabilities", "live", "busy"):
             # Both ride the state topic but are their own WS messages and their
             # own caches: neither may evict the stage position from last_state,
             # and both are believed only from the publisher we are listening to
@@ -572,6 +574,8 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
                 hub.control.set_dose(state)
             elif kind == "live":
                 hub.control.set_live(state)
+            elif kind == "busy":
+                hub.control.set_busy(state)
             else:
                 hub.control.set_capabilities(state.get("capabilities"))
             return

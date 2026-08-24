@@ -119,6 +119,13 @@ export interface Dose {
   beamOn: boolean;
 }
 
+export interface Busy {
+  command: string;
+  cmdId: string | null;
+  expectedS: number | null;
+  since: number | null;
+}
+
 /**
  * Who put a region in the library. One hue each, and never inferred from
  * anything but what the companion recorded at save time.
@@ -178,6 +185,7 @@ export interface AppState {
   /** probed by the kernel; drives greying, never hiding */
   capabilities: Record<string, boolean>;
   dose: Dose;
+  busy: Busy | null;
   /** a kernel relay is polling for commands */
   kernelAttached: boolean;
   /** ring, newest last, capped at COMMAND_RING_CAP */
@@ -257,6 +265,7 @@ const INITIAL: AppState = {
   penMine: false,
   capabilities: {},
   dose: { autoStopInSec: null, beamOn: false },
+  busy: null,
   kernelAttached: false,
   commands: [],
   bookmarks: [],
@@ -460,6 +469,7 @@ export function resetForDisconnect(): void {
     synced: false,
     capabilities: {},
     dose: { autoStopInSec: null, beamOn: false },
+    busy: null,
     kernelAttached: false,
     // Whether the scope is scanning is a fact only the companion can vouch for,
     // and a remembered `false` would keep telling the operator the beam is
@@ -489,6 +499,10 @@ export function setCapabilities(capabilities: Record<string, boolean>): void {
 
 export function setDose(dose: Dose): void {
   set({ dose });
+}
+
+export function setBusy(busy: Busy | null): void {
+  set({ busy });
 }
 
 export function setKernelAttached(attached: boolean): void {

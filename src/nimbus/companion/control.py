@@ -182,6 +182,19 @@ STALE_EXEMPT = (
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
 
+#: Seconds a busy declaration extends the kernel's leash beyond its own
+#: duration estimate — covers the survey, archive write, and report that the
+#: estimate (dwell x points) deliberately leaves out.
+BUSY_GRACE_MARGIN = 30.0
+
+#: Absolute ceiling on any busy hold, however long the declared estimate.
+#: A declaration is a claim, not proof of life: a kernel that dies mid-command
+#: must still be found, so the hold is bounded even when the estimate is not.
+#: Hooked commands (the rastered map) never need the ceiling — every progress
+#: publication is fresh evidence — so only a single unhookable blocking call
+#: longer than this can be falsely declared lost.
+MAX_BUSY_GRACE = 900.0
+
 
 def _text(value: Any, default: str = "", limit: int = 200) -> str:
     """Whatever the browser sent, as a short string. Bounded because these end
@@ -428,6 +441,8 @@ class ControlPlane:
         # browser that opened before the notebook did must not be told there
         # is one.
         self.live = False
+        self.busy: Optional[dict[str, Any]] = None
+        self.busy_until: Optional[float] = None
         self.commands: deque[dict[str, Any]] = deque(maxlen=AUDIT_RING)
         self.queue: deque[dict[str, Any]] = deque()
         self.kernel_attached = False
@@ -470,6 +485,9 @@ class ControlPlane:
 
     def dose_message(self) -> dict[str, Any]:
         return {"type": "dose", **self.dose}
+
+    def busy_message(self) -> dict[str, Any]:
+        return {"type": "busy", "busy": None if self.busy is None else dict(self.busy)}
 
     def live_message(self) -> dict[str, Any]:
         return {"type": "live", "on": self.live}
@@ -669,6 +687,54 @@ class ControlPlane:
         self.dose = {"auto_stop_in_sec": secs, "beam_on": bool(state.get("beam_on"))}
         self.broadcast(self.dose_message())
 
+    def set_busy(self, state: Any, now: Optional[float] = None) -> None:
+        """Adopt a kernel's busy declaration from the state topic.
+
+        ``{"busy": true, "command", "cmd_id", "expected_s"}`` announces that
+        the attend loop is about to block on a command and will be silent for
+        roughly ``expected_s``; ``{"busy": false}`` takes it back. The
+        declaration buys the kernel ``expected_s + BUSY_GRACE_MARGIN`` of
+        leash (capped at MAX_BUSY_GRACE) before ``expire_kernel`` treats its
+        silence as death. Malformed estimates degrade to the bare margin
+        rather than refusing the declaration.
+        """
+        if not isinstance(state, dict):
+            return
+        if not state.get("busy"):
+            self.clear_busy()
+            return
+        now = time.monotonic() if now is None else now
+        expected = state.get("expected_s")
+        try:
+            expected = None if expected is None else float(expected)
+        except (TypeError, ValueError):
+            expected = None
+        if expected is None or not math.isfinite(expected) or expected < 0.0:
+            expected = None
+        grace = min(MAX_BUSY_GRACE, (expected or 0.0) + BUSY_GRACE_MARGIN)
+        busy = {
+            "command": _text(state.get("command"), "command"),
+            "cmd_id": _optional_text(state.get("cmd_id"), MAX_CLIENT_REF),
+            "expected_s": expected,
+            "since": time.time(),
+        }
+        self.busy_until = now + grace
+        if busy != self.busy:
+            self.busy = busy
+            self.broadcast(self.busy_message())
+
+    def clear_busy(self) -> None:
+        self.busy_until = None
+        if self.busy is not None:
+            self.busy = None
+            self.broadcast(self.busy_message())
+
+    def busy_holds(self, now: Optional[float] = None) -> bool:
+        if self.busy_until is None:
+            return False
+        now = time.monotonic() if now is None else now
+        return now < self.busy_until
+
     def set_live(self, state: Any) -> None:
         """Adopt the ``live`` flag the relay loop published.
 
@@ -762,6 +828,14 @@ class ControlPlane:
             return
         now = time.monotonic() if now is None else now
         if self.kernel_last_seen is None or now - self.kernel_last_seen > timeout:
+            # A declared-busy kernel is silent because it is working, not
+            # because it is gone: an eds_map blocks the attend loop for its
+            # whole duration. Honour the declaration up to its bounded grace;
+            # past that, the declaration itself has expired and silence means
+            # what it always meant.
+            if self.busy_holds(now):
+                return
+            self.clear_busy()
             self.kernel_attached = False
             self.broadcast(self.kernel_message())
             # Whatever it had taken is now of unknown outcome — the same
@@ -1016,6 +1090,7 @@ class ControlPlane:
             "penRev": self.pen_rev,
             "capabilities": dict(self.capabilities),
             "dose": dict(self.dose),
+            "busy": None if self.busy is None else dict(self.busy),
             "live": self.live,
             "kernel": {"attached": self.kernel_attached, "kernel_id": self.kernel_id},
             "commands": list(self.commands)[-limit:],
@@ -1037,6 +1112,7 @@ class ControlPlane:
             self.dose_message(),
             self.capabilities_message(),
             self.live_message(),
+            self.busy_message(),
         ]
         rows = list(self.commands)[-max(0, int(commands)):] if commands else []
         messages.extend({"type": "command", "row": row} for row in rows)

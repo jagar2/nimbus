@@ -2,6 +2,7 @@ import {
   applyPenFromWs,
   resetForDisconnect,
   setBookmarks,
+  setBusy,
   setCapabilities,
   setConnection,
   setDose,
@@ -14,6 +15,7 @@ import {
   upsertCommand,
   type Bookmark,
   type BookmarkProvenance,
+  type Busy,
   type CommandRow,
   type IncomingFrame,
   type Pen,
@@ -349,6 +351,20 @@ function handleTiltSeries(m: Record<string, unknown>): void {
   });
 }
 
+function toBusy(value: unknown): Busy | null {
+  if (!value || typeof value !== 'object') return null;
+  const m = value as Record<string, unknown>;
+  const command = m.command;
+  if (typeof command !== 'string' || !command) return null;
+  const cmdId = pick(m, 'cmdId', 'cmd_id');
+  return {
+    command,
+    cmdId: typeof cmdId === 'string' ? cmdId : null,
+    expectedS: numberOr(pick(m, 'expectedS', 'expected_s'), null),
+    since: numberOr(m.since, null),
+  };
+}
+
 function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   if (tag === 'eds_spectrum') {
     const spectrum = toSpectrum(m);
@@ -433,6 +449,10 @@ function handleText(raw: string): void {
         autoStopInSec: typeof secs === 'number' ? secs : null,
         beamOn: beamOn === true,
       });
+      break;
+    }
+    case 'busy': {
+      setBusy(toBusy(msg.busy));
       break;
     }
     case 'live':

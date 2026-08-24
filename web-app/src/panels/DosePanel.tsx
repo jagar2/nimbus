@@ -18,7 +18,7 @@ function mmss(seconds: number): string {
 }
 
 export default function DosePanel() {
-  const { dose } = useAppState();
+  const { dose, busy } = useAppState();
   const { autoStopInSec, beamOn } = dose;
 
   // Anchor: the value we were told, and when we were told it.
@@ -55,6 +55,13 @@ export default function DosePanel() {
         <span className="panel-eyebrow">Dose guardrail</span>
       </header>
       <div className="panel-body">
+        {busy && (
+          <p className="dose-copy">
+            Kernel busy — {busy.command}
+            {busy.expectedS !== null ? ` · about ${mmss(busy.expectedS)}` : ''}. State
+            updates resume when it finishes.
+          </p>
+        )}
         {counting ? (
           <>
             <span className="dose-count">{mmss(remaining!)}</span>

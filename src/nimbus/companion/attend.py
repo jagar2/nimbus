@@ -149,6 +149,12 @@ WORKFLOW_RUNNING_REASON = "a tilt series is running — abort it first"
 
 NO_WORKFLOW_REASON = "no workflow is running"
 
+#: Floor between mid-row progress publications during an EDS map. Row
+#: boundaries always publish; inside a long row this keeps the publisher
+#: audible (well under the 15 s companion timeout) without flooding the state
+#: topic at short dwells.
+PROGRESS_MIN_INTERVAL = 2.0
+
 
 class KernelRelay:
     """The HTTP half of the relay: poll for commands, report results.
@@ -612,9 +618,13 @@ def _relay_once(
             # browser sees why nothing moved.
             _report(link, row, "rejected", "dose budget exhausted")
             continue
-        _run_one(microscope, view, link, row, dwell=dwell, shape=shape,
-                 offset=offset, caps=caps, state=state, sample_id=sample_id,
-                 data_root=data_root, frame=frame)
+        _publish_busy(view, row)
+        try:
+            _run_one(microscope, view, link, row, dwell=dwell, shape=shape,
+                     offset=offset, caps=caps, state=state, sample_id=sample_id,
+                     data_root=data_root, frame=frame, budget=budget, t0=t0)
+        finally:
+            _clear_busy(view)
     return True, caps_unheard
 
 
@@ -673,6 +683,44 @@ def _refresh_mag(microscope: Any, view: CompanionView) -> bool:
     return True
 
 
+def _publish_busy(view: CompanionView, row: dict[str, Any]) -> None:
+    kind = str(row.get("kind") or "command")
+    params = row.get("params")
+    view.publish_state(
+        "busy",
+        busy=True,
+        command=kind,
+        cmd_id=str(row.get("id") or ""),
+        expected_s=_expected_seconds(kind, params if isinstance(params, dict) else {}),
+    )
+
+
+def _clear_busy(view: CompanionView) -> None:
+    view.publish_state("busy", busy=False)
+
+
+def _expected_seconds(kind: str, params: dict[str, Any]) -> Optional[float]:
+    """Rough duration of the acquisition itself, for the busy declaration.
+
+    Deliberately just dwell x points: the survey, archive and report are
+    covered by the companion's grace margin, and an estimate that is merely
+    low costs nothing for hooked commands (the map re-arms per row). None
+    means "no idea" — the companion then grants the bare margin.
+    """
+    try:
+        if kind == "point_eds":
+            dwell = params.get("eds_dwell_s")
+            return float(DEFAULT_POINT_EDS_DWELL_S if dwell is None else dwell)
+        if kind == "eds_map":
+            dwell = params.get("eds_dwell_s")
+            dwell = float(DEFAULT_MAP_EDS_DWELL_S if dwell is None else dwell)
+            rows, cols = scan_shape_for(params)
+            return dwell * rows * cols
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def _publish_dose(
     view: CompanionView, budget: Optional[float], t0: float, *, beam_on: bool
 ) -> None:
@@ -700,6 +748,8 @@ def _run_one(
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
     frame: Any = None,
+    budget: Optional[float] = None,
+    t0: Optional[float] = None,
 ) -> None:
     """Execute one command row and report the outcome.
 
@@ -720,7 +770,7 @@ def _run_one(
         status, reason = _dispatch(
             microscope, view, link, row, dwell=dwell, shape=shape,
             offset=offset, caps=caps, state=state, sample_id=sample_id,
-            data_root=data_root, frame=frame,
+            data_root=data_root, frame=frame, budget=budget, t0=t0,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -766,6 +816,8 @@ def _dispatch(
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
     frame: Any = None,
+    budget: Optional[float] = None,
+    t0: Optional[float] = None,
 ) -> tuple[str, Optional[str]]:
     """Map one command row onto microscope calls. Raises on instrument errors;
     the caller turns those into ``status: 'error'`` — except
@@ -827,7 +879,7 @@ def _dispatch(
         return _eds_map_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, frame=frame, sample_id=sample_id,
-            data_root=data_root,
+            data_root=data_root, budget=budget, t0=t0,
         )
     elif kind == "tilt_series":
         if not caps.get("tilt_series"):
@@ -1034,6 +1086,8 @@ def _eds_map_on_request(
     frame: Any = None,
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    budget: Optional[float] = None,
+    t0: Optional[float] = None,
 ) -> tuple[str, Optional[str]]:
     """One EDS map, archived as a run; blocks the loop while it runs.
 
@@ -1075,6 +1129,31 @@ def _eds_map_on_request(
         scan_h=rows,
         eta_s=cols * rows * eds_dwell,
     )
+    last_published = [time.monotonic()]
+
+    def on_progress(completed: int, total: int) -> None:
+        if (
+            completed % cols
+            and completed != total
+            and time.monotonic() - last_published[0] < PROGRESS_MIN_INTERVAL
+        ):
+            return
+        last_published[0] = time.monotonic()
+        view.publish_state(
+            "eds_map",
+            status="running",
+            run_id=run_id,
+            i=int(completed),
+            n=int(total),
+            scan_w=cols,
+            scan_h=rows,
+            eta_s=max(0, int(total) - int(completed)) * eds_dwell,
+        )
+        _publish_dose(
+            view, budget, time.monotonic() if t0 is None else t0,
+            beam_on=not state.blanked,
+        )
+
     try:
         from ..experiments.eds_map import run_eds_map
 
@@ -1090,6 +1169,7 @@ def _eds_map_on_request(
             offset=roi_offset_m,
             data_root=data_root,
             run_id=run_id,
+            on_progress=on_progress,
         )
     except (KeyboardInterrupt, SystemExit):
         raise

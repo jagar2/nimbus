@@ -14,7 +14,7 @@ optionally persists the result, and is the recommended entry point.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 from ...metadata.conventions import validate_sample_id
 from ...metadata.sample import SampleSource
@@ -46,6 +46,7 @@ def run_eds_map(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> EDSMap:
     """Acquire an EDS map and optionally save it.
 
@@ -99,6 +100,7 @@ def run_eds_map(
                     offset=offset,
                     dispersion_index=dispersion_index,
                     spot_size=spot_size,
+                    on_progress=on_progress,
                 )
             elif method == "native":
                 if not isinstance(microscope, EDSMapper):

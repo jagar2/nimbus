@@ -18,7 +18,9 @@ import zmq
 from nimbus.companion import CompanionView
 from nimbus.companion.attend import KernelRelay, attend, probe_capabilities
 from nimbus.companion.control import (
+    BUSY_GRACE_MARGIN,
     KERNEL_LOST_REASON,
+    MAX_BUSY_GRACE,
     MAX_TILTS,
     STALE_AFTER,
     ControlPlane,
@@ -220,6 +222,110 @@ class TestLifecycle:
         assert not plane.kernel_attached
         assert plane.sent[-1] == {
             "type": "kernel", "attached": False, "kernel_id": None}
+
+
+class TestBusyDeclaration:
+    @staticmethod
+    def _busy(plane, now=100.0, expected=60.0, command="eds_map"):
+        plane.note_kernel(now=now)
+        plane.set_busy(
+            {"kind": "busy", "busy": True, "command": command,
+             "cmd_id": "cmd_1", "expected_s": expected},
+            now=now,
+        )
+
+    def test_a_busy_publisher_outlives_the_timeout_up_to_its_cap(self):
+        plane = _plane()
+        self._busy(plane, now=100.0, expected=60.0)
+
+        plane.expire_kernel(15.0, now=140.0)
+        assert plane.kernel_attached
+        assert plane.busy_holds(now=140.0)
+
+        plane.expire_kernel(15.0, now=100.0 + 60.0 + BUSY_GRACE_MARGIN - 1.0)
+        assert plane.kernel_attached
+
+        plane.expire_kernel(15.0, now=100.0 + 60.0 + BUSY_GRACE_MARGIN + 1.0)
+        assert not plane.kernel_attached
+
+    def test_a_busy_declaration_from_a_dead_kernel_still_expires_at_the_cap(self):
+        plane = _plane()
+        self._busy(plane, now=100.0, expected=10_000.0)
+
+        plane.expire_kernel(15.0, now=100.0 + MAX_BUSY_GRACE - 1.0)
+        assert plane.kernel_attached
+
+        plane.expire_kernel(15.0, now=100.0 + MAX_BUSY_GRACE + 1.0)
+        assert not plane.kernel_attached
+        assert plane.busy is None
+        assert plane.sent[-1] == {
+            "type": "kernel", "attached": False, "kernel_id": None}
+
+    def test_a_declaration_with_no_estimate_gets_the_bare_margin(self):
+        plane = _plane()
+        self._busy(plane, now=100.0, expected=None, command="restore_bookmark")
+
+        plane.expire_kernel(15.0, now=100.0 + BUSY_GRACE_MARGIN - 1.0)
+        assert plane.kernel_attached
+        plane.expire_kernel(15.0, now=100.0 + BUSY_GRACE_MARGIN + 1.0)
+        assert not plane.kernel_attached
+
+    def test_clearing_the_declaration_restores_the_plain_timeout(self):
+        plane = _plane()
+        self._busy(plane, now=100.0, expected=600.0)
+        plane.set_busy({"kind": "busy", "busy": False}, now=101.0)
+
+        assert plane.busy is None and not plane.busy_holds(now=101.0)
+        plane.expire_kernel(15.0, now=130.0)
+        assert not plane.kernel_attached
+
+    def test_the_declaration_reaches_the_browser_and_is_taken_back(self):
+        plane = _plane()
+        self._busy(plane, now=100.0, expected=41.0)
+
+        message = plane.sent[-1]
+        assert message["type"] == "busy"
+        assert message["busy"]["command"] == "eds_map"
+        assert message["busy"]["cmd_id"] == "cmd_1"
+        assert message["busy"]["expected_s"] == 41.0
+        assert plane.snapshot()["busy"]["command"] == "eds_map"
+
+        plane.set_busy({"kind": "busy", "busy": False}, now=101.0)
+        assert plane.sent[-1] == {"type": "busy", "busy": None}
+
+    def test_an_in_flight_command_is_not_lost_while_the_kernel_is_busy(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _, body = _submit(plane)
+        plane.take_queued()
+        self._busy(plane, now=100.0, expected=120.0)
+
+        for now in (110.0, 130.0, 180.0, 215.0):
+            plane.expire_kernel(15.0, now=now)
+        row = [r for r in plane.commands if r["id"] == body["id"]][0]
+        assert row["status"] == "executing"
+        assert row.get("reason") != KERNEL_LOST_REASON
+
+        plane.expire_kernel(15.0, now=100.0 + 120.0 + BUSY_GRACE_MARGIN + 1.0)
+        assert row["status"] == "error"
+        assert row["reason"] == KERNEL_LOST_REASON
+
+    def test_the_kernels_declaration_arrives_on_the_state_topic(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+        from nimbus.companion.server import _Hub, _handle
+
+        hub = _Hub()
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "busy", "busy": True, "command": "eds_map",
+             "cmd_id": "cmd_1", "expected_s": 90.0}).encode()])
+
+        assert hub.control.busy["command"] == "eds_map"
+        assert hub.control.busy_holds()
+        assert hub.last_state is None
+
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "busy", "busy": False}).encode()])
+        assert hub.control.busy is None and not hub.control.busy_holds()
 
 
 # -- the HTTP surface -------------------------------------------------------
@@ -448,9 +554,9 @@ class TestRelayServer:
             assert client.get("/api/state").json()["pen"] is None
 
 
-# hello, publisher, pen, capabilities, kernel, dose, bookmarks — always, in
-# that order.
-BURST_TEXT_MESSAGES = 8
+# hello, publisher, pen, capabilities, kernel, dose, live, busy, bookmarks —
+# always, in that order.
+BURST_TEXT_MESSAGES = 9
 
 
 def _burst(ws, commands: int = 0) -> list[dict]:
@@ -1293,23 +1399,24 @@ class TestBurstCatchUp:
 
             with client.websocket_connect("/ws") as ws:
                 burst = _burst(ws, commands=1)
-                assert [m["type"] for m in burst][:7] == [
+                assert [m["type"] for m in burst][:8] == [
                     "hello", "publisher", "pen", "capabilities", "kernel",
-                    "dose", "live",
+                    "dose", "live", "busy",
                 ]
                 # …and then, unprompted, the same world again: the window this
                 # closes is a transition shed from the bounded outbox while the
                 # burst was still being written.
-                resync = [_next_any(ws) for _ in range(7)]
+                resync = [_next_any(ws) for _ in range(8)]
                 kinds = [m["type"] for m in resync]
                 assert kinds == [
-                    "pen", "kernel", "dose", "capabilities", "live", "command",
-                    "bookmarks",
+                    "pen", "kernel", "dose", "capabilities", "live", "busy",
+                    "command", "bookmarks",
                 ]
                 assert resync[0]["pen"]["session"] == "tab-a"
                 assert resync[0]["rev"] == 1
                 assert resync[1]["attached"] is True
-                assert resync[5]["row"]["clientRef"] == "click-1"
+                assert resync[5]["busy"] is None
+                assert resync[6]["row"]["clientRef"] == "click-1"
 
     def test_the_resync_is_bounded_to_the_last_rows(self):
         plane = _plane()
@@ -2399,7 +2506,8 @@ class TestEDSMapCommand:
         assert run.name in reason
         assert (run / ARCHIVE_NAME).is_file()
 
-        running, done = [s for s in view.states if s["kind"] == "eds_map"]
+        states = [s for s in view.states if s["kind"] == "eds_map"]
+        running, done = states[0], states[-1]
         assert running == {
             "kind": "eds_map", "status": "running",
             "scan_w": 4, "scan_h": 5, "eta_s": pytest.approx(0.02),
@@ -2464,6 +2572,100 @@ class TestEDSMapCommand:
                      sample_id=ARCHIVE_SAMPLE)
 
         assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+
+
+class TestStayingAudible:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    @staticmethod
+    def _relay(module, view, link, **kw):
+        module._relay_once(
+            StubScope(delay=0.0), view, link, dwell=1e-6, shape=(32, 32),
+            offset=(0.0, 0.0), caps={"beam_blank": True},
+            state=module._LoopState(), budget=None, t0=time.monotonic(),
+            poll_wait=0.0, caps_unheard=False, **kw,
+        )
+
+    def test_every_relayed_command_declares_and_clears_busy(self, fast_pause):
+        view = _View()
+        link = StubRelay([[_cmd(1, "move_stage_by", dx_m=1e-7)]])
+        self._relay(fast_pause, view, link)
+
+        busy = [s for s in view.states if s["kind"] == "busy"]
+        assert [s["busy"] for s in busy] == [True, False]
+        assert busy[0]["command"] == "move_stage_by"
+        assert busy[0]["cmd_id"] == "cmd_1"
+        assert busy[0]["expected_s"] is None
+
+    def test_a_failing_command_still_takes_its_declaration_back(self, fast_pause):
+        view = _View()
+        link = StubRelay([[_cmd(1, "move_stage_by", dx_m=1e-7)]])
+        fast_pause._relay_once(
+            StubScope(delay=0.0, raises_on="move_stage_by"), view, link,
+            dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+            caps={"beam_blank": True}, state=fast_pause._LoopState(),
+            budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
+        )
+
+        assert link.results[0][1] == "error"
+        assert [s["busy"] for s in view.states if s["kind"] == "busy"] == [
+            True, False]
+
+    def test_a_point_spectrum_declares_the_dwell_it_will_take(self, fast_pause):
+        view = _View()
+        link = StubRelay([[_cmd(1, "point_eds", x_px=1.0, y_px=2.0,
+                                eds_dwell_s=120.0)]])
+        self._relay(fast_pause, view, link)
+
+        busy = [s for s in view.states if s["kind"] == "busy"][0]
+        assert (busy["command"], busy["expected_s"]) == ("point_eds", 120.0)
+
+    def test_a_map_declares_the_whole_grid(self, fast_pause):
+        view = _View()
+        link = StubRelay([[_cmd(1, "eds_map", **dict(ROI, scan_w=4, scan_h=5,
+                                                     eds_dwell_s=3.0))]])
+        self._relay(fast_pause, view, link)
+
+        busy = [s for s in view.states if s["kind"] == "busy"][0]
+        assert (busy["command"], busy["expected_s"]) == ("eds_map", 60.0)
+
+    def test_a_map_publishes_progress_at_least_once_per_row(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "eds_map",
+                     dict(ROI, scan_w=4, scan_h=5, eds_dwell_s=0.001),
+                     sample_id=ARCHIVE_SAMPLE)
+
+        progress = [s for s in view.states
+                    if s["kind"] == "eds_map" and s["status"] == "running"
+                    and "i" in s]
+        assert [s["i"] for s in progress] == [4, 8, 12, 16, 20]
+        assert all(s["n"] == 20 for s in progress)
+        assert all((s["scan_w"], s["scan_h"]) == (4, 5) for s in progress)
+        assert [s["eta_s"] for s in progress] == pytest.approx(
+            [0.016, 0.012, 0.008, 0.004, 0.0])
+        assert all(s["run_id"] == _one_run(tmp_path).name for s in progress)
+
+    def test_the_dose_countdown_stays_fresh_during_a_map(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        started = time.monotonic()
+        _eds_command(fast_pause, scope, view, link, tmp_path, "eds_map",
+                     dict(ROI, scan_w=4, scan_h=5, eds_dwell_s=0.001),
+                     sample_id=ARCHIVE_SAMPLE, budget=600.0, t0=started)
+
+        dose = [s for s in view.states if s["kind"] == "dose"]
+        assert len(dose) == 5
+        assert all(s["beam_on"] for s in dose)
+        elapsed = time.monotonic() - started
+        assert all(600.0 - elapsed <= s["auto_stop_in_sec"] <= 600.0
+                   for s in dose)
+        assert dose == sorted(dose, key=lambda s: -s["auto_stop_in_sec"])
 
 
 SERIES = {
