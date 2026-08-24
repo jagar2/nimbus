@@ -31,6 +31,7 @@ from nimbus.tools.verify_targeting import _run
 
 class _Args:
     sample_id = "fkf-au-20260821-01"
+    survey_controller = "mdp"
     dwell = 3e-5
     shape = 256
     samples = 16
@@ -220,3 +221,22 @@ def test_the_survey_is_archived():
     _run(_Scope(field), _Args(), **_deps(field, run_single_frame=survey))
     assert seen["sample_id"] == _Args.sample_id
     assert "survey" in seen["note"]
+
+
+def test_the_survey_comes_from_the_controller_that_is_probed():
+    """Otherwise the check conflates two questions.
+
+    acquire_signal_at sends the beam through the external controller in *its*
+    normalised field. A survey drawn by the TEM raster is a picture of a
+    possibly different field, so a mismatch would look like a mapping error
+    when it is two rasters disagreeing about where the edges are.
+    """
+    field = holey_field()
+    seen = {}
+
+    def survey(mic, **kw):
+        seen.update(kw)
+        return _Survey(field)
+
+    _run(_Scope(field), _Args(), **_deps(field, run_single_frame=survey))
+    assert seen["controller"] == "mdp"

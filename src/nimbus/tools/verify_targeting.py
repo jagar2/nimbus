@@ -69,6 +69,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--survey-controller",
+        default="mdp",
+        choices=("mdp", "tem"),
+        help=(
+            "which raster draws the survey. Defaults to the one that also "
+            "positions the beam, so the check stays inside one coordinate "
+            "system; 'tem' additionally tests whether the two rasters agree, "
+            "which is a different question"
+        ),
+    )
+    parser.add_argument(
         "--data-root", default=None, help=f"defaults to ${DATA_ROOT_ENV_VAR}"
     )
     args = parser.parse_args(argv)
@@ -130,13 +141,22 @@ def _run(microscope, args, **deps) -> int:
     """The sequence, with its collaborators injected so it is testable."""
     TargetingRefusal = deps["TargetingRefusal"]
 
-    print("survey ...")
+    # THE SURVEY COMES FROM THE CONTROLLER THAT WILL BE PROBED.
+    #
+    # Otherwise the check conflates two questions. ``acquire_signal_at`` sends
+    # the beam through the external controller in *its* normalised field; a
+    # survey drawn by the TEM raster is a picture of a possibly different
+    # field, and a mismatch would look like a mapping error when it is two
+    # rasters disagreeing about where the edges are. Same controller both
+    # sides, and a failure means what it says.
+    print(f"survey ({args.survey_controller}) ...")
     survey = deps["run_single_frame"](
         microscope,
         sample_id=args.sample_id,
-        note="targeting check: survey",
+        note=f"targeting check: survey ({args.survey_controller})",
         dwell=args.dwell,
         shape=(args.shape, args.shape),
+        controller=args.survey_controller,
         data_root=args.data_root,
     )
     frame = survey.haadf
