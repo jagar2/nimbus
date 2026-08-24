@@ -63,6 +63,10 @@ from ..microscopes.capabilities import (
 from ..microscopes.geometry import pixel_to_beam_position_m
 from ..microscopes.tfs.transport import InstrumentBusyError
 from .control import (
+    DEFAULT_BLOB_MAX_SIGMA,
+    DEFAULT_BLOB_MIN_SIGMA,
+    DEFAULT_BLOB_THRESHOLD,
+    MAX_STUDY_POINTS,
     is_number,
     normalize_roi,
     scan_shape_for,
@@ -139,6 +143,23 @@ NO_FRAME_REASON = (
 # dwell before arming, and the operator owns the number.
 DEFAULT_POINT_EDS_DWELL_S = 50.0
 DEFAULT_MAP_EDS_DWELL_S = 1.0
+
+BLOB_DETECTION_FEATURE = "Blob detection"
+
+BLOB_ANALYSIS_ABSENT_REASON = (
+    "refused — blob detection needs the optional 'analysis' dependencies "
+    "(opencv, scikit-image, scipy), which are not installed on this kernel. "
+    "Install them with: pip install 'nimbus[analysis]'"
+)
+
+BLOB_NUM_SIGMA = 10
+BLOB_OVERLAP = 0.5
+
+MAX_BLOBS = MAX_STUDY_POINTS
+
+STUDY_NEEDS_POINTS_REASON = (
+    "refused — a point study needs at least one confirmed point"
+)
 
 TILT_SERIES_NEEDS_SAMPLE_ID_REASON = (
     "refused — attend() was started without a sample_id, and a tilt series is "
@@ -321,8 +342,27 @@ def probe_capabilities(microscope: Any) -> dict[str, bool]:
         "mag_read": callable(getattr(microscope, "get_stem_magnification", None)),
         "eds_point": images and spectra,
         "eds_map": isinstance(microscope, EDSMapper) or (images and spectra),
+        "detect_blobs": images and analysis_available(),
+        "point_study": images and spectra,
         "tilt_series": images and isinstance(microscope, Tiltable),
     }
+
+
+_analysis_ok: Optional[bool] = None
+
+
+def analysis_available() -> bool:
+    global _analysis_ok
+    if _analysis_ok is None:
+        try:
+            from ..processing.particle_finding import ParticleFinding  # noqa: F401
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 — an absent extra is not an error here
+            _analysis_ok = False
+        else:
+            _analysis_ok = True
+    return _analysis_ok
 
 
 class _LoopState:
@@ -342,12 +382,13 @@ class _LoopState:
     unblanked twice on the next resume.
     """
 
-    __slots__ = ("live", "blanked", "busy")
+    __slots__ = ("live", "blanked", "busy", "frame")
 
     def __init__(self, live: bool = True, blanked: bool = False) -> None:
         self.live = bool(live)
         self.blanked = bool(blanked)
         self.busy: Optional[str] = None
+        self.frame: Any = None
 
 
 def attend(
@@ -495,6 +536,7 @@ def attend(
                         state.busy = None
                         state.live = True
                     n += 1
+                    state.frame = frame
                     elapsed = time.monotonic() - t0
                     fps = n / elapsed if elapsed > 0 else 0.0
                     view.publish_frame(
@@ -534,6 +576,8 @@ def attend(
                     t0=t0, poll_wait=poll_wait, caps_unheard=caps_unheard,
                     sample_id=sample_id, data_root=data_root, frame=frame,
                 )
+                if state.frame is not None:
+                    frame = state.frame
             if state.live != announced_live:
                 # A command flipped it; the browser hears about it before the
                 # next frame would have arrived — which, if it was paused, is
@@ -716,6 +760,11 @@ def _expected_seconds(kind: str, params: dict[str, Any]) -> Optional[float]:
             dwell = float(DEFAULT_MAP_EDS_DWELL_S if dwell is None else dwell)
             rows, cols = scan_shape_for(params)
             return dwell * rows * cols
+        if kind == "point_study":
+            dwell = params.get("eds_dwell_s")
+            dwell = float(DEFAULT_POINT_EDS_DWELL_S if dwell is None else dwell)
+            points = params.get("x_px")
+            return dwell * len(points if isinstance(points, list) else ())
     except (TypeError, ValueError):
         return None
     return None
@@ -838,12 +887,15 @@ def _dispatch(
         params = {}
     if kind not in ("move_stage_by", "move_stage_z", "change_defocus",
                     "add_beam_shift", "acquire_frame", "point_eds", "eds_map",
+                    "detect_blobs", "point_study",
                     "set_blank", "set_live", "restore_bookmark",
                     "tilt_series", "abort_workflow"):
         return "rejected", f"unknown command kind {kind!r}"
     bad = validate_params(str(kind), params)
     if bad is not None:
         return "rejected", f"invalid parameters — {bad}"
+    if state.frame is not None:
+        frame = state.frame
 
     if kind == "move_stage_by":
         microscope.move_stage_by(
@@ -861,10 +913,11 @@ def _dispatch(
             float(params["dy_m"]) * BEAM_SHIFT_UNITS_PER_M,
         )
     elif kind == "acquire_frame":
-        return "done", _acquire_on_request(
+        _acquired, archived = _acquire_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, sample_id=sample_id, data_root=data_root,
         )
+        return "done", archived
     elif kind == "point_eds":
         if not caps.get("eds_point"):
             return "rejected", "this microscope client has no EDS spectrometer"
@@ -877,6 +930,23 @@ def _dispatch(
         if not caps.get("eds_map"):
             return "rejected", "this microscope client cannot acquire an EDS map"
         return _eds_map_on_request(
+            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+            caps=caps, state=state, frame=frame, sample_id=sample_id,
+            data_root=data_root, budget=budget, t0=t0,
+        )
+    elif kind == "detect_blobs":
+        if not caps.get("detect_blobs"):
+            if not analysis_available():
+                return "rejected", BLOB_ANALYSIS_ABSENT_REASON
+            return "rejected", "this microscope client cannot acquire a frame"
+        return _detect_blobs_on_request(
+            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+            caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+        )
+    elif kind == "point_study":
+        if not caps.get("point_study"):
+            return "rejected", "this microscope client has no EDS spectrometer"
+        return _point_study_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, frame=frame, sample_id=sample_id,
             data_root=data_root, budget=budget, t0=t0,
@@ -915,7 +985,7 @@ def _acquire_on_request(
     state: "_LoopState",
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
-) -> Optional[str]:
+) -> tuple[Any, Optional[str]]:
     """One frame at the settings the operator asked for, then stop.
 
     ``dwell_us`` and ``size`` are optional overrides of whatever the loop was
@@ -978,6 +1048,7 @@ def _acquire_on_request(
                 archived = f"archived as run {result.run_id}"
                 if result.directory is not None:
                     archived = f"{archived} in {result.directory}"
+            state.frame = frame
             view.publish_frame(frame, title="attend · acquired on request")
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -992,7 +1063,7 @@ def _acquire_on_request(
         # The live view goes back to its own dwell for the frames that follow;
         # only the commanded one is labelled with the override.
         view.dwell_us = previous
-    return archived
+    return frame, archived
 
 
 def _point_eds_on_request(
@@ -1191,6 +1262,208 @@ def _eds_map_on_request(
         y1_px=y1_px,
     )
     return "done", f"archived as run {run_id}"
+
+
+def _detect_blobs_on_request(
+    microscope: Any,
+    view: CompanionView,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+) -> tuple[str, Optional[str]]:
+    """Acquire a fresh frame and publish the particles found on it.
+
+    Detection only — the beam does nothing beyond the frame itself, and the
+    candidates go to the browser as a ``blobs`` state for the operator to
+    confirm or prune before any ``point_study`` fires. The frame is acquired
+    through the same path as ``acquire_frame`` and published, so what the
+    operator confirms on is literally what detection saw.
+    """
+    min_sigma = params.get("min_sigma")
+    min_sigma = (
+        DEFAULT_BLOB_MIN_SIGMA if min_sigma is None else float(min_sigma)
+    )
+    max_sigma = params.get("max_sigma")
+    max_sigma = (
+        DEFAULT_BLOB_MAX_SIGMA if max_sigma is None else float(max_sigma)
+    )
+    threshold = params.get("threshold")
+    threshold = (
+        DEFAULT_BLOB_THRESHOLD if threshold is None else float(threshold)
+    )
+
+    frame, archived = _acquire_on_request(
+        microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+        caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+    )
+
+    blobs = _log_blobs(
+        frame, min_sigma=min_sigma, max_sigma=max_sigma, threshold=threshold
+    )
+    found = len(blobs)
+    blobs = blobs[:MAX_BLOBS]
+
+    view.publish_state(
+        "blobs",
+        status="done",
+        n=len(blobs),
+        found=found,
+        x_px=[float(x) for _y, x, _r in blobs],
+        y_px=[float(y) for y, _x, _r in blobs],
+        r_px=[float(r) * 1.4142135623730951 for _y, _x, r in blobs],
+        min_sigma=min_sigma,
+        max_sigma=max_sigma,
+        threshold=threshold,
+    )
+    detected = f"{len(blobs)} candidates"
+    if found > len(blobs):
+        detected = f"{detected} (of {found}, capped at {MAX_BLOBS})"
+    return "done", f"{detected} — {archived}"
+
+
+def _log_blobs(
+    frame: Any, *, min_sigma: float, max_sigma: float, threshold: float
+) -> list[tuple[int, int, int]]:
+    from ..processing.particle_finding import ParticleFinding
+
+    finder = ParticleFinding(np.asarray(frame.image))
+    return finder.log_blob_detection(
+        min_sigma=min_sigma,
+        max_sigma=max_sigma,
+        num_sigma=BLOB_NUM_SIGMA,
+        threshold=threshold,
+        overlap=BLOB_OVERLAP,
+    )
+
+
+def _point_study_on_request(
+    microscope: Any,
+    view: CompanionView,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    frame: Any = None,
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+    budget: Optional[float] = None,
+    t0: Optional[float] = None,
+) -> tuple[str, Optional[str]]:
+    """Point EDS at every confirmed point, archived as one run.
+
+    The published frame the points were picked on becomes the study's survey
+    (no extra dose), each spectrum records its pixel and beam position, and a
+    per-point ``point_study`` state marks blobs visited as the beam reaches
+    them. Blocks the loop like ``eds_map``; audibility comes from the same
+    busy declaration plus per-point progress and fresh dose state.
+    """
+    if sample_id is None:
+        return "rejected", EDS_NEEDS_SAMPLE_ID_REASON
+    if frame is None:
+        return "rejected", NO_FRAME_REASON
+    xs = [float(v) for v in params["x_px"]]
+    ys = [float(v) for v in params["y_px"]]
+    if not xs:
+        return "rejected", STUDY_NEEDS_POINTS_REASON
+    state.live = False
+    state.busy = None
+    eds_dwell = params.get("eds_dwell_s")
+    eds_dwell = (
+        DEFAULT_POINT_EDS_DWELL_S if eds_dwell is None else float(eds_dwell)
+    )
+    note = params.get("note")
+    note = note if isinstance(note, str) and note.strip() else None
+    points = [(int(round(y)), int(round(x))) for x, y in zip(xs, ys)]
+    total = len(points)
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    progress = {"done": 0}
+    view.publish_state(
+        "point_study",
+        status="running",
+        run_id=run_id,
+        i=0,
+        n=total,
+        eta_s=total * eds_dwell,
+    )
+    last_published = [time.monotonic()]
+
+    def on_point(completed: int, _total: int, _pixel: tuple[int, int]) -> None:
+        progress["done"] = int(completed)
+        view.publish_state(
+            "point_study",
+            status="running",
+            run_id=run_id,
+            i=int(completed),
+            n=total,
+            x_px=xs[completed - 1],
+            y_px=ys[completed - 1],
+            eta_s=max(0, total - int(completed)) * eds_dwell,
+        )
+        if (
+            completed == total
+            or time.monotonic() - last_published[0] >= PROGRESS_MIN_INTERVAL
+        ):
+            last_published[0] = time.monotonic()
+            _publish_dose(
+                view, budget, time.monotonic() if t0 is None else t0,
+                beam_on=not state.blanked,
+            )
+
+    try:
+        from ..experiments.point_study import run_point_study
+
+        result = run_point_study(
+            microscope,
+            sample_id=sample_id,
+            note=note,
+            points_pixel=points,
+            survey=frame,
+            haadf_dwell=dwell,
+            shape=shape,
+            offset=offset,
+            eds_dwell=eds_dwell,
+            data_root=data_root,
+            run_id=run_id,
+            on_point=on_point,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        view.publish_state(
+            "point_study", status="error", run_id=run_id,
+            i=progress["done"], n=total,
+        )
+        _blank_quietly(microscope, caps, state)
+        raise
+    _blank(microscope, caps, state)
+    view.publish_frame(result.survey, title="attend · point study survey")
+    view.publish_state(
+        "point_study",
+        status="done",
+        run_id=run_id,
+        i=total,
+        n=total,
+        x_px=xs,
+        y_px=ys,
+        total_counts=[_sum_counts(p.eds) for p in result.points],
+    )
+    return "done", f"archived as run {run_id}"
+
+
+def _sum_counts(spectrum: Any) -> int:
+    return int(round(float(np.asarray(getattr(spectrum, "counts", ())).sum())))
 
 
 def _tilt_series_on_request(

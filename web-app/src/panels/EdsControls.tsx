@@ -2,21 +2,40 @@ import { useEffect, useRef, useState } from 'react';
 import {
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
+  MAX_SIGMA_MAX,
+  MAX_SIGMA_MIN,
+  MAX_STUDY_POINTS,
+  MIN_SIGMA_MAX,
+  MIN_SIGMA_MIN,
   POINT_DWELL_MAX_S,
   POINT_DWELL_MIN_S,
   SCAN_MAX,
   SCAN_MIN,
+  THRESHOLD_MAX,
+  THRESHOLD_MIN,
+  clearBlobs,
   clearRoi,
   edsState,
   formatSeconds,
   mapSeconds,
+  requestDetectBlobs,
   roiSize,
+  selectAllBlobs,
+  selectedBlobs,
+  setAddPoints,
   setMapDwellS,
+  setMaxSigma,
+  setMinSigma,
   setNote,
   setPointDwellS,
+  setRunImmediately,
   setScanH,
   setScanW,
+  setThreshold,
   startMap,
+  startPointStudy,
+  studyBusy,
+  studySeconds,
   useEds,
 } from '../eds';
 import './eds.css';
@@ -157,6 +176,192 @@ export function PointControls({ gate }: { gate: string | null }) {
       {gate !== null && (
         <p className="drive-status" role="status">
           {gate}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function PointsControls({
+  detectGate,
+  studyGate,
+}: {
+  detectGate: string | null;
+  studyGate: string | null;
+}) {
+  const eds = useEds();
+  const selected = selectedBlobs(eds).length;
+  const busy = studyBusy(eds);
+  const estimate = studySeconds(selected, eds.pointDwellS);
+  const tooMany = selected > MAX_STUDY_POINTS;
+
+  return (
+    <div className="eds-controls">
+      <div className="eds-field-row">
+        <NumberField
+          id="eds-blob-min-sigma"
+          label="Min σ"
+          unit="px"
+          value={eds.minSigma}
+          min={MIN_SIGMA_MIN}
+          max={MIN_SIGMA_MAX}
+          disabled={busy}
+          commit={setMinSigma}
+          read={() => edsState().minSigma}
+        />
+        <NumberField
+          id="eds-blob-max-sigma"
+          label="Max σ"
+          unit="px"
+          value={eds.maxSigma}
+          min={MAX_SIGMA_MIN}
+          max={MAX_SIGMA_MAX}
+          disabled={busy}
+          commit={setMaxSigma}
+          read={() => edsState().maxSigma}
+        />
+      </div>
+      <NumberField
+        id="eds-blob-threshold"
+        label="Threshold"
+        unit=""
+        value={eds.threshold}
+        min={THRESHOLD_MIN}
+        max={THRESHOLD_MAX}
+        disabled={busy}
+        commit={setThreshold}
+        read={() => edsState().threshold}
+      />
+      <NumberField
+        id="eds-study-dwell"
+        label="Dwell"
+        unit="s"
+        value={eds.pointDwellS}
+        min={POINT_DWELL_MIN_S}
+        max={POINT_DWELL_MAX_S}
+        disabled={busy}
+        commit={setPointDwellS}
+        read={() => edsState().pointDwellS}
+      />
+      <NoteField id="eds-study-note" />
+
+      <div className="eds-roi-actions">
+        <button
+          type="button"
+          className="btn"
+          disabled={detectGate !== null || eds.detectPending || busy}
+          title={detectGate ?? 'Acquire a frame and find particles in it'}
+          onClick={requestDetectBlobs}
+        >
+          {eds.detectPending ? 'Detecting…' : 'Detect particles'}
+        </button>
+        <button
+          type="button"
+          className="eds-mode"
+          aria-pressed={eds.runImmediately}
+          disabled={busy}
+          title={
+            eds.runImmediately
+              ? 'Detection fires the study straight away — no confirm step'
+              : 'Skip the confirm pause: fire the study straight from the detection result'
+          }
+          onClick={() => setRunImmediately(!eds.runImmediately)}
+        >
+          Run immediately
+        </button>
+      </div>
+
+      <div className="eds-roi">
+        <div className="eds-roi-line">
+          <span className="eds-roi-label">Points</span>
+          <span className="eds-roi-value">
+            {selected} selected of {eds.blobs.length}
+          </span>
+        </div>
+        <div className="eds-roi-line">
+          <span className="eds-roi-label">Time</span>
+          <span className="eds-roi-value">
+            {selected > 0 ? formatSeconds(estimate) : '—'}
+          </span>
+        </div>
+        {eds.studyRun && (
+          <div className="eds-roi-line">
+            <span className="eds-roi-label">Visited</span>
+            <span className="eds-roi-value">
+              {eds.studyRun.i}/{eds.studyRun.n}
+              {eds.studyRun.etaS !== null ? ` · ${formatSeconds(eds.studyRun.etaS)} left` : ''}
+            </span>
+          </div>
+        )}
+        {eds.study && (
+          <div className="eds-roi-line">
+            <span className="eds-roi-label">Run</span>
+            <span className="eds-roi-value">{eds.study.runId ?? 'run id unknown'}</span>
+          </div>
+        )}
+
+        <div className="eds-roi-actions">
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={studyGate !== null || busy || selected === 0 || tooMany}
+            title={
+              studyGate ??
+              (selected === 0
+                ? 'Select at least one candidate first'
+                : tooMany
+                  ? `At most ${MAX_STUDY_POINTS} points in one study`
+                  : 'Visit every selected point and archive them as one run')
+            }
+            onClick={startPointStudy}
+          >
+            {busy ? 'Running study…' : `Run point study, ${selected} points`}
+          </button>
+          <button
+            type="button"
+            className="eds-mode"
+            aria-pressed={eds.addPoints}
+            disabled={busy}
+            title="Click empty image to add a point of your own"
+            onClick={() => setAddPoints(!eds.addPoints)}
+          >
+            Add point
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || eds.blobs.length === 0}
+            title="Select every candidate"
+            onClick={() => selectAllBlobs(true)}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || eds.blobs.length === 0}
+            title="Discard the candidate list"
+            onClick={clearBlobs}
+          >
+            Clear
+          </button>
+        </div>
+
+        <p className="panel-caption">
+          {eds.blobs.length === 0
+            ? 'Detect first — candidates appear on the image, selected by default.'
+            : `Costs dose — ${selected} spectra at ${eds.pointDwellS} s each. Click a circle to deselect it.`}
+        </p>
+      </div>
+
+      {detectGate !== null && (
+        <p className="drive-status" role="status">
+          {detectGate}
+        </p>
+      )}
+      {studyGate !== null && studyGate !== detectGate && (
+        <p className="drive-status" role="status">
+          {studyGate}
         </p>
       )}
     </div>

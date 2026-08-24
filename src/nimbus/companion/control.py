@@ -61,6 +61,8 @@ COMMAND_KINDS = (
     "acquire_frame",
     "point_eds",
     "eds_map",
+    "detect_blobs",
+    "point_study",
     "set_blank",
     "set_live",
     "restore_bookmark",
@@ -71,6 +73,8 @@ CAPABILITY_FOR: dict[str, str] = {
     "set_blank": "beam_blank",
     "point_eds": "eds_point",
     "eds_map": "eds_map",
+    "detect_blobs": "detect_blobs",
+    "point_study": "point_study",
     "tilt_series": "tilt_series",
 }
 
@@ -88,6 +92,11 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("x0_px", "y0_px", "x1_px", "y1_px"),
         ("eds_dwell_s", "scan_w", "scan_h"),
     ),
+    "detect_blobs": (
+        (),
+        ("dwell_us", "size", "min_sigma", "max_sigma", "threshold"),
+    ),
+    "point_study": ((), ("eds_dwell_s",)),
     "set_blank": ((), ()),
     "set_live": ((), ()),
     # The pose is *not* required here: at intake the browser has only sent a
@@ -127,6 +136,18 @@ SCAN_SIDE_RANGE = (4, 256)
 DEFAULT_SCAN_SIDE = 32
 
 ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
+
+BLOB_MIN_SIGMA_RANGE = (0.5, 100.0)
+BLOB_MAX_SIGMA_RANGE = (1.0, 200.0)
+BLOB_THRESHOLD_RANGE = (0.001, 1.0)
+
+DEFAULT_BLOB_MIN_SIGMA = 1.0
+DEFAULT_BLOB_MAX_SIGMA = 50.0
+DEFAULT_BLOB_THRESHOLD = 0.2
+
+MAX_STUDY_POINTS = 200
+
+MAX_LIST_ITEMS = MAX_STUDY_POINTS
 
 # Holder shadowing sets the hard tilt wall near ±80°; a step under 0.1°
 # is below what recentering can resolve and one over 15° is not a series;
@@ -177,7 +198,7 @@ KERNEL_LOST_REASON = (
 # ``abort_workflow`` is the strongest case of all: a running series pauses
 # the live loop, so the view is stale precisely when aborting matters most.
 STALE_EXEMPT = (
-    "acquire_frame", "set_blank", "set_live", "abort_workflow",
+    "acquire_frame", "detect_blobs", "set_blank", "set_live", "abort_workflow",
 )
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
@@ -261,7 +282,7 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             return "on is required"
         if not isinstance(params["on"], bool):
             return f"on must be true or false, got {params['on']!r}"
-    if kind == "acquire_frame":
+    if kind in ("acquire_frame", "detect_blobs"):
         # Both are optional overrides of the attend() loop's own settings;
         # absent means "whatever the loop is already using".
         if "dwell_us" in params:
@@ -280,9 +301,55 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"size must be one of {', '.join(str(n) for n in FRAME_SIZES)}, "
                     f"got {size!r}"
                 )
-    if kind in ("point_eds", "eds_map"):
+    if kind == "detect_blobs":
+        for field, (low, high) in (
+            ("min_sigma", BLOB_MIN_SIGMA_RANGE),
+            ("max_sigma", BLOB_MAX_SIGMA_RANGE),
+            ("threshold", BLOB_THRESHOLD_RANGE),
+        ):
+            if field in params and not (low <= float(params[field]) <= high):
+                return (
+                    f"{field} must be between {low:g} and {high:g}, got "
+                    f"{params[field]!r}"
+                )
+        min_sigma = float(params.get("min_sigma", DEFAULT_BLOB_MIN_SIGMA))
+        max_sigma = float(params.get("max_sigma", DEFAULT_BLOB_MAX_SIGMA))
+        if min_sigma >= max_sigma:
+            return (
+                f"min_sigma must be smaller than max_sigma, got {min_sigma:g} "
+                f"and {max_sigma:g}"
+            )
+    if kind == "point_study":
+        for field in ("x_px", "y_px"):
+            if field not in params:
+                return f"{field} is required"
+            if not isinstance(params[field], (list, tuple)):
+                return (
+                    f"{field} must be a list of pixel coordinates, got "
+                    f"{type(params[field]).__name__}"
+                )
+        xs, ys = list(params["x_px"]), list(params["y_px"])
+        if not xs:
+            return "x_px is empty — a point study needs at least one point"
+        if len(xs) != len(ys):
+            return (
+                f"x_px and y_px must be the same length, got {len(xs)} and "
+                f"{len(ys)}"
+            )
+        if len(xs) > MAX_STUDY_POINTS:
+            return (
+                f"that is {len(xs)} points, at most {MAX_STUDY_POINTS} allowed "
+                "— deselect some before firing"
+            )
+        for field, values in (("x_px", xs), ("y_px", ys)):
+            for value in values:
+                if not is_number(value):
+                    return (
+                        f"{field} must hold finite numbers, got {value!r}"
+                    )
+    if kind in ("point_eds", "eds_map", "point_study"):
         low, high = (
-            EDS_POINT_DWELL_RANGE if kind == "point_eds" else EDS_MAP_DWELL_RANGE
+            EDS_MAP_DWELL_RANGE if kind == "eds_map" else EDS_POINT_DWELL_RANGE
         )
         if "eds_dwell_s" in params and not (
             low <= float(params["eds_dwell_s"]) <= high
@@ -413,6 +480,10 @@ def clip_params(params: Any, _depth: int = 0) -> dict[str, Any]:
             clean[name] = value[:MAX_TEXT]
         elif value is None or isinstance(value, bool) or is_number(value):
             clean[name] = value
+        elif isinstance(value, (list, tuple)) and _depth < 1:
+            clean[name] = [
+                v for v in list(value)[:MAX_LIST_ITEMS] if is_number(v)
+            ]
         elif isinstance(value, dict) and _depth < 1:
             # One level of nesting, for the break-glass row's record of the pen
             # it seized. Bounded rather than open so a caller cannot post a

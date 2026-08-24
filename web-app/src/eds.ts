@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from 'react';
 import { dispatchCommand, nextClientRef } from './api';
-import { canMoveNow, gateReason } from './drive';
+import { acquireGateReason, canAcquireNow, canMoveNow, gateReason } from './drive';
 import { store, type AppState } from './store';
 
-export type EdsMode = 'off' | 'point' | 'map';
+export type EdsMode = 'off' | 'point' | 'map' | 'points';
 
 export interface EdsRoi {
   x0: number;
@@ -46,6 +46,31 @@ export interface PendingPoint {
   startedAt: number;
 }
 
+export interface BlobPoint {
+  id: number;
+  x: number;
+  y: number;
+  r: number;
+  selected: boolean;
+  done: boolean;
+  manual: boolean;
+}
+
+export interface PointStudyRun {
+  i: number;
+  n: number;
+  etaS: number | null;
+  runId: string | null;
+  startedAt: number;
+}
+
+export interface PointStudyResult {
+  runId: string | null;
+  n: number;
+  totalCounts: number[];
+  at: number;
+}
+
 export const POINT_DWELL_MIN_S = 0.1;
 export const POINT_DWELL_MAX_S = 300;
 export const POINT_DWELL_DEFAULT_S = 50;
@@ -62,6 +87,25 @@ export const SPECTRA_CAP = 5;
 export const NOTE_MAX = 200;
 export const MIN_ROI_PX = 4;
 
+export const MIN_SIGMA_MIN = 0.5;
+export const MIN_SIGMA_MAX = 100;
+export const MIN_SIGMA_DEFAULT = 1;
+
+export const MAX_SIGMA_MIN = 1;
+export const MAX_SIGMA_MAX = 200;
+export const MAX_SIGMA_DEFAULT = 50;
+
+export const THRESHOLD_MIN = 0.001;
+export const THRESHOLD_MAX = 1;
+export const THRESHOLD_DEFAULT = 0.2;
+
+export const MAX_STUDY_POINTS = 200;
+
+export const BLOB_HIT_SLOP_PX = 5;
+
+const DETECT_GRACE_S = 90;
+const STUDY_GRACE_S = 300;
+
 // Added on top of the commanded dwell/eta, not absolute: a 300 s point
 // spectrum legitimately answers nothing for five minutes, and the pending
 // marker must not clear while the study is still honestly running.
@@ -73,6 +117,10 @@ interface EdsSettings {
   mapDwellS: number;
   scanW: number;
   scanH: number;
+  minSigma: number;
+  maxSigma: number;
+  threshold: number;
+  runImmediately: boolean;
 }
 
 interface EdsState extends EdsSettings {
@@ -88,6 +136,13 @@ interface EdsState extends EdsSettings {
   spectra: EdsSpectrum[];
   selected: number;
   yLog: boolean;
+  blobs: BlobPoint[];
+  addPoints: boolean;
+  detectPending: boolean;
+  detectedAt: number | null;
+  studyPending: boolean;
+  studyRun: PointStudyRun | null;
+  study: PointStudyResult | null;
 }
 
 const STORAGE_KEY = 'nimbus.eds';
@@ -97,6 +152,10 @@ const DEFAULTS: EdsSettings = {
   mapDwellS: MAP_DWELL_DEFAULT_S,
   scanW: SCAN_DEFAULT,
   scanH: SCAN_DEFAULT,
+  minSigma: MIN_SIGMA_DEFAULT,
+  maxSigma: MAX_SIGMA_DEFAULT,
+  threshold: THRESHOLD_DEFAULT,
+  runImmediately: false,
 };
 
 function inRange(value: unknown, min: number, max: number): value is number {
@@ -112,6 +171,17 @@ function cleanDwell(value: unknown, min: number, max: number): number | null {
 function cleanScan(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return Math.round(Math.min(SCAN_MAX, Math.max(SCAN_MIN, value)));
+}
+
+function cleanSigma(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.round(Math.min(max, Math.max(min, value)) * 10) / 10;
+}
+
+function cleanThreshold(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const clamped = Math.min(THRESHOLD_MAX, Math.max(THRESHOLD_MIN, value));
+  return Math.round(clamped * 1000) / 1000;
 }
 
 function load(): EdsSettings {
@@ -135,6 +205,10 @@ function load(): EdsSettings {
       scanH: inRange(saved.scanH, SCAN_MIN, SCAN_MAX)
         ? (cleanScan(saved.scanH) ?? DEFAULTS.scanH)
         : DEFAULTS.scanH,
+      minSigma: cleanSigma(saved.minSigma, MIN_SIGMA_MIN, MIN_SIGMA_MAX) ?? DEFAULTS.minSigma,
+      maxSigma: cleanSigma(saved.maxSigma, MAX_SIGMA_MIN, MAX_SIGMA_MAX) ?? DEFAULTS.maxSigma,
+      threshold: cleanThreshold(saved.threshold) ?? DEFAULTS.threshold,
+      runImmediately: saved.runImmediately === true,
     };
   } catch {
     return DEFAULTS;
@@ -150,6 +224,10 @@ function save(value: EdsState): void {
         mapDwellS: value.mapDwellS,
         scanW: value.scanW,
         scanH: value.scanH,
+        minSigma: value.minSigma,
+        maxSigma: value.maxSigma,
+        threshold: value.threshold,
+        runImmediately: value.runImmediately,
       }),
     );
   } catch {
@@ -171,7 +249,16 @@ let state: EdsState = {
   spectra: [],
   selected: 0,
   yLog: true,
+  blobs: [],
+  addPoints: false,
+  detectPending: false,
+  detectedAt: null,
+  studyPending: false,
+  studyRun: null,
+  study: null,
 };
+
+let blobSeq = 0;
 
 const listeners = new Set<() => void>();
 
@@ -193,7 +280,11 @@ function set(patch: Partial<EdsState>): void {
     next.pointDwellS !== state.pointDwellS ||
     next.mapDwellS !== state.mapDwellS ||
     next.scanW !== state.scanW ||
-    next.scanH !== state.scanH;
+    next.scanH !== state.scanH ||
+    next.minSigma !== state.minSigma ||
+    next.maxSigma !== state.maxSigma ||
+    next.threshold !== state.threshold ||
+    next.runImmediately !== state.runImmediately;
   state = next;
   if (settingsChanged) save(state);
   for (const cb of listeners) cb();
@@ -222,6 +313,33 @@ export const EDS_ABSENT_POINT =
 export const EDS_ABSENT_MAP =
   'this companion does not report an EDS map capability — check the detector is inserted and the notebook attended with an EDS-capable microscope';
 
+export function blobsCapable(s: AppState): boolean {
+  return s.capabilities.detect_blobs === true;
+}
+
+export function studyCapable(s: AppState): boolean {
+  return s.capabilities.point_study === true;
+}
+
+export const BLOBS_ABSENT =
+  'this companion reports no blob-detection capability — the kernel needs the optional analysis extra (pip install \'nimbus[analysis]\') and an imaging microscope';
+export const STUDY_ABSENT =
+  'this companion reports no point-study capability — check the detector is inserted and the notebook attended with an EDS-capable microscope';
+
+export function blobsGateReason(s: AppState): string | null {
+  if (!blobsCapable(s)) return BLOBS_ABSENT;
+  return acquireGateReason(s);
+}
+
+export function studyGateReason(s: AppState): string | null {
+  if (!studyCapable(s)) return STUDY_ABSENT;
+  return gateReason(s);
+}
+
+export function pointsGateReason(s: AppState): string | null {
+  return blobsCapable(s) ? studyGateReason(s) : BLOBS_ABSENT;
+}
+
 export function pointGateReason(s: AppState): string | null {
   if (!pointCapable(s)) return EDS_ABSENT_POINT;
   return gateReason(s);
@@ -248,8 +366,24 @@ function allowMap(): boolean {
   return canMoveNow() && mapCapable(store.get());
 }
 
+function allowDetect(): boolean {
+  return canAcquireNow() && blobsCapable(store.get());
+}
+
+function allowStudy(): boolean {
+  return canMoveNow() && studyCapable(store.get());
+}
+
 export function canPointNow(): boolean {
   return allowPoint();
+}
+
+export function canDetectNow(): boolean {
+  return allowDetect();
+}
+
+export function canStudyNow(): boolean {
+  return allowStudy();
 }
 
 export function canMapNow(): boolean {
@@ -292,6 +426,32 @@ export function setScanH(value: number): void {
   const clean = cleanScan(value);
   if (clean === null) return;
   set({ scanH: clean });
+}
+
+export function setMinSigma(value: number): void {
+  const clean = cleanSigma(value, MIN_SIGMA_MIN, MIN_SIGMA_MAX);
+  if (clean === null) return;
+  set({ minSigma: clean });
+}
+
+export function setMaxSigma(value: number): void {
+  const clean = cleanSigma(value, MAX_SIGMA_MIN, MAX_SIGMA_MAX);
+  if (clean === null) return;
+  set({ maxSigma: clean });
+}
+
+export function setThreshold(value: number): void {
+  const clean = cleanThreshold(value);
+  if (clean === null) return;
+  set({ threshold: clean });
+}
+
+export function setRunImmediately(runImmediately: boolean): void {
+  set({ runImmediately });
+}
+
+export function setAddPoints(addPoints: boolean): void {
+  set({ addPoints });
 }
 
 export function setNote(note: string): void {
@@ -444,6 +604,120 @@ export function startMap(): void {
   );
 }
 
+/* ---------------------------------------------------------------- blobs --- */
+
+export function selectedBlobs(s: EdsState = state): BlobPoint[] {
+  return s.blobs.filter((b) => b.selected);
+}
+
+export function studyBusy(s: EdsState = state): boolean {
+  return s.studyPending || s.studyRun !== null;
+}
+
+export function toggleBlob(id: number): void {
+  if (studyBusy()) return;
+  set({
+    blobs: state.blobs.map((b) => (b.id === id ? { ...b, selected: !b.selected } : b)),
+  });
+}
+
+export function selectAllBlobs(selected: boolean): void {
+  if (studyBusy()) return;
+  set({ blobs: state.blobs.map((b) => ({ ...b, selected })) });
+}
+
+export function clearBlobs(): void {
+  if (studyBusy()) return;
+  set({ blobs: [], study: null });
+}
+
+export function addManualPoint(x: number, y: number): void {
+  if (studyBusy()) return;
+  if (state.blobs.length >= MAX_STUDY_POINTS) return;
+  blobSeq += 1;
+  set({
+    blobs: [
+      ...state.blobs,
+      { id: blobSeq, x, y, r: 0, selected: true, done: false, manual: true },
+    ],
+    expanded: true,
+  });
+}
+
+export function blobAt(x: number, y: number): BlobPoint | null {
+  let best: BlobPoint | null = null;
+  let bestD = Infinity;
+  for (const blob of state.blobs) {
+    const d = Math.hypot(blob.x - x, blob.y - y);
+    if (d > Math.max(blob.r, 0) + BLOB_HIT_SLOP_PX) continue;
+    if (d < bestD) {
+      best = blob;
+      bestD = d;
+    }
+  }
+  return best;
+}
+
+export function clickPoints(x: number, y: number): void {
+  const hit = blobAt(x, y);
+  if (hit) {
+    toggleBlob(hit.id);
+    return;
+  }
+  if (state.addPoints) addManualPoint(x, y);
+}
+
+/* -------------------------------------------------------------- studies --- */
+
+export function requestDetectBlobs(): void {
+  if (!allowDetect()) return;
+  if (state.detectPending || studyBusy()) return;
+  const clientRef = nextClientRef();
+  const { minSigma, maxSigma, threshold } = state;
+  set({ detectPending: true, expanded: true, mode: 'points' });
+  watchOutcome(clientRef, DETECT_GRACE_S, () => {
+    if (state.detectPending) set({ detectPending: false });
+  });
+  void dispatchCommand(
+    'detect_blobs',
+    { min_sigma: minSigma, max_sigma: maxSigma, threshold },
+    clientRef,
+  );
+}
+
+export function startPointStudy(): void {
+  if (!allowStudy()) return;
+  if (studyBusy()) return;
+  const points = selectedBlobs();
+  if (points.length === 0 || points.length > MAX_STUDY_POINTS) return;
+  const clientRef = nextClientRef();
+  const note = state.note.trim();
+  const dwellS = state.pointDwellS;
+  set({
+    studyPending: true,
+    study: null,
+    expanded: true,
+    blobs: state.blobs.map((b) => ({ ...b, done: false })),
+  });
+  watchOutcome(clientRef, points.length * dwellS + STUDY_GRACE_S, () => {
+    if (state.studyPending) set({ studyPending: false });
+  });
+  void dispatchCommand(
+    'point_study',
+    {
+      x_px: points.map((b) => b.x),
+      y_px: points.map((b) => b.y),
+      eds_dwell_s: dwellS,
+      ...(note ? { note } : {}),
+    },
+    clientRef,
+  );
+}
+
+export function studySeconds(points: number, dwellS: number): number {
+  return points * dwellS;
+}
+
 /* --------------------------------------------------------------- writers --- */
 
 export function pushSpectrum(spectrum: EdsSpectrum): void {
@@ -457,6 +731,58 @@ export function setMapRunning(scanW: number, scanH: number, etaS: number | null)
     mapRun: { scanW, scanH, etaS, startedAt: Date.now() / 1000 },
     expanded: true,
   });
+}
+
+export function setBlobs(found: { x: number; y: number; r: number }[]): void {
+  const blobs = found.map((b) => {
+    blobSeq += 1;
+    return {
+      id: blobSeq,
+      x: b.x,
+      y: b.y,
+      r: b.r,
+      selected: true,
+      done: false,
+      manual: false,
+    };
+  });
+  set({
+    blobs,
+    detectPending: false,
+    detectedAt: Date.now() / 1000,
+    study: null,
+    expanded: true,
+    mode: state.mode === 'off' ? 'points' : state.mode,
+  });
+  if (state.runImmediately && blobs.length > 0) startPointStudy();
+}
+
+export function setStudyRunning(run: PointStudyRun): void {
+  set({ studyPending: false, studyRun: run, expanded: true });
+}
+
+export function markPointDone(x: number, y: number): void {
+  set({
+    blobs: state.blobs.map((b) =>
+      !b.done && Math.abs(b.x - x) < 0.5 && Math.abs(b.y - y) < 0.5
+        ? { ...b, done: true }
+        : b,
+    ),
+  });
+}
+
+export function setStudyDone(result: PointStudyResult): void {
+  set({
+    studyPending: false,
+    studyRun: null,
+    study: result,
+    expanded: true,
+    blobs: state.blobs.map((b) => (b.selected ? { ...b, done: true } : b)),
+  });
+}
+
+export function setStudyFailed(): void {
+  set({ studyPending: false, studyRun: null });
 }
 
 export function setMapDone(result: EdsMapResult): void {

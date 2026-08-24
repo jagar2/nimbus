@@ -6,6 +6,8 @@ import {
   mapCapable,
   pointCapable,
   selectSpectrum,
+  selectedBlobs,
+  studyBusy,
   setExpanded,
   setMode,
   setYLog,
@@ -146,19 +148,34 @@ export default function EdsPanel() {
   const hasPoint = pointCapable(state);
   const hasMap = mapCapable(state);
 
-  const status = eds.mapRun
-    ? `mapping ${eds.mapRun.scanW} × ${eds.mapRun.scanH}`
-    : eds.mapPending
-      ? 'map queued'
-      : eds.pending
-        ? `acquiring spectrum at (${eds.pending.x}, ${eds.pending.y})`
-        : eds.mode === 'point'
-          ? 'point mode — click a feature on the image'
-          : eds.mode === 'map'
-            ? 'map mode — drag a region on the image'
-            : 'idle';
+  const selectedPoints = selectedBlobs(eds).length;
 
-  const busy = eds.mapRun !== null || eds.mapPending || eds.pending !== null;
+  const status = eds.studyRun
+    ? `point study ${eds.studyRun.i}/${eds.studyRun.n}`
+    : eds.studyPending
+      ? 'point study queued'
+      : eds.detectPending
+        ? 'detecting particles'
+        : eds.mapRun
+          ? `mapping ${eds.mapRun.scanW} × ${eds.mapRun.scanH}`
+          : eds.mapPending
+            ? 'map queued'
+            : eds.pending
+              ? `acquiring spectrum at (${eds.pending.x}, ${eds.pending.y})`
+              : eds.mode === 'point'
+                ? 'point mode — click a feature on the image'
+                : eds.mode === 'map'
+                  ? 'map mode — drag a region on the image'
+                  : eds.mode === 'points'
+                    ? `${selectedPoints} of ${eds.blobs.length} candidates selected`
+                    : 'idle';
+
+  const busy =
+    eds.mapRun !== null ||
+    eds.mapPending ||
+    eds.pending !== null ||
+    eds.detectPending ||
+    studyBusy(eds);
 
   return (
     <section className="panel eds" data-expanded={eds.expanded ? 'true' : 'false'}>

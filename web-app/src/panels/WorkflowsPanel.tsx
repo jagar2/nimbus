@@ -1,11 +1,18 @@
+import type { ReactNode } from 'react';
 import { useAppState } from '../store';
 import {
+  blobsCapable,
+  blobsGateReason,
   formatSeconds,
   mapCapable,
   mapGateReason,
   pointCapable,
   pointGateReason,
+  pointsGateReason,
+  selectedBlobs,
   setMode,
+  studyCapable,
+  studyGateReason,
   useEds,
   type EdsMode,
 } from '../eds';
@@ -21,7 +28,7 @@ import {
   useTomo,
 } from '../tomo';
 import { ChevronDownIcon, ChevronRightIcon } from '../icons';
-import { MapControls, PointControls } from './EdsControls';
+import { MapControls, PointControls, PointsControls } from './EdsControls';
 import TomoControls from './TomoControls';
 import './panels.css';
 import './workflows.css';
@@ -50,9 +57,10 @@ interface LiveRowProps {
   capable: boolean;
   gate: string | null;
   running: { label: string; eta: string | null } | null;
+  controls: ReactNode;
 }
 
-function LiveRow({ mode, name, sub, capable, gate, running }: LiveRowProps) {
+function LiveRow({ mode, name, sub, capable, gate, running, controls }: LiveRowProps) {
   const eds = useEds();
   const armed = eds.mode === mode;
   const disabled = gate !== null && !armed;
@@ -80,11 +88,7 @@ function LiveRow({ mode, name, sub, capable, gate, running }: LiveRowProps) {
           {armed ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
         </span>
       </button>
-      {armed && (
-        <div className="wf-panel">
-          {mode === 'point' ? <PointControls gate={gate} /> : <MapControls gate={gate} />}
-        </div>
-      )}
+      {armed && <div className="wf-panel">{controls}</div>}
     </div>
   );
 }
@@ -221,6 +225,7 @@ export default function WorkflowsPanel() {
       capable={pointCapable(state)}
       gate={pointGate}
       running={null}
+      controls={<PointControls gate={pointGate} />}
     />
   );
 
@@ -233,6 +238,44 @@ export default function WorkflowsPanel() {
       capable={mapCapable(state)}
       gate={mapGate}
       running={running}
+      controls={<MapControls gate={mapGate} />}
+    />
+  );
+
+  const selectedPoints = selectedBlobs(eds).length;
+  const studyRun = eds.studyRun;
+  const studyRunning = studyRun
+    ? {
+        label: `${studyRun.i}/${studyRun.n} points`,
+        eta: studyRun.etaS !== null ? formatSeconds(studyRun.etaS) : null,
+      }
+    : eds.studyPending
+      ? { label: 'queued', eta: null }
+      : eds.detectPending
+        ? { label: 'detecting', eta: null }
+        : null;
+
+  const points = (
+    <LiveRow
+      key="point_study"
+      mode="points"
+      name="Particle point study"
+      sub={
+        eds.blobs.length > 0
+          ? `${selectedPoints} of ${eds.blobs.length} candidates · ~${formatSeconds(
+              selectedPoints * eds.pointDwellS,
+            )}`
+          : 'detect particles · confirm · one run over every point'
+      }
+      capable={blobsCapable(state) && studyCapable(state)}
+      gate={pointsGateReason(state)}
+      running={studyRunning}
+      controls={
+        <PointsControls
+          detectGate={blobsGateReason(state)}
+          studyGate={studyGateReason(state)}
+        />
+      }
     />
   );
 
@@ -247,10 +290,12 @@ export default function WorkflowsPanel() {
 
   const tiltRunning = tomo.run !== null || tomo.pending;
   const rows = tiltRunning
-    ? [tilt, point, map]
-    : running
-      ? [map, point, tilt]
-      : [point, map, tilt];
+    ? [tilt, points, point, map]
+    : studyRunning
+      ? [points, point, map, tilt]
+      : running
+        ? [map, points, point, tilt]
+        : [points, point, map, tilt];
 
   return (
     <section className="panel wf">
@@ -259,9 +304,11 @@ export default function WorkflowsPanel() {
         <span className="wf-head-note">
           {tiltRunning
             ? 'a tilt series is running'
-            : running
-              ? 'a map is running'
-              : 'pick one, then work on the image'}
+            : studyRunning
+              ? 'a point study is running'
+              : running
+                ? 'a map is running'
+                : 'pick one, then work on the image'}
         </span>
       </header>
       <div className="panel-body wf-list">

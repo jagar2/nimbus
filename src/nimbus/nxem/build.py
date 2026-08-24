@@ -207,6 +207,7 @@ def build_nxem_tree(
     eds_spectrum: Any = None,
     eds_cube: Any = None,
     diffraction: Any = None,
+    point: Any = None,
 ) -> Group:
     """Assemble one NXentry from a snapshot and whichever arrays were acquired.
 
@@ -265,6 +266,9 @@ def build_nxem_tree(
     if eds_cube is not None:
         cube = event.group("spectrum_image", "NXspectrum")
         cube.children["spectrum_2d"] = _spectrum_2d(eds_cube)
+
+    if point:
+        event.children["nimbus_point"] = collection(**dict(point))
 
     if eds_spectrum is not None or eds_cube is not None:
         _eds_indexing(entry, snapshot)

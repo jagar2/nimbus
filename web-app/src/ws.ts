@@ -22,7 +22,18 @@ import {
   type PenKind,
   type TypedArray,
 } from './store';
-import { pushSpectrum, setMapDone, setMapRunning, type EdsRoi, type EdsSpectrum } from './eds';
+import {
+  markPointDone,
+  pushSpectrum,
+  setBlobs,
+  setMapDone,
+  setMapRunning,
+  setStudyDone,
+  setStudyFailed,
+  setStudyRunning,
+  type EdsRoi,
+  type EdsSpectrum,
+} from './eds';
 import { setTiltRunning, setTiltTerminal, type TiltStatus } from './tomo';
 
 /**
@@ -321,6 +332,49 @@ function handleEdsMap(m: Record<string, unknown>): void {
   });
 }
 
+function handleBlobs(m: Record<string, unknown>): void {
+  if (m.status !== 'done') return;
+  const xs = toCounts(pick(m, 'xPx', 'x_px'));
+  const ys = toCounts(pick(m, 'yPx', 'y_px'));
+  const rs = toCounts(pick(m, 'rPx', 'r_px'));
+  if (!xs || !ys || !rs) return;
+  if (xs.length !== ys.length || xs.length !== rs.length) return;
+  setBlobs(xs.map((x, i) => ({ x, y: ys[i], r: rs[i] })));
+}
+
+function handlePointStudy(m: Record<string, unknown>): void {
+  const n = numberOr(m.n, null);
+  const i = numberOr(m.i, null);
+  if (n === null || i === null || n <= 0 || i < 0) return;
+  const runIdRaw = pick(m, 'runId', 'run_id');
+  const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
+
+  if (m.status === 'running') {
+    setStudyRunning({
+      i: Math.round(i),
+      n: Math.round(n),
+      etaS: numberOr(pick(m, 'etaS', 'eta_s'), null),
+      runId,
+      startedAt: Date.now() / 1000,
+    });
+    const x = numberOr(pick(m, 'xPx', 'x_px'), null);
+    const y = numberOr(pick(m, 'yPx', 'y_px'), null);
+    if (x !== null && y !== null) markPointDone(x, y);
+    return;
+  }
+  if (m.status === 'error') {
+    setStudyFailed();
+    return;
+  }
+  if (m.status !== 'done') return;
+  setStudyDone({
+    runId,
+    n: Math.round(n),
+    totalCounts: toCounts(pick(m, 'totalCounts', 'total_counts')) ?? [],
+    at: Date.now() / 1000,
+  });
+}
+
 const TILT_TERMINALS: TiltStatus[] = ['done', 'aborted', 'error'];
 
 function handleTiltSeries(m: Record<string, unknown>): void {
@@ -373,6 +427,14 @@ function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   }
   if (tag === 'eds_map') {
     handleEdsMap(m);
+    return true;
+  }
+  if (tag === 'blobs') {
+    handleBlobs(m);
+    return true;
+  }
+  if (tag === 'point_study') {
+    handlePointStudy(m);
     return true;
   }
   if (tag === 'tilt_series') {

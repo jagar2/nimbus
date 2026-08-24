@@ -21,11 +21,13 @@ import {
   beginRoi,
   canMapNow,
   canPointNow,
+  clickPoints,
   edsState,
   endRoi,
   requestPointEds,
   updateRoi,
   useEds,
+  type BlobPoint,
   type EdsRoi,
   type PendingPoint,
 } from '../eds';
@@ -207,12 +209,51 @@ function roundedPath(
   ctx.closePath();
 }
 
+function drawBlobs(
+  ctx: CanvasRenderingContext2D,
+  blobs: BlobPoint[],
+  unit: number,
+): void {
+  for (const blob of blobs) {
+    const r = Math.max(blob.r, 4 * unit);
+    const cx = blob.x + 0.5;
+    const cy = blob.y + 0.5;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    if (blob.done) {
+      ctx.fillStyle = `${SAM2_HUE}55`;
+      ctx.fill();
+      ctx.strokeStyle = SAM2_HUE;
+      ctx.lineWidth = 1.5 * unit;
+    } else if (blob.selected) {
+      ctx.strokeStyle = EDS_ACCENT;
+      ctx.lineWidth = 1.5 * unit;
+    } else {
+      ctx.setLineDash([3 * unit, 3 * unit]);
+      ctx.strokeStyle = 'rgba(244, 242, 251, 0.45)';
+      ctx.lineWidth = 1 * unit;
+    }
+    ctx.stroke();
+
+    if (blob.manual && !blob.done) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, 1.25 * unit, 0, Math.PI * 2);
+      ctx.fillStyle = blob.selected ? EDS_ACCENT : 'rgba(244, 242, 251, 0.45)';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
 function drawEdsOverlay(
   canvas: HTMLCanvasElement,
   srcW: number,
   srcH: number,
   roi: EdsRoi | null,
   point: PendingPoint | null,
+  blobs: BlobPoint[],
   unit: number,
 ): void {
   if (canvas.width !== srcW) canvas.width = srcW;
@@ -220,6 +261,8 @@ function drawEdsOverlay(
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.clearRect(0, 0, srcW, srcH);
+
+  drawBlobs(ctx, blobs, unit);
 
   if (roi) {
     const x = Math.min(roi.x0, roi.x1);
@@ -394,8 +437,8 @@ export default function Viewport() {
     if (!canvas || !frame) return;
     const [h, w] = frame.meta.shape;
     const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
-    drawEdsOverlay(canvas, w, h, eds.drawing ?? eds.roi, eds.pending, unit);
-  }, [frame, eds.drawing, eds.roi, eds.pending, boxWidth, view.zoom]);
+    drawEdsOverlay(canvas, w, h, eds.drawing ?? eds.roi, eds.pending, eds.blobs, unit);
+  }, [frame, eds.drawing, eds.roi, eds.pending, eds.blobs, boxWidth, view.zoom]);
 
   // Track the on-screen size of the image box so the scale bar is honest.
   useLayoutEffect(() => {
@@ -500,6 +543,12 @@ export default function Viewport() {
     if (mode === 'point') {
       const at = toSourcePixel(e.clientX, e.clientY);
       if (at && canPointNow()) requestPointEds(at[0], at[1]);
+      return;
+    }
+
+    if (mode === 'points') {
+      const at = toSourcePixel(e.clientX, e.clientY);
+      if (at) clickPoints(at[0], at[1]);
       return;
     }
 

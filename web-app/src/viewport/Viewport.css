@@ -299,8 +299,10 @@
 .vp-grab[data-segment="true"][data-dragging="true"],
 .vp-grab[data-eds="point"],
 .vp-grab[data-eds="map"],
+.vp-grab[data-eds="points"],
 .vp-grab[data-eds="point"][data-dragging="true"],
-.vp-grab[data-eds="map"][data-dragging="true"] {
+.vp-grab[data-eds="map"][data-dragging="true"],
+.vp-grab[data-eds="points"][data-dragging="true"] {
   cursor: crosshair;
 }
 

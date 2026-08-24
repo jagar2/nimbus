@@ -16,7 +16,12 @@ import pytest
 import zmq
 
 from nimbus.companion import CompanionView
-from nimbus.companion.attend import KernelRelay, attend, probe_capabilities
+from nimbus.companion.attend import (
+    KernelRelay,
+    analysis_available,
+    attend,
+    probe_capabilities,
+)
 from nimbus.companion.control import (
     BUSY_GRACE_MARGIN,
     KERNEL_LOST_REASON,
@@ -29,6 +34,7 @@ from nimbus.companion.control import (
     tilt_alphas_deg,
     validate_params,
 )
+from nimbus.microscopes.mock import MockMicroscope
 from nimbus.microscopes.tfs.transport import InstrumentBusyError
 from nimbus.microscopes.types import EDSSpectrum, HAADFFrame, StagePosition
 
@@ -718,12 +724,14 @@ class TestAttend:
     def test_probe_capabilities_reflects_the_client(self):
         assert probe_capabilities(StubScope()) == {
             "beam_blank": True, "mag_read": True,
-            "eds_point": True, "eds_map": True, "tilt_series": True}
+            "eds_point": True, "eds_map": True, "tilt_series": True,
+            "detect_blobs": analysis_available(), "point_study": True}
         assert probe_capabilities(
             NoEDSScope(blank=False, mag=False)
         ) == {
             "beam_blank": False, "mag_read": False,
-            "eds_point": False, "eds_map": False, "tilt_series": True}
+            "eds_point": False, "eds_map": False, "tilt_series": True,
+            "detect_blobs": analysis_available(), "point_study": False}
 
     def test_commands_execute_in_order_and_are_reported(self):
         scope = StubScope()
@@ -2976,3 +2984,361 @@ class TestTiltSeriesAbort:
         assert view.states[-1]["status"] == "done"
         assert len([kw for name, kw in scope.calls
                     if name == "acquire_haadf"]) == 3
+
+
+# -- blob detection and point studies ---------------------------------------
+
+
+BLOB_SPOTS = [(30, 40), (90, 64), (64, 100)]  # (y, x)
+BLOB_SHAPE = (128, 128)
+
+
+def _blob_image(shape=BLOB_SHAPE, sigma: float = 3.0) -> np.ndarray:
+    """A deterministic HAADF: three gaussian particles on a flat background."""
+    rows, cols = shape
+    yy, xx = np.mgrid[0:rows, 0:cols].astype(np.float32)
+    image = np.full(shape, 0.05, dtype=np.float32)
+    for y, x in BLOB_SPOTS:
+        image += np.exp(-((yy - y) ** 2 + (xx - x) ** 2) / (2 * sigma**2)).astype(
+            np.float32
+        )
+    return image
+
+
+class BlobScope(MockMicroscope):
+    """A mock whose survey has particles in it at known pixels."""
+
+    def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
+        self._record(
+            "acquire_haadf", dwell=dwell, shape=shape, offset=offset,
+            park_beam_at=park_beam_at,
+        )
+        return HAADFFrame(
+            image=_blob_image(tuple(int(n) for n in shape)),
+            pixel_size_m=1e-9,
+            unit="m",
+        )
+
+
+def _blob_command(module, scope, view, link, tmp_path, params, **kw):
+    module._run_one(
+        scope, view, link, _cmd(1, "detect_blobs", **params),
+        dwell=1e-6, shape=BLOB_SHAPE, offset=(0.0, 0.0),
+        caps=probe_capabilities(scope), state=module._LoopState(),
+        data_root=tmp_path, **kw,
+    )
+
+
+class TestDetectBlobs:
+    @pytest.fixture(autouse=True)
+    def _analysis(self):
+        pytest.importorskip("cv2", reason="blob detection needs nimbus[analysis]")
+        pytest.importorskip("skimage", reason="blob detection needs nimbus[analysis]")
+
+    def test_the_extra_is_named_when_it_is_missing(self, fast_pause, monkeypatch):
+        monkeypatch.setattr(fast_pause, "analysis_available", lambda: False)
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        _blob_command(fast_pause, scope, view, link, None, {})
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "rejected")
+        assert "analysis" in reason and "pip install 'nimbus[analysis]'" in reason
+        assert [name for name, _kw in scope.calls] == []
+        assert view.states == [] and view.frames == []
+
+    def test_a_synthetic_frame_yields_the_particles_that_are_in_it(
+        self, fast_pause
+    ):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        _blob_command(fast_pause, scope, view, link, None, {})
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        assert reason.startswith("3 candidates")
+
+        blobs = [s for s in view.states if s["kind"] == "blobs"][-1]
+        assert blobs["status"] == "done"
+        assert blobs["n"] == 3 and blobs["found"] == 3
+        found = sorted(zip(blobs["y_px"], blobs["x_px"]))
+        assert found == sorted((float(y), float(x)) for y, x in BLOB_SPOTS)
+        assert all(r > 0.0 for r in blobs["r_px"])
+        assert (blobs["min_sigma"], blobs["max_sigma"], blobs["threshold"]) == (
+            fast_pause.DEFAULT_BLOB_MIN_SIGMA,
+            fast_pause.DEFAULT_BLOB_MAX_SIGMA,
+            fast_pause.DEFAULT_BLOB_THRESHOLD,
+        )
+
+    def test_the_browser_sees_the_frame_detection_saw(self, fast_pause):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        _blob_command(fast_pause, scope, view, link, None, {})
+
+        assert [title for _f, title in view.frames] == [
+            "attend · acquired on request"]
+        published = view.frames[0][0]
+        assert published.image.shape == BLOB_SHAPE
+        assert ("set_beam_blanked", {"blanked": True}) in scope.calls
+
+    def test_the_threshold_is_the_operators(self, fast_pause):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        _blob_command(fast_pause, scope, view, link, None, {"threshold": 0.95})
+
+        blobs = [s for s in view.states if s["kind"] == "blobs"][-1]
+        assert blobs["n"] == 0 and blobs["threshold"] == 0.95
+        assert link.results[0][1] == "done"
+
+    def test_the_detected_frame_becomes_what_a_study_aims_at(self, fast_pause):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        state = fast_pause._LoopState()
+        fast_pause._run_one(
+            scope, view, link, _cmd(1, "detect_blobs"),
+            dwell=1e-6, shape=BLOB_SHAPE, offset=(0.0, 0.0),
+            caps=probe_capabilities(scope), state=state, data_root=None,
+        )
+        assert state.frame is not None
+        assert state.frame.image.shape == BLOB_SHAPE
+        assert state.live is False
+
+
+STUDY_POINTS = {"x_px": [20.0, 4.0, 12.0], "y_px": [4.0, 20.0, 8.0]}
+
+
+def _study_command(module, scope, view, link, tmp_path, params, **kw):
+    frame = kw.pop("frame", _eds_frame())
+    module._run_one(
+        scope, view, link, _cmd(1, "point_study", **params),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps=probe_capabilities(scope), state=module._LoopState(),
+        data_root=tmp_path, frame=frame, **kw,
+    )
+
+
+class TestPointStudyParameters:
+    def test_a_study_needs_matching_coordinate_lists(self):
+        assert validate_params("point_study", dict(STUDY_POINTS)) is None
+        assert validate_params(
+            "point_study", {"y_px": [1.0]}) == "x_px is required"
+        reason = validate_params(
+            "point_study", {"x_px": [1.0, 2.0], "y_px": [1.0]})
+        assert reason is not None and "same length" in reason
+        reason = validate_params("point_study", {"x_px": 1.0, "y_px": 2.0})
+        assert reason is not None and "must be a list" in reason
+
+    def test_an_empty_confirmed_list_is_refused(self):
+        reason = validate_params("point_study", {"x_px": [], "y_px": []})
+        assert reason is not None and "at least one point" in reason
+
+    def test_a_study_is_bounded_in_points_and_in_dwell(self):
+        from nimbus.companion.control import MAX_STUDY_POINTS
+
+        many = [1.0] * (MAX_STUDY_POINTS + 1)
+        reason = validate_params("point_study", {"x_px": many, "y_px": many})
+        assert reason is not None and f"at most {MAX_STUDY_POINTS}" in reason
+        reason = validate_params(
+            "point_study", dict(STUDY_POINTS, eds_dwell_s=301.0))
+        assert reason is not None and "eds_dwell_s must be between" in reason
+
+    def test_the_coordinate_lists_survive_the_audit_clip(self):
+        from nimbus.companion.control import clip_params
+
+        clipped = clip_params(dict(STUDY_POINTS, eds_dwell_s=0.5))
+        assert clipped["x_px"] == STUDY_POINTS["x_px"]
+        assert clipped["y_px"] == STUDY_POINTS["y_px"]
+
+    def test_the_control_plane_refuses_what_the_kernel_cannot_do(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"point_study": False, "detect_blobs": False})
+        status, body = _submit(
+            plane, kind="point_study", params=dict(STUDY_POINTS))
+        assert status == 409 and "point_study" in body["reason"]
+        status, body = _submit(plane, kind="detect_blobs", params={})
+        assert status == 409 and "detect_blobs" in body["reason"]
+
+        plane.set_capabilities({"point_study": True, "detect_blobs": True})
+        assert _submit(
+            plane, kind="point_study", params=dict(STUDY_POINTS))[0] == 200
+        assert _submit(plane, kind="detect_blobs", params={})[0] == 200
+
+    def test_detection_is_stale_exempt_and_a_study_is_not(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"point_study": True, "detect_blobs": True})
+        assert _submit(
+            plane, kind="detect_blobs", params={},
+            latest_frame_age=STALE_AFTER + 1)[0] == 200
+        status, body = _submit(
+            plane, kind="point_study", params=dict(STUDY_POINTS),
+            latest_frame_age=STALE_AFTER + 1)
+        assert status == 409 and "stale frame" in body["reason"]
+
+    def test_a_study_declares_the_dose_it_will_take(self, fast_pause):
+        view = _View()
+        link = StubRelay([[_cmd(1, "point_study",
+                                **dict(STUDY_POINTS, eds_dwell_s=20.0))]])
+        fast_pause._relay_once(
+            StubScope(delay=0.0), view, link, dwell=1e-6, shape=(32, 32),
+            offset=(0.0, 0.0), caps={"beam_blank": True},
+            state=fast_pause._LoopState(), budget=None, t0=time.monotonic(),
+            poll_wait=0.0, caps_unheard=False,
+        )
+        busy = [s for s in view.states if s["kind"] == "busy"][0]
+        assert (busy["command"], busy["expected_s"]) == ("point_study", 60.0)
+
+
+class TestPointStudyCommand:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def _run(self, module, tmp_path, **params):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _study_command(module, scope, view, link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001, **params),
+                       sample_id=ARCHIVE_SAMPLE)
+        return scope, view, link
+
+    def test_every_point_gets_a_spectrum_in_one_run(self, fast_pause, tmp_path):
+        from nimbus.microscopes.geometry import pixel_to_beam_position_m
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope, view, link = self._run(fast_pause, tmp_path)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        run = _one_run(tmp_path)
+        assert reason == f"archived as run {run.name}"
+        assert (run / ARCHIVE_NAME).is_file()
+        assert (run / MANIFEST_NAME).is_file()
+
+        aimed = [kw["beam_position"] for name, kw in scope.calls
+                 if name == "acquire_eds"]
+        assert aimed == [
+            pixel_to_beam_position_m((int(y), int(x)), (32, 32), 1e-9)
+            for x, y in zip(STUDY_POINTS["x_px"], STUDY_POINTS["y_px"])
+        ]
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_the_archive_holds_a_spectrum_per_point_with_its_position(
+        self, fast_pause, tmp_path
+    ):
+        import h5py
+
+        from nimbus.runs.storage import ARCHIVE_NAME
+
+        self._run(fast_pause, tmp_path)
+
+        spectra: list = []
+        positions: list = []
+
+        def collect(name, obj):
+            if not isinstance(obj, h5py.Dataset):
+                return
+            if name.endswith("spectrum_0d/intensity"):
+                spectra.append(obj[...])
+            if name.endswith("nimbus_point/x_px"):
+                positions.append((name.rsplit("/", 3)[0], float(obj[()])))
+            if name.endswith("nimbus_point/y_px"):
+                positions.append((name.rsplit("/", 3)[0], float(obj[()])))
+
+        with h5py.File(_one_run(tmp_path) / ARCHIVE_NAME, "r") as handle:
+            handle.visititems(collect)
+
+        assert len(spectra) == 3
+        assert all(s.shape == (8,) for s in spectra)
+        found = sorted(value for _event, value in positions)
+        assert found == sorted(
+            STUDY_POINTS["x_px"] + STUDY_POINTS["y_px"])
+
+    def test_it_says_it_started_then_marks_each_point_as_it_goes(
+        self, fast_pause, tmp_path
+    ):
+        _scope, view, link = self._run(fast_pause, tmp_path)
+        run = _one_run(tmp_path)
+
+        states = [s for s in view.states if s["kind"] == "point_study"]
+        assert states[0] == {
+            "kind": "point_study", "status": "running", "run_id": run.name,
+            "i": 0, "n": 3, "eta_s": pytest.approx(0.003),
+        }
+        marks = [s for s in states if s["status"] == "running" and s["i"] > 0]
+        assert [s["i"] for s in marks] == [1, 2, 3]
+        assert all(s["n"] == 3 for s in marks)
+        assert [(s["x_px"], s["y_px"]) for s in marks] == list(
+            zip(STUDY_POINTS["x_px"], STUDY_POINTS["y_px"]))
+        assert [s["eta_s"] for s in marks] == pytest.approx(
+            [0.002, 0.001, 0.0])
+
+        done = states[-1]
+        assert done["status"] == "done" and done["run_id"] == run.name
+        assert (done["i"], done["n"]) == (3, 3)
+        assert done["total_counts"] == [28, 28, 28]
+        assert done["x_px"] == STUDY_POINTS["x_px"]
+        assert [title for _f, title in view.frames] == [
+            "attend · point study survey"]
+
+    def test_the_dose_countdown_stays_fresh_during_a_study(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        started = time.monotonic()
+        _study_command(fast_pause, scope, view, link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001),
+                       sample_id=ARCHIVE_SAMPLE, budget=600.0, t0=started)
+
+        dose = [s for s in view.states if s["kind"] == "dose"]
+        assert len(dose) == 1
+        assert dose[0]["beam_on"] is True
+        assert 600.0 - (time.monotonic() - started) <= dose[0][
+            "auto_stop_in_sec"] <= 600.0
+
+    def test_an_empty_confirmed_list_never_reaches_the_instrument(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _study_command(fast_pause, scope, view, link, tmp_path,
+                       {"x_px": [], "y_px": []}, sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "rejected")
+        assert "at least one point" in reason
+        assert scope.calls == [] and view.states == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_exhausted_dose_budget_rejects_the_study(
+        self, fast_pause, tmp_path
+    ):
+        scope, view = StubScope(delay=0.0), _View()
+        link = StubRelay([[_cmd(1, "point_study",
+                                **dict(STUDY_POINTS, eds_dwell_s=0.001))]])
+        fast_pause._relay_once(
+            scope, view, link, dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+            caps=probe_capabilities(scope), state=fast_pause._LoopState(),
+            budget=1.0, t0=time.monotonic() - 60.0, poll_wait=0.0,
+            caps_unheard=False, sample_id=ARCHIVE_SAMPLE, data_root=tmp_path,
+            frame=_eds_frame(),
+        )
+
+        assert link.results[0] == ("cmd_1", "rejected", "dose budget exhausted")
+        assert scope.calls == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_a_sample_id_nothing_is_acquired(self, fast_pause, tmp_path):
+        scope, view, link = StubScope(delay=0.0), _View(), StubRelay()
+        _study_command(fast_pause, scope, view, link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001))
+
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.EDS_NEEDS_SAMPLE_ID_REASON)
+        assert scope.calls == [] and view.states == []
+
+    def test_a_busy_instrument_is_a_rejection_not_an_error(
+        self, fast_pause, tmp_path
+    ):
+        scope = StubScope(delay=0.0, busy_on="acquire_eds")
+        link = StubRelay()
+        _study_command(fast_pause, scope, _View(), link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)

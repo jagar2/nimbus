@@ -47,7 +47,7 @@ def event_group_name(step_index: int) -> str:
 
 
 KNOWN_PAYLOAD_KEYS = frozenset(
-    {"haadf", "eds", "eds_map", "diffraction", "metadata", "_filename"}
+    {"haadf", "eds", "eds_map", "diffraction", "point", "metadata", "_filename"}
 )
 
 
@@ -204,6 +204,7 @@ class ZarrSink:
             eds_spectrum=payload.get("eds"),
             eds_cube=payload.get("eds_map"),
             diffraction=payload.get("diffraction"),
+            point=payload.get("point"),
         )
         event = step_tree.get("/entry/measurement/event")
         if not isinstance(event, Group):
