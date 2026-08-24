@@ -102,7 +102,10 @@ ITEMSIZE = {"uint8": 1, "uint16": 2, "int32": 4, "float32": 4, "float64": 8}
 
 # Broadcast but never cached: writing these into last_state would evict
 # the stage pose that stage_pose() and bookmark saves read back.
-UNCACHED_STATE_KINDS = ("eds_spectrum", "eds_map", "blobs", "point_study")
+UNCACHED_STATE_KINDS = (
+    "eds_spectrum", "eds_map", "blobs", "point_study", "teach", "teach_model",
+    "scan",
+)
 
 log = logging.getLogger("nimbus.companion")
 

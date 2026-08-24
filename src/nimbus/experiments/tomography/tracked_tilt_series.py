@@ -37,6 +37,7 @@ from ...metadata.conventions import validate_sample_id
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import (
+    BeamBlanker,
     BeamShiftable,
     FocusControl,
     LiveScannable,
@@ -476,6 +477,128 @@ class TeachResult:
     anchors: list[dict] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class AnchorReview:
+    anchor_index: int
+    n_anchors: int
+    alpha_rad: float
+    frame: HAADFFrame
+    focus_score: float
+    defocus_m: Optional[float]
+    attempt: int
+
+
+def _focus_score(frame: HAADFFrame) -> float:
+    image = np.asarray(frame.image, dtype=float)
+    return float(np.var(image) / np.mean(image) ** 2)
+
+
+@dataclass(slots=True)
+class _ReviewOutcome:
+    frame: HAADFFrame
+    attempts: int
+    defocus_delta_m: float
+    refocused_defocus_m: Optional[float]
+    aborted: bool
+
+
+def _review_anchor(
+    microscope,
+    *,
+    review: Callable[[AnchorReview], tuple],
+    frame: HAADFFrame,
+    anchor_index: int,
+    n_anchors: int,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    af_dwell: float,
+    autofocus_kwargs: dict,
+    center_defocus: Optional[float],
+    on_retry,
+) -> _ReviewOutcome:
+    blanker = microscope if isinstance(microscope, BeamBlanker) else None
+    found_blanked: Optional[bool] = None
+    attempts = 0
+    delta_total = 0.0
+    refocused: Optional[float] = None
+
+    try:
+        if blanker is not None:
+            found_blanked = bool(blanker.get_beam_blanked())
+            blanker.set_beam_blanked(True)
+
+        while True:
+            attempts += 1
+            decision = review(
+                AnchorReview(
+                    anchor_index=int(anchor_index),
+                    n_anchors=int(n_anchors),
+                    alpha_rad=float(microscope.get_stage_position().alpha),
+                    frame=frame,
+                    focus_score=_focus_score(frame),
+                    defocus_m=(
+                        float(microscope.get_defocus())
+                        if hasattr(microscope, "get_defocus")
+                        else None
+                    ),
+                    attempt=attempts,
+                )
+            )
+
+            if not isinstance(decision, tuple) or not decision:
+                raise ValueError(
+                    f"anchor review returned {decision!r}; expected a decision "
+                    f"tuple such as ('accept',) or ('nudge', delta_m)."
+                )
+            action = decision[0]
+            if action == "accept":
+                return _ReviewOutcome(frame, attempts, delta_total, refocused, False)
+            if action == "abort":
+                return _ReviewOutcome(frame, attempts, delta_total, refocused, True)
+            if action not in ("nudge", "refocus", "retake"):
+                raise ValueError(
+                    f"anchor review returned an unknown decision {decision!r}; "
+                    f"expected accept, nudge, refocus, retake or abort."
+                )
+            if action in ("nudge", "refocus") and not isinstance(
+                microscope, FocusControl
+            ):
+                raise ValueError(
+                    f"anchor review decision {action!r} needs to change focus, "
+                    f"which requires a FocusControl microscope."
+                )
+
+            if blanker is not None:
+                blanker.set_beam_blanked(False)
+
+            if action == "nudge":
+                delta = float(decision[1])
+                microscope.change_defocus(delta)
+                delta_total += delta
+            elif action == "refocus":
+                af = autofocus_variance(
+                    microscope,
+                    dwell=af_dwell,
+                    shape=shape,
+                    offset=offset,
+                    center_defocus=center_defocus if refocused is None else refocused,
+                    **autofocus_kwargs,
+                )
+                refocused = float(af.best_defocus)
+
+            frame = with_retries(
+                lambda: microscope.acquire_haadf(dwell, shape, offset),
+                on_retry=on_retry,
+            )
+
+            if blanker is not None:
+                blanker.set_beam_blanked(True)
+    finally:
+        if blanker is not None and found_blanked is not None:
+            blanker.set_beam_blanked(found_blanked)
+
+
 def _correlation_gate(frame: HAADFFrame, correlation_max_m: Optional[float]) -> float:
     if correlation_max_m is not None:
         return float(correlation_max_m)
@@ -502,7 +625,9 @@ def run_teach_pass(
     note: Optional[str] = None,
     live: Optional[LiveView] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    on_settled: Optional[Callable[[int, int, float], None]] = None,
     on_anchor: Optional[Callable[[int, int, float, StagePosition], None]] = None,
+    review: Optional[Callable[[AnchorReview], tuple]] = None,
 ) -> tuple[RecenterModel, TeachResult]:
     """Sweep the tilt range once, recording where the feature actually is.
 
@@ -522,6 +647,18 @@ def run_teach_pass(
     ``run_tracked_tilt_series`` can feed-forward from it) and a TeachResult.
     Adjacent anchors must overlap within the correlation gate — space them
     finely enough that the feature moves less than the gate between anchors.
+
+    ``review`` opts the anchor frame into operator confirmation before it is
+    recorded. It is handed an :class:`AnchorReview` and returns a tuple:
+    ``("accept",)``, ``("nudge", delta_m)``, ``("refocus",)``, ``("retake",)``
+    or ``("abort",)`` — the last taking the same exit as ``should_stop``.
+    Everything but accept re-acquires and asks again, so the loop is where an
+    operator converges on best focus without the pass moving on. The beam is
+    blanked for the duration of each review and unblanked only to re-acquire;
+    whatever blanker state the loop found is put back however it ends. The
+    accepted frame is what gets recorded and what the next anchor correlates
+    against; ``measured_shift_m``/``correlated`` still describe the correlation
+    step, which happened before any of this.
     """
     validate_sample_id(sample_id)
     _require(microscope, False, autofocus)
@@ -573,6 +710,8 @@ def run_teach_pass(
                     microscope.move_stage_by(da=da, speed=tilt_speed)
                 if settle_seconds > 0:
                     time.sleep(float(settle_seconds))
+                if on_settled is not None:
+                    on_settled(i, n, target)
 
                 af_result: Optional[AutofocusResult] = None
                 if autofocus:
@@ -616,6 +755,36 @@ def run_teach_pass(
                     on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
                 )
 
+                review_attempts = 0
+                review_delta_m = 0.0
+                if review is not None:
+                    reviewed = _review_anchor(
+                        microscope,
+                        review=review,
+                        frame=frame,
+                        anchor_index=i,
+                        n_anchors=n,
+                        dwell=dwell,
+                        shape=shape,
+                        offset=offset,
+                        af_dwell=af_dwell,
+                        autofocus_kwargs=autofocus_kwargs,
+                        center_defocus=running_df,
+                        on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
+                    )
+                    frame = reviewed.frame
+                    review_attempts = reviewed.attempts
+                    review_delta_m = reviewed.defocus_delta_m
+                    if reviewed.refocused_defocus_m is not None:
+                        running_df = reviewed.refocused_defocus_m
+                    if running_df is not None and review_delta_m:
+                        running_df = float(running_df) + review_delta_m
+                    if reviewed.aborted:
+                        result.aborted = True
+                        if sink is not None and hasattr(sink, "mark_incomplete"):
+                            sink.mark_incomplete()
+                        break
+
                 pos = microscope.get_stage_position()
                 run.log.step(i, alpha_rad=float(pos.alpha))
 
@@ -639,6 +808,8 @@ def run_teach_pass(
                         else [float(measured[0]), float(measured[1])]
                     ),
                     "correlated": correlated,
+                    "review_attempts": int(review_attempts),
+                    "review_defocus_delta_m": float(review_delta_m),
                 }
                 result.anchors.append(anchor)
 
@@ -665,6 +836,8 @@ def run_teach_pass(
                         "defocus_m": None if running_df is None else float(running_df),
                         "measured_shift_m": anchor["measured_shift_m"],
                         "correlated": correlated,
+                        "review_attempts": int(review_attempts),
+                        "review_defocus_delta_m": float(review_delta_m),
                         "mode": "teach_pass",
                     },
                 )

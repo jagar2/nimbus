@@ -25,12 +25,14 @@ from nimbus.companion.attend import (
 from nimbus.companion.control import (
     BUSY_GRACE_MARGIN,
     KERNEL_LOST_REASON,
+    MAX_ANCHORS,
     MAX_BUSY_GRACE,
     MAX_TILTS,
     STALE_AFTER,
     ControlPlane,
     normalize_roi,
     scan_shape_for,
+    teach_alphas_deg,
     tilt_alphas_deg,
     validate_params,
 )
@@ -2594,10 +2596,10 @@ class TestStayingAudible:
     @staticmethod
     def _relay(module, view, link, **kw):
         module._relay_once(
-            StubScope(delay=0.0), view, link, dwell=1e-6, shape=(32, 32),
+            StubScope(delay=0.0), view, link,
             offset=(0.0, 0.0), caps={"beam_blank": True},
-            state=module._LoopState(), budget=None, t0=time.monotonic(),
-            poll_wait=0.0, caps_unheard=False, **kw,
+            state=module._LoopState(dwell=1e-6, shape=(32, 32)), budget=None,
+            t0=time.monotonic(), poll_wait=0.0, caps_unheard=False, **kw,
         )
 
     def test_every_relayed_command_declares_and_clears_busy(self, fast_pause):
@@ -2616,8 +2618,8 @@ class TestStayingAudible:
         link = StubRelay([[_cmd(1, "move_stage_by", dx_m=1e-7)]])
         fast_pause._relay_once(
             StubScope(delay=0.0, raises_on="move_stage_by"), view, link,
-            dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
-            caps={"beam_blank": True}, state=fast_pause._LoopState(),
+            offset=(0.0, 0.0), caps={"beam_blank": True},
+            state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
             budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
         )
 
@@ -2991,6 +2993,519 @@ class TestTiltSeriesAbort:
                     if name == "acquire_haadf"]) == 3
 
 
+# -- live scan settings -----------------------------------------------------
+
+
+class TestSetScanValidation:
+    def test_either_setting_alone_is_enough(self):
+        assert validate_params("set_scan", {"dwell_us": 4.0}) is None
+        assert validate_params("set_scan", {"size": 1024}) is None
+        assert validate_params("set_scan", {"dwell_us": 4.0, "size": 256}) is None
+
+    def test_an_empty_change_is_not_a_change(self):
+        reason = validate_params("set_scan", {})
+        assert reason == "one of dwell_us, size is required"
+
+    @pytest.mark.parametrize("dwell", [0.0, 65.0])
+    def test_the_dwell_is_bounded_like_an_acquire(self, dwell):
+        reason = validate_params("set_scan", {"dwell_us": dwell})
+        assert reason is not None and "dwell_us must be between" in reason
+        assert reason == validate_params("acquire_frame", {"dwell_us": dwell})
+
+    @pytest.mark.parametrize("size", [640, 512.0, True])
+    def test_the_size_is_one_the_scanner_has(self, size):
+        reason = validate_params("set_scan", {"size": size})
+        assert reason is not None and "size must be" in reason
+        assert reason == validate_params("acquire_frame", {"size": size})
+
+    def test_a_stale_view_is_no_reason_to_refuse_it(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, _body = _submit(
+            plane, kind="set_scan", params={"dwell_us": 4.0}, frame_id=1,
+            latest_frame_id=99, latest_frame_age=STALE_AFTER + 600,
+        )
+        assert status == 200
+
+
+class TestSetScan:
+    def test_it_moves_what_the_next_frame_is_taken_at(self, fast_pause):
+        scope = StubScope(delay=0.0)
+        relay = StubRelay([[_cmd(1, "set_scan", dwell_us=4.0, size=256)]])
+        attend(scope, address=_free_address(), relay=relay, dwell=1e-6,
+               shape=(8, 8), max_seconds=0.3, poll_wait=0.0,
+               publish_stage=False)
+
+        acquires = [kw for name, kw in scope.calls if name == "acquire_haadf"]
+        assert acquires[0]["shape"] == (8, 8)
+        assert acquires[0]["dwell"] == 1e-6
+        assert acquires[-1]["shape"] == (256, 256)
+        assert acquires[-1]["dwell"] == pytest.approx(4e-6)
+        assert relay.results[0][:2] == ("cmd_1", "done")
+        assert "4 µs" in relay.results[0][2] and "256" in relay.results[0][2]
+
+    def test_the_new_settings_are_published_for_every_tab(self, fast_pause):
+        view, link, state = _View(), StubRelay(), fast_pause._LoopState(
+            dwell=1e-6, shape=(512, 512))
+        fast_pause._run_one(
+            StubScope(delay=0.0), view, link,
+            _cmd(1, "set_scan", dwell_us=8.0, size=1024),
+            dwell=1e-6, shape=(512, 512), offset=(0.0, 0.0), caps={},
+            state=state,
+        )
+        assert [s for s in view.states if s["kind"] == "scan"] == [
+            {"kind": "scan", "dwell_us": 8.0, "size": 1024}]
+        assert state.scan_shape == (1024, 1024)
+        assert state.scan_dwell == pytest.approx(8e-6)
+        assert view.dwell_us == 8.0
+
+    def test_one_field_alone_leaves_the_other_where_it_was(self, fast_pause):
+        view, link = _View(), StubRelay()
+        state = fast_pause._LoopState(dwell=1e-6, shape=(512, 512))
+        fast_pause._run_one(
+            StubScope(delay=0.0), view, link, _cmd(1, "set_scan", size=256),
+            dwell=1e-6, shape=(512, 512), offset=(0.0, 0.0), caps={},
+            state=state,
+        )
+        assert state.scan_shape == (256, 256)
+        assert state.scan_dwell == pytest.approx(1e-6)
+
+    def test_a_reload_hears_the_settings_again(self, monkeypatch, fast_pause):
+        states = _states(monkeypatch)
+        attend(StubScope(delay=0.0), address=_free_address(),
+               relay=StubRelay(), dwell=2e-6, shape=(8, 8), max_seconds=0.2,
+               poll_wait=0.0, publish_stage=False)
+        scan = [s for s in states if s["kind"] == "scan"]
+        assert scan and scan[0] == {"kind": "scan", "dwell_us": 2.0, "size": 8}
+
+
+# -- teach pass and teach-then-track ----------------------------------------
+
+
+TEACH = {
+    "alpha_start_deg": -2.0,
+    "alpha_end_deg": 2.0,
+    "anchor_step_deg": 2.0,
+    "autofocus": False,
+}
+
+
+class TeachScope(TiltScope):
+    def __init__(self, drift_m_per_deg: float = 0.0, **kw) -> None:
+        super().__init__(**kw)
+        self.x = 0.0
+        self.y = 0.0
+        self.df = 0.0
+        self.drift_m_per_deg = float(drift_m_per_deg)
+
+    def get_stage_position(self) -> StagePosition:
+        return StagePosition(self.x, self.y, 0.0, self.alpha, 0.0)
+
+    def get_defocus(self) -> float:
+        return self.df
+
+    def set_defocus(self, df_m) -> float:
+        self.df = float(df_m)
+        return self.df
+
+    def change_defocus(self, df_m) -> float:
+        self._record("change_defocus", df_m=df_m)
+        self.df += float(df_m)
+        return self.df
+
+    def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0, speed=None):
+        self._record("move_stage_by", dx=dx, dy=dy, dz=dz, da=da)
+        self.x += float(dx)
+        self.y += float(dy)
+        self.alpha += float(da)
+        if da:
+            self.x += self.drift_m_per_deg * float(np.rad2deg(da))
+        return self.get_stage_position()
+
+
+def _teach_command(module, scope, view, link, tmp_path, params, **kw):
+    state = kw.pop("state", None) or module._LoopState()
+    module._run_one(
+        scope, view, link, _cmd(1, "teach_pass", **params),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps=probe_capabilities(scope), state=state,
+        data_root=tmp_path, frame=_eds_frame(), **kw,
+    )
+    return state
+
+
+def _track_command(module, scope, view, link, tmp_path, params, **kw):
+    state = kw.pop("state", None) or module._LoopState()
+    module._run_one(
+        scope, view, link, _cmd(2, "tilt_series", **params),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps=probe_capabilities(scope), state=state,
+        data_root=tmp_path, frame=_eds_frame(), **kw,
+    )
+    return state
+
+
+class TestTeachPassParameters:
+    def test_a_pass_needs_a_range_and_an_anchor_step(self):
+        assert validate_params("teach_pass", dict(TEACH)) is None
+        for field in ("alpha_start_deg", "alpha_end_deg", "anchor_step_deg"):
+            params = dict(TEACH)
+            params.pop(field)
+            assert validate_params("teach_pass", params) == f"{field} is required"
+
+    @pytest.mark.parametrize("step", [0.5, 20.5])
+    def test_an_anchor_step_is_bounded(self, step):
+        reason = validate_params("teach_pass", dict(TEACH, anchor_step_deg=step))
+        assert reason is not None and "anchor_step_deg must be between" in reason
+
+    @pytest.mark.parametrize("alpha", [-80.5, 80.5])
+    def test_an_anchor_past_the_holder_is_refused(self, alpha):
+        reason = validate_params("teach_pass", dict(TEACH, alpha_end_deg=alpha))
+        assert reason is not None and "alpha_end_deg must be between" in reason
+
+    def test_too_many_anchors_are_refused(self):
+        params = dict(TEACH, alpha_start_deg=-80.0, alpha_end_deg=80.0,
+                      anchor_step_deg=1.0)
+        assert len(teach_alphas_deg(params)) == 161
+        reason = validate_params("teach_pass", params)
+        assert reason is not None
+        assert f"at most {MAX_ANCHORS} allowed" in reason
+        assert validate_params(
+            "teach_pass", dict(params, anchor_step_deg=2.0)) is None
+
+    def test_both_dwells_are_bounded(self):
+        assert validate_params(
+            "teach_pass", dict(TEACH, dwell_us=8.0, af_dwell_us=0.5)) is None
+        reason = validate_params("teach_pass", dict(TEACH, af_dwell_us=65.0))
+        assert reason is not None and "af_dwell_us must be between" in reason
+
+    def test_autofocus_is_a_bool_or_nothing(self):
+        assert validate_params("teach_pass", dict(TEACH, autofocus=True)) is None
+        reason = validate_params("teach_pass", dict(TEACH, autofocus=1))
+        assert reason is not None and "autofocus must be true or false" in reason
+
+    def test_the_series_takes_a_teach_flag_and_a_focusing_dwell(self):
+        assert validate_params(
+            "tilt_series", dict(SERIES, use_teach=True, af_dwell_us=0.5)) is None
+        reason = validate_params("tilt_series", dict(SERIES, use_teach="yes"))
+        assert reason is not None and "use_teach must be true or false" in reason
+        reason = validate_params("tilt_series", dict(SERIES, af_dwell_us=0.0))
+        assert reason is not None and "af_dwell_us must be between" in reason
+
+    def test_a_pass_needs_the_tilt_capability(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"tilt_series": False})
+        status, body = _submit(plane, kind="teach_pass", params=dict(TEACH))
+        assert status == 409 and "tilt_series" in body["reason"]
+        plane.set_capabilities({"tilt_series": True})
+        assert _submit(plane, kind="teach_pass", params=dict(TEACH))[0] == 200
+
+    def test_the_busy_declaration_covers_every_anchor(self, fast_pause):
+        view = _View()
+        link = StubRelay([[_cmd(1, "teach_pass", **dict(TEACH, autofocus=True))]])
+        fast_pause._relay_once(
+            NoFocusScope(delay=0.0), view, link, offset=(0.0, 0.0),
+            caps={}, state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
+            budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
+        )
+        busy = [s for s in view.states if s["kind"] == "busy"][0]
+        assert busy["command"] == "teach_pass"
+        assert busy["expected_s"] == 3 * (
+            fast_pause.TEACH_SETTLE_S + fast_pause.TEACH_FRAME_S
+            + fast_pause.TEACH_AUTOFOCUS_S
+        )
+
+
+class TestTeachPassCommand:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_without_a_sample_id_no_anchor_is_taught(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH))
+
+        assert link.results[0] == (
+            "cmd_1", "rejected", fast_pause.TEACH_PASS_NEEDS_SAMPLE_ID_REASON)
+        assert view.states == [] and scope.calls == []
+        assert state.teach is None
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_completed_pass_retains_the_model_and_says_so(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        view.mag_kx = 160.0
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        assert reason == f"taught 3 anchors — archived as run {run.name}"
+
+        assert state.teach is not None
+        assert state.teach["run_id"] == run.name
+        assert state.teach["direction"] == "up"
+        assert state.teach["n_anchors"] == 3
+        assert (state.teach["alpha_min_deg"], state.teach["alpha_max_deg"]) == (
+            -2.0, 2.0)
+        assert state.teach["mag_kx"] == 160.0
+        assert len(state.teach["model"].samples) == 3
+
+        model_states = [s for s in view.states if s["kind"] == "teach_model"]
+        assert model_states[-1] == {
+            "kind": "teach_model", "run_id": run.name, "n_anchors": 3,
+            "alpha_min_deg": -2.0, "alpha_max_deg": 2.0, "direction": "up",
+            "taught_at": state.teach["taught_at"], "mag_kx": 160.0,
+        }
+
+    def test_every_anchor_is_heard_from_more_than_once(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(TEACH),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        teach = [s for s in view.states if s["kind"] == "teach"]
+        assert len(teach) >= 3 * 3
+        assert teach[-1]["status"] == "done"
+        assert all(s["n"] == 3 for s in teach)
+        assert [s["i"] for s in teach][-1] == 3
+        assert sorted({round(s["alpha_deg"], 6) for s in teach
+                       if s["alpha_deg"] is not None}) == [-2.0, 0.0, 2.0]
+
+    def test_an_abort_at_an_anchor_discards_the_model(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        import json
+
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        scope, view = TeachScope(delay=0.0), _View()
+        link = StubRelay([
+            [],
+            [_cmd(2, "move_stage_by", dx_m=1e-7), _cmd(3, "abort_workflow")],
+        ])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        assert link.results == [
+            ("cmd_2", "rejected", fast_pause.WORKFLOW_RUNNING_REASON),
+            ("cmd_3", "done", "teach pass aborted at anchor 1/3"),
+            ("cmd_1", "done",
+             f"aborted at anchor 1/3 — archived as run {run.name}, and the "
+             "partial model was discarded"),
+        ]
+        manifest = json.loads((run / MANIFEST_NAME).read_text())
+        assert manifest["experiment"] == "teach_pass"
+        assert manifest["complete"] is False
+
+        assert state.teach is None
+        assert [s for s in view.states if s["kind"] == "teach_model"] == []
+        assert [s for s in view.states if s["kind"] == "teach"][-1]["status"] == (
+            "aborted")
+
+    def test_a_discarded_model_leaves_use_teach_with_nothing(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = StubRelay([[], [_cmd(3, "abort_workflow")]])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+
+        link2 = StubRelay()
+        _track_command(fast_pause, scope, view, link2, tmp_path,
+                       dict(SERIES, use_teach=True), state=state,
+                       sample_id=ARCHIVE_SAMPLE)
+        assert link2.results[0] == (
+            "cmd_2", "rejected", fast_pause.NO_TEACH_MODEL_REASON)
+
+    def test_the_focusing_dwell_is_not_the_acquisition_dwell(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        _teach_command(
+            fast_pause, scope, view, link, tmp_path,
+            dict(TEACH, autofocus=True, dwell_us=8.0, af_dwell_us=0.5),
+            sample_id=ARCHIVE_SAMPLE,
+        )
+        assert link.results[0][1] == "done"
+        dwells = {round(kw["dwell"] * 1e6, 3)
+                  for name, kw in scope.calls if name == "acquire_haadf"}
+        assert 0.5 in dwells and 8.0 in dwells
+
+
+class TestTeachThenTrack:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_use_teach_without_a_model_is_refused_before_the_stage_moves(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        _track_command(fast_pause, scope, view, link, tmp_path,
+                       dict(SERIES, use_teach=True), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "rejected", fast_pause.NO_TEACH_MODEL_REASON)
+        assert scope.calls == [] and view.states == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_taught_model_drives_the_stage_at_every_tilt(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(drift_m_per_deg=1e-7, delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+        taught = [round(s.x_m * 1e9) for s in state.teach["model"].samples]
+        assert taught == pytest.approx([-200, 0, 200], abs=5)
+
+        scope.drift_m_per_deg = 0.0
+        scope.alpha = 0.0
+        scope.x = scope.y = 0.0
+        scope.calls.clear()
+        _track_command(fast_pause, scope, view, link, tmp_path,
+                       dict(SERIES, use_teach=True), state=state,
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[-1][:2] == ("cmd_2", "done")
+        feed_forward = [round(kw["dx"] * 1e9)
+                        for name, kw in scope.calls
+                        if name == "move_stage_by" and kw["da"] == 0.0]
+        assert feed_forward == pytest.approx([200, 200], abs=5)
+
+    def test_a_plain_series_never_feeds_forward(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(drift_m_per_deg=1e-7, delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+        scope.drift_m_per_deg = 0.0
+        scope.alpha = 0.0
+        scope.x = scope.y = 0.0
+        scope.calls.clear()
+        _track_command(fast_pause, scope, view, link, tmp_path, dict(SERIES),
+                       state=state, sample_id=ARCHIVE_SAMPLE)
+
+        assert [name for name, kw in scope.calls
+                if name == "move_stage_by" and kw["da"] == 0.0] == []
+
+    def test_a_series_run_the_other_way_is_refused(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+        scope.calls.clear()
+
+        reversed_series = dict(SERIES, alpha_start_deg=2.0, alpha_end_deg=-2.0,
+                               use_teach=True)
+        link2 = StubRelay()
+        _track_command(fast_pause, scope, view, link2, tmp_path,
+                       reversed_series, state=state, sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link2.results[0]
+        assert (cmd_id, status) == ("cmd_2", "rejected")
+        assert "upwards" in reason and "downwards" in reason
+        assert "hysteresis" in reason
+        assert scope.calls == []
+
+    def test_a_magnification_change_since_the_teach_is_refused(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        view.mag_kx = 160.0
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+        scope.calls.clear()
+
+        view.mag_kx = 320.0
+        link2 = StubRelay()
+        _track_command(fast_pause, scope, view, link2, tmp_path,
+                       dict(SERIES, use_teach=True), state=state,
+                       sample_id=ARCHIVE_SAMPLE)
+        cmd_id, status, reason = link2.results[0]
+        assert (cmd_id, status) == ("cmd_2", "rejected")
+        assert "160 kx" in reason and "320 kx" in reason
+        assert scope.calls == []
+
+        view.mag_kx = 168.0
+        link3 = StubRelay()
+        _track_command(fast_pause, scope, view, link3, tmp_path,
+                       dict(SERIES, use_teach=True), state=state,
+                       sample_id=ARCHIVE_SAMPLE)
+        assert link3.results[-1][1] == "done"
+
+
+class TestBrowserSeriesWiring:
+    @staticmethod
+    def _capture(monkeypatch):
+        import nimbus.experiments.tomography as tomography
+
+        seen: dict = {}
+
+        def fake(microscope, **kw):
+            seen.update(kw)
+            return type("R", (), {"acquisitions": (), "aborted": False})()
+
+        monkeypatch.setattr(tomography, "run_tracked_tilt_series", fake)
+        return seen
+
+    def test_it_never_drives_the_scope_pcs_live_scan(
+        self, monkeypatch, fast_pause, tmp_path
+    ):
+        seen = self._capture(monkeypatch)
+        _track_command(fast_pause, TiltScope(delay=0.0), _View(), StubRelay(),
+                       tmp_path, dict(SERIES), sample_id=ARCHIVE_SAMPLE)
+        assert seen["use_live_scan"] is False
+
+    def test_a_notebook_calibration_reaches_the_series(
+        self, monkeypatch, fast_pause, tmp_path
+    ):
+        seen = self._capture(monkeypatch)
+        calibration = object()
+        _track_command(fast_pause, TiltScope(delay=0.0), _View(), StubRelay(),
+                       tmp_path, dict(SERIES, af_dwell_us=0.5),
+                       sample_id=ARCHIVE_SAMPLE, calibration=calibration)
+        assert seen["calibration"] is calibration
+        assert seen["af_dwell"] == pytest.approx(5e-7)
+        assert seen["model"] is None and seen["stage_feedforward"] is False
+
+    def test_without_one_the_series_still_runs_uncorrected(
+        self, monkeypatch, fast_pause, tmp_path
+    ):
+        seen = self._capture(monkeypatch)
+        _track_command(fast_pause, TiltScope(delay=0.0), _View(), StubRelay(),
+                       tmp_path, dict(SERIES), sample_id=ARCHIVE_SAMPLE)
+        assert seen["calibration"] is None and seen["af_dwell"] is None
+
+    def test_a_calibration_is_advertised_as_a_capability(self, monkeypatch):
+        seen: list[dict] = []
+        monkeypatch.setattr(
+            CompanionView, "publish_capabilities",
+            lambda self, caps: seen.append(dict(caps)),
+        )
+        attend(StubScope(delay=0.0), address=_free_address(),
+               relay=StubRelay(), shape=(8, 8), max_seconds=0.1,
+               poll_wait=0.0, publish_stage=False)
+        assert seen and seen[0]["beam_calibrated"] is False
+
+        seen.clear()
+        attend(StubScope(delay=0.0), address=_free_address(),
+               relay=StubRelay(), shape=(8, 8), max_seconds=0.1,
+               poll_wait=0.0, publish_stage=False, calibration=object())
+        assert seen and seen[0]["beam_calibrated"] is True
+
+
 # -- blob detection and point studies ---------------------------------------
 
 
@@ -3181,10 +3696,10 @@ class TestPointStudyParameters:
         link = StubRelay([[_cmd(1, "point_study",
                                 **dict(STUDY_POINTS, eds_dwell_s=20.0))]])
         fast_pause._relay_once(
-            StubScope(delay=0.0), view, link, dwell=1e-6, shape=(32, 32),
+            StubScope(delay=0.0), view, link,
             offset=(0.0, 0.0), caps={"beam_blank": True},
-            state=fast_pause._LoopState(), budget=None, t0=time.monotonic(),
-            poll_wait=0.0, caps_unheard=False,
+            state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
+            budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
         )
         busy = [s for s in view.states if s["kind"] == "busy"][0]
         assert (busy["command"], busy["expected_s"]) == ("point_study", 60.0)
@@ -3317,8 +3832,9 @@ class TestPointStudyCommand:
         link = StubRelay([[_cmd(1, "point_study",
                                 **dict(STUDY_POINTS, eds_dwell_s=0.001))]])
         fast_pause._relay_once(
-            scope, view, link, dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
-            caps=probe_capabilities(scope), state=fast_pause._LoopState(),
+            scope, view, link, offset=(0.0, 0.0),
+            caps=probe_capabilities(scope),
+            state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
             budget=1.0, t0=time.monotonic() - 60.0, poll_wait=0.0,
             caps_unheard=False, sample_id=ARCHIVE_SAMPLE, data_root=tmp_path,
             frame=_eds_frame(),

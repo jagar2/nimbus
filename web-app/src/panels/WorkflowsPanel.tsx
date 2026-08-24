@@ -104,17 +104,21 @@ function TiltRow({
 }) {
   const tomo = useTomo();
   const run = tomo.run;
-  const running = run !== null || tomo.pending;
+  const teachRun = tomo.teachRun;
+  const running = run !== null || tomo.pending || teachRun !== null || tomo.teachPending;
   const n = tiltCount(tomo.alphaStartDeg, tomo.alphaEndDeg, tomo.alphaStepDeg);
-  const fraction = run && run.n > 0 ? Math.min(1, Math.max(0, run.i / run.n)) : 0;
+  const active = run ?? teachRun;
+  const fraction = active && active.n > 0 ? Math.min(1, Math.max(0, active.i / active.n)) : 0;
 
   const sub = !capable
     ? TOMO_ABSENT_SUB
     : run
       ? `${run.i}/${run.n}${run.alphaDeg !== null ? ` · α=${formatDeg(run.alphaDeg)}` : ''}`
-      : tomo.pending
-        ? 'queued'
-        : `${n} tilts · ${formatDeg(tomo.alphaStartDeg)} → ${formatDeg(tomo.alphaEndDeg)} in ${formatStepDeg(tomo.alphaStepDeg)} steps`;
+      : teachRun
+        ? `teaching ${teachRun.i}/${teachRun.n}${teachRun.alphaDeg !== null ? ` · α=${formatDeg(teachRun.alphaDeg)}` : ''}`
+        : tomo.pending || tomo.teachPending
+          ? 'queued'
+          : `${n} tilts · ${formatDeg(tomo.alphaStartDeg)} → ${formatDeg(tomo.alphaEndDeg)} in ${formatStepDeg(tomo.alphaStepDeg)} steps`;
 
   return (
     <div
@@ -150,9 +154,9 @@ function TiltRow({
             className="wf-progress"
             role="progressbar"
             aria-valuemin={0}
-            aria-valuemax={run?.n ?? n}
-            aria-valuenow={run?.i ?? 0}
-            aria-label="Tilt series progress"
+            aria-valuemax={active?.n ?? n}
+            aria-valuenow={active?.i ?? 0}
+            aria-label={teachRun ? 'Teach pass progress' : 'Tilt series progress'}
           >
             <span className="wf-progress-fill" style={{ width: `${(fraction * 100).toFixed(1)}%` }} />
           </div>
@@ -160,7 +164,12 @@ function TiltRow({
             type="button"
             className="wf-abort"
             disabled={abortGate !== null || tomo.aborting}
-            title={abortGate ?? 'Stop the series — the stage stays where it is'}
+            title={
+              abortGate ??
+              (teachRun
+                ? 'Stop the teach pass — the stage stays where it is, and the partial model is discarded'
+                : 'Stop the series — the stage stays where it is')
+            }
             onClick={abortTiltSeries}
           >
             {tomo.aborting ? 'Aborting…' : 'Abort'}
@@ -288,7 +297,8 @@ export default function WorkflowsPanel() {
     />
   );
 
-  const tiltRunning = tomo.run !== null || tomo.pending;
+  const tiltRunning =
+    tomo.run !== null || tomo.pending || tomo.teachRun !== null || tomo.teachPending;
   const rows = tiltRunning
     ? [tilt, points, point, map]
     : studyRunning
@@ -303,7 +313,9 @@ export default function WorkflowsPanel() {
         <span className="panel-eyebrow">Workflows</span>
         <span className="wf-head-note">
           {tiltRunning
-            ? 'a tilt series is running'
+            ? tomo.teachRun !== null || tomo.teachPending
+              ? 'a teach pass is running'
+              : 'a tilt series is running'
             : studyRunning
               ? 'a point study is running'
               : running

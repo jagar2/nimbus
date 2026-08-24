@@ -394,6 +394,11 @@
   color: var(--ink-4);
 }
 
+.acq-apply {
+  width: 100%;
+  font-size: 11px;
+}
+
 /* ------------------------------------------------------------ beam shift --- */
 
 .drive-divider {

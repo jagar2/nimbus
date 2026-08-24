@@ -34,7 +34,15 @@ import {
   type EdsRoi,
   type EdsSpectrum,
 } from './eds';
-import { setTiltRunning, setTiltTerminal, type TiltStatus } from './tomo';
+import {
+  setTeachModel,
+  setTeachRunning,
+  setTeachTerminal,
+  setTiltRunning,
+  setTiltTerminal,
+  type TiltStatus,
+} from './tomo';
+import { applyScanFromKernel } from './acquisition';
 
 /**
  * The single WebSocket to the companion process.
@@ -405,6 +413,60 @@ function handleTiltSeries(m: Record<string, unknown>): void {
   });
 }
 
+function handleTeach(m: Record<string, unknown>): void {
+  const n = numberOr(m.n, null);
+  const i = numberOr(m.i, null);
+  if (n === null || i === null || n <= 0 || i < 0) return;
+  const runIdRaw = pick(m, 'runId', 'run_id');
+  const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
+  const status = m.status;
+
+  if (status === 'running') {
+    setTeachRunning({
+      i: Math.round(i),
+      n: Math.round(n),
+      alphaDeg: numberOr(pick(m, 'alphaDeg', 'alpha_deg'), null),
+      runId,
+      startedAt: Date.now() / 1000,
+    });
+    return;
+  }
+  if (!TILT_TERMINALS.includes(status as TiltStatus)) return;
+  setTeachTerminal({
+    status: status as TiltStatus,
+    i: Math.round(i),
+    n: Math.round(n),
+    runId,
+    at: Date.now() / 1000,
+  });
+}
+
+function handleTeachModel(m: Record<string, unknown>): void {
+  const nAnchors = numberOr(pick(m, 'nAnchors', 'n_anchors'), null);
+  const alphaMinDeg = numberOr(pick(m, 'alphaMinDeg', 'alpha_min_deg'), null);
+  const alphaMaxDeg = numberOr(pick(m, 'alphaMaxDeg', 'alpha_max_deg'), null);
+  const taughtAt = numberOr(pick(m, 'taughtAt', 'taught_at'), null);
+  if (nAnchors === null || alphaMinDeg === null || alphaMaxDeg === null) return;
+  if (taughtAt === null) return;
+  const runIdRaw = pick(m, 'runId', 'run_id');
+  setTeachModel({
+    runId: typeof runIdRaw === 'string' ? runIdRaw : null,
+    nAnchors: Math.round(nAnchors),
+    alphaMinDeg,
+    alphaMaxDeg,
+    direction: m.direction === 'down' ? 'down' : 'up',
+    taughtAt,
+    magKx: numberOr(pick(m, 'magKx', 'mag_kx'), null),
+  });
+}
+
+function handleScan(m: Record<string, unknown>): void {
+  applyScanFromKernel(
+    numberOr(pick(m, 'dwellUs', 'dwell_us'), null),
+    numberOr(m.size, null),
+  );
+}
+
 function toBusy(value: unknown): Busy | null {
   if (!value || typeof value !== 'object') return null;
   const m = value as Record<string, unknown>;
@@ -439,6 +501,18 @@ function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   }
   if (tag === 'tilt_series') {
     handleTiltSeries(m);
+    return true;
+  }
+  if (tag === 'teach') {
+    handleTeach(m);
+    return true;
+  }
+  if (tag === 'teach_model') {
+    handleTeachModel(m);
+    return true;
+  }
+  if (tag === 'scan') {
+    handleScan(m);
     return true;
   }
   return false;

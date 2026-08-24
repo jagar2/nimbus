@@ -182,6 +182,16 @@
   border-color: oklch(0.45 0.1 25);
 }
 
+.wf-teach {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wf-model {
+  border-color: var(--ink-4);
+}
+
 .rail-tabs {
   flex: 0 0 auto;
   display: flex;

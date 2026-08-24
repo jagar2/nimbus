@@ -56,7 +56,6 @@ import numpy as np
 from ..microscopes.capabilities import (
     EDSMapper,
     EDSSpectrometer,
-    LiveScannable,
     STEMImager,
     Tiltable,
 )
@@ -70,6 +69,7 @@ from .control import (
     is_number,
     normalize_roi,
     scan_shape_for,
+    teach_alphas_deg,
     tilt_alphas_deg,
     validate_params,
 )
@@ -165,6 +165,19 @@ TILT_SERIES_NEEDS_SAMPLE_ID_REASON = (
     "refused — attend() was started without a sample_id, and a tilt series is "
     "archived by definition"
 )
+
+TEACH_PASS_NEEDS_SAMPLE_ID_REASON = (
+    "refused — attend() was started without a sample_id, and a teach pass is "
+    "archived by definition"
+)
+
+NO_TEACH_MODEL_REASON = "no teach model — run a teach pass first"
+
+TEACH_MAG_TOLERANCE = 0.1
+
+TEACH_SETTLE_S = 2.0
+TEACH_FRAME_S = 4.0
+TEACH_AUTOFOCUS_S = 20.0
 
 WORKFLOW_RUNNING_REASON = "a tilt series is running — abort it first"
 
@@ -382,13 +395,24 @@ class _LoopState:
     unblanked twice on the next resume.
     """
 
-    __slots__ = ("live", "blanked", "busy", "frame")
+    __slots__ = (
+        "live", "blanked", "busy", "frame", "scan_dwell", "scan_shape", "teach",
+    )
 
-    def __init__(self, live: bool = True, blanked: bool = False) -> None:
+    def __init__(
+        self,
+        live: bool = True,
+        blanked: bool = False,
+        dwell: float = 1e-6,
+        shape: tuple[int, int] = (512, 512),
+    ) -> None:
         self.live = bool(live)
         self.blanked = bool(blanked)
         self.busy: Optional[str] = None
         self.frame: Any = None
+        self.scan_dwell = float(dwell)
+        self.scan_shape = (int(shape[0]), int(shape[1]))
+        self.teach: Optional[dict[str, Any]] = None
 
 
 def attend(
@@ -409,6 +433,7 @@ def attend(
     source: str = "attend",
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    calibration: Any = None,
 ):
     """Stream frames to the companion and execute the commands it queues.
 
@@ -460,6 +485,7 @@ def attend(
     harmless; two kernels executing the same operator's clicks is not.
     """
     caps = probe_capabilities(microscope)
+    caps["beam_calibrated"] = calibration is not None
     if capabilities:
         caps.update({str(k): bool(v) for k, v in dict(capabilities).items()})
     kernel_id = uuid.uuid4().hex
@@ -489,7 +515,7 @@ def attend(
     frame = None
     n = 0
     ticks = 0
-    state = _LoopState(live=True)
+    state = _LoopState(live=True, dwell=dwell, shape=shape)
     # What the browser was last told the live flag is, so a change made by a
     # command is announced the moment it happens rather than at the next
     # periodic re-announce.
@@ -520,7 +546,9 @@ def attend(
                         view.publish_capabilities(caps)
 
                 try:
-                    frame = microscope.acquire_haadf(dwell, shape, offset)
+                    frame = microscope.acquire_haadf(
+                        state.scan_dwell, state.scan_shape, offset
+                    )
                 except InstrumentBusyError as exc:
                     reason = _busy_reason(exc)
                     if reason != state.busy:
@@ -564,6 +592,8 @@ def attend(
                 # established, which the ``hello`` cannot be relied on to do.
                 view.publish_capabilities(caps)
                 _publish_live(view, state.live)
+                _publish_scan(view, state)
+                _publish_teach_model(view, state)
                 announced_live = state.live
             elif state.live != announced_live:
                 _publish_live(view, state.live)
@@ -571,10 +601,11 @@ def attend(
 
             if relaying:
                 relaying, caps_unheard = _relay_once(
-                    microscope, view, link, dwell=dwell, shape=shape,
+                    microscope, view, link,
                     offset=offset, caps=caps, state=state, budget=budget,
                     t0=t0, poll_wait=poll_wait, caps_unheard=caps_unheard,
                     sample_id=sample_id, data_root=data_root, frame=frame,
+                    calibration=calibration,
                 )
                 if state.frame is not None:
                     frame = state.frame
@@ -604,8 +635,6 @@ def _relay_once(
     view: CompanionView,
     link: Any,
     *,
-    dwell: float,
-    shape: tuple[int, int],
     offset: tuple[float, float],
     caps: dict[str, bool],
     state: "_LoopState",
@@ -616,6 +645,7 @@ def _relay_once(
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
     frame: Any = None,
+    calibration: Any = None,
 ) -> tuple[bool, bool]:
     """One poll-and-execute pass. Returns ``(still relaying, caps unheard)``.
 
@@ -664,9 +694,11 @@ def _relay_once(
             continue
         _publish_busy(view, row)
         try:
-            _run_one(microscope, view, link, row, dwell=dwell, shape=shape,
+            _run_one(microscope, view, link, row, dwell=state.scan_dwell,
+                     shape=state.scan_shape,
                      offset=offset, caps=caps, state=state, sample_id=sample_id,
-                     data_root=data_root, frame=frame, budget=budget, t0=t0)
+                     data_root=data_root, frame=frame, budget=budget, t0=t0,
+                     calibration=calibration)
         finally:
             _clear_busy(view)
     return True, caps_unheard
@@ -689,6 +721,30 @@ def _publish_live(
         view.publish_state("live", on=bool(on))
     else:
         view.publish_state("live", on=bool(on), reason=reason)
+
+
+def _publish_scan(view: CompanionView, state: "_LoopState") -> None:
+    view.publish_state(
+        "scan",
+        dwell_us=float(state.scan_dwell) * 1e6,
+        size=int(state.scan_shape[0]),
+    )
+
+
+def _publish_teach_model(view: CompanionView, state: "_LoopState") -> None:
+    teach = state.teach
+    if teach is None:
+        return
+    view.publish_state(
+        "teach_model",
+        run_id=teach["run_id"],
+        n_anchors=int(teach["n_anchors"]),
+        alpha_min_deg=float(teach["alpha_min_deg"]),
+        alpha_max_deg=float(teach["alpha_max_deg"]),
+        direction=teach["direction"],
+        taught_at=float(teach["taught_at"]),
+        mag_kx=teach["mag_kx"],
+    )
 
 
 def _busy_reason(exc: BaseException) -> str:
@@ -765,7 +821,14 @@ def _expected_seconds(kind: str, params: dict[str, Any]) -> Optional[float]:
             dwell = float(DEFAULT_POINT_EDS_DWELL_S if dwell is None else dwell)
             points = params.get("x_px")
             return dwell * len(points if isinstance(points, list) else ())
-    except (TypeError, ValueError):
+        if kind == "teach_pass":
+            anchors = len(teach_alphas_deg(params))
+            autofocus = params.get("autofocus")
+            per_anchor = TEACH_SETTLE_S + TEACH_FRAME_S
+            if autofocus is None or bool(autofocus):
+                per_anchor += TEACH_AUTOFOCUS_S
+            return anchors * per_anchor
+    except (TypeError, ValueError, KeyError):
         return None
     return None
 
@@ -799,6 +862,7 @@ def _run_one(
     frame: Any = None,
     budget: Optional[float] = None,
     t0: Optional[float] = None,
+    calibration: Any = None,
 ) -> None:
     """Execute one command row and report the outcome.
 
@@ -820,6 +884,7 @@ def _run_one(
             microscope, view, link, row, dwell=dwell, shape=shape,
             offset=offset, caps=caps, state=state, sample_id=sample_id,
             data_root=data_root, frame=frame, budget=budget, t0=t0,
+            calibration=calibration,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -867,6 +932,7 @@ def _dispatch(
     frame: Any = None,
     budget: Optional[float] = None,
     t0: Optional[float] = None,
+    calibration: Any = None,
 ) -> tuple[str, Optional[str]]:
     """Map one command row onto microscope calls. Raises on instrument errors;
     the caller turns those into ``status: 'error'`` — except
@@ -888,8 +954,8 @@ def _dispatch(
     if kind not in ("move_stage_by", "move_stage_z", "change_defocus",
                     "add_beam_shift", "acquire_frame", "point_eds", "eds_map",
                     "detect_blobs", "point_study",
-                    "set_blank", "set_live", "restore_bookmark",
-                    "tilt_series", "abort_workflow"):
+                    "set_blank", "set_live", "set_scan", "restore_bookmark",
+                    "tilt_series", "teach_pass", "abort_workflow"):
         return "rejected", f"unknown command kind {kind!r}"
     bad = validate_params(str(kind), params)
     if bad is not None:
@@ -957,6 +1023,14 @@ def _dispatch(
         return _tilt_series_on_request(
             microscope, view, link, params, dwell=dwell, shape=shape,
             offset=offset, caps=caps, state=state, sample_id=sample_id,
+            data_root=data_root, calibration=calibration,
+        )
+    elif kind == "teach_pass":
+        if not caps.get("tilt_series"):
+            return "rejected", "this microscope client cannot tilt and image"
+        return _teach_pass_on_request(
+            microscope, view, link, params, dwell=dwell, shape=shape,
+            offset=offset, caps=caps, state=state, sample_id=sample_id,
             data_root=data_root,
         )
     elif kind == "abort_workflow":
@@ -968,6 +1042,8 @@ def _dispatch(
         state.blanked = bool(params["on"])
     elif kind == "set_live":
         _set_live(microscope, params, caps=caps, state=state)
+    elif kind == "set_scan":
+        return _set_scan(view, params, state=state)
     elif kind == "restore_bookmark":
         return _restore_bookmark(microscope, params)
     return "done", None
@@ -1479,6 +1555,7 @@ def _tilt_series_on_request(
     state: "_LoopState",
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    calibration: Any = None,
 ) -> tuple[str, Optional[str]]:
     """One tracked tilt series, archived as a run; blocks the loop throughout.
 
@@ -1492,12 +1569,19 @@ def _tilt_series_on_request(
     """
     if sample_id is None:
         return "rejected", TILT_SERIES_NEEDS_SAMPLE_ID_REASON
-    state.live = False
-    state.busy = None
     alphas_deg = tilt_alphas_deg(params)
     total = len(alphas_deg)
+    model = None
+    if bool(params.get("use_teach")):
+        model, refusal = _teach_model_for(state, view, alphas_deg)
+        if refusal is not None:
+            return "rejected", refusal
+    state.live = False
+    state.busy = None
     dwell_us = params.get("dwell_us")
     seconds = dwell if dwell_us is None else float(dwell_us) * 1e-6
+    af_dwell_us = params.get("af_dwell_us")
+    af_seconds = None if af_dwell_us is None else float(af_dwell_us) * 1e-6
     autofocus = params.get("autofocus")
     autofocus = True if autofocus is None else bool(autofocus)
     note = params.get("note")
@@ -1571,8 +1655,12 @@ def _tilt_series_on_request(
             dwell=seconds,
             shape=shape,
             offset=offset,
-            use_live_scan=isinstance(microscope, LiveScannable),
+            use_live_scan=False,
+            calibration=calibration,
+            model=model,
+            stage_feedforward=model is not None,
             autofocus=autofocus,
+            af_dwell=af_seconds,
             data_root=data_root,
             run_id=run_id,
             live=view,
@@ -1611,6 +1699,190 @@ def _tilt_series_on_request(
             f"aborted at tilt {frames}/{total} — archived as run {run_id}"
         )
     return "done", f"archived as run {run_id}"
+
+
+def _tilt_direction(alphas_deg: list[float]) -> str:
+    return "up" if alphas_deg[-1] >= alphas_deg[0] else "down"
+
+
+def _mag_kx(view: Any) -> Optional[float]:
+    try:
+        mag = getattr(view, "mag_kx", None)
+        return None if mag is None else float(mag)
+    except (TypeError, ValueError):
+        return None
+
+
+def _teach_model_for(
+    state: "_LoopState", view: Any, alphas_deg: list[float]
+) -> tuple[Any, Optional[str]]:
+    """The retained teach model, or the reason a taught series must refuse.
+
+    Three gates, all cheap and all before anything moves: a model must exist,
+    the requested sweep must run in the taught direction (the hysteresis a
+    teach pass measures is one-directional), and the magnification must be
+    within 10% of the taught one (the anchors' pixel scale is meaningless at
+    a different mag). Refusing here costs a sentence; refusing mid-series
+    costs a sample.
+    """
+    teach = state.teach
+    if teach is None:
+        return None, NO_TEACH_MODEL_REASON
+    direction = _tilt_direction(alphas_deg)
+    if direction != teach["direction"]:
+        return None, (
+            f"the teach pass ran {teach['direction']}wards and this series runs "
+            f"{direction}wards — the stage hysteresis a teach pass measures is "
+            "direction-specific, so re-teach in the acquisition direction"
+        )
+    taught_mag = teach.get("mag_kx")
+    mag_now = _mag_kx(view)
+    if taught_mag is not None and mag_now is not None and taught_mag > 0.0:
+        if abs(mag_now - taught_mag) > TEACH_MAG_TOLERANCE * taught_mag:
+            return None, (
+                f"the teach pass was taught at {taught_mag:g} kx and the scope "
+                f"is at {mag_now:g} kx — the taught positions no longer "
+                "describe this field of view, so re-teach at this "
+                "magnification"
+            )
+    return teach["model"], None
+
+
+def _teach_pass_on_request(
+    microscope: Any,
+    view: CompanionView,
+    link: KernelRelay,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+) -> tuple[str, Optional[str]]:
+    """One automated teach pass, then the model is retained for use_teach.
+
+    Publishes ``teach`` state three times per anchor — tilt-start, settled,
+    landed — because settle plus autofocus plus a frame can outlast the 15 s
+    publisher timeout, and an anchor boundary is too coarse a heartbeat. An
+    abort archives the partial pass but discards its model: a model missing
+    the range's far end clamps there, and clamped feed-forward drives the
+    stage confidently to the wrong place.
+    """
+    if sample_id is None:
+        return "rejected", TEACH_PASS_NEEDS_SAMPLE_ID_REASON
+    state.live = False
+    state.busy = None
+    alphas_deg = teach_alphas_deg(params)
+    total = len(alphas_deg)
+    dwell_us = params.get("dwell_us")
+    seconds = dwell if dwell_us is None else float(dwell_us) * 1e-6
+    af_dwell_us = params.get("af_dwell_us")
+    af_seconds = seconds if af_dwell_us is None else float(af_dwell_us) * 1e-6
+    autofocus = params.get("autofocus")
+    autofocus = True if autofocus is None else bool(autofocus)
+    note = params.get("note")
+    note = note if isinstance(note, str) and note.strip() else None
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    progress = {"done": 0}
+
+    def publish(status: str, alpha_deg: Optional[float]) -> None:
+        view.publish_state(
+            "teach",
+            status=status,
+            i=progress["done"],
+            n=total,
+            alpha_deg=alpha_deg,
+            run_id=run_id,
+        )
+
+    def on_anchor(i: int, _n: int, alpha_rad: float, _pos: Any) -> None:
+        progress["done"] = int(i) + 1
+        publish("running", float(np.rad2deg(alpha_rad)))
+
+    def on_settled(_i: int, _n: int, alpha_rad: float) -> None:
+        publish("running", float(np.rad2deg(alpha_rad)))
+
+    def should_stop() -> bool:
+        publish("running", alphas_deg[min(progress["done"], total - 1)])
+        if getattr(link, "displaced", False):
+            return False
+        try:
+            rows = link.poll(0.0)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 — an injected relay may be anything
+            return False
+        stop = False
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            if row.get("kind") == "abort_workflow":
+                _report(
+                    link, row, "done",
+                    f"teach pass aborted at anchor {progress['done']}/{total}",
+                )
+                stop = True
+            else:
+                _report(link, row, "rejected", WORKFLOW_RUNNING_REASON)
+        return stop
+
+    publish("running", float(alphas_deg[0]))
+    try:
+        from ..experiments.tomography import run_teach_pass
+
+        model, result = run_teach_pass(
+            microscope,
+            sample_id=sample_id,
+            note=note,
+            teach_alphas_rad=[float(np.deg2rad(a)) for a in alphas_deg],
+            dwell=seconds,
+            shape=shape,
+            offset=offset,
+            af_dwell=af_seconds,
+            autofocus=autofocus,
+            data_root=data_root,
+            run_id=run_id,
+            live=view,
+            should_stop=should_stop,
+            on_settled=on_settled,
+            on_anchor=on_anchor,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except TypeError as exc:
+        publish("error", None)
+        return "rejected", str(exc)
+    except BaseException:
+        publish("error", None)
+        _blank_quietly(microscope, caps, state)
+        raise
+    _blank(microscope, caps, state)
+    anchors = len(result.anchors)
+    progress["done"] = anchors
+    publish("aborted" if result.aborted else "done", None)
+    if result.aborted:
+        return "done", (
+            f"aborted at anchor {anchors}/{total} — archived as run {run_id}, "
+            "and the partial model was discarded"
+        )
+    state.teach = {
+        "model": model,
+        "run_id": run_id,
+        "n_anchors": anchors,
+        "alpha_min_deg": float(min(alphas_deg)),
+        "alpha_max_deg": float(max(alphas_deg)),
+        "direction": _tilt_direction(alphas_deg),
+        "taught_at": time.time(),
+        "mag_kx": _mag_kx(view),
+    }
+    _publish_teach_model(view, state)
+    return "done", f"taught {anchors} anchors — archived as run {run_id}"
 
 
 def _beam_position_m(frame: Any, x_px: float, y_px: float) -> tuple[float, float]:
@@ -1688,6 +1960,26 @@ def _set_live(
     else:
         state.live = False
         _blank(microscope, caps, state)
+
+
+def _set_scan(
+    view: CompanionView,
+    params: dict[str, Any],
+    *,
+    state: "_LoopState",
+) -> tuple[str, Optional[str]]:
+    dwell_us = params.get("dwell_us")
+    if dwell_us is not None:
+        state.scan_dwell = float(dwell_us) * 1e-6
+        view.dwell_us = float(dwell_us)
+    size = params.get("size")
+    if size is not None:
+        state.scan_shape = (int(size), int(size))
+    _publish_scan(view, state)
+    return "done", (
+        f"live view now {state.scan_dwell * 1e6:g} µs · "
+        f"{state.scan_shape[0]}×{state.scan_shape[1]}"
+    )
 
 
 def _restore_bookmark(

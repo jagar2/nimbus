@@ -371,6 +371,11 @@ export function acquireFrame(): void {
   void postCommand('acquire_frame', acquisitionParams());
 }
 
+export function applyScanToLiveView(): void {
+  if (!allowAcquire()) return;
+  void postCommand('set_scan', acquisitionParams());
+}
+
 /**
  * Blanking only ever removes dose from the sample, so the companion exempts it
  * from the staleness veto and so do we: an operator who wants the beam off a

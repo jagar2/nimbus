@@ -1,5 +1,6 @@
 from .tilt_series import TiltAcquisition, TiltSeriesResult, run_tilt_series
 from .tracked_tilt_series import (
+    AnchorReview,
     RecenterModel,
     RecenterSample,
     TeachResult,
@@ -18,6 +19,7 @@ __all__ = [
     "run_teach_pass",
     "teach_recenter",
     "TeachResult",
+    "AnchorReview",
     "RecenterModel",
     "RecenterSample",
     "TrackedAcquisition",

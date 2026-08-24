@@ -65,8 +65,10 @@ COMMAND_KINDS = (
     "point_study",
     "set_blank",
     "set_live",
+    "set_scan",
     "restore_bookmark",
     "tilt_series",
+    "teach_pass",
     "abort_workflow",
 )
 CAPABILITY_FOR: dict[str, str] = {
@@ -76,6 +78,7 @@ CAPABILITY_FOR: dict[str, str] = {
     "detect_blobs": "detect_blobs",
     "point_study": "point_study",
     "tilt_series": "tilt_series",
+    "teach_pass": "tilt_series",
 }
 
 # Numeric parameters per kind: (required, optional). Anything else a caller
@@ -99,6 +102,7 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "point_study": ((), ("eds_dwell_s",)),
     "set_blank": ((), ()),
     "set_live": ((), ()),
+    "set_scan": ((), ("dwell_us", "size")),
     # The pose is *not* required here: at intake the browser has only sent a
     # ``bookmark_id`` and the companion has not resolved it yet. Once it has,
     # every axis it embedded is checked field by field — see
@@ -107,7 +111,11 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "restore_bookmark": ((), ()),
     "tilt_series": (
         ("alpha_start_deg", "alpha_end_deg", "alpha_step_deg"),
-        ("dwell_us",),
+        ("dwell_us", "af_dwell_us"),
+    ),
+    "teach_pass": (
+        ("alpha_start_deg", "alpha_end_deg", "anchor_step_deg"),
+        ("dwell_us", "af_dwell_us"),
     ),
     "abort_workflow": ((), ()),
 }
@@ -156,10 +164,14 @@ ALPHA_DEG_RANGE = (-80.0, 80.0)
 ALPHA_STEP_DEG_RANGE = (0.1, 15.0)
 MAX_TILTS = 401
 
+ANCHOR_STEP_DEG_RANGE = (1.0, 20.0)
+MAX_ANCHORS = 81
+
 # ``move_stage_by`` with no axis at all is not a move; rejecting it here is
 # cheaper than a round trip that does nothing.
 ANY_OF_PARAMS: dict[str, tuple[str, ...]] = {
     "move_stage_by": ("dx_m", "dy_m", "dz_m"),
+    "set_scan": ("dwell_us", "size"),
 }
 
 # Longest string the companion will store and replay: reasons and string
@@ -198,7 +210,8 @@ KERNEL_LOST_REASON = (
 # ``abort_workflow`` is the strongest case of all: a running series pauses
 # the live loop, so the view is stale precisely when aborting matters most.
 STALE_EXEMPT = (
-    "acquire_frame", "detect_blobs", "set_blank", "set_live", "abort_workflow",
+    "acquire_frame", "detect_blobs", "set_blank", "set_live", "set_scan",
+    "abort_workflow",
 )
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
@@ -247,6 +260,34 @@ def is_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
+def dwell_us_error(params: dict[str, Any], field: str = "dwell_us") -> Optional[str]:
+    if field not in params:
+        return None
+    low, high = DWELL_US_RANGE
+    if not (low <= float(params[field]) <= high):
+        return (
+            f"{field} must be between {low:g} and {high:g} µs, got "
+            f"{params[field]!r}"
+        )
+    return None
+
+
+def scan_settings_error(params: dict[str, Any]) -> Optional[str]:
+    bad = dwell_us_error(params)
+    if bad is not None:
+        return bad
+    if "size" in params:
+        size = params["size"]
+        if not isinstance(size, int) or isinstance(size, bool):
+            return f"size must be an integer, got {size!r}"
+        if size not in FRAME_SIZES:
+            return (
+                f"size must be one of {', '.join(str(n) for n in FRAME_SIZES)}, "
+                f"got {size!r}"
+            )
+    return None
+
+
 def validate_params(kind: str, params: Any) -> Optional[str]:
     """Why these parameters must not be executed, or ``None``.
 
@@ -282,25 +323,10 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             return "on is required"
         if not isinstance(params["on"], bool):
             return f"on must be true or false, got {params['on']!r}"
-    if kind in ("acquire_frame", "detect_blobs"):
-        # Both are optional overrides of the attend() loop's own settings;
-        # absent means "whatever the loop is already using".
-        if "dwell_us" in params:
-            low, high = DWELL_US_RANGE
-            if not (low <= float(params["dwell_us"]) <= high):
-                return (
-                    f"dwell_us must be between {low:g} and {high:g} µs, got "
-                    f"{params['dwell_us']!r}"
-                )
-        if "size" in params:
-            size = params["size"]
-            if not isinstance(size, int) or isinstance(size, bool):
-                return f"size must be an integer, got {size!r}"
-            if size not in FRAME_SIZES:
-                return (
-                    f"size must be one of {', '.join(str(n) for n in FRAME_SIZES)}, "
-                    f"got {size!r}"
-                )
+    if kind in ("acquire_frame", "detect_blobs", "set_scan"):
+        bad = scan_settings_error(params)
+        if bad is not None:
+            return bad
     if kind == "detect_blobs":
         for field, (low, high) in (
             ("min_sigma", BLOB_MIN_SIGMA_RANGE),
@@ -377,7 +403,7 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"{axis}0_px and {axis}1_px must be at least one pixel "
                     f"apart, got a span of {span:g}"
                 )
-    if kind == "tilt_series":
+    if kind in ("tilt_series", "teach_pass"):
         low, high = ALPHA_DEG_RANGE
         for field in ("alpha_start_deg", "alpha_end_deg"):
             if not (low <= float(params[field]) <= high):
@@ -385,12 +411,18 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"{field} must be between {low:g} and {high:g} deg, got "
                     f"{params[field]!r}"
                 )
-        step_low, step_high = ALPHA_STEP_DEG_RANGE
-        step = float(params["alpha_step_deg"])
+        step_field = (
+            "alpha_step_deg" if kind == "tilt_series" else "anchor_step_deg"
+        )
+        step_low, step_high = (
+            ALPHA_STEP_DEG_RANGE if kind == "tilt_series"
+            else ANCHOR_STEP_DEG_RANGE
+        )
+        step = float(params[step_field])
         if not (step_low <= step <= step_high):
             return (
-                f"alpha_step_deg must be between {step_low:g} and "
-                f"{step_high:g} deg, got {params['alpha_step_deg']!r}"
+                f"{step_field} must be between {step_low:g} and "
+                f"{step_high:g} deg, got {params[step_field]!r}"
             )
         span = abs(
             float(params["alpha_end_deg"]) - float(params["alpha_start_deg"])
@@ -400,23 +432,36 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 "alpha_start_deg and alpha_end_deg must differ, got "
                 f"{params['alpha_start_deg']!r} for both"
             )
-        count = len(tilt_alphas_deg(params))
-        if count > MAX_TILTS:
-            return (
-                f"that is {count} tilts, at most {MAX_TILTS} allowed — "
-                "widen alpha_step_deg or narrow the range"
-            )
-        if "dwell_us" in params:
-            low, high = DWELL_US_RANGE
-            if not (low <= float(params["dwell_us"]) <= high):
+        if kind == "tilt_series":
+            count = len(tilt_alphas_deg(params))
+            if count > MAX_TILTS:
                 return (
-                    f"dwell_us must be between {low:g} and {high:g} µs, got "
-                    f"{params['dwell_us']!r}"
+                    f"that is {count} tilts, at most {MAX_TILTS} allowed — "
+                    "widen alpha_step_deg or narrow the range"
                 )
+        else:
+            count = len(teach_alphas_deg(params))
+            if count > MAX_ANCHORS:
+                return (
+                    f"that is {count} anchors, at most {MAX_ANCHORS} allowed "
+                    "— widen anchor_step_deg or narrow the range"
+                )
+        for field in ("dwell_us", "af_dwell_us"):
+            bad = dwell_us_error(params, field)
+            if bad is not None:
+                return bad
         if "autofocus" in params and not isinstance(params["autofocus"], bool):
             return (
                 f"autofocus must be true or false, got {params['autofocus']!r}"
             )
+        if kind == "tilt_series":
+            if "use_teach" in params and not isinstance(
+                params["use_teach"], bool
+            ):
+                return (
+                    f"use_teach must be true or false, got "
+                    f"{params['use_teach']!r}"
+                )
     if kind == "restore_bookmark":
         bookmark_id = params.get("bookmark_id")
         if not isinstance(bookmark_id, str) or not bookmark_id.strip():
@@ -443,6 +488,16 @@ def tilt_alphas_deg(params: dict[str, Any]) -> list[float]:
     count = int(math.floor(abs(end - start) / step)) + 1
     direction = 1.0 if end >= start else -1.0
     return [start + direction * step * k for k in range(count)]
+
+
+def teach_alphas_deg(params: dict[str, Any]) -> list[float]:
+    return tilt_alphas_deg(
+        {
+            "alpha_start_deg": params["alpha_start_deg"],
+            "alpha_end_deg": params["alpha_end_deg"],
+            "alpha_step_deg": params["anchor_step_deg"],
+        }
+    )
 
 
 def normalize_roi(params: dict[str, Any]) -> tuple[float, float, float, float]:

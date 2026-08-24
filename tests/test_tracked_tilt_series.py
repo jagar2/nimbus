@@ -431,3 +431,235 @@ def test_teach_pass_writes_an_anchor_per_step_into_the_archive(tmp_path):
     assert [a["anchor_index"] for a in res.anchors] == [0, 1, 2]
     assert all(a["correlated"] is True for a in res.anchors[1:])
     assert all(a["measured_shift_m"] is not None for a in res.anchors[1:])
+
+
+# --- per-anchor operator review ------------------------------------------
+
+
+class _BlankableScope(_RecordingScope):
+    def __init__(self):
+        super().__init__()
+        self.blanked = False
+        self.blank_calls: list[str] = []
+        self.tick = 0
+
+    def get_beam_blanked(self):
+        self.blank_calls.append("get")
+        return self.blanked
+
+    def set_beam_blanked(self, blanked):
+        self.blanked = bool(blanked)
+        self.blank_calls.append("blank" if self.blanked else "unblank")
+        return self.blanked
+
+    def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
+        self.tick += 1
+        frame = super().acquire_haadf(dwell, shape, offset, park_beam_at)
+        return HAADFFrame(image=frame.image + float(self.tick),
+                          pixel_size_m=frame.pixel_size_m, unit=frame.unit)
+
+
+class _NoFocusScope:
+    """STEMImager + Tiltable only: the review has no focus to change."""
+
+    def __init__(self):
+        self.inner = _centered_scope(_BlankableScope)
+
+    def get_stage_position(self):
+        return self.inner.get_stage_position()
+
+    def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0, speed=None):
+        return self.inner.move_stage_by(dx=dx, dy=dy, dz=dz, da=da, db=db, speed=speed)
+
+    def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
+        return self.inner.acquire_haadf(dwell, shape, offset, park_beam_at)
+
+
+def _review_teach(m, review, **kwargs):
+    params = dict(sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40),
+                  dwell=1e-6, shape=(64, 64), settle_seconds=0.0, review=review)
+    params.update(kwargs)
+    return run_teach_pass(m, **params)
+
+
+def test_a_review_that_accepts_every_anchor_changes_nothing_but_the_bookkeeping():
+    m = _centered_scope(_BlankableScope)
+    seen: list[tuple[int, int, int]] = []
+
+    def review(ar):
+        seen.append((ar.anchor_index, ar.n_anchors, ar.attempt))
+        assert ar.focus_score > 0.0
+        assert ar.defocus_m == m.df
+        return ("accept",)
+
+    model, res = _review_teach(m, review)
+
+    assert [(0, 2, 1), (1, 2, 1)] == seen
+    assert len(model.samples) == len(res.anchors) == 2
+    assert res.aborted is False
+    assert all(a["review_attempts"] == 1 for a in res.anchors)
+    assert all(a["review_defocus_delta_m"] == 0.0 for a in res.anchors)
+    assert m.blanked is False
+
+
+def test_review_leaves_the_blanker_the_way_it_found_it():
+    m = _centered_scope(_BlankableScope)
+    m.blanked = True
+    _model, _res = _review_teach(m, lambda ar: ("accept",),
+                                 teach_alphas_rad=_teach_alphas(-60))
+    assert m.blanked is True
+    assert m.blank_calls == ["get", "blank", "blank"]
+
+
+def test_review_blanks_while_looking_and_unblanks_only_to_reacquire():
+    m = _centered_scope(_BlankableScope)
+
+    def review(ar):
+        return ("accept",) if ar.attempt == 2 else ("retake",)
+
+    _model, _res = _review_teach(m, review, teach_alphas_rad=_teach_alphas(-60))
+    assert m.blank_calls == ["get", "blank", "unblank", "blank", "unblank"]
+
+
+def test_a_nudge_moves_the_focus_and_shows_the_operator_the_new_frame():
+    m = _centered_scope(_BlankableScope)
+    start_df = m.df
+    attempts: list[tuple[int, float]] = []
+
+    def review(ar):
+        attempts.append((ar.attempt, ar.defocus_m))
+        return ("accept",) if ar.attempt == 2 else ("nudge", 12e-9)
+
+    _model, res = _review_teach(m, review, teach_alphas_rad=_teach_alphas(-60))
+
+    assert [a for a, _ in attempts] == [1, 2]
+    assert attempts[0][1] == start_df
+    assert np.isclose(attempts[1][1], start_df + 12e-9)
+    assert np.isclose(m.df, start_df + 12e-9)
+    assert res.anchors[0]["review_attempts"] == 2
+    assert np.isclose(res.anchors[0]["review_defocus_delta_m"], 12e-9)
+
+
+def test_a_nudge_on_a_scope_without_focus_control_names_what_is_missing():
+    m = _NoFocusScope()
+    assert not isinstance(m, FocusControl)
+    with pytest.raises(ValueError, match="FocusControl"):
+        _review_teach(m, lambda ar: ("nudge", 5e-9),
+                      teach_alphas_rad=_teach_alphas(-60))
+
+
+def test_an_unknown_decision_is_refused_by_name():
+    m = _centered_scope(_BlankableScope)
+    with pytest.raises(ValueError, match="polish"):
+        _review_teach(m, lambda ar: ("polish",),
+                      teach_alphas_rad=_teach_alphas(-60))
+
+
+def test_a_refocus_runs_autofocus_even_when_the_pass_was_started_without_it():
+    m = _centered_scope(_BlankableScope)
+    m.df = -200e-9
+    frames: list[float] = []
+
+    def review(ar):
+        frames.append(float(np.mean(ar.frame.image)))
+        return ("accept",) if ar.attempt == 2 else ("refocus",)
+
+    model, res = _review_teach(
+        m, review, teach_alphas_rad=_teach_alphas(-60), autofocus=False,
+        af_dwell=5e-7,
+        autofocus_kwargs=dict(coarse_half_range=200e-9, coarse_step=40e-9,
+                              fine_step=None),
+    )
+
+    assert len(frames) == 2 and frames[0] != frames[1]
+    assert abs(m.df - TRUE_FOCUS) < 60e-9
+    assert 5e-7 in m.dwells
+    assert res.anchors[0]["review_attempts"] == 2
+    assert model.samples[0].defocus_m is not None
+
+
+def test_a_retake_buys_one_more_frame_at_the_anchor_dwell_and_no_focus_change():
+    m = _centered_scope(_BlankableScope)
+    start_df = m.df
+
+    def review(ar):
+        return ("accept",) if ar.attempt == 3 else ("retake",)
+
+    _model, res = _review_teach(m, review, teach_alphas_rad=_teach_alphas(-60),
+                                dwell=4e-6)
+
+    assert m.dwells == [4e-6, 4e-6, 4e-6]
+    assert m.df == start_df
+    assert res.anchors[0]["review_attempts"] == 3
+    assert res.anchors[0]["review_defocus_delta_m"] == 0.0
+
+
+def test_an_aborting_review_stops_the_pass_without_recording_that_anchor(tmp_path):
+    m = _centered_scope(_BlankableScope)
+
+    def review(ar):
+        return ("abort",) if ar.anchor_index == 1 else ("accept",)
+
+    model, res = _review_teach(
+        m, review, teach_alphas_rad=_teach_alphas(-60, -40, -20),
+        data_root=tmp_path,
+    )
+
+    assert res.aborted is True
+    assert [a["anchor_index"] for a in res.anchors] == [0]
+    assert len(model.samples) == 1
+    assert m.blanked is False
+
+    runs = list((tmp_path / SAMPLE).iterdir())
+    manifest = json.loads((runs[0] / "run.json").read_text())
+    assert manifest["complete"] is False
+
+
+def test_the_next_anchor_correlates_against_the_accepted_frame():
+    """The frame the operator kept is the tracking reference; the rejected
+    first attempt must not be what the next anchor aligns to."""
+    m = _centered_scope(_BlankableScope)
+    references: list[float] = []
+
+    real_measure = None
+
+    import nimbus.experiments.tomography.tracked_tilt_series as mod
+
+    def spy(microscope, *, reference, **kwargs):
+        references.append(float(np.mean(reference.image)))
+        return real_measure(microscope, reference=reference, **kwargs)
+
+    real_measure = mod.measure_actual_displacement
+    mod.measure_actual_displacement = spy
+    accepted: list[float] = []
+    try:
+        def review(ar):
+            if ar.attempt == 2 or ar.anchor_index > 0:
+                accepted.append(float(np.mean(ar.frame.image)))
+                return ("accept",)
+            return ("retake",)
+
+        _model, _res = _review_teach(m, review,
+                                     teach_alphas_rad=_teach_alphas(-60, -40))
+    finally:
+        mod.measure_actual_displacement = real_measure
+
+    assert references and all(r == accepted[0] for r in references)
+
+
+def test_a_review_that_interrupts_propagates_and_archives_the_partial_pass(tmp_path):
+    m = _centered_scope(_BlankableScope)
+
+    def review(ar):
+        if ar.anchor_index == 1:
+            raise KeyboardInterrupt
+        return ("accept",)
+
+    with pytest.raises(KeyboardInterrupt):
+        _review_teach(m, review, teach_alphas_rad=_teach_alphas(-60, -40, -20),
+                      data_root=tmp_path)
+
+    assert m.blanked is False
+    runs = list((tmp_path / SAMPLE).iterdir())
+    manifest = json.loads((runs[0] / "run.json").read_text())
+    assert manifest["complete"] is False

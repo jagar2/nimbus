@@ -20,6 +20,7 @@ import {
   acquireFrame,
   acquireGateReason,
   acquireGateTooltip,
+  applyScanToLiveView,
   currentCustomNm,
   currentSteps,
   formatStep,
@@ -357,6 +358,19 @@ export default function DrivePad() {
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            className="btn acq-apply"
+            disabled={!canAcquire}
+            title={
+              acquireGate ??
+              'Retune the live view to this dwell and scan size — the settings above otherwise apply only to the next frame you take'
+            }
+            onClick={applyScanToLiveView}
+          >
+            Apply to live view
+          </button>
         </div>
 
         {/* Blank and acquire sit behind the *acquire* gate, not the movement
