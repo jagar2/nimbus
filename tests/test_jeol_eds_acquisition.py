@@ -345,11 +345,13 @@ def test_the_survey_comes_back_with_the_spectrum(monkeypatch):
     assert list(counts) == [1, 2, 3, 4]
     assert counts.ndim == 1
     assert survey.shape == (512, 512)
-    # The MDP reports its own PixelsPerMeter — 5120 at a 1024 raster, the same
-    # 4 um field the TEM detector reports as 2560 at 512. Reading the TEM's
-    # value for an MDP frame would scale the survey by the ratio of the two
-    # rasters, which is a plausible-looking wrong scale bar.
-    assert pixel_size == 3.90625e-9
+    # No scale on an MDP survey. A TEM raster and an MDP raster of the same
+    # field gave scale bars of 1 um and 2 nm on 2026-08-24, so
+    # 1/(ppm x magnification) - exact on the TEM detector - is wrong by ~500x
+    # here. Absent beats wrong: the survey is archived inside every point EDS,
+    # and a scale out by hundreds looks authoritative and cannot be detected
+    # by a later reader.
+    assert pixel_size is None
 
 
 def test_the_mdp_is_held_during_the_acquisition_and_released_after(monkeypatch):
