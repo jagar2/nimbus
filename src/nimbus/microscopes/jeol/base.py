@@ -32,6 +32,11 @@ from typing import Any
 import numpy as np
 
 from ...metadata.fields import empty_state
+from ..capabilities import (
+    CapabilityUnavailableError,
+    has_capability,
+    require_capability,
+)
 from ..transport import Transport
 from ..types import (
     EDSMap,
@@ -72,12 +77,17 @@ def s_to_us(value: float) -> float:
     return float(value) * _US_PER_S
 
 
-class CapabilityUnavailableError(RuntimeError):
-    """The instrument declared it cannot do what was asked.
-
-    Raised at the point of asking rather than at the point of failing, so an
-    operator finds out before an acquisition has spent specimen exposure on it.
-    """
+__all__ = [
+    "CapabilityUnavailableError",
+    "GunMismatchError",
+    "JEOLMicroscopeBase",
+    "deg_to_rad",
+    "m_to_nm",
+    "nm_to_m",
+    "rad_to_deg",
+    "s_to_us",
+    "us_to_s",
+]
 
 
 class GunMismatchError(RuntimeError):
@@ -164,36 +174,12 @@ class JEOLMicroscopeBase:
     # --- transport ------------------------------------------------------
 
     def has_capability(self, name: str) -> bool | None:
-        """Whether the instrument declared ``name``.
-
-        ``True``, ``False``, or **``None`` for "could not be determined"** —
-        which is a different claim from absent and must not collapse into it.
-        A server too old to declare anything returns ``None`` for everything,
-        so nothing that predates this negotiation starts refusing.
-        """
-        return getattr(self, "declared_capabilities", {}).get(name)
+        """See :func:`nimbus.microscopes.capabilities.has_capability`."""
+        return has_capability(self, name)
 
     def require_capability(self, name: str, what_for: str) -> None:
-        """Refuse now if the instrument has said it cannot do this.
-
-        Refuses only on a declared **False**. Unknown proceeds: a capability
-        probe that failed is not evidence of absent hardware, and blocking an
-        acquisition because a check errored would be worse than the silence
-        this replaces.
-
-        The point is *when* it fails. "EDS detector is not ready" arrived after
-        the beam had been taken and a survey rastered; asked at connect it
-        costs nothing and the operator can go and insert it.
-        """
-        declared = self.has_capability(name)
-        if declared is False:
-            reason = getattr(self, "undetermined_capabilities", {}).get(name)
-            raise CapabilityUnavailableError(
-                f"this instrument reports no {name!r}, which {what_for} "
-                f"requires. Refusing before the beam is touched"
-                + (f" ({reason})" if reason else "")
-                + "."
-            )
+        """See :func:`nimbus.microscopes.capabilities.require_capability`."""
+        require_capability(self, name, what_for)
 
     def acquire_eds_map(
         self,

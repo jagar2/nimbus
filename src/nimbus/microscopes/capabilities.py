@@ -12,6 +12,48 @@ from .types import (
 )
 
 
+class CapabilityUnavailableError(RuntimeError):
+    """The instrument declared it cannot do what was asked.
+
+    Raised at the point of asking rather than at the point of failing, so an
+    operator finds out before an acquisition has spent specimen exposure on it.
+    """
+
+
+def has_capability(microscope: object, name: str) -> bool | None:
+    """Whether the instrument declared ``name``.
+
+    ``True``, ``False``, or **``None`` for "could not be determined"** —
+    which is a different claim from absent and must not collapse into it.
+    A server too old to declare anything returns ``None`` for everything,
+    so nothing that predates this negotiation starts refusing.
+    """
+    return getattr(microscope, "declared_capabilities", {}).get(name)
+
+
+def require_capability(microscope: object, name: str, what_for: str) -> None:
+    """Refuse now if the instrument has said it cannot do this.
+
+    Refuses only on a declared **False**. Unknown proceeds: a capability
+    probe that failed is not evidence of absent hardware, and blocking an
+    acquisition because a check errored would be worse than the silence
+    this replaces.
+
+    The point is *when* it fails. "EDS detector is not ready" arrived after
+    the beam had been taken and a survey rastered; asked at connect it
+    costs nothing and the operator can go and insert it.
+    """
+    declared = has_capability(microscope, name)
+    if declared is False:
+        reason = getattr(microscope, "undetermined_capabilities", {}).get(name)
+        raise CapabilityUnavailableError(
+            f"this instrument reports no {name!r}, which {what_for} "
+            f"requires. Refusing before the beam is touched"
+            + (f" ({reason})" if reason else "")
+            + "."
+        )
+
+
 @runtime_checkable
 class STEMImager(Protocol):
     def acquire_haadf(

@@ -14,8 +14,12 @@ from __future__ import annotations
 
 import pytest
 
+from nimbus.microscopes.capabilities import (
+    CapabilityUnavailableError,
+    has_capability,
+    require_capability,
+)
 from nimbus.microscopes.jeol import F200Microscope
-from nimbus.microscopes.jeol.base import CapabilityUnavailableError
 
 
 class _Transport:
@@ -141,6 +145,46 @@ def test_a_fully_equipped_instrument_is_not_blocked():
     # honest one about no data rather than a capability refusal.
     with pytest.raises(RuntimeError, match="no data|returned no"):
         scope.acquire_haadf_mdp(dwell=3e-5)
+
+
+def test_the_shared_functions_answer_for_any_object_not_just_jeol():
+    class _Scope:
+        declared_capabilities = {"beam_shift": False, "eds": True}
+        undetermined_capabilities = {"beam_shift": "no Illumination.Shift"}
+
+    scope = _Scope()
+    assert has_capability(scope, "eds") is True
+    assert has_capability(scope, "beam_shift") is False
+    assert has_capability(scope, "never_probed") is None
+
+    require_capability(scope, "eds", "point EDS")
+    require_capability(scope, "never_probed", "point EDS")
+
+    with pytest.raises(CapabilityUnavailableError) as excinfo:
+        require_capability(scope, "beam_shift", "beam-shift calibration")
+    assert "beam-shift calibration" in str(excinfo.value)
+    assert "no Illumination.Shift" in str(excinfo.value)
+
+
+def test_an_object_that_declares_nothing_at_all_is_unknown_not_absent():
+    assert has_capability(object(), "eds") is None
+    require_capability(object(), "eds", "point EDS")
+
+
+def test_the_jeol_methods_are_the_shared_functions():
+    scope = _scope(capabilities={"eds": False})
+
+    assert scope.has_capability("eds") is has_capability(scope, "eds")
+    with pytest.raises(CapabilityUnavailableError):
+        require_capability(scope, "eds", "point EDS")
+
+
+def test_the_error_is_the_same_class_from_either_import_path():
+    from nimbus.microscopes.jeol.base import (
+        CapabilityUnavailableError as FromJEOL,
+    )
+
+    assert FromJEOL is CapabilityUnavailableError
 
 
 def test_structural_checks_still_pass_where_they_always_did():
