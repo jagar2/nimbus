@@ -463,3 +463,213 @@ def run_tracked_tilt_series(
                     on_tilt(len(result.acquisitions), float(pos.alpha))
 
     return result
+
+
+@dataclass(slots=True)
+class TeachResult:
+    aborted: bool = False
+    anchors: list[dict] = field(default_factory=list)
+
+
+def _correlation_gate(frame: HAADFFrame, correlation_max_m: Optional[float]) -> float:
+    if correlation_max_m is not None:
+        return float(correlation_max_m)
+    return 0.25 * float(min(frame.image.shape)) * float(frame.pixel_size_m)
+
+
+def run_teach_pass(
+    microscope,
+    *,
+    sample_id: str,
+    teach_alphas_rad: Sequence[float],
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float] = (0.0, 0.0),
+    af_dwell: Optional[float] = None,
+    settle_seconds: float = 2.0,
+    tilt_speed: Optional[float] = 0.05,
+    autofocus: bool = False,
+    autofocus_kwargs: Optional[dict] = None,
+    correlation_max_m: Optional[float] = None,
+    recenter_iters: int = 2,
+    data_root: Optional[str] = None,
+    run_id: Optional[str] = None,
+    note: Optional[str] = None,
+    live: Optional[LiveView] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    on_anchor: Optional[Callable[[int, int, float, StagePosition], None]] = None,
+) -> tuple[RecenterModel, TeachResult]:
+    validate_sample_id(sample_id)
+    _require(microscope, False, autofocus)
+
+    alphas = [float(a) for a in teach_alphas_rad]
+    n = len(alphas)
+    af_dwell = float(af_dwell) if af_dwell is not None else float(dwell)
+    autofocus_kwargs = dict(autofocus_kwargs or {})
+
+    model = RecenterModel()
+    result = TeachResult()
+
+    prev_frame: Optional[HAADFFrame] = None
+    running_df: Optional[float] = None
+
+    opening_snapshot = acquisition_metadata(
+        microscope,
+        sample_id=sample_id,
+        note=note,
+        parameters={"teach_anchors": n},
+    )
+
+    with archived_run(
+        "teach_pass",
+        sample_id=sample_id,
+        run_id=run_id,
+        data_root=data_root,
+    ) as run_files:
+        sink = run_files.sink
+
+        with run_context(
+            "teach_pass",
+            sink=sink,
+            snapshot=opening_snapshot,
+            run_id=run_files.run_id or run_id,
+            sample_id=sample_id,
+            steps=n,
+        ) as run:
+            for i, target in enumerate(alphas):
+                if should_stop is not None and should_stop():
+                    result.aborted = True
+                    if sink is not None and hasattr(sink, "mark_incomplete"):
+                        sink.mark_incomplete()
+                    break
+
+                cur = microscope.get_stage_position()
+                da = target - float(cur.alpha)
+                if da != 0.0:
+                    microscope.move_stage_by(da=da, speed=tilt_speed)
+                if settle_seconds > 0:
+                    time.sleep(float(settle_seconds))
+
+                af_result: Optional[AutofocusResult] = None
+                if autofocus:
+                    af_result = autofocus_variance(
+                        microscope,
+                        dwell=af_dwell,
+                        shape=shape,
+                        offset=offset,
+                        center_defocus=running_df,
+                        **autofocus_kwargs,
+                    )
+                    running_df = float(af_result.best_defocus)
+
+                measured: Optional[tuple[float, float]] = None
+                correlated: Optional[bool] = None
+                if prev_frame is not None:
+                    for it in range(max(1, int(recenter_iters))):
+                        dx, dy, probe = measure_actual_displacement(
+                            microscope,
+                            reference=prev_frame,
+                            dwell=dwell,
+                            shape=shape,
+                            offset=offset,
+                        )
+                        magnitude = float(np.hypot(dx, dy))
+                        gate = _correlation_gate(probe, correlation_max_m)
+                        if it == 0:
+                            measured = (float(dx), float(dy))
+                            correlated = magnitude <= gate
+                        if magnitude > gate:
+                            print(
+                                f"  [warn] anchor {i + 1}/{n} correlates at "
+                                f"{magnitude * 1e9:.0f} nm, beyond the "
+                                f"{gate * 1e9:.0f} nm gate — leaving the stage alone."
+                            )
+                            break
+                        microscope.move_stage_by(dx=-float(dx), dy=-float(dy))
+
+                frame = with_retries(
+                    lambda: microscope.acquire_haadf(dwell, shape, offset),
+                    on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
+                )
+
+                pos = microscope.get_stage_position()
+                run.log.step(i, alpha_rad=float(pos.alpha))
+
+                model.samples.append(
+                    RecenterSample(
+                        alpha_rad=float(pos.alpha),
+                        x_m=float(pos.x),
+                        y_m=float(pos.y),
+                        defocus_m=running_df,
+                    )
+                )
+                anchor = {
+                    "anchor_index": int(i),
+                    "alpha_rad": float(pos.alpha),
+                    "stage_x_m": float(pos.x),
+                    "stage_y_m": float(pos.y),
+                    "stage_z_m": float(pos.z),
+                    "defocus_m": None if running_df is None else float(running_df),
+                    "measured_shift_m": (
+                        None if measured is None
+                        else [float(measured[0]), float(measured[1])]
+                    ),
+                    "correlated": correlated,
+                }
+                result.anchors.append(anchor)
+
+                if live is not None:
+                    live.update(
+                        frame.image,
+                        title=f"teach {i + 1}/{n}",
+                        info=f"α={np.rad2deg(float(pos.alpha)):+.1f}°",
+                    )
+
+                step_metadata = acquisition_metadata(
+                    microscope,
+                    sample_id=sample_id,
+                    note=note,
+                    parameters={
+                        "anchor_index": int(i),
+                        "alpha_radians": float(pos.alpha),
+                        "alpha_degrees": float(np.rad2deg(pos.alpha)),
+                        "stage_x_m": float(pos.x),
+                        "stage_y_m": float(pos.y),
+                        "stage_z_m": float(pos.z),
+                        "haadf_dwell_s": float(dwell),
+                        "autofocus_dwell_s": float(af_dwell) if autofocus else None,
+                        "defocus_m": None if running_df is None else float(running_df),
+                        "measured_shift_m": anchor["measured_shift_m"],
+                        "correlated": correlated,
+                        "mode": "teach_pass",
+                    },
+                )
+
+                print(
+                    f"[teach {i + 1}/{n}] alpha={np.rad2deg(pos.alpha):+.2f} deg"
+                    f"  x={pos.x * 1e9:+.0f} nm  y={pos.y * 1e9:+.0f} nm"
+                    f"{'' if running_df is None else f'  df={running_df * 1e9:+.0f} nm'}"
+                    f"{'' if correlated is not False else '  [uncorrelated]'}"
+                )
+
+                run_files.offer_preview(frame.image, frame.pixel_size_m)
+
+                if sink is not None:
+                    sink.append(
+                        i,
+                        {
+                            "haadf": frame,
+                            "metadata": step_metadata,
+                            "_filename": (
+                                f"teach_{i:03d}"
+                                f"_alpha{np.rad2deg(pos.alpha):+06.2f}deg"
+                            ),
+                        },
+                    )
+
+                prev_frame = frame
+                run.step_done()
+                if on_anchor is not None:
+                    on_anchor(i, n, float(pos.alpha), pos)
+
+    return model, result
