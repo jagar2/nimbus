@@ -924,7 +924,7 @@ class JEOLControl:
     _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
 
 
-    def _pixel_size_m(self, shape, det=None):
+    def _pixel_size_m(self, shape, det=None, samples_per_field=1):
         """Metres per scan pixel, or None if it cannot be established.
 
         Derived from ``OutputImageInformation.PixelsPerMeter`` and the
@@ -1044,7 +1044,10 @@ class JEOLControl:
             )
             return None
 
-        pixel_size = 1.0 / (horizontal * magnification)
+        # ``samples_per_field`` is 1 where PixelsPerMeter counts raster pixels
+        # — the TEM detector — and the raster width where it counts the field,
+        # which is what the MDP reports. See _mdp_raster.
+        pixel_size = float(samples_per_field) / (horizontal * magnification)
         low, high = self._PIXEL_SIZE_BOUNDS_M
         if not (low < pixel_size < high):
             print(
@@ -1558,28 +1561,34 @@ class JEOLControl:
         # Read after the area is set, and from the MDP's own detector:
         # PixelsPerMeter is reported alongside the ImageSize it describes, and
         # the two controllers raster at different sizes.
-        # NO PIXEL SIZE FOR THE MDP RASTER, ON PURPOSE.
+        # THE MDP REPORTS PixelsPerMeter PER FIELD, NOT PER RASTER PIXEL.
         #
-        # Measured 2026-08-24: a TEM raster and an MDP raster of the SAME field
-        # produced scale bars of 1 um and 2 nm — the MDP's roughly 500x too
-        # small. So 1/(PixelsPerMeter x magnification), which reproduces
-        # FEMTUS's own calibration exactly on the TEM detector at two
-        # magnifications, does not describe this controller. It was applied
-        # here because the field has the same name, which is not a reason.
+        # Measured 2026-08-24 by acquiring one field through both controllers.
+        # They showed the same field; the scale bars differed by exactly the
+        # raster width:
         #
-        # Reported absent rather than wrong. An MDP survey is archived inside
-        # every point EDS and every map, and a scale bar that is out by a factor
-        # of hundreds is worse than none at all: it is wrong in a way that looks
-        # authoritative and that no later reader could detect. The writer
-        # already omits the spatial axis when there is no pixel size.
-        raw = self._pixel_size_m((rows, cols), det=det)
-        print(
-            "[INFO] MDP raster: 1/(ppm x mag) would give %r m/px, NOT reported "
-            "— that formula is validated for the TEM detector and measured "
-            "wrong by ~500x on this controller. The MDP scan needs its own "
-            "calibration." % (raw,)
+        #     TEM  512 px, mag 30000  ->  ppm    2560,  1.302e-08 m/px
+        #     MDP  512 px, mag 30000  ->  ppm 1310720,  2.543e-11 m/px
+        #     1310720 / 2560 = 512 = N
+        #
+        # So the MDP's value has to be multiplied by the number of samples
+        # across the field. That is a reason rather than a fudge: it makes the
+        # field of view independent of how finely it is sampled, which is what
+        # a field of view has to be.
+        #
+        # Cross-checked against an independent earlier reading — N=128,
+        # mag=300000, ppm=81920 — which yields a 0.667 um field, exactly the
+        # TEM's field at that magnification. Two (N, mag) pairs, both landing
+        # on the calibration that reproduces FEMTUS's own numbers.
+        pixel_size = self._pixel_size_m(
+            (rows, cols), det=det, samples_per_field=cols
         )
-        return image, None
+        if pixel_size:
+            print(
+                "[INFO] MDP raster: %.4g m/px over %d samples = %.4g m field"
+                % (pixel_size, cols, pixel_size * cols)
+            )
+        return image, pixel_size
 
     def _wait_for_mdp_scan(self, det, points, dwell_us):
         """Wait one pass of the lookup table, then let the caller read.

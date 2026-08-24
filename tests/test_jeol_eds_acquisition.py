@@ -269,7 +269,9 @@ def _control(eds, femtus, mdp=None):
     # scan is a suite people stop running.
     control._MDP_SCAN_MARGIN = 0.0
     control._MDP_SCAN_SETTLE_S = 0.0
-    control._pixel_size_m = lambda shape, det=None: 3.90625e-9
+    control._pixel_size_m = (
+        lambda shape, det=None, samples_per_field=1: 3.90625e-9
+    )
     control.unblanked = False
 
     @contextlib.contextmanager
@@ -345,13 +347,10 @@ def test_the_survey_comes_back_with_the_spectrum(monkeypatch):
     assert list(counts) == [1, 2, 3, 4]
     assert counts.ndim == 1
     assert survey.shape == (512, 512)
-    # No scale on an MDP survey. A TEM raster and an MDP raster of the same
-    # field gave scale bars of 1 um and 2 nm on 2026-08-24, so
-    # 1/(ppm x magnification) - exact on the TEM detector - is wrong by ~500x
-    # here. Absent beats wrong: the survey is archived inside every point EDS,
-    # and a scale out by hundreds looks authoritative and cannot be detected
-    # by a later reader.
-    assert pixel_size is None
+    # The MDP survey now carries a real scale: its PixelsPerMeter is per
+    # field, so the value is multiplied by the raster width. Measured against
+    # the TEM raster at one field on 2026-08-24.
+    assert pixel_size == 3.90625e-9
 
 
 def test_the_mdp_is_held_during_the_acquisition_and_released_after(monkeypatch):
