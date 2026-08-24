@@ -479,6 +479,13 @@ class TeachResult:
 
 @dataclass(frozen=True, slots=True)
 class AnchorReview:
+    """What the operator sees at a per-anchor confirm: the frame just taken,
+    its normalized-variance focus score (the metric autofocus optimises, so
+    the number and the eye judge the same thing), the current defocus when
+    readable, and which attempt this is. The review callback answers with a
+    decision tuple — ("accept",), ("nudge", delta_m), ("refocus",),
+    ("retake",) or ("abort",) — and the beam stays blanked while it thinks."""
+
     anchor_index: int
     n_anchors: int
     alpha_rad: float
