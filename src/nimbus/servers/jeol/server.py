@@ -1837,7 +1837,9 @@ class JEOLControl:
             print("[WARN] could not read the FEMTUS UI conditions: %s" % (exc,))
 
         ending = self._wait_for_eds(
-            femtus, eds, dwell_s, sweeps=sweeps * max(int(points_per_sweep), 1)
+            femtus, eds, dwell_s, sweeps=sweeps,
+            points=max(int(points_per_sweep), 1),
+            dwell_per_point_s=dwell_time / 1e6,
         )
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         counts, descriptor = self._spectrum_from_result(
@@ -1901,7 +1903,8 @@ class JEOLControl:
     #: the operator proceed, is the honest use of a single data point.
     _EDS_DWELL_CEILING_US = 5000
 
-    def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1):
+    def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1, points=1,
+                      dwell_per_point_s=0.0):
         """Wait for the acquisition to finish its sweeps.
 
         Returns ``"completed"`` or ``"stopped"``.
@@ -1923,13 +1926,19 @@ class JEOLControl:
         import time
 
         started_at = time.monotonic()
-        per_sweep = self._seconds_per_sweep()
+        # A sweep costs its OVERHEAD ONCE, plus the dwell at every point it
+        # visits. Multiplying the overhead by the point count — which this did
+        # briefly — turned a 26-second map into a 6.4-hour wait, because the
+        # measured 0.45 s is what a sweep costs to *start*, not what each point
+        # costs.
+        per_sweep = self._seconds_per_sweep() + max(points, 1) * dwell_per_point_s
         expected_s = max(sweeps, 1) * per_sweep
         hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
         print(
-            "[INFO] EDS: %d sweeps at up to %.2fs each; abandoning as stalled "
-            "after %.0fs. Completion is the instrument saying so, not this "
-            "clock." % (sweeps, per_sweep, hard_limit)
+            "[INFO] EDS: %d sweeps over %d point(s), up to %.2fs each; "
+            "abandoning as stalled after %.0fs. Completion is the instrument "
+            "saying so, not this clock."
+            % (sweeps, points, per_sweep, hard_limit)
         )
 
         last = {}
@@ -1937,7 +1946,11 @@ class JEOLControl:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
             if not status.get("AcquisitionRunning"):
-                self._note_sweep_cost(sweeps, time.monotonic() - started_at)
+                self._note_sweep_cost(
+                    sweeps,
+                    time.monotonic() - started_at
+                    - sweeps * max(points, 1) * dwell_per_point_s,
+                )
                 self._report_eds_timing(femtus, eds, "completed", started_at,
                                         dwell_s)
                 return "completed"
@@ -2402,6 +2415,7 @@ class JEOLControl:
                 dwell_time_raw=dwell_time_raw, want_descriptor=True,
                 points_per_sweep=rows * cols,
             )
+
 
         cube = self._reshape_cube(counts, descriptor, rows, cols)
         return cube, None, None, survey, survey_pixel_size, ending
