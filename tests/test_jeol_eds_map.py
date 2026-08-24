@@ -58,16 +58,42 @@ def test_an_empty_grid_is_refused():
         JEOLControl._reshape_cube(np.arange(10), {}, 0, 5)
 
 
-def test_a_descriptor_that_disagrees_warns_but_still_returns(capsys):
-    """Warned, not refused. The descriptor's own naming is unknown on this
-    path, so treating a mismatch as fatal would block a map that is fine — but
-    an unremarked one would let a transposed cube reach an archive.
+def test_the_descriptor_decides_the_shape_not_the_request():
+    """The first real map returned Dimensions [1, 128, 128, 2048] while the
+    caller had asked for 16x16 — because the region sent was the whole survey.
+
+    An earlier version warned and then reshaped to the *requested* grid anyway,
+    giving (16, 16, 131072): arithmetically valid and nonsense. The descriptor
+    is what the instrument returned, so it wins.
     """
     cube = JEOLControl._reshape_cube(
-        np.arange(3 * 3 * 4), {"Dimensions": [36]}, 3, 3
+        np.arange(128 * 128 * 4), {"Dimensions": [1, 128, 128, 4]}, 128, 128
     )
+    assert cube.shape == (128, 128, 4)
+
+
+def test_a_grid_the_instrument_did_not_map_is_an_error():
+    """Not a warning. A cube reshaped to a shape the data does not have is
+    indistinguishable from a real one."""
+    with pytest.raises(RuntimeError, match="asked for a 16x16"):
+        JEOLControl._reshape_cube(
+            np.arange(128 * 128 * 4), {"Dimensions": [1, 128, 128, 4]}, 16, 16
+        )
+
+
+def test_a_leading_singleton_axis_is_dropped():
+    """FEMTUS prefixes one; it carries no information."""
+    cube = JEOLControl._reshape_cube(
+        np.arange(2 * 3 * 4), {"Dimensions": [1, 2, 3, 4]}, 2, 3
+    )
+    assert cube.shape == (2, 3, 4)
+
+
+def test_without_usable_dimensions_it_divides_and_says_so(capsys):
+    cube = JEOLControl._reshape_cube(np.arange(36), {"Dimensions": [36]}, 3, 3)
+
     assert cube.shape == (3, 3, 4)
-    assert "do not obviously match" in capsys.readouterr().out
+    assert "no 3-D Dimensions" in capsys.readouterr().out
 
 
 # --- choosing the right product ------------------------------------------

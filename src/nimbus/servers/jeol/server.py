@@ -1728,7 +1728,8 @@ class JEOLControl:
 
     def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label,
                         collection_mode="Sweep", sweep_count=1,
-                        dwell_time_raw=None, want_descriptor=False):
+                        dwell_time_raw=None, want_descriptor=False,
+                        points_per_sweep=1):
         """Start a FEMTUS acquisition over ``region`` and return its data.
 
         ``collection_mode`` is FEMTUS's own ``Mode``, passed through. "Sweep"
@@ -1835,7 +1836,9 @@ class JEOLControl:
         except Exception as exc:  # never fail an acquisition over a log line
             print("[WARN] could not read the FEMTUS UI conditions: %s" % (exc,))
 
-        ending = self._wait_for_eds(femtus, eds, dwell_s, sweeps=sweeps)
+        ending = self._wait_for_eds(
+            femtus, eds, dwell_s, sweeps=sweeps * max(int(points_per_sweep), 1)
+        )
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         counts, descriptor = self._spectrum_from_result(
             femtus, result, want_cube=want_descriptor
@@ -2357,14 +2360,30 @@ class JEOLControl:
         except Exception as exc:
             print("[WARN] could not read the EDS detector status: %s" % (exc,))
 
-        # The region is in the MDP survey's pixel space, so it defaults to the
-        # whole of it — a map of the field that was just imaged.
+        # THE REGION IS THE MAP. It is expressed in the MDP survey's pixel
+        # space, and FEMTUS maps one spectrum per pixel of it — so the region's
+        # size *is* the grid, and asking for a 16x16 map means sending a 16x16
+        # region.
+        #
+        # This defaulted to the whole survey, which meant a caller asking for
+        # 16x16 got a 128x128 map: 33 million spectra, a 95-second timeout, and
+        # a cube reshaped into a grid it did not have.
+        #
+        # Centred, because a map of the middle of the field is the least
+        # surprising thing to get when no region was given.
         if region is None:
+            left = max((survey_cols - cols) // 2, 0)
+            top = max((survey_rows - rows) // 2, 0)
             region = {
-                "Left": 0, "Top": 0,
-                "Width": survey_cols, "Height": survey_rows,
+                "Left": left, "Top": top,
+                "Width": cols, "Height": rows,
                 "Points": None, "Shape": "Rectangle",
             }
+            print(
+                "[INFO] eds map: %dx%d region at (%d, %d) in a %dx%d survey — "
+                "one spectrum per region pixel"
+                % (cols, rows, left, top, survey_cols, survey_rows)
+            )
 
         with self._beam_unblanked(), self._mdp_session() as det:
             self._reassert_unblanked("before the EDS map")
@@ -2372,11 +2391,16 @@ class JEOLControl:
                 det, survey_rows, survey_cols, haadf_dwell_us
             )
 
+            # A map sweep traverses the whole region, so it costs roughly the
+            # point cost times the number of points. Sizing a map's wait from
+            # the point measurement is how a 128x128 map was called stalled
+            # after 95 seconds when it had barely started.
             counts, ending, descriptor = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=eds_dwell_s,
                 detectors=["EDS"], label="map",
                 collection_mode=collection_mode, sweep_count=sweep_count,
                 dwell_time_raw=dwell_time_raw, want_descriptor=True,
+                points_per_sweep=rows * cols,
             )
 
         cube = self._reshape_cube(counts, descriptor, rows, cols)
@@ -2384,43 +2408,61 @@ class JEOLControl:
 
     @staticmethod
     def _reshape_cube(values, descriptor, rows, cols):
-        """Flat samples -> ``(rows, cols, channels)``, from the descriptor.
+        """Flat samples -> ``(rows, cols, channels)``, **from the descriptor**.
 
-        The descriptor's own ``Dimensions`` decide the shape; the requested
-        grid only has to be consistent with it. Reshaping to what was asked for
-        rather than what arrived is the mistake the MDP survey already made
-        once, when a 512x512 request came back as 200 samples.
+        The first real map returned ``Dimensions: [1, 128, 128, 2048]`` while
+        the caller had asked for a 16x16 grid — because the region sent was the
+        whole survey, so FEMTUS mapped all of it. An earlier version warned
+        about the mismatch and then reshaped to the *requested* grid anyway,
+        producing ``(16, 16, 131072)``: arithmetically valid, and nonsense.
+
+        The descriptor is what the instrument actually returned, so it wins.
+        The requested grid is checked against it and a disagreement is an
+        error, not a warning — a cube reshaped to a shape the data does not
+        have is indistinguishable from a real one.
         """
         import numpy as np
 
         flat = np.asarray(values).ravel()
         dimensions = [int(d) for d in (descriptor or {}).get("Dimensions") or []]
-        print("[INFO] eds cube: %d samples, descriptor Dimensions=%r, "
-              "requested grid %dx%d" % (flat.size, dimensions, rows, cols))
+        print(
+            "[INFO] eds cube: %d samples, descriptor Dimensions=%r, "
+            "requested grid %dx%d" % (flat.size, dimensions, rows, cols)
+        )
 
+        # Leading and trailing singleton axes carry no information; FEMTUS
+        # prefixes one.
+        shape = [d for d in dimensions if d != 1]
+        if len(shape) == 3:
+            if shape[0] * shape[1] * shape[2] != flat.size:
+                raise RuntimeError(
+                    "the descriptor says %r (%d values) but %d arrived"
+                    % (dimensions, shape[0] * shape[1] * shape[2], flat.size)
+                )
+            if (shape[0], shape[1]) != (rows, cols):
+                raise RuntimeError(
+                    "asked for a %dx%d map and the instrument returned %dx%d "
+                    "with %d channels (Dimensions=%r). The region sent does not "
+                    "match the grid requested — reshaping to the grid that was "
+                    "asked for would produce a cube the data does not have."
+                    % (rows, cols, shape[0], shape[1], shape[2], dimensions)
+                )
+            return flat.reshape(tuple(shape))
+
+        # No usable Dimensions: fall back to dividing, and say so.
         if rows * cols == 0:
             raise RuntimeError("a map needs a non-empty grid")
         if flat.size % (rows * cols):
             raise RuntimeError(
-                "%d samples do not divide into a %dx%d grid (%d per pixel "
-                "would leave %d over). Descriptor Dimensions=%r. Refusing "
-                "rather than reshaping: a cube built from the wrong layout "
-                "looks like data and is not."
-                % (flat.size, rows, cols, flat.size // (rows * cols),
-                   flat.size % (rows * cols), dimensions)
+                "%d samples do not divide into a %dx%d grid, and the descriptor "
+                "gave no usable Dimensions (%r)"
+                % (flat.size, rows, cols, dimensions)
             )
-
-        channels = flat.size // (rows * cols)
-        if dimensions and sorted(dimensions) != sorted(
-            [d for d in (rows, cols, channels) if d != 1]
-        ) and channels not in dimensions:
-            print(
-                "[WARN] the descriptor's Dimensions %r do not obviously match "
-                "%dx%dx%d. Reshaped as (rows, cols, channels); check the map "
-                "against the survey before trusting its orientation."
-                % (dimensions, rows, cols, channels)
-            )
-        return flat.reshape((rows, cols, channels))
+        print(
+            "[WARN] no 3-D Dimensions in the descriptor; dividing %d samples "
+            "into %dx%d" % (flat.size, rows, cols)
+        )
+        return flat.reshape((rows, cols, flat.size // (rows * cols)))
 
     def start_live_scan(self, dwell_us, shape, offset=(0.0, 0.0)):
         det, _name = self._haadf()
