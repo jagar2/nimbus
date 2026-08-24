@@ -238,12 +238,25 @@ class ZarrSink:
         if self.closed or self._root is None:
             self.closed = True
             return
+
+        # Recorded before anything that can fail. A run interrupted before its
+        # first append has no snapshot to build an entry from, and writing one
+        # from ``{}`` raises — which used to take the ``complete`` flag down
+        # with it, leaving a store that says nothing about whether it finished.
+        self._root.attrs["steps"] = self.steps_written
+        self._root.attrs["complete"] = not self._failed
+
         # A run that appended nothing still gets its entry, so an aborted or
         # empty run produces a well-formed store rather than a rootless one.
         # Forced, because there may be no snapshot to build it from.
-        self._write_static_half(self.snapshot or self.first_snapshot, force=True)
+        try:
+            self._write_static_half(self.snapshot or self.first_snapshot, force=True)
+        except Exception as exc:  # noqa: BLE001
+            from ..runs.logging import get_logger
 
-        self._root.attrs["steps"] = self.steps_written
-        self._root.attrs["complete"] = not self._failed
+            get_logger().warning(
+                "no entry written for %s: %s: %s", self.path, type(exc).__name__, exc
+            )
+
         consolidate(self.path)
         self.closed = True

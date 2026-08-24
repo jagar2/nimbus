@@ -167,9 +167,15 @@ def test_a_failed_acquisition_still_closes_and_marks_the_store(tmp_path):
     assert root.attrs.get("complete") is False, (
         "the store claims it completed after a failed acquisition"
     )
-    # No archive: packaging is deliberately after the context, so a run that
-    # failed does not leave a .nxs implying it succeeded.
-    assert not (runs[0] / ARCHIVE_NAME).exists()
+    # Packaged and described even so, because a run directory with no manifest
+    # is one no sweep or gallery can see. Nothing here implies success: both
+    # the store and the manifest say complete is false.
+    import json
+
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    assert (runs[0] / ARCHIVE_NAME).is_file()
+    assert json.loads((runs[0] / MANIFEST_NAME).read_text())["complete"] is False
 
 
 # --- the detector ---------------------------------------------------------

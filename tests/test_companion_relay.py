@@ -2257,14 +2257,17 @@ class TestAcquireArchives:
     def test_a_busy_instrument_is_a_rejection_with_no_finished_archive(
         self, fast_pause, tmp_path
     ):
-        """The run directory exists but nothing in it claims success.
+        """The run is described, and nothing in it claims success.
 
         The runs machinery creates the directory before the instrument is
-        touched and, on failure, marks the store incomplete and skips the
-        ``.nxs`` and manifest — the intended half-run state, resumable and
-        visibly unfinished, not a leak from attend.
+        touched and, on failure, still writes the manifest — marked
+        ``complete: false``. A half-run with no ``run.json`` is invisible to
+        every sweep and gallery there is, which is worse than a record that
+        says plainly it did not finish.
         """
-        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+        import json
+
+        from nimbus.runs.storage import MANIFEST_NAME
 
         scope = StubScope(busy_on="acquire_haadf")
         link = StubRelay()
@@ -2273,8 +2276,8 @@ class TestAcquireArchives:
 
         assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
         run = _one_run(tmp_path)
-        assert not (run / ARCHIVE_NAME).exists()
-        assert not (run / MANIFEST_NAME).exists()
+        manifest = json.loads((run / MANIFEST_NAME).read_text())
+        assert manifest["complete"] is False
 
 
 # -- EDS studies ------------------------------------------------------------
@@ -2957,7 +2960,9 @@ class TestTiltSeriesAbort:
         assert len([kw for name, kw in scope.calls
                     if name == "acquire_haadf"]) == 1
         manifest = json.loads((run / MANIFEST_NAME).read_text())
-        assert manifest["complete"] is True
+        # Partial on purpose: the frames it took are packaged and kept, but a
+        # series stopped at tilt 1 of 3 must not read as a finished tomogram.
+        assert manifest["complete"] is False
 
         assert link.results == [
             ("cmd_2", "rejected", fast_pause.WORKFLOW_RUNNING_REASON),

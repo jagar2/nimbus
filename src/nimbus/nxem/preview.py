@@ -143,3 +143,77 @@ def write_preview(
     target = Path(path)
     canvas.save(target, format=fmt.upper() if fmt.lower() != "tiff" else "TIFF")
     return target
+
+
+def write_map_preview(
+    image: Any,
+    cube: Any,
+    path: str | Path,
+    *,
+    pixel_size_m: float | None = None,
+    fmt: str = "png",
+) -> Path | None:
+    """Quick-look for a spectrum image: survey beside the summed counts.
+
+    Matplotlib Agg without pyplot, so no global state and no display needed
+    on a kernel. Returns None when matplotlib is absent, mirroring the
+    Pillow-less path of the plain preview — a preview is an offer, never a
+    requirement.
+    """
+    try:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from matplotlib.patches import Rectangle
+    except ImportError:
+        return None
+
+    import numpy as np
+
+    counts = np.asarray(cube, dtype=np.float64)
+    while counts.ndim > 2:
+        counts = counts.sum(axis=-1)
+
+    survey = _to_8bit(image) if image is not None else None
+    panels: list[tuple[str, Any, str]] = []
+    if survey is not None:
+        panels.append(("HAADF survey", survey, "gray"))
+    panels.append(("EDS total counts", counts, "inferno"))
+
+    figure = Figure(figsize=(4.4 * len(panels), 4.6), dpi=140)
+    FigureCanvasAgg(figure)
+    axes = figure.subplots(1, len(panels), squeeze=False)[0]
+
+    for axis, (title, data, cmap) in zip(axes, panels):
+        rendered = axis.imshow(data, cmap=cmap, interpolation="nearest")
+        axis.set_title(title, fontsize=10)
+        axis.set_xticks([])
+        axis.set_yticks([])
+        if cmap != "gray":
+            bar = figure.colorbar(rendered, ax=axis, fraction=0.046, pad=0.04)
+            bar.ax.tick_params(labelsize=7)
+
+    if survey is not None and pixel_size_m:
+        height, width = survey.shape
+        bar = choose_bar_length(pixel_size_m, width)
+        if bar is not None:
+            _length_m, length_px, label = bar
+            margin = max(4, width // 25)
+            thickness = max(2, height // 100)
+            x0 = width - margin - length_px
+            y0 = height - margin - thickness
+            axes[0].add_patch(
+                Rectangle((x0, y0), length_px, thickness, color="white")
+            )
+            axes[0].text(
+                x0,
+                y0 - thickness,
+                label,
+                color="white",
+                fontsize=8,
+                va="bottom",
+            )
+
+    target = Path(path)
+    figure.tight_layout()
+    figure.savefig(target, format=fmt.lower())
+    return target

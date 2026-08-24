@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..metadata.conventions import validate_sample_id
+from .logging import get_logger
 
 #: Environment variable holding the root directory for acquired data.
 DATA_ROOT_ENV_VAR = "NIMBUS_DATA_ROOT"
@@ -130,6 +131,8 @@ class RunArchive:
     snapshot: dict | None = None
     #: Set by ``offer_preview``; rendered on exit once the sink has closed.
     _preview_source: tuple[Any, float | None] | None = None
+    _map_preview_source: tuple[Any, Any, float | None] | None = None
+    _incomplete: bool = False
 
     def offer_preview(self, image: Any, pixel_size_m: float | None = None) -> None:
         """Nominate a frame for the quick-look image.
@@ -141,6 +144,26 @@ class RunArchive:
         """
         if self._preview_source is None:
             self._preview_source = (image, pixel_size_m)
+
+    def offer_map_preview(
+        self, image: Any, cube: Any, pixel_size_m: float | None = None
+    ) -> None:
+        if self._map_preview_source is None:
+            self._map_preview_source = (image, cube, pixel_size_m)
+
+    def mark_incomplete(self) -> None:
+        """A deliberate stop is not a finished run.
+
+        The abort path calls this so the manifest reads complete: false even
+        though the sink closes through the success path — an operator reading
+        the archive later must be able to tell a full series from one that
+        was stopped at step k. The exception path never needs it; run_context
+        marks the sink on the way out.
+        """
+        self._incomplete = True
+        marker = getattr(self.sink, "mark_incomplete", None)
+        if marker is not None:
+            marker()
 
 
 @contextlib.contextmanager
@@ -172,8 +195,15 @@ def archived_run(
         # archived_run has packaged the .nxs and written run.json by here
 
     Packaging deliberately happens **after** the sink closes, so it reads a
-    consolidated store — and so a run that raised leaves no ``.nxs`` implying
-    it succeeded.
+    consolidated store.
+
+    A run that raises — ``KeyboardInterrupt`` included — is still packaged and
+    still described, but as ``complete: false`` in both the manifest and the
+    store's own attributes. An interrupted acquisition that leaves no
+    ``run.json`` is invisible to every sweep and gallery there is, which is a
+    worse outcome than a record that says plainly it did not finish. Everything
+    on that path is best-effort and the original exception is re-raised
+    untouched.
 
     Passing ``sink`` hands archiving to the caller entirely: nothing is written
     to the data root and ``directory`` comes back ``None``.
@@ -213,37 +243,134 @@ def archived_run(
             run_id=resolved_run_id,
             directory=directory,
         )
-    yield archive
+    try:
+        yield archive
+    except BaseException:
+        _describe_interrupted_run(
+            archive,
+            experiment=experiment,
+            sample_id=sample_id,
+            directory=directory,
+            resume_from=resume_from,
+            preview=preview,
+        )
+        raise
 
     from ..nxem.package import package
 
-    store_path = directory / STORE_NAME
-    if not store_path.exists() and resume_from is not None:
-        store_path = Path(resume_from)
-    package(store_path, directory / ARCHIVE_NAME)
+    package(_store_path(directory, resume_from), directory / ARCHIVE_NAME)
     archive.archive = directory / ARCHIVE_NAME
 
-    if preview and archive._preview_source is not None:
-        from ..nxem.preview import write_preview
-
-        image, pixel_size_m = archive._preview_source
-        archive.preview = write_preview(
-            image,
-            directory / f"{PREVIEW_STEM}.{preview}",
-            pixel_size_m=pixel_size_m,
-            fmt=preview,
-        )
+    _render_preview(archive, directory, preview)
 
     write_manifest(
         archive,
         experiment=experiment,
         sample_id=sample_id,
         snapshot=archive.snapshot,
+        complete=False if archive._incomplete else None,
     )
 
 
+def _store_path(directory: Path, resume_from: str | Path | None) -> Path:
+    store_path = directory / STORE_NAME
+    if not store_path.exists() and resume_from is not None:
+        store_path = Path(resume_from)
+    return store_path
+
+
+def _render_preview(
+    archive: RunArchive, directory: Path, preview: str | None
+) -> None:
+    if not preview:
+        return
+
+    try:
+        if archive._map_preview_source is not None:
+            from ..nxem.preview import write_map_preview
+
+            image, cube, pixel_size_m = archive._map_preview_source
+            archive.preview = write_map_preview(
+                image,
+                cube,
+                directory / f"{PREVIEW_STEM}.{preview}",
+                pixel_size_m=pixel_size_m,
+                fmt=preview,
+            )
+        elif archive._preview_source is not None:
+            from ..nxem.preview import write_preview
+
+            image, pixel_size_m = archive._preview_source
+            archive.preview = write_preview(
+                image,
+                directory / f"{PREVIEW_STEM}.{preview}",
+                pixel_size_m=pixel_size_m,
+                fmt=preview,
+            )
+    except Exception as exc:  # noqa: BLE001
+        archive.preview = None
+        get_logger().warning(
+            "preview not written for %s: %s: %s",
+            directory,
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _describe_interrupted_run(
+    archive: RunArchive,
+    *,
+    experiment: str,
+    sample_id: str,
+    directory: Path,
+    resume_from: str | Path | None,
+    preview: str | None,
+) -> None:
+    log = get_logger()
+    archive._incomplete = True
+
+    marker = getattr(archive.sink, "mark_incomplete", None)
+    if marker is not None:
+        with contextlib.suppress(Exception):
+            marker()
+    with contextlib.suppress(Exception):
+        archive.sink.close()
+
+    try:
+        from ..nxem.package import package
+
+        package(_store_path(directory, resume_from), directory / ARCHIVE_NAME)
+        archive.archive = directory / ARCHIVE_NAME
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "interrupted run at %s could not be packaged: %s: %s",
+            directory,
+            type(exc).__name__,
+            exc,
+        )
+
+    _render_preview(archive, directory, preview)
+
+    try:
+        write_manifest(
+            archive,
+            experiment=experiment,
+            sample_id=sample_id,
+            snapshot=archive.snapshot,
+            complete=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "interrupted run at %s left no manifest: %s: %s",
+            directory,
+            type(exc).__name__,
+            exc,
+        )
+
+
 def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
-                   snapshot: dict | None = None) -> Path | None:
+                   snapshot: dict | None = None,
+                   complete: bool | None = None) -> Path | None:
     """A small flat record beside the run, for enumeration without HDF5.
 
     Deliberately **not** authoritative — the ``.nxs`` holds the metadata, and
@@ -260,9 +387,16 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
     # null — readable as "an instrument nobody identified". Deriving it from
     # the store removes the step somebody has to remember.
     snapshot = snapshot or getattr(archive.sink, "first_snapshot", None) or {}
-    files = {"store": STORE_NAME, "archive": ARCHIVE_NAME}
+    files = {"store": STORE_NAME}
+    if archive.archive is not None or (archive.directory / ARCHIVE_NAME).exists():
+        files["archive"] = ARCHIVE_NAME
     if archive.preview is not None:
         files["preview"] = archive.preview.name
+
+    if complete is None:
+        complete = bool(getattr(archive.sink, "closed", False)) and not bool(
+            getattr(archive.sink, "_failed", False)
+        )
 
     payload = {
         "run_id": archive.run_id,
@@ -279,8 +413,7 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
         "files": files,
         # Mirrors the store's own flag, so an interrupted run is visible from a
         # directory listing rather than only from inside the Zarr attributes.
-        "complete": bool(getattr(archive.sink, "closed", False))
-        and not bool(getattr(archive.sink, "_failed", False)),
+        "complete": bool(complete),
     }
     path = archive.directory / MANIFEST_NAME
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")

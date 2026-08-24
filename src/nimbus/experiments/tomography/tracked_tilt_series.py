@@ -298,12 +298,13 @@ def run_tracked_tilt_series(
             for i, delta in enumerate(tilt_steps_rad):
                 # Checked before the tilt, never mid-correction, so an abort
                 # lands at a step boundary. The break exits through the
-                # success path: the partial run packages fully and its
-                # manifest reads complete — the abort is visible only as
-                # fewer steps than the run log planned (mark_incomplete()
-                # here is the alternative if partials should say so).
+                # success path — the partial run packages fully — but the
+                # archive is marked incomplete on the way out, because a
+                # series stopped at tilt 12 of 60 is not a finished series and
+                # nothing downstream should count it as one.
                 if should_stop is not None and should_stop():
                     result.aborted = True
+                    run_files.mark_incomplete()
                     break
                 if use_live_scan:
                     microscope.start_live_scan(live_dwell, shape, offset)

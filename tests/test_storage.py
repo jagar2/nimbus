@@ -170,10 +170,7 @@ def _snapshot(sample_id=SAMPLE):
 
 
 def test_the_archive_packages_after_the_sink_closes(tmp_path, zarr_available):
-    """Ordering matters: packaging reads the store, so it must be consolidated.
-
-    It also means a run that raised leaves no ``.nxs`` implying it succeeded.
-    """
+    """Ordering matters: packaging reads the store, so it must be consolidated."""
     import json
 
     from nimbus.runs import run_context
@@ -271,3 +268,56 @@ def test_an_unset_data_root_stops_the_run_before_it_starts(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match=DATA_ROOT_ENV_VAR):
         with archived_run("demo", sample_id=SAMPLE):
             pass
+
+
+def test_an_interrupted_run_is_still_described(tmp_path, zarr_available):
+    """Any run that started gets a manifest; whether it finished is a field.
+
+    The alternative — writing ``run.json`` only on the success path — makes an
+    interrupted acquisition invisible to every sweep and gallery there is,
+    which is how an hour of EDS ended up in a directory nothing would list.
+    """
+    import json
+
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import MANIFEST_NAME, archived_run
+
+    snapshot = _snapshot()
+    with pytest.raises(KeyboardInterrupt):
+        with archived_run("demo", sample_id=SAMPLE, data_root=tmp_path) as archive:
+            archive.snapshot = snapshot
+            with run_context("demo", sink=archive.sink, snapshot=snapshot):
+                archive.sink.append(0, {"metadata": snapshot})
+                raise KeyboardInterrupt("operator stopped the run")
+
+    manifest = json.loads((archive.directory / MANIFEST_NAME).read_text())
+    assert manifest["complete"] is False
+    assert manifest["files"]["store"] == STORE_NAME
+
+
+def test_a_deliberate_stop_is_not_a_finished_run(tmp_path, zarr_available):
+    """``mark_incomplete`` is for stopping short without failing.
+
+    An operator's abort between tilts exits through the success path — the
+    frames taken so far are worth packaging — so without this the partial
+    archive would be indistinguishable from a complete one.
+    """
+    import json
+
+    import zarr
+
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import MANIFEST_NAME, archived_run
+
+    snapshot = _snapshot()
+    with archived_run("demo", sample_id=SAMPLE, data_root=tmp_path) as archive:
+        archive.snapshot = snapshot
+        with run_context("demo", sink=archive.sink, snapshot=snapshot):
+            archive.sink.append(0, {"metadata": snapshot})
+            archive.mark_incomplete()
+
+    assert archive.archive.is_file(), "the steps it did take were dropped"
+    manifest = json.loads((archive.directory / MANIFEST_NAME).read_text())
+    assert manifest["complete"] is False
+    root = zarr.open_group(str(archive.directory / STORE_NAME), mode="r")
+    assert root.attrs.get("complete") is False

@@ -128,6 +128,12 @@ def run_eds_map(
                     f"method must be 'rastered' or 'native', got {method!r}"
                 )
 
+            run_files.offer_map_preview(
+                eds_map.haadf.image if eds_map.haadf is not None else None,
+                eds_map.cube,
+                eds_map.haadf.pixel_size_m if eds_map.haadf is not None else None,
+            )
+
             map_metadata = acquisition_metadata(
                 microscope,
                 sample_id=sample_id,
