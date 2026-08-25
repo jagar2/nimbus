@@ -360,3 +360,37 @@ def test_every_experiment_offers_a_preview():
         if p.name != "__init__.py" and "offer_preview" not in p.read_text()
     ]
     assert not missing, f"experiments with no preview: {missing}"
+
+
+def test_a_point_spectrum_carries_its_survey_and_its_point():
+    """A spectrum must say where it was taken, as a map now does.
+
+    EDSSpectrum held counts and two calibration numbers, so an archived point
+    spectrum recorded what was measured and not where. The survey sat beside
+    it as a picture of the neighbourhood.
+    """
+    from nimbus.microscopes.geometry import pixel_to_normalised
+    from nimbus.microscopes.jeol import F200Microscope
+
+    survey = np.zeros((64, 64))
+
+    def identify(msg):
+        return {"model": "f200", "capabilities": {
+            "eds": True, "eds_inserted": True,
+            "external_scan_controller": True}}
+
+    def handler(msg):
+        return (np.arange(8.0), 5.0, 0.0, survey, 1e-9, "completed")
+
+    client = F200Microscope(InProcessTransport(
+        {"acquire_eds": handler, "identify": identify}))
+
+    wanted = (20, 44)
+    fraction = pixel_to_normalised(wanted, survey.shape, client.HAADF_ROT90_K)
+    spectrum, frame = client.acquire_eds_with_survey(fraction, dwell=1.0)
+
+    assert spectrum.haadf is not None, "the survey was dropped"
+    assert spectrum.beam_fraction == pytest.approx(fraction)
+    # Back to the pixel it came from, in the frame the caller is given.
+    assert spectrum.point_px == wanted
+    assert spectrum.haadf.image.shape == frame.image.shape

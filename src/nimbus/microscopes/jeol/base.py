@@ -37,7 +37,7 @@ from ..capabilities import (
     has_capability,
     require_capability,
 )
-from ..geometry import rotate_region_px
+from ..geometry import normalised_to_pixel, rotate_region_px
 from ..transport import Transport
 from ..types import (
     EDSMap,
@@ -849,11 +849,6 @@ class JEOLMicroscopeBase:
                 RuntimeWarning,
                 stacklevel=2,
             )
-        spectrum = EDSSpectrum(
-            counts=counts,
-            dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
-            offset_ev=offset_ev if offset_ev is not None else 0.0,
-        )
         # The MDP reports its own PixelsPerMeter, so the survey has a real
         # scale rather than a borrowed one. None when the server could not
         # establish it — an honest null, since a frame with an unknown scale is
@@ -864,6 +859,22 @@ class JEOLMicroscopeBase:
             pixel_size_m=survey_pixel_size,
             unit="m",
             rot90_k=self.HAADF_ROT90_K,
+        )
+        # The spectrum carries its own survey and the point within it. The
+        # pixel comes from the fraction that was *sent*, so the record follows
+        # the number the instrument was given rather than a second calculation
+        # that could drift from it.
+        spectrum = EDSSpectrum(
+            counts=counts,
+            dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
+            offset_ev=offset_ev if offset_ev is not None else 0.0,
+            haadf=frame,
+            # ``beam_position`` is the MDP's fraction of the scan field, not
+            # metres — see the module docstring. The name is the protocol's.
+            beam_fraction=(float(beam_position[0]), float(beam_position[1])),
+            point_px=normalised_to_pixel(
+                beam_position, frame.image.shape, self.HAADF_ROT90_K
+            ),
         )
         return spectrum, frame
 

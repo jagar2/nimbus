@@ -38,11 +38,30 @@ class HAADFFrame:
 
 @dataclass(slots=True)
 class EDSSpectrum:
-    """Single EDS spectrum."""
+    """Single EDS spectrum, and where on the specimen it was taken."""
 
     counts: np.ndarray
     dispersion_ev: float
     offset_ev: float
+
+    #: The survey the beam was positioned within, where the mechanism takes
+    #: one. On JEOL the external controller acquires it as part of the same
+    #: sequence and FEMTUS positions inside it, so it is the only frame the
+    #: spectrum can honestly be registered to.
+    haadf: "HAADFFrame | None" = None
+
+    #: Where the beam sat, as ``(row, col)`` in pixels of ``haadf.image`` **as
+    #: stored**, rotation already applied.
+    #:
+    #: A spectrum without this records what was measured but not where, and
+    #: the survey beside it is then only a picture of the neighbourhood. The
+    #: same gap ``EDSMap.region_px`` closes for a spectrum image.
+    point_px: tuple[int, int] | None = None
+
+    #: The position as it was actually sent, a fraction of the scan field in
+    #: ``[-1, 1]``. Kept beside the pixel because it is what the instrument
+    #: was given; the pixel is derived from it for display.
+    beam_fraction: tuple[float, float] | None = None
 
 
 @dataclass(slots=True)

@@ -261,6 +261,22 @@ def build_nxem_tree(
     if eds_spectrum is not None:
         spectrum = event.group("spectrum", "NXspectrum")
         spectrum.children["spectrum_0d"] = _spectrum_0d(eds_spectrum)
+        # WHERE the spectrum was taken, matching region_of_interest on a
+        # spectrum image. Both the pixel and the fraction that was sent: the
+        # pixel is what a reader draws, the fraction is what the instrument
+        # was actually given, and keeping only the derived one would lose the
+        # evidence if the derivation were ever wrong.
+        point = getattr(eds_spectrum, "point_px", None)
+        fraction = getattr(eds_spectrum, "beam_fraction", None)
+        if point is not None or fraction is not None:
+            fields = {"reference_frame": "companion HAADF survey, as stored"}
+            if point is not None:
+                fields["row_pixel"] = int(point[0])
+                fields["column_pixel"] = int(point[1])
+            if fraction is not None:
+                fields["scan_field_x"] = float(fraction[0])
+                fields["scan_field_y"] = float(fraction[1])
+            spectrum.children["beam_position"] = collection(**fields)
 
     if eds_cube is not None:
         cube = event.group("spectrum_image", "NXspectrum")
