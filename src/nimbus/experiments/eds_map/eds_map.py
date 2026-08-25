@@ -74,6 +74,15 @@ def run_eds_map(
     #: yet observed to work). Untested on the F200 — a map that dwells far
     #: longer per pixel than requested is the reason this is exposed.
     eds_settings_mode: Optional[str] = None,
+    #: JEOL ``"native"`` only. Seconds to wait before calling the acquisition
+    #: stalled, **overriding the estimate derived from sweeps and dwell**.
+    #:
+    #: Exists because that estimate is a hypothesis about what a map costs,
+    #: and a run bounded by it cannot be used to check it: two probe maps were
+    #: cut off after ~12 s by the very per-point model they were meant to
+    #: measure, and both returned an empty cube. Set this when the point of
+    #: the run is to find out how long something takes.
+    eds_timeout_s: Optional[float] = None,
     haadf_dwell: float = 3e-5,
     haadf_shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -207,6 +216,8 @@ def run_eds_map(
                 # take rather than being handed a vendor's vocabulary.
                 if eds_settings_mode is not None:
                     eds_kwargs["settings_mode"] = eds_settings_mode
+                if eds_timeout_s is not None:
+                    eds_kwargs["timeout_s"] = eds_timeout_s
                 # Seconds go down the wire and the server converts, because
                 # what FEMTUS counts DwellTime in is contested (vendor says
                 # microseconds, operator says milliseconds) and the constant

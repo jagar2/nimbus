@@ -195,6 +195,7 @@ class JEOLMicroscopeBase:
         dwell_time_raw: int | None = None,
         dwell_per_pixel: float | None = None,
         settings_mode: str | None = None,
+        timeout_s: float | None = None,
     ) -> EDSMap:
         """A spectrum image rastered by the external scan controller.
 
@@ -236,6 +237,7 @@ class JEOLMicroscopeBase:
             dwell_time_raw=dwell_time_raw,
             dwell_per_pixel_s=dwell_per_pixel,
             settings_mode=settings_mode,
+            timeout_s=timeout_s,
         )
         if data is None:
             raise RuntimeError(

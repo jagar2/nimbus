@@ -252,3 +252,20 @@ def test_only_documented_collection_modes_are_sent():
         JEOLControl._EDS_SETTINGS_COLLECTION_MODE
         in JEOLControl._EDS_SETTINGS_COLLECTION_MODES
     )
+
+
+def test_an_explicit_budget_overrides_the_sweep_model():
+    """A run bounded by the model cannot be used to test the model.
+
+    Two 8x8 probe maps on 2026-08-25 were stopped after ~12s by an estimate
+    derived from the per-point cost they existed to measure, and both came
+    back with an entirely empty cube. The override breaks that circularity.
+    """
+    import inspect
+
+    source = inspect.getsource(JEOLControl._wait_for_eds)
+    assert "if timeout_s is not None:" in source
+    assert "hard_limit = float(timeout_s)" in source
+    for fn in (JEOLControl._wait_for_eds, JEOLControl._femtus_acquire,
+               JEOLControl.acquire_eds_map):
+        assert "timeout_s" in inspect.signature(fn).parameters, fn.__name__

@@ -1753,7 +1753,7 @@ class JEOLControl:
     def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label,
                         collection_mode="Sweep", sweep_count=1,
                         dwell_time_raw=None, want_descriptor=False,
-                        points_per_sweep=1):
+                        points_per_sweep=1, timeout_s=None):
         """Start a FEMTUS acquisition over ``region`` and return its data.
 
         ``collection_mode`` is FEMTUS's own ``Mode``, passed through. "Sweep"
@@ -1878,7 +1878,7 @@ class JEOLControl:
             femtus, eds, dwell_s, sweeps=sweeps,
             points=max(int(points_per_sweep), 1),
             dwell_per_point_s=dwell_time / self._EDS_DWELL_PER_SECOND,
-            mode=collection_mode,
+            mode=collection_mode, timeout_s=timeout_s,
         )
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         counts, descriptor = self._spectrum_from_result(
@@ -1943,7 +1943,7 @@ class JEOLControl:
     _EDS_DWELL_CEILING_US = 5000
 
     def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1, points=1,
-                      dwell_per_point_s=0.0, mode="Sweep"):
+                      dwell_per_point_s=0.0, mode="Sweep", timeout_s=None):
         """Wait for the acquisition to finish its sweeps.
 
         Returns ``"completed"`` or ``"stopped"``.
@@ -1973,6 +1973,21 @@ class JEOLControl:
         per_sweep = self._seconds_per_sweep() + max(points, 1) * dwell_per_point_s
         expected_s = max(sweeps, 1) * per_sweep
         hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
+        if timeout_s is not None:
+            # AN EXPLICIT BUDGET OVERRIDES THE MODEL.
+            #
+            # Otherwise a run cannot be used to check the model, because the
+            # model decides when to stop watching: two probe maps on
+            # 2026-08-25 were cut off after ~12s by an estimate derived from
+            # the per-point cost they existed to measure, and both returned an
+            # entirely empty cube. A measurement whose duration is set by the
+            # hypothesis cannot test the hypothesis.
+            print(
+                "[INFO] EDS: explicit budget %.0fs overrides the %.0fs the "
+                "sweep model would have allowed."
+                % (float(timeout_s), hard_limit)
+            )
+            hard_limit = float(timeout_s)
         print(
             "[INFO] EDS: %d sweeps over %d point(s), up to %.2fs each; "
             "abandoning as stalled after %.0fs. Completion is the instrument "
@@ -2402,7 +2417,8 @@ class JEOLControl:
     def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us,
                         haadf_shape, collection_mode="Sweep", sweep_count=1,
                         dwell_time_raw=None, region=None,
-                        dwell_per_pixel_s=None, settings_mode=None):
+                        dwell_per_pixel_s=None, settings_mode=None,
+                        timeout_s=None):
         """A spectrum image, rastered by FEMTUS rather than point by point.
 
         **Rewritten 2026-08-21.** The previous version had the same defects as
@@ -2548,7 +2564,7 @@ class JEOLControl:
                 detectors=["EDS"], label="map",
                 collection_mode=collection_mode, sweep_count=sweep_count,
                 dwell_time_raw=dwell_time_raw, want_descriptor=True,
-                points_per_sweep=rows * cols,
+                points_per_sweep=rows * cols, timeout_s=timeout_s,
             )
 
 
@@ -2675,6 +2691,7 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("dwell_time_raw"),
             dwell_per_pixel_s=msg.get("dwell_per_pixel_s"),
             settings_mode=msg.get("settings_mode"),
+            timeout_s=msg.get("timeout_s"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_haadf_mdp":
