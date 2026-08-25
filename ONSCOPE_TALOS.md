@@ -31,17 +31,21 @@ live-tested.
 
 ## Phase 0 — inventory (no nimbus code involved)
 
-- [ ] **Which machines are here?** Microscope PC, support PC, analysis PC —
-  hostnames, what runs where (TEM Server / TIA / Velox / anything else), and
-  which of them you can put Python code on.
-- [ ] **Python on each**: `python --version` (the Themis scope PC is stuck on
-  3.8; whether the Talos PC is newer decides how code gets bundled there).
-- [ ] **Is AutoScript installed and licensed?**
-  `python -c "import autoscript_tem_microscope_client as a; print(a.__file__)"`.
-  The Spectra scaffold assumed yes for that scope; for the Talos it is an
-  open question, and the answer forks the rest of this list.
-- [ ] **Network path** from the analysis machine to whichever PC will serve:
-  can you reach port 7001 (ZMQ) and/or the AutoScript service port?
+- [x] **Which machines are here?** → Microscope PC `TalosF-9963353` (Win10:
+  TEM Server, TIA registered, AutoScript server); support PC `OFFLOAD-XXXX`
+  (Win11: Velox offline + AcquisitionStorageServer, no COM stack, now the
+  analysis machine with a conda env). `D:\OffloadData\Cedric Lim` on the
+  support PC is writable from the scope PC — the shuttle for scripts and
+  reports.
+- [x] **Python on each** → scope PC: only the AutoScript env, Python 3.11.11
+  (Enthought) with numpy 1.23.5 / pyzmq 25.1.2 / pytest / win32com, comtypes
+  added from an offline wheel 2026-08-24. Support PC: none originally;
+  Miniconda env `nimbus` (3.11) now installed.
+- [x] **Is AutoScript installed and licensed?** → yes: client+server
+  1.14.0.256, serving on port 7521 (`client.server_host = 'localhost:7521'`).
+- [x] **Network path** → support PC reaches the scope PC at 192.168.10.1
+  ("Offload Network"); 7521 (AutoScript) open, 7001 (ZMQ) open once the
+  server runs. Scope PC has no default gateway (offline).
 
 ## Phase 1 — identity (read-only)
 
@@ -49,25 +53,26 @@ The codebase currently has `SpectraMicroscope`; whether that class gets
 renamed, subclassed or joined by a `TalosMicroscope` sibling is decided by
 what the instrument says it is, not by the sticker on the column.
 
-- [ ] **COM identity**, if the COM stack is present:
-  `Instrument.Configuration.ProductFamily` — `Tecnai=0, Titan=1, Talos=2`
-  (a Themis-Z reports Titan; what a Talos actually reports is the point of
-  asking). Record the raw value.
-- [ ] **AutoScript identity**, if AutoScript is present:
-  `client.service.system.name` / `.version`, and the AutoScript client and
-  server versions (survey check A1/A2 captures these).
-- [ ] **EDS hardware**: which detector system (Super-X? single SDD?), and
-  which software owns it day-to-day (TIA or Velox). Ask the operator; the
-  software probes below confirm it.
+- [x] **COM identity** → `Configuration.ProductFamily` raw value **2** —
+  a Talos reports Talos (read live via `probe_spec` 2026-08-24).
+  `CondenserLensSystem = 0` (two-lens), `Stage.Holder = 1` (single tilt at
+  probe time, consistent with the AutoScript stage reporting `b = None`).
+- [x] **AutoScript identity** → `system.name = 'Talos'`, serial 9963353,
+  TEM server 7.25.0.58481, AutoScript client and server 1.14.0.256.
+- [x] **EDS hardware** → AutoScript lists one EDS detector, `'DualX'`;
+  Velox owns it day-to-day (Velox-era scope). TIA is nevertheless present
+  and its `XrayServer` answers read-only: 9 dispersions
+  (5/10/20 eV per channel × 6.0/2.9/1.3 µs shaping).
 
 ## Phase 2 — which control paths exist (read-only)
 
-- [ ] **A5, COM co-residency**: run survey check A5 (registry + running-object
-  probes for `ESVision.Application`, `TEMScripting.Instrument`,
-  `Tecnai.Instrument`). A Velox-era Talos may have **no TIA at all** — if
-  `ESVision` is absent, the entire COM EDS path (`XrayServer`) does not
-  exist on this scope and EDS needs a different answer (see Phase 6).
-- [ ] **If AutoScript imports**: the full A1–A5 survey:
+- [x] **A5, COM co-residency** → both stacks coexist: `ESVision.Application`,
+  `TEMScripting.Instrument` and `TEMAdvancedScripting.AdvancedInstrument`
+  are all registered on the scope PC (none in the running-object table,
+  which is normal for these out-of-proc servers). The COM EDS path exists.
+- [x] **If AutoScript imports**: the full A1–A5 survey → run 2026-08-24,
+  report in the PR thread. The A2 tree, the A3 stage shape (x, y, z, a
+  floats; **b None** — single-tilt) and the A4 EDS hits are all captured:
 
       set NIMBUS_ONSCOPE=1
       pytest tests/test_instrument_discovery.py -v -s
@@ -82,20 +87,23 @@ what the instrument says it is, not by the sticker on the column.
 
 ## Phase 3 — link bring-up (read-only)
 
-- [ ] **Serve**: on the PC that owns the COM stack,
-  `python -m nimbus.servers.tfs.spectra_server --port 7001`. The REP loop,
-  run lock and `ping` are live even though every instrument-touching body is
-  still a stub — so the two-machine deployment is provable before any COM
-  code runs.
-- [ ] **Port `probe_spec`** from `themis_server.py` (the working precedent
-  lives there) and run it first — it enumerates what the COM tree actually
-  exposes on this instrument.
-- [ ] **Client link** from the analysis machine:
-  `SpectraMicroscope.connect(host=...)` → `ping`, `get_stage_pos`,
-  `lock_status`. If AutoScript exists: `connect_autoscript(host=...)` →
-  `ping`, `get_stage_pos` (the only two routes expected to answer today).
-- [ ] **Lock behaviour**: confirm read-only routes answer without ownership
-  and driving routes refuse without it.
+- [x] **Serve** → up on the scope PC 2026-08-24 (AutoScript env python +
+  comtypes from the offline wheel); TIAControl constructed against the live
+  TEMScripting + ESVision objects.
+- [x] **Port `probe_spec`** → ported (per-field defensive) and run first over
+  the two-machine link. It returned: `product_family 2`,
+  `condenser_lens_system 0`, `stage_holder 1`, COM detectors `['HAADF']`,
+  COM cameras **`[]`** (empty — the TEMScripting camera collection has
+  nothing on this Velox-era scope; BM-Ceta lives on the AutoScript side),
+  and 9 TIA dispersions. Note `DEFAULT_DISPERSION_INDEX = 14` is out of
+  range here (valid 0–8) — a Phase 4 correction.
+- [x] **Client link** from the support PC → `ping` ok, `lock_status` ok,
+  `probe_spec` ok; `get_stage_pos` answers with the expected
+  needs-validation stub error (route wiring proven).
+- [x] **Lock behaviour** → read-only routes answer without ownership;
+  `require` implicitly claims a free instrument (by design); a second
+  client's driving request is refused with `LockError` while the first
+  holds, and its read-only requests still answer.
 
 ## Phase 4 — constants (needs beam + specimen; scientist present)
 
@@ -128,15 +136,16 @@ each and commit the corrections to this branch:
 
 ## Phase 6 — EDS reachability (THE open question)
 
-- [ ] **A4**: does anything spectroscopy-shaped exist in the AutoScript
-  tree? An empty hit list is a finding: it means AutoScript can never carry
-  the EDS experiments and the ZMQ/COM server stays mandatory for them.
-- [ ] **If TIA exists here**: confirm `XrayServer` is reachable read-only
-  (status/dispersion reads only — insertion and DPP parameters are on the
-  DO NOT TOUCH list).
-- [ ] **If TIA does not exist** (Velox-only scope): record exactly what
-  Velox exposes, if anything. This outcome means EDS on this instrument
-  needs a design conversation, not a workaround — stop and report.
+- [x] **A4** → 13 spectroscopy-shaped hits: `analysis.eds.acquire_spectrum`,
+  `acquire_spectrum_image` (+ `_internal`), EDS detector list `['DualX']`.
+  **AutoScript can carry the EDS experiments on this scope.** EELS lists
+  are empty (no EELS hardware).
+- [x] **If TIA exists here** → it does, and `XrayServer` answered read-only
+  through the server's `probe_spec`: 9 dispersions (5/10/20 eV/ch ×
+  6.0/2.9/1.3 µs). Nothing on the DO NOT TOUCH list was approached.
+- [x] ~~If TIA does not exist~~ → moot; both EDS paths exist. The design
+  choice is now which to prefer (AutoScript's `analysis.eds` looks like the
+  richer, supported path), not whether one exists.
 
 ## Deliverables
 
