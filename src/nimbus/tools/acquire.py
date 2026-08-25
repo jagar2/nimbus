@@ -75,6 +75,17 @@ def main(argv: list[str] | None = None) -> int:
         "--data-root", default=None, help=f"defaults to ${DATA_ROOT_ENV_VAR}"
     )
     parser.add_argument(
+        "--controller",
+        default="tem",
+        choices=("tem", "mdp"),
+        help=(
+            "which scan generator rasters the frame. 'mdp' uses the external "
+            "controller where the instrument has one — a different detector, "
+            "gain and pixel calibration, so the two are worth comparing at one "
+            "field rather than assumed equivalent"
+        ),
+    )
+    parser.add_argument(
         "--no-insert",
         action="store_true",
         help="do not insert the HAADF even if it is retracted",
@@ -134,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
                 sample_id=args.sample_id,
                 note=args.note,
                 dwell=args.dwell,
+                controller=args.controller,
                 shape=(args.shape, args.shape),
                 insert_detector=not args.no_insert,
                 data_root=args.data_root,

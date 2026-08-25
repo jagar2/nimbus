@@ -25,6 +25,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..microscopes.capabilities import (
+    BeamShiftable,
+    STEMImager,
+    require_capability,
+)
 from .stage_alignment import measure_actual_displacement
 
 
@@ -75,6 +80,11 @@ def calibrate_beam_shift(
     singular (axes didn't move, or moved identically — usually the step was too
     small to correlate).
     """
+    for cap, name in ((BeamShiftable, "BeamShiftable"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"calibrate_beam_shift requires a {name} microscope.")
+    require_capability(microscope, "beam_shift", "beam-shift calibration")
+
     bs0 = microscope.get_beam_shift()
     ox, oy = float(bs0["X"]), float(bs0["Y"])
 
@@ -157,6 +167,10 @@ def null_residual(
     corrector the tilt loop calls after pre-positioning the stage. Returns the
     new beam-shift vector.
     """
+    if not isinstance(microscope, BeamShiftable):
+        raise TypeError("null_residual requires a BeamShiftable microscope.")
+    require_capability(microscope, "beam_shift", "beam-shift correction")
+
     sx, sy = beam_shift_for_measured_displacement(
         calib, residual_dx_m, residual_dy_m
     )

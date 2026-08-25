@@ -11,25 +11,40 @@ radians and seconds throughout (``microscopes/types.py``). Every conversion in
 this file is a boundary conversion. If one leaks upward, a workflow starts
 carrying vendor units and the abstraction has failed.
 
-**Beam position stays in metres across the protocol.** JEOL addresses the beam
-in *scan pixels* via ``set_scanmode(1)`` + ``set_spotposition(X, Y)``, which is
-a closer fit to how nimbus uses it than the raw deflector DACs — but the
-conversion is done inside this client. Two files above the vendor layer
-(``workflows/eds_map_scan.py``, ``experiments/multi_modal_particle``) already
-convert pixels to metres before calling, so a pixel-valued protocol would mean
-teaching shared TFS code that vendors differ.
+**Beam position is in metres for the TEM raster, and a fraction for the MDP.**
+Those are two scan controllers, not one convention with an exception.
+
+The TEM raster takes metres and converts to scan pixels server-side, where the
+pixel calibration lives. EDS is scanned by the **MDP controller**, which cannot
+run at the same time as the TEM raster and addresses its field as a fraction in
+``[-1, 1]`` — so ``acquire_eds_with_survey`` takes a fraction. Metres are not
+convertible there: the MDP's pixel calibration is a separate, unmeasured
+quantity, and reusing the TEM's would put every spectrum in the wrong place
+while looking entirely reasonable.
 """
 
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
 
 from ...metadata.fields import empty_state
+from ..capabilities import (
+    CapabilityUnavailableError,
+    has_capability,
+    require_capability,
+)
 from ..transport import Transport
-from ..types import EDSSpectrum, HAADFFrame, ScreenPosition, StagePosition
+from ..types import (
+    EDSMap,
+    EDSSpectrum,
+    HAADFFrame,
+    ScreenPosition,
+    StagePosition,
+)
 from .models import ModelSpec, emitter_type_for, gun_name_for, model_spec
 
 # --- boundary conversions ------------------------------------------------
@@ -60,6 +75,19 @@ def us_to_s(value: float | None) -> float | None:
 
 def s_to_us(value: float) -> float:
     return float(value) * _US_PER_S
+
+
+__all__ = [
+    "CapabilityUnavailableError",
+    "GunMismatchError",
+    "JEOLMicroscopeBase",
+    "deg_to_rad",
+    "m_to_nm",
+    "nm_to_m",
+    "rad_to_deg",
+    "s_to_us",
+    "us_to_s",
+]
 
 
 class GunMismatchError(RuntimeError):
@@ -145,8 +173,200 @@ class JEOLMicroscopeBase:
 
     # --- transport ------------------------------------------------------
 
+    def has_capability(self, name: str) -> bool | None:
+        """See :func:`nimbus.microscopes.capabilities.has_capability`."""
+        return has_capability(self, name)
+
+    def require_capability(self, name: str, what_for: str) -> None:
+        """See :func:`nimbus.microscopes.capabilities.require_capability`."""
+        require_capability(self, name, what_for)
+
+    def acquire_eds_map(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int],
+        offset: tuple[float, float] = (0.0, 0.0),
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+        collection_mode: str = "Sweep",
+        sweep_count: int = 1,
+        dwell_time_raw: int | None = None,
+    ) -> EDSMap:
+        """A spectrum image rastered by the external scan controller.
+
+        The alternative to point-by-point mapping, which on this instrument
+        costs roughly 0.45 s per sweep and needs many sweeps for usable counts
+        — over five hours for a 32x32. Here FEMTUS is handed a rectangle and
+        rasters the grid itself.
+
+        ``offset`` is accepted for the ``EDSMapper`` protocol and **ignored**:
+        the region is expressed in the controller's own survey pixels, and the
+        survey is acquired as part of this call, so there is nothing for a
+        field offset to be relative to. Silently honouring it against the TEM
+        raster's coordinates would place the map somewhere else entirely.
+
+        ``beam_positions_m`` comes back **empty**. The controller's pixel
+        calibration is its own and the map's positions are its grid, not
+        metres; fabricating metre coordinates from the TEM raster's scale would
+        register the map to the wrong field.
+        """
+        self.require_capability("eds", "EDS mapping")
+        self.require_capability("eds_inserted", "EDS mapping")
+        self.require_capability("external_scan_controller", "EDS mapping")
+
+        data = self._call(
+            "acquire_eds_map",
+            scan_shape=(int(scan_shape[0]), int(scan_shape[1])),
+            eds_dwell_s=eds_dwell,
+            haadf_dwell_us=s_to_us(haadf_dwell),
+            haadf_shape=(int(haadf_shape[0]), int(haadf_shape[1])),
+            collection_mode=collection_mode,
+            sweep_count=sweep_count,
+            dwell_time_raw=dwell_time_raw,
+        )
+        if data is None:
+            raise RuntimeError(
+                "the EDS map returned no data — check the server console."
+            )
+
+        cube, dispersion_ev, offset_ev, survey, survey_pixel_size, ending = data
+        if ending == "stopped":
+            warnings.warn(
+                "the EDS map did not end on its own and was stopped after its "
+                "budget elapsed; the cube is what had been collected by then",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        return EDSMap(
+            cube=np.asarray(cube),
+            dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
+            offset_ev=offset_ev if offset_ev is not None else 0.0,
+            haadf=HAADFFrame(
+                image=np.rot90(survey, k=self.HAADF_ROT90_K),
+                pixel_size_m=survey_pixel_size,
+                unit="m",
+                rot90_k=self.HAADF_ROT90_K,
+            ),
+            beam_positions_m=np.empty((rows, cols, 2), dtype=float) * np.nan,
+            scan_shape=(rows, cols),
+        )
+
+    def acquire_haadf_mdp(
+        self, dwell: float, shape: tuple[int, int] = (512, 512)
+    ) -> HAADFFrame:
+        """A HAADF rastered by the external scan controller, not TEM Center.
+
+        Same interface as ``acquire_haadf``, different scan generator. Worth
+        having separately rather than behind a flag on one method: they are
+        genuinely different acquisitions with their own detector, gain, imaging
+        area and pixel calibration, and a caller that does not know which it
+        got cannot interpret the result.
+        """
+        self.require_capability(
+            "external_scan_controller", "an MDP-rastered HAADF"
+        )
+        data = self._call(
+            "acquire_haadf_mdp",
+            dwell_us=s_to_us(dwell),
+            shape=(int(shape[0]), int(shape[1])),
+        )
+        if data is None:
+            raise RuntimeError(
+                "the MDP raster returned no data — check the server console."
+            )
+        image, pixel_size_m = data
+        return HAADFFrame(
+            image=np.rot90(image, k=self.HAADF_ROT90_K),
+            pixel_size_m=pixel_size_m,
+            unit="m",
+            rot90_k=self.HAADF_ROT90_K,
+        )
+
+    def acquire_signal_at(
+        self,
+        positions: list[tuple[float, float]],
+        dwell: float = 3e-5,
+        samples_per_point: int = 8,
+    ) -> list[float]:
+        """Detector signal at each position, given as a fraction of the field.
+
+        ``positions`` are ``(x, y)`` in ``[-1, 1]``. The MDP visits exactly
+        those points, in order, and returns one value each — so a reading and
+        the position it came from line up by construction, with no image to
+        register and no pixel calibration in between.
+
+        This is what makes the beam↔image mapping testable with HAADF alone.
+        An EDS-based check would test FEMTUS's ``Region`` space instead, which
+        is a different coordinate system on a different controller.
+        """
+        self.require_capability(
+            "external_scan_controller", "probing the detector at a position"
+        )
+        data = self._call(
+            "acquire_signal_at",
+            positions=[(float(x), float(y)) for x, y in positions],
+            dwell_us=s_to_us(dwell),
+            samples_per_point=int(samples_per_point),
+        )
+        if data is None:
+            raise RuntimeError(
+                "the instrument returned no signal values. Check the server "
+                "console: the MDP scan may not have completed."
+            )
+        return [float(v) for v in data]
+
+    def release_mdp(self) -> bool:
+        """Give the scan back to TEM Center.
+
+        The MDP scan controller and the TEM raster cannot both drive the beam.
+        An acquisition that exits without releasing the MDP leaves the next
+        TEM-side acquisition blocking forever on an instrument that looks
+        healthy — so this exists as a recovery that does not need a server
+        restart.
+
+        Normal runs never need it: ``_mdp_session`` releases on every path.
+        This is for the state that predates the fix, or a server killed
+        mid-acquisition.
+        """
+        return bool(self._call("release_mdp"))
+
+    def discover_currents(self) -> dict[str, Any]:
+        """Which current-like readings PyJEM exposes on this instrument.
+
+        Deliberately not a capability and not part of any snapshot: it answers
+        a question *about* the instrument's API rather than reporting the
+        instrument's state, and it exists only until ``probe_current`` can be
+        read for real. Wiring it into the metadata path would make a diagnostic
+        into a permanent field.
+        """
+        return self._call("discover_currents") or {}
+
     def _call(self, msg_type: str, **kwargs: Any) -> Any:
+        """Send one instruction and return its data, raising on a server error.
+
+        **The reply message used to be discarded.** The server catches every
+        exception and answers ``{"reply_message": "error: ...", "reply_data":
+        None}``; reading only the data turned any server-side failure into a
+        ``None`` that surfaced as ``TypeError: cannot unpack non-iterable
+        NoneType`` from whichever line happened to destructure it next. The
+        message saying what actually went wrong was already on the wire and was
+        thrown away.
+
+        That is the same defect this file warns about elsewhere — an API that
+        reports failure as data, and a caller that ignores it — committed by
+        nimbus itself rather than by the vendor.
+        """
         reply = self._transport.send({"type": msg_type, **kwargs})
+        message = str(reply.get("reply_message") or "")
+        if message.startswith("error"):
+            raise RuntimeError(
+                f"{msg_type} failed on the microscope server: "
+                f"{message[len('error:'):].strip() or message}"
+            )
         return reply.get("reply_data")
 
     # --- ownership --------------------------------------------------------
@@ -196,6 +416,14 @@ class JEOLMicroscopeBase:
         server_model = info.get("model")
         gun_type = info.get("gun_type")
         self.offline = bool(info.get("offline"))
+
+        # What the instrument reports it actually has. Structural capability
+        # checks cannot see this: the class defines acquire_eds whether or not
+        # a spectrometer is fitted, which is how "EDS detector is not ready"
+        # reached the middle of an acquisition instead of connect.
+        declared = info.get("capabilities") or {}
+        self.declared_capabilities = dict(declared.get("present") or {})
+        self.undetermined_capabilities = dict(declared.get("undetermined") or {})
 
         # The model check applies whether or not an instrument is attached:
         # pointing an F200 client at a server started `--model arm200f` is a
@@ -483,18 +711,73 @@ class JEOLMicroscopeBase:
         dispersion_index: int | None = None,
         spot_size: int | None = None,
     ) -> EDSSpectrum:
-        """Point EDS at a beam position given in metres.
+        """Point EDS at ``beam_position``, as a fraction of the scan field.
 
-        ``dispersion_ev`` and ``offset_ev`` come back ``None``: the energy
-        calibration is **absent from PyJEM entirely** — nothing in its ``eds``
-        tree exposes eV-per-channel or an offset — so it has to come from the
-        EDS vendor software or a measured calibration against known lines.
-        Emitting a fabricated dispersion would put a plausible, wrong energy
-        axis on every spectrum, which no downstream consumer could detect.
+        Satisfies ``EDSSpectrometer`` and returns only the spectrum. The MDP
+        acquires a HAADF survey as part of the same sequence — FEMTUS positions
+        within it — and `acquire_eds_with_survey` returns both. Use that where
+        the image matters, which is anywhere the spectrum's position has to be
+        defensible later.
+
+        ``dispersion_ev`` and ``offset_ev`` come back ``None``: PyJEM exposes no
+        eV-per-channel or offset anywhere, so it has to come from the EDS vendor
+        software or a measured calibration against known lines. Emitting a
+        fabricated dispersion would put a plausible, wrong energy axis on every
+        spectrum, which no downstream consumer could detect.
         """
+        spectrum, _survey = self.acquire_eds_with_survey(
+            beam_position, dwell, dispersion_index, spot_size
+        )
+        return spectrum
+
+    def acquire_eds_with_survey(
+        self,
+        beam_position: tuple[float, float],
+        dwell: float,
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+        survey_shape: tuple[int, int] = (512, 512),
+        survey_dwell: float = 7e-6,
+        collection_mode: str = "Sweep",
+        sweep_count: int = 1,
+        dwell_time_raw: int | None = None,
+    ) -> tuple[EDSSpectrum, HAADFFrame]:
+        """The spectrum and the survey it was positioned in.
+
+        **``beam_position`` is a fraction of the scan field**, ``(x, y)`` in
+        ``[-1, 1]`` — not metres. EDS is scanned by the MDP controller, whose
+        field is addressed as a fraction; metres would need a pixel calibration
+        that is still open on this instrument, and pixels would tie the caller
+        to a survey size it does not choose.
+
+        The survey is not optional and not a convenience: FEMTUS refuses to
+        acquire without one, and it is the image the spectrum's position refers
+        to. An archive holding the spectrum without it cannot say where the
+        spectrum came from.
+
+        **How long to collect for is the caller's decision.** ``collection_mode``
+        is FEMTUS's own: "Sweep" repeats the region ``sweep_count`` times at
+        ``dwell`` each, "Endless" runs until stopped. A point spectrum wants a
+        total duration; a map wants a per-pixel dwell repeated across a field.
+        No default is right for both, and choosing one here silently is how a
+        map ends up with a point's timing.
+
+        ``dwell_time_raw`` sends FEMTUS's ``DwellTime`` verbatim, bypassing the
+        conversion from seconds. The unit is contested — the vendor page says
+        microseconds, the operator says milliseconds, and ``get_settings``
+        cannot settle it because it reports the UI's conditions rather than what
+        was sent. This exists so the question can be answered in one run on the
+        instrument instead of a code change per attempt.
+        """
+        # Asked before the beam is taken. FEMTUS refuses a start with "EDS
+        # detector is not ready" only after a survey has been rastered.
+        self.require_capability("eds", "point EDS")
+        self.require_capability("eds_inserted", "point EDS")
+        self.require_capability("external_scan_controller", "point EDS")
+
         data = self._call(
             "acquire_eds",
-            beam_m=tuple(float(v) for v in beam_position),
+            beam_fraction=tuple(float(v) for v in beam_position),
             dwell_s=dwell,
             dispersion_index=(
                 self.DEFAULT_DISPERSION_INDEX
@@ -504,6 +787,11 @@ class JEOLMicroscopeBase:
             spot_size=(
                 self.DEFAULT_STEM_SPOT_SIZE if spot_size is None else spot_size
             ),
+            survey_shape=tuple(int(v) for v in survey_shape),
+            survey_dwell_us=s_to_us(survey_dwell),
+            collection_mode=collection_mode,
+            sweep_count=sweep_count,
+            dwell_time_raw=dwell_time_raw,
         )
         if data is None:
             raise RuntimeError(
@@ -511,14 +799,33 @@ class JEOLMicroscopeBase:
                 "the instrument. Check the server console and confirm the EDS "
                 "detector is inserted and enabled."
             )
-        counts, dispersion_ev, offset_ev = data
-        return EDSSpectrum(
+
+        counts, dispersion_ev, offset_ev, survey, survey_pixel_size, ending = data
+        if ending == "stopped":
+            warnings.warn(
+                "the EDS acquisition did not end on its own and was stopped "
+                "after its dwell elapsed; the spectrum is what had been "
+                "collected by then, not necessarily a full acquisition",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        spectrum = EDSSpectrum(
             counts=counts,
             dispersion_ev=dispersion_ev if dispersion_ev is not None else 0.0,
             offset_ev=offset_ev if offset_ev is not None else 0.0,
         )
-
-    # --- screen ---------------------------------------------------------
+        # The MDP reports its own PixelsPerMeter, so the survey has a real
+        # scale rather than a borrowed one. None when the server could not
+        # establish it — an honest null, since a frame with an unknown scale is
+        # still valid data and the writer omits the axis rather than inventing
+        # one.
+        frame = HAADFFrame(
+            image=np.rot90(survey, k=self.HAADF_ROT90_K),
+            pixel_size_m=survey_pixel_size,
+            unit="m",
+            rot90_k=self.HAADF_ROT90_K,
+        )
+        return spectrum, frame
 
     def get_screen_position(self) -> ScreenPosition:
         index = self._call("get_screen_position")
