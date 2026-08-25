@@ -1252,6 +1252,19 @@ class JEOLControl:
     #: entirely for an experiment.
     _EDS_DWELL_PER_SECOND = 1e6      # microseconds, per the vendor page
 
+    #: ``CollectionMode`` for ``eds.acquisition.set_acquisition_settings``.
+    #:
+    #: **Not the same enum as the acquisition payload's
+    #: ``Conditions.CollectionMode.Mode``**, which takes "Sweep". This one is
+    #: typed ``EdsAcquisitionLibrary.Acquisitions.CollectionMode`` and rejected
+    #: "Sweep" with an HTTP 400 on 2026-08-25, which is the only hard fact
+    #: available about its membership. "LiveTime" is kept because it is the one
+    #: value observed to be accepted, not because the enum is understood.
+    #:
+    #: Named rather than inlined so that the next time the two are mistaken for
+    #: each other, the distinction is in the way.
+    _EDS_SETTINGS_COLLECTION_MODE = "LiveTime"
+
     #: Per-point dwell, in microseconds, when a total time is asked for.
     #:
     #: **DwellTime is per point and has a ceiling.** Two runs settle it: 5000
@@ -2412,21 +2425,28 @@ class JEOLControl:
                    int(sweep_count) * rows * cols * float(dwell_per_pixel_s))
             )
 
-        # THE SETTINGS MODE AND THE PAYLOAD MODE MUST AGREE.
+        # THE TWO CollectionMode FIELDS ARE DIFFERENT ENUMS. Do not unify them.
         #
-        # This asked for "LiveTime" here and sent Mode="Sweep" in the payload,
-        # and the instrument honoured *this* one. The evidence is unambiguous:
-        # a run that requested 15 sweeps reported ``SweepCount: 1`` after
-        # ``ElapsedSeconds: 152.5`` and was still running. It was never
-        # sweeping, so Count was read as a live-time target and every sweep
-        # calculation described a quantity the hardware was not using.
+        # This one belongs to eds.acquisition.set_acquisition_settings and is
+        # typed EdsAcquisitionLibrary.Acquisitions.CollectionMode. The other
+        # lives at Conditions.CollectionMode.Mode in the femtus.acquisition
+        # payload and takes "Sweep". Driving this one from ``collection_mode``
+        # was an error: the instrument answered HTTP 400,
         #
-        # There is no read-back that can confirm which mode FEMTUS actually
-        # applied (get_settings reports the UI's conditions, not ours), so the
-        # only defence is to send one mode from one place.
+        #   JSON parsing error: The JSON value could not be converted to
+        #   JEOL.FEMTUS...Acquisitions.CollectionMode. Path: $.CollectionMode
+        #
+        # so "Sweep" is not even a member here. That refusal is the first hard
+        # evidence about this enum, and it disproves the reason the two were
+        # unified: they were never in conflict, because they are not the same
+        # setting. Why the earlier map reported ``SweepCount: 1`` after 152 s
+        # is therefore still open — see _wait_for_eds, which now prints it.
+        #
+        # "LiveTime" is kept because it is the only value observed to be
+        # accepted here, not because it is understood.
         settings = eds.acquisition.set_acquisition_settings(
             {
-                "CollectionMode": collection_mode,
+                "CollectionMode": self._EDS_SETTINGS_COLLECTION_MODE,
                 "EDSOutput": "DataCube",
                 "SpectrumEnergyRange": 2048,
                 "EnableCubeExport": True,
@@ -2434,29 +2454,16 @@ class JEOLControl:
         )
         print("[INFO] eds map settings applied: %r" % (settings,))
 
-        # UNCONFIRMED: whether DataCube export requires LiveTime.
-        #
-        # "LiveTime" was hardcoded here from the beginning and nothing records
-        # why. If cube export only works in that mode, this returns something
-        # other than what was asked for, or the cube comes back empty — and
-        # then the timing model has to be rewritten in live-time terms rather
-        # than sweeps. Compared out loud so the next run answers it instead of
-        # leaving it to be inferred from a shape.
-        applied = (settings or {}).get("CollectionMode")
-        if applied is not None and str(applied) != str(collection_mode):
-            print(
-                "[WARN] asked for CollectionMode=%r and the EDS subsystem "
-                "reports %r. It did not take. If the cube is empty or the "
-                "sweeps do not advance, DataCube export likely requires %r, "
-                "and the map's timing must be expressed as a live time rather "
-                "than as sweeps."
-                % (collection_mode, applied, applied)
-            )
-        else:
-            print(
-                "[INFO] eds map collection mode: %r (settings agree with the "
-                "acquisition payload)" % (collection_mode,)
-            )
+        # Say both, because they are different settings and confusing them has
+        # already cost a session. The payload mode is what governs sweeps.
+        print(
+            "[INFO] eds map modes: settings CollectionMode=%r (EDS subsystem, "
+            "reports %r), payload Mode=%r x %d — different enums, not a "
+            "conflict"
+            % (self._EDS_SETTINGS_COLLECTION_MODE,
+               (settings or {}).get("CollectionMode"),
+               collection_mode, int(sweep_count))
+        )
 
         try:
             print("[INFO] eds detector status: %r"

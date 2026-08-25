@@ -206,3 +206,21 @@ def test_the_measured_cost_excludes_the_dwell():
     control._note_sweep_cost(10, 9.0 - 10 * 100 * 0.005)
 
     assert control._observed_seconds_per_sweep == pytest.approx(0.4)
+
+
+def test_the_settings_mode_is_not_the_payload_mode():
+    """Two fields named CollectionMode, two different enums.
+
+    ``eds.acquisition.set_acquisition_settings`` takes
+    ``EdsAcquisitionLibrary.Acquisitions.CollectionMode``; the acquisition
+    payload's ``Conditions.CollectionMode.Mode`` takes "Sweep". Driving the
+    first from the second earned an HTTP 400 on the instrument —
+
+        JSON parsing error: The JSON value could not be converted to
+        JEOL.FEMTUS...Acquisitions.CollectionMode. Path: $.CollectionMode
+
+    — so "Sweep" is not a member there. Pinned because the mistake is one
+    rename away from returning, and it only fails on hardware.
+    """
+    assert JEOLControl._EDS_SETTINGS_COLLECTION_MODE == "LiveTime"
+    assert JEOLControl._EDS_SETTINGS_COLLECTION_MODE != "Sweep"
