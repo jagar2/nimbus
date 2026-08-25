@@ -235,24 +235,45 @@ def test_tfs_takes_dwell_per_pixel_as_its_own_dwell():
     assert seen["eds_dwell"] == 3e-3
 
 
-def test_a_native_map_refuses_a_time_budget():
-    """Rejected, not ignored.
+def test_a_native_map_needs_a_dwell_and_will_not_invent_one():
+    """No default exists across vendors, so none is supplied.
 
-    ``eds_dwell`` sized a native map by being divided into sweeps, and that
-    arithmetic is gone. Silently dropping it would leave a caller asking for
-    30 seconds and getting whatever the defaults imply — the same shape of
-    failure as a parameter that is accepted and never sent.
+    This briefly defaulted to 0.05 s — an F200 number, in the shared
+    experiment layer, which TFS would have taken as an override of TIA's own
+    dwell. A Thermo map would then have acquired at a JEOL constant without
+    saying so.
     """
-    import pytest
-
     mic = MockMicroscope(rng=np.random.default_rng(0))
-    with pytest.raises(TypeError, match="eds_dwell_per_pixel"):
+    with pytest.raises(TypeError, match="no default"):
         run_eds_map(
             mic,
             sample_id="fkf-test-20260808-01",
             method="native",
             scan_shape=(3, 4),
-            eds_dwell=30.0,
+        )
+
+
+def test_eds_dwell_is_a_per_pixel_dwell_for_a_native_map():
+    """On TIA it already means seconds per position.
+
+    Refusing it for native rejected the vendor's own correct usage. Only on
+    JEOL did the name mean a budget, and that meaning is gone rather than
+    reinterpreted.
+    """
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    run_eds_map(
+        mic, sample_id="fkf-test-20260808-01", method="native",
+        scan_shape=(2, 2), haadf_shape=(16, 16), haadf_dwell=1e-5,
+        eds_dwell=3e-3,
+    )
+    kwargs = next(kw for name, kw in mic.calls if name == "acquire_eds_map")
+    assert kwargs["dwell_per_pixel"] == 3e-3
+
+    # Two names for one thing must not disagree.
+    with pytest.raises(TypeError, match="disagree"):
+        run_eds_map(
+            mic, sample_id="fkf-test-20260808-01", method="native",
+            scan_shape=(2, 2), eds_dwell=1e-3, eds_dwell_per_pixel=2e-3,
         )
 
 

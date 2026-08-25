@@ -46,15 +46,19 @@ def run_eds_map(
     #: milliseconds — so 0.5 s here is what reached 13 of 64 pixels in 11 s,
     #: while 5 s reached none at all.
     #:
-    #: **The ceiling is 90 ms** — the FEMTUS GUI will not accept more, and
-    #: over-range values are taken by the API and then collect nothing. 0.5 s
-    #: was briefly the default here and is over it. The floor is 1 ms, below
-    #: which the request rounds to no dwell.
+    #: **No default.** The useful range is a property of the spectrometer,
+    #: and a value measured on one instrument is not a sensible default for
+    #: another — this briefly defaulted to an F200 number, which the shared
+    #: layer would have handed to a Thermo instrument as an override of TIA's
+    #: own dwell.
     #:
-    #: Positioning dominates either way: 256 pixels cost ~90 s per sweep
-    #: however short the dwell, so a longer dwell is nearly free until the
-    #: ceiling.
-    eds_dwell_per_pixel: float = 0.05,
+    #: On the JEM-F200 the ceiling is 0.09 s: the FEMTUS GUI refuses more, and
+    #: over-range values are accepted and then collect nothing. Other vendors
+    #: will differ; the server for each enforces its own.
+    #:
+    #: For a native map this and ``eds_dwell`` mean the same thing, so either
+    #: may be passed.
+    eds_dwell_per_pixel: Optional[float] = None,
     #: ``"native"`` only: passes over the whole grid. Total collection is
     #: ``sweeps x pixels x eds_dwell_per_pixel``. More sweeps of a short dwell
     #: beat one long dwell — they spread drift across passes so a moving
@@ -146,29 +150,43 @@ def run_eds_map(
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
-    # REFUSE rather than ignore. ``eds_dwell`` meant a wall-clock budget for
-    # the native path and does not survive the change; silently dropping it
-    # would leave a caller asking for 30 seconds and getting whatever the new
-    # defaults imply, which is precisely the class of failure this API change
-    # exists to remove.
-    if method == "native" and eds_dwell is not None:
-        raise TypeError(
-            "eds_dwell is a time budget and does not apply to method="
-            "'native'. A native map takes eds_dwell_per_pixel (seconds at "
-            "each pixel) and sweeps (passes over the grid): total collection "
-            "is sweeps x pixels x eds_dwell_per_pixel. For "
-            f"{scan_shape[0]}x{scan_shape[1]}, eds_dwell_per_pixel="
-            f"{eds_dwell_per_pixel!r} and sweeps={sweeps!r} collect "
-            f"{sweeps * scan_shape[0] * scan_shape[1] * eds_dwell_per_pixel:.1f}s."
-        )
-    if method == "rastered" and eds_dwell is None:
+    # NO DEFAULT DWELL EXISTS ACROSS VENDORS, so there is not one here.
+    #
+    # This briefly defaulted to 0.05 s, which is an F200 number — the ceiling
+    # on that spectrometer is 90 ms — and the shared experiment layer handed
+    # it to every instrument. On TFS it would have overridden TIA's own dwell,
+    # so a Thermo map would have acquired at a JEOL constant without saying
+    # so. A dwell is a property of the spectrometer in front of you.
+    #
+    # ``eds_dwell`` is accepted for a native map because on TIA it already
+    # means seconds per position: refusing it there would reject the vendor's
+    # own correct usage. It is only on JEOL that the name used to mean a
+    # budget, and that meaning is gone rather than reinterpreted.
+    if method == "native":
+        if eds_dwell_per_pixel is None:
+            eds_dwell_per_pixel = eds_dwell
+        elif eds_dwell is not None and eds_dwell != eds_dwell_per_pixel:
+            raise TypeError(
+                f"eds_dwell={eds_dwell!r} and eds_dwell_per_pixel="
+                f"{eds_dwell_per_pixel!r} disagree, and for a native map they "
+                "mean the same thing: seconds at each pixel. Pass one."
+            )
+        if eds_dwell_per_pixel is None:
+            raise TypeError(
+                "method='native' needs eds_dwell_per_pixel — seconds the beam "
+                "rests on each pixel. There is no default: the useful range "
+                "is set by the spectrometer, and a value measured on one "
+                "instrument is not a sensible default for another. On the "
+                "JEM-F200 the ceiling is 0.09 s."
+            )
+        if eds_dwell_per_pixel <= 0:
+            raise ValueError(
+                f"eds_dwell_per_pixel must be positive, got {eds_dwell_per_pixel!r}"
+            )
+    elif eds_dwell is None:
         eds_dwell = 1.0
     if sweeps < 1:
         raise ValueError(f"sweeps must be at least 1, got {sweeps!r}")
-    if eds_dwell_per_pixel <= 0:
-        raise ValueError(
-            f"eds_dwell_per_pixel must be positive, got {eds_dwell_per_pixel!r}"
-        )
 
     if save_dir is not None:
         warn_save_dir_deprecated("eds_map")

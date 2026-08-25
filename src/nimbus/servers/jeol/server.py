@@ -1278,8 +1278,11 @@ class JEOLControl:
     #: otherwise; see the note on that contradiction below.
     _EDS_MAP_DWELL_PER_SECOND = 1e3   # the same unit; kept for the map's messages
 
-    #: Wall clock to place and settle the beam at one map pixel, on top of its
-    #: dwell. **A bound, and revised down 2026-08-25.**
+    #: Stall-limit fallback for a map's per-pixel cost, used only until this
+    #: instrument has been measured. Like the per-sweep seed it never decides
+    #: how much is collected.
+    #:
+    #: **A bound, and revised down 2026-08-25.**
     #:
     #: First taken as 0.35 s, from a probe that reached "13 of 64 pixels" in
     #: 11 s. That probe counted pixels *carrying counts*, not pixels visited,
@@ -1846,15 +1849,19 @@ class JEOLControl:
             # dividing the request by the dwell asked for a thousand sweeps and
             # six minutes when five seconds was meant.
             dwell_time = int(self._EDS_DWELL_PER_POINT_RAW)
-            # DIVIDE BY WHAT A SWEEP COSTS *HERE*, NOT BY THE OVERHEAD.
+            # THIS INSTRUMENT HAS NOT NECESSARILY BEEN TIMED YET.
             #
-            # A sweep visits every point in the region, so it costs its startup
-            # overhead once plus the dwell at each point. Dividing a budget by
-            # the overhead alone is the same overhead-vs-per-point confusion
-            # that once turned a 26-second map into a 6.4-hour wait — fixed
-            # then in the waiting, left here in the asking. For a 256-point map
-            # at 5 ms the two differ by about 3.8x, so a 30-second request
-            # scheduled nearly two minutes of work.
+            # The sweep count comes from what a sweep costs, and that is a
+            # property of the machine attached — deadtime, readout and scan
+            # generator all differ by vendor. It is MEASURED here as soon as
+            # one acquisition has run (_note_sweep_cost), and until then the
+            # seed is an arbitrary starting point rather than a fact about any
+            # instrument. Fitting it to the F200 three times in one session is
+            # what this comment exists to prevent.
+            #
+            # So the first budgeted acquisition on a fresh server says out
+            # loud that it is guessing, and the operator is pointed at the
+            # deterministic route instead of being left to notice.
             points = max(int(points_per_sweep), 1)
             dwell_s_per_point = dwell_time / self._EDS_DWELL_PER_SECOND
             cost_per_sweep = (
@@ -1871,6 +1878,18 @@ class JEOLControl:
             # the beam, not the instrument — the 6.3 this used to quote came
             # from Au on carbon, and printing it for any other sample would be
             # inventing an expectation.
+            if self._observed_seconds_per_point is None and points > 1 or (
+                self._observed_seconds_per_sweep is None and points <= 1
+            ):
+                print(
+                    "[WARN] eds %s: this instrument has not been timed yet, so "
+                    "%d sweeps is a GUESS from an unmeasured starting point and "
+                    "may collect less than the %.1fs asked for. The next "
+                    "acquisition uses what this one measured. For a "
+                    "deterministic result pass an explicit sweep count instead "
+                    "of a duration."
+                    % (label, sweeps, float(dwell_s))
+                )
             print(
                 "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us over %d "
                 "point(s) (at up to %.2fs per sweep)"
@@ -1980,8 +1999,19 @@ class JEOLControl:
     #: Starting guess at the wall-clock cost of one sweep, **as an upper
     #: bound rather than an estimate**.
     #:
-    #: **A BEST ESTIMATE, not a bound.** The F200 measured 0.40–0.44 s per
-    #: sweep, and 0.65 s in a later session; 0.65 is used.
+    #: **NEVER used to decide how much to collect.** Only to size the limit
+    #: after which a *stalled* acquisition is abandoned.
+    #:
+    #: That distinction is the whole point. This number was fitted to the F200
+    #: three times in one session — 2.0, then 0.65, then 0.15 — each time to
+    #: one instrument on one day, and each time it silently decided how many
+    #: sweeps a time budget bought. A constant cannot do that job: the cost of
+    #: a sweep is a property of the machine in front of you, so it is
+    #: **measured** on it (see ``_calibrate_sweep_cost``) rather than assumed.
+    #:
+    #: As a stall limit it is deliberately generous, which is safe on any
+    #: instrument: being too large only means waiting longer on an acquisition
+    #: that has genuinely hung, while being too tight truncates a good one.
     #:
     #: This was 2.0, "deliberately several times larger than what was
     #: measured", on the reasoning that it only sized a stall limit where
@@ -1994,7 +2024,7 @@ class JEOLControl:
     #: One number cannot be conservative in two directions at once, so the
     #: safety factor is applied where a bound is wanted (``bound=True``,
     #: used by the wait) and not where an estimate is (the sweep count).
-    _EDS_SECONDS_PER_SWEEP_SEED = 0.65
+    _EDS_SECONDS_PER_SWEEP_SEED = 2.0
 
     #: Refined from this instrument as it runs. The seed is only ever used
     #: until a real acquisition has been timed, after which the machine speaks
@@ -2168,6 +2198,25 @@ class JEOLControl:
                     - sweeps * max(points, 1) * dwell_per_point_s,
                     points=points,
                 )
+                elapsed = time.monotonic() - started_at
+                # A BUDGET THAT WAS NOT SPENT IS A RESULT, NOT A SUCCESS.
+                #
+                # The sweep count is derived from an estimate of what a sweep
+                # costs, and when that estimate is high the acquisition simply
+                # ends early with fewer counts. It completed, nothing warned,
+                # and only the wall clock showed it: 30 s asked, 9.1 s taken.
+                if dwell_s and elapsed < 0.6 * float(dwell_s):
+                    print(
+                        "[WARN] EDS finished in %.1fs of the %.1fs asked for. "
+                        "%d sweeps were scheduled from an estimated %.3fs "
+                        "each; the real cost was %.3fs, so the budget bought "
+                        "fewer sweeps than it could have. Pass an explicit "
+                        "sweep count for a deterministic acquisition."
+                        % (elapsed, float(dwell_s), sweeps,
+                           self._seconds_per_sweep() if points <= 1
+                           else self._seconds_per_point(),
+                           elapsed / max(sweeps, 1))
+                    )
                 self._report_eds_timing(femtus, eds, "completed", started_at,
                                         dwell_s)
                 return "completed"

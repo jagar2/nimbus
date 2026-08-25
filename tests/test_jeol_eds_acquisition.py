@@ -1079,3 +1079,47 @@ def test_a_dwell_above_the_ceiling_warns_but_does_not_refuse(monkeypatch):
 
     assert femtus.started["Conditions"]["DwellTime"] == 50000
     assert list(counts) == [1, 2, 3, 4], "refused instead of warning"
+
+
+def test_an_untimed_instrument_says_the_sweep_count_is_a_guess(capsys, monkeypatch):
+    """What a sweep costs is a property of the machine attached.
+
+    Deadtime, readout and scan generator all differ by vendor, so the seed is
+    an arbitrary starting point and not a fact about any instrument — it was
+    fitted to the F200 three times in one session, each time silently deciding
+    how much a budget collected. The first budgeted acquisition on a fresh
+    server now says it is guessing and names the deterministic alternative.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+    assert control._observed_seconds_per_sweep is None
+
+    _acquire(control, eds, femtus, dwell=45.0, monkeypatch=monkeypatch)
+
+    out = capsys.readouterr().out
+    assert "has not been timed yet" in out
+    assert "GUESS" in out
+    assert "explicit sweep count" in out
+
+
+def test_a_timed_instrument_does_not_warn(capsys, monkeypatch):
+    """Once measured, the arithmetic means something and says nothing."""
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+    control._observed_seconds_per_sweep = 0.25      # as if already measured
+
+    _acquire(control, eds, femtus, dwell=45.0, monkeypatch=monkeypatch)
+
+    assert "has not been timed yet" not in capsys.readouterr().out
+
+
+def test_the_seed_never_decides_how_much_is_collected():
+    """It sizes a stall limit, where being generous is safe on any vendor."""
+    import inspect
+
+    source = inspect.getsource(JEOLControl._wait_for_eds)
+    assert "bound=True" in source, "the stall limit must use the bound"
+    budget = inspect.getsource(JEOLControl._femtus_acquire).split("else:", 1)[1]
+    assert "_EDS_SECONDS_PER_SWEEP_SEED" not in budget, (
+        "a constant is deciding the sweep count again"
+    )
