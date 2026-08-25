@@ -52,9 +52,12 @@ def run_eds_map(
     #: layer would have handed to a Thermo instrument as an override of TIA's
     #: own dwell.
     #:
-    #: On the JEM-F200 the ceiling is 0.09 s: the FEMTUS GUI refuses more, and
-    #: over-range values are accepted and then collect nothing. Other vendors
-    #: will differ; the server for each enforces its own.
+    #: **No limit is imposed here.** Whether there is a ceiling, and where, is
+    #: the instrument's own business and is enforced by its server — the
+    #: JEM-F200 refuses above 0.09 s because FEMTUS accepts over-range values
+    #: and then collects nothing, while TIA has no such restriction. Putting
+    #: one vendor's limit in this shared layer would cap the other's hardware
+    #: at a number that has nothing to do with it.
     #:
     #: For a native map this and ``eds_dwell`` mean the same thing, so either
     #: may be passed.
@@ -183,8 +186,9 @@ def run_eds_map(
                 "method='native' needs eds_dwell_per_pixel — seconds the beam "
                 "rests on each pixel. There is no default: the useful range "
                 "is set by the spectrometer, and a value measured on one "
-                "instrument is not a sensible default for another. On the "
-                "JEM-F200 the ceiling is 0.09 s."
+                "instrument is not a sensible default for another. Any limit "
+                "is the instrument's own and is enforced by its server, not "
+                "here (for reference, the JEM-F200 refuses above 0.09 s)."
             )
         if eds_dwell_per_pixel <= 0:
             raise ValueError(

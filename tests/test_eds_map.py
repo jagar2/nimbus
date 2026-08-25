@@ -435,3 +435,47 @@ def test_no_experiment_carries_a_default_eds_dwell():
     for fn in (run_point_eds, run_particle_loop, run_eds_map):
         default = inspect.signature(fn).parameters["eds_dwell"].default
         assert default is None, f"{fn.__name__} still defaults eds_dwell={default!r}"
+
+
+def test_a_long_dwell_is_not_capped_by_another_vendors_ceiling():
+    """The JEM-F200 refuses above 0.09 s. TIA has no such restriction.
+
+    That limit exists because FEMTUS accepts an over-range dwell and then
+    collects nothing — a fact about one spectrometer. Enforcing it in the
+    shared layer would cap Thermo hardware at a number with nothing to do
+    with it.
+    """
+    class _ThemisLike(TFSMicroscopeBase):
+        HAADF_ROT90_K = 0
+
+    seen = {}
+
+    def handler(msg):
+        seen.update(msg)
+        return (np.zeros((2, 2, 4)), 5.0, np.zeros((8, 8)), 1e-9, "m",
+                np.zeros((2, 2, 2)))
+
+    client = _ThemisLike(InProcessTransport({"eds_map": handler}))
+    # Twenty times the F200's ceiling, and an order above its "collects
+    # nothing" threshold.
+    client.acquire_eds_map(
+        scan_shape=(2, 2), eds_dwell=1.0, haadf_dwell=1e-5,
+        haadf_shape=(8, 8), dwell_per_pixel=1.8,
+    )
+    assert seen["eds_dwell"] == 1.8, "a JEOL limit reached the TFS path"
+
+
+def test_the_dwell_ceiling_is_enforced_only_by_the_instrument_that_has_one():
+    """Grep is the test here: no ceiling may live outside the JEOL server."""
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parent.parent / "src/nimbus"
+    offenders = []
+    for path in root.rglob("*.py"):
+        if path.name == "server.py" and path.parent.name == "jeol":
+            continue
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            code = line.split("#")[0]
+            if "_EDS_DWELL_CEILING" in code:
+                offenders.append(f"{path.relative_to(root)}:{n}")
+    assert not offenders, f"a dwell ceiling leaked out of the JEOL server: {offenders}"
