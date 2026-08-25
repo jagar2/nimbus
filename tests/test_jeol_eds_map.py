@@ -311,3 +311,49 @@ def test_a_map_dwell_above_the_ceiling_is_refused():
         control.acquire_eds_map(
             (8, 8), None, 7.0, (128, 128), dwell_per_pixel_s=5.0
         )
+
+
+def test_the_energy_axis_is_chosen_by_unit_not_by_position():
+    """A cube reports three coefficients; only one is energy.
+
+    Measured on the F200: a spectrum carries one keV coefficient, a cube
+    carries [Nanometer, Nanometer, keV] for (rows, cols, channels). Taking
+    index 0 works on the spectrum and silently scales a cube's energy axis in
+    nanometres.
+    """
+    spectrum = [{"Scale": 0.01, "Offset": 0, "Unit": "keV"}]
+    cube = [
+        {"Scale": 39.0625, "Offset": 0, "Unit": "Nanometer"},
+        {"Scale": 39.0625, "Offset": 0, "Unit": "Nanometer"},
+        {"Scale": 0.01, "Offset": 0, "Unit": "keV"},
+    ]
+    for coeffs in (spectrum, cube):
+        dispersion, offset = JEOLControl._energy_calibration_ev(coeffs)
+        assert dispersion == pytest.approx(10.0), "10 eV per channel"
+        assert offset == pytest.approx(0.0)
+
+    # Nothing usable -> honest nulls, not a fabricated axis.
+    assert JEOLControl._energy_calibration_ev(
+        [{"Scale": 39.0625, "Offset": 0, "Unit": "Nanometer"}]
+    ) == (None, None)
+    assert JEOLControl._energy_calibration_ev([]) == (None, None)
+
+
+def test_the_calibration_is_found_wherever_it_sits():
+    """Searched, not indexed — the key is at a different depth per content."""
+    payload = {"Clump": {"Information": {"MeasurementInformation": {
+        "CalibrationCoefficients": [{"Scale": 0.01, "Offset": 0, "Unit": "keV"}]
+    }}}}
+    found = JEOLControl._find_calibration(payload)
+    assert len(found) == 1
+    path, coeffs = found[0]
+    assert path.endswith("MeasurementInformation.CalibrationCoefficients")
+    assert JEOLControl._energy_calibration_ev(coeffs)[0] == pytest.approx(10.0)
+
+
+def test_a_stale_calibration_cannot_leak_into_the_next_acquisition():
+    """Reset per acquisition: plausible, wrong and undetectable otherwise."""
+    import inspect
+
+    source = inspect.getsource(JEOLControl._femtus_acquire)
+    assert "self._last_energy_calibration = None" in source

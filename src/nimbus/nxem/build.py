@@ -384,10 +384,18 @@ def _image_2d(frame: Any) -> Group:
 def _energy_axis(spectrum: Any, channels: int) -> tuple[Any, str | None]:
     """Energy axis in eV, or channel index when there is no calibration.
 
-    On JEOL there is no calibration to be had — PyJEM exposes no eV-per-channel
-    or offset anywhere — so this returns bare channel numbers and no units
-    rather than a fabricated energy scale. A wrong energy axis is worse than an
-    absent one: it looks usable.
+    **The JEOL note here was wrong, and is corrected 2026-08-25.** It read
+    "PyJEM exposes no eV-per-channel or offset anywhere". It does: every EDS
+    graph carries ``{'Scale': 0.01, 'Offset': 0, 'Unit': 'keV'}`` at
+    ``Clump.Information.MeasurementInformation.CalibrationCoefficients`` — 10
+    eV per channel. It is not on the acquisition API, which is where the
+    earlier search stopped, and an absence of evidence was written down as
+    evidence of absence.
+
+    The fallback stays exactly as it was, because it is still right when there
+    genuinely is no calibration: bare channel numbers and no units rather than
+    a fabricated energy scale. A wrong energy axis is worse than an absent one,
+    because it looks usable.
     """
     dispersion = float(getattr(spectrum, "dispersion_ev", 0.0) or 0.0)
     offset = float(getattr(spectrum, "offset_ev", 0.0) or 0.0)

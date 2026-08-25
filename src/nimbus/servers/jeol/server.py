@@ -1458,7 +1458,7 @@ class JEOLControl:
             # and that rules out a whole line of enquiry.
             self._reassert_unblanked("before the EDS acquisition")
 
-            counts, ending = self._femtus_acquire(
+            counts, ending, dispersion_ev, offset_ev = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=dwell_s,
                 detectors=["EDS"], label="point",
                 collection_mode=collection_mode, sweep_count=sweep_count,
@@ -1468,7 +1468,8 @@ class JEOLControl:
         # ``ending`` travels with the data. A spectrum cut short by a timeout
         # is a different measurement from one that ran to term, and the counts
         # alone cannot say which it was.
-        return counts, None, None, survey, survey_pixel_size, ending
+        return (counts, dispersion_ev, offset_ev, survey, survey_pixel_size,
+                ending)
 
     @staticmethod
     def _fraction_to_pixel(fraction, shape):
@@ -1910,6 +1911,10 @@ class JEOLControl:
                                 "CorrectionRegion": None},
         }
 
+        # Cleared here, so a calibration can only ever describe THIS
+        # acquisition. Carried over from a previous one it would be
+        # plausible, wrong, and undetectable downstream.
+        self._last_energy_calibration = None
         try:
             started = femtus.acquisition.start(payload)
         except Exception as exc:
@@ -1964,9 +1969,10 @@ class JEOLControl:
         counts, descriptor = self._spectrum_from_result(
             femtus, result, want_cube=want_descriptor
         )
+        dispersion_ev, offset_ev = self._last_energy_calibration or (None, None)
         if want_descriptor:
-            return counts, ending, descriptor
-        return counts, ending
+            return counts, ending, descriptor, dispersion_ev, offset_ev
+        return counts, ending, dispersion_ev, offset_ev
 
     #: Starting guess at the wall-clock cost of one sweep, **as an upper
     #: bound rather than an estimate**.
@@ -1988,6 +1994,11 @@ class JEOLControl:
     #: for itself — which is the only way this can be right on hardware nobody
     #: here has seen.
     _observed_seconds_per_sweep = None
+
+    #: Energy axis of the acquisition currently being read, as
+    #: ``(dispersion_ev, offset_ev)``. Reset at the start of every
+    #: acquisition; see _capture_energy_calibration.
+    _last_energy_calibration = None
 
     def _seconds_per_sweep(self):
         observed = self._observed_seconds_per_sweep
@@ -2227,6 +2238,83 @@ class JEOLControl:
         # De-duplicate, keeping order.
         return list(dict.fromkeys(found))
 
+    #: Energy units FEMTUS has been seen to report, and their eV value. The
+    #: spatial axes come back as "Nanometer" in the same list, so the energy
+    #: axis is chosen BY UNIT and never by position: a spectrum has one
+    #: coefficient and a cube has three, energy last, and indexing would work
+    #: on one and quietly mis-scale the other.
+    _EDS_ENERGY_UNITS = {"ev": 1.0, "kev": 1000.0, "mev": 1e6}
+
+    @staticmethod
+    def _find_calibration(node, path=""):
+        """Every ``CalibrationCoefficients`` in a nested structure, with path.
+
+        Searched rather than indexed. On 2026-08-25 the key sat at
+        ``Clump.Information.MeasurementInformation.CalibrationCoefficients``
+        in a worksheet document, and the acquisition result is a different
+        shape; guessing one would find nothing in the other.
+        """
+        out = []
+        if isinstance(node, dict):
+            for key, value in node.items():
+                here = "%s.%s" % (path, key) if path else key
+                if key == "CalibrationCoefficients":
+                    out.append((here, value))
+                else:
+                    out.extend(JEOLControl._find_calibration(value, here))
+        elif isinstance(node, (list, tuple)):
+            for i, value in enumerate(node[:8]):
+                out.extend(JEOLControl._find_calibration(value, "%s[%d]" % (path, i)))
+        return out
+
+    @classmethod
+    def _energy_calibration_ev(cls, coefficients):
+        """``[{Scale, Offset, Unit}, ...]`` -> ``(dispersion_ev, offset_ev)``.
+
+        Measured on the F200, 2026-08-25: every EDS graph reports
+        ``{'Scale': 0.01, 'Offset': 0, 'Unit': 'keV'}`` — **10 eV per
+        channel**. An EDS map cube reports three coefficients, two
+        ``Nanometer`` and one ``keV``, matching (rows, cols, channels).
+
+        This overturns the note in ``nxem/build.py`` that PyJEM exposes no
+        eV-per-channel anywhere. It does; it is just not on the acquisition
+        API, and the earlier search stopped before the worksheet.
+        """
+        for entry in coefficients or ():
+            if not isinstance(entry, dict):
+                continue
+            unit = str(entry.get("Unit", "")).strip().lower()
+            factor = cls._EDS_ENERGY_UNITS.get(unit)
+            if factor is None:
+                continue
+            scale = entry.get("Scale")
+            if scale is None or float(scale) <= 0:
+                continue
+            return float(scale) * factor, float(entry.get("Offset", 0.0)) * factor
+        return None, None
+
+    def _capture_energy_calibration(self, payload):
+        """Record an energy axis if this payload carries one.
+
+        Set during the clump walk and read after, because the calibration
+        arrives inside a structure fetched for a different reason and
+        threading it back through four call sites would change a return
+        contract for the sake of one optional value.
+
+        **Reset before every acquisition.** A stale calibration carried into
+        the next spectrum would be worse than none: it is plausible, it is
+        wrong, and nothing downstream could detect it.
+        """
+        for path, coefficients in self._find_calibration(payload):
+            dispersion, offset = self._energy_calibration_ev(coefficients)
+            if dispersion is not None:
+                self._last_energy_calibration = (dispersion, offset)
+                print(
+                    "[INFO] EDS energy axis: %.4g eV/channel, offset %.4g eV "
+                    "(from %s)" % (dispersion, offset, path)
+                )
+                return
+
     def _counts_for_entity(self, femtus, entity_id):
         """Result entity Id -> the array of counts behind it.
 
@@ -2245,6 +2333,10 @@ class JEOLControl:
             except Exception as exc:
                 attempts.append("%s: %s: %s" % (name, type(exc).__name__, exc))
                 continue
+
+            # The energy axis rides along in this payload; take it before
+            # descending to the numbers.
+            self._capture_energy_calibration(payload)
 
             clump_ids = self._find_clump_ids(payload)
             if not clump_ids:
@@ -2677,7 +2769,8 @@ class JEOLControl:
             # point cost times the number of points. Sizing a map's wait from
             # the point measurement is how a 128x128 map was called stalled
             # after 95 seconds when it had barely started.
-            counts, ending, descriptor = self._femtus_acquire(
+            (counts, ending, descriptor, dispersion_ev,
+             offset_ev) = self._femtus_acquire(
                 femtus, eds, region=region, dwell_s=eds_dwell_s,
                 detectors=["EDS"], label="map",
                 collection_mode=collection_mode, sweep_count=sweep_count,
@@ -2696,8 +2789,8 @@ class JEOLControl:
             int(region["Left"]), int(region["Top"]),
             int(region["Width"]), int(region["Height"]),
         )
-        return (cube, None, None, survey, survey_pixel_size, ending,
-                region_px)
+        return (cube, dispersion_ev, offset_ev, survey, survey_pixel_size,
+                ending, region_px)
 
     @staticmethod
     def _reshape_cube(values, descriptor, rows, cols):
