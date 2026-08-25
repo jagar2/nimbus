@@ -29,8 +29,11 @@ class SpectraMicroscope(TFSMicroscopeBase):
     # Empty means "unvalidated": set_stem_magnification warns and sends, and
     # the scope snaps to whatever its table has.
     STEM_MAGNIFICATIONS: tuple[float, ...] = ()
+    # Validated on the Talos (survey A2, 2026-08-24): scanning detectors are
+    # ['BF-S', 'DF-S', 'HAADF'], cameras are ['BM-Ceta', 'Flucam'] — so the
+    # Themis Ceta -> BM-Ceta correction carries over here too.
     HAADF_DETECTOR_NAME: str = "HAADF"
-    DIFFRACTION_CAMERA_NAME: str = "Ceta"
+    DIFFRACTION_CAMERA_NAME: str = "BM-Ceta"
     HAADF_SIGNAL_NAME: str = "Analog3"
     DEFAULT_DISPERSION_INDEX: int = 14
     DEFAULT_STEM_SPOT_SIZE: int = 3
