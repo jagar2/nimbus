@@ -348,16 +348,33 @@ class TIAControl:
         read("magnification", lambda: float(self._proj.Magnification))
         read("camera_length", lambda: float(self._proj.CameraLength))
         read("semi_convergence_angle", lambda: float(self._ill.ConvergenceAngle))
-        read("field_of_view", lambda: float(self._ill.StemFullScanFieldOfView))
+        # StemFullScanFieldOfView is a Vector, not a scalar — float() on the
+        # raw pointer is what the 2026-08-24 live run recorded as
+        # "could not convert string to float: <POINTER(Vector)>". The scan is
+        # square, so X alone is the field of view.
+        read("field_of_view", lambda: float(self._ill.StemFullScanFieldOfView.X))
         read("probe", lambda: int(self._ill.SpotsizeIndex))
         # TFS exposes a real beam current at the specimen, so probe_current
         # here means what the schema says it means. The JEOL side does not:
         # its only current reading is gun emission, which is a different
         # quantity by orders of magnitude and is recorded as emission_current.
+        # Live 2026-08-24: Illumination.BeamCurrent does not exist on this
+        # Talos (AttributeError) — the read stays so the miss is recorded,
+        # and dose needs another source here.
         read("probe_current", lambda: float(self._ill.BeamCurrent))
         read("high_tension", lambda: float(self._scope.Gun.HTValue))
         read("screen_current", lambda: float(self._cam.ScreenCurrent))
-        read("rotation", lambda: float(self._scan.ScanRotation))
+
+        def _scan_rotation():
+            # This TIA build answered "Unknown name" for ScanRotation on the
+            # 2026-08-24 live run; Rotation is the other name the wrappers
+            # use. Whichever answers first wins; both missing is a finding.
+            try:
+                return float(self._scan.ScanRotation)
+            except Exception:
+                return float(self._scan.Rotation)
+
+        read("rotation", _scan_rotation)
 
         # Imaging mode. NXem has no term for this, so it is written into our
         # own collection — but it is what makes magnification and camera_length
@@ -375,12 +392,14 @@ class TIAControl:
         # mode, but it answers the same question: imaging or diffraction.
         # ProjectionSubMode: 1 = LM, 2 = Mi, 3 = SA, 4 = Mh, 5 = LAD, 6 = D.
         read("function_mode", lambda: str(self._proj.SubModeString))
-        # Dwell time and detector gain/offset are TIA scan/detector settings
-        # rather than scope properties; the exact accessor is unconfirmed.
-        # EDS counters live on the XrayServer and are only meaningful while an
-        # acquisition is running. Left as explicit nulls rather than guessed.
+        # ScanningServer.DwellTime read 2.5e-07 on this scope's TIA
+        # (2026-08-24 check), so it is a real accessor, not a guess.
+        read("dwell_time", lambda: float(self._scan.DwellTime))
+        # Detector gain/offset are TIA detector settings whose accessor is
+        # still unconfirmed. EDS counters live on the XrayServer and are only
+        # meaningful while an acquisition is running. Explicit nulls, not
+        # guesses.
         for field in (
-            "dwell_time",
             "detector_gain",
             "detector_offset",
             "eds_dead_time",
