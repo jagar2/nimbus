@@ -297,7 +297,7 @@ def test_a_map_pays_its_overhead_at_every_point():
 
     source = inspect.getsource(JEOLControl._wait_for_eds)
     assert "if points > 1:" in source
-    assert "_EDS_MAP_SECONDS_PER_POINT" in source
+    assert "_seconds_per_point()" in source
 
 
 def test_a_map_dwell_above_the_ceiling_is_refused():
@@ -357,3 +357,29 @@ def test_a_stale_calibration_cannot_leak_into_the_next_acquisition():
 
     source = inspect.getsource(JEOLControl._femtus_acquire)
     assert "self._last_energy_calibration = None" in source
+
+
+def test_a_map_does_not_teach_a_point_spectrum_what_a_sweep_costs():
+    """Measured in one session, 2026-08-25, and it starved the spectrum.
+
+        map    1 sweep of 256 points   9.2 s
+        point  2 sweeps of 1 point     3.1 s
+
+    The map's 9.2 s was recorded as "a sweep costs 9.2 s", the bound doubled
+    to 18.4 s, and the next point spectrum divided its 30 s budget by that to
+    get 2 sweeps: 180 ms of dwell and 8 counts, from a request for thirty
+    seconds.
+    """
+    control = _control()
+    control._observed_seconds_per_point = None
+    control._observed_seconds_per_sweep = None
+
+    # A map teaches the per-point cost and leaves the per-sweep bound alone.
+    control._note_sweep_cost(1, 9.2, points=256)
+    assert control._observed_seconds_per_point == pytest.approx(9.2 / 256)
+    assert control._observed_seconds_per_sweep is None, "a map answered for a point"
+
+    # A point spectrum teaches the startup and leaves the per-point figure be.
+    control._note_sweep_cost(2, 3.1, points=1)
+    assert control._observed_seconds_per_sweep == pytest.approx(1.55)
+    assert control._observed_seconds_per_point == pytest.approx(9.2 / 256)

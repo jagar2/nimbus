@@ -1855,9 +1855,12 @@ class JEOLControl:
             # then in the waiting, left here in the asking. For a 256-point map
             # at 5 ms the two differ by about 3.8x, so a 30-second request
             # scheduled nearly two minutes of work.
+            points = max(int(points_per_sweep), 1)
+            dwell_s_per_point = dwell_time / self._EDS_DWELL_PER_SECOND
             cost_per_sweep = (
-                self._seconds_per_sweep()
-                + max(int(points_per_sweep), 1) * dwell_time / self._EDS_DWELL_PER_SECOND
+                points * (self._seconds_per_point() + dwell_s_per_point)
+                if points > 1
+                else self._seconds_per_sweep() + dwell_s_per_point
             )
             sweeps = max(
                 int(sweep_count),
@@ -1995,6 +1998,10 @@ class JEOLControl:
     #: here has seen.
     _observed_seconds_per_sweep = None
 
+    #: Per-point cost of a MAP, learned separately from the
+    #: per-sweep startup of a point spectrum. See _note_sweep_cost.
+    _observed_seconds_per_point = None
+
     #: Energy axis of the acquisition currently being read, as
     #: ``(dispersion_ev, offset_ev)``. Reset at the start of every
     #: acquisition; see _capture_energy_calibration.
@@ -2008,9 +2015,38 @@ class JEOLControl:
         # fastest one seen.
         return max(observed * 2.0, 0.05)
 
-    def _note_sweep_cost(self, sweeps, wall_s):
-        """Record what a sweep actually cost on this instrument."""
+    def _note_sweep_cost(self, sweeps, wall_s, points=1):
+        """Record what this instrument actually cost, per GEOMETRY.
+
+        **A map sweep and a point sweep are not the same quantity, and mixing
+        them starves the point spectrum.** Measured 2026-08-25 in one session:
+
+            map    1 sweep of 256 points   9.2 s   -> 0.036 s per point
+            point  2 sweeps of 1 point     3.1 s   -> 1.5 s per sweep
+
+        The map's 9.2 s was recorded as "a sweep costs 9.2 s", the bound
+        doubled to 18.4 s, and the next point spectrum divided its 30 s budget
+        by that to get **2 sweeps** — 180 ms of dwell and 8 counts, from a
+        request for thirty seconds.
+
+        So a multi-point run teaches the per-point cost and a single-point run
+        teaches the per-sweep startup, and neither is allowed to answer for the
+        other. Both stay bounds rather than predictions.
+        """
         if sweeps <= 0 or wall_s <= 0:
+            return
+        points = max(int(points), 1)
+        if points > 1:
+            per_point = wall_s / (sweeps * points)
+            previous = self._observed_seconds_per_point
+            self._observed_seconds_per_point = (
+                per_point if previous is None else max(previous, per_point)
+            )
+            print(
+                "[INFO] EDS: %.4fs per point this run (%d sweeps x %d points "
+                "in %.1fs); using %.3fs per point from here"
+                % (per_point, sweeps, points, wall_s, self._seconds_per_point())
+            )
             return
         per_sweep = wall_s / sweeps
         previous = self._observed_seconds_per_sweep
@@ -2018,10 +2054,17 @@ class JEOLControl:
             per_sweep if previous is None else max(previous, per_sweep)
         )
         print(
-            "[INFO] EDS: %.3fs per sweep this run (%d sweeps in %.1fs); "
-            "using %.2fs as the bound from here"
+            "[INFO] EDS: %.3fs per sweep this run (%d single-point sweeps in "
+            "%.1fs); using %.2fs as the bound from here"
             % (per_sweep, sweeps, wall_s, self._seconds_per_sweep())
         )
+
+    def _seconds_per_point(self):
+        """Per-pixel cost of a map, measured where possible."""
+        observed = self._observed_seconds_per_point
+        if observed is None:
+            return self._EDS_MAP_SECONDS_PER_POINT
+        return max(observed * 2.0, 0.005)
 
     #: Above this the F200's spectrometer stopped collecting: DwellTime 5000
     #: gave 6.3 counts per sweep, 50000 gave one count in ten sweeps. The
@@ -2071,7 +2114,7 @@ class JEOLControl:
             # came from point spectra, where there is only one point and the
             # distinction cannot show up.
             per_sweep = max(points, 1) * (
-                self._EDS_MAP_SECONDS_PER_POINT + dwell_per_point_s
+                self._seconds_per_point() + dwell_per_point_s
             )
         else:
             per_sweep = self._seconds_per_sweep() + dwell_per_point_s
@@ -2108,6 +2151,7 @@ class JEOLControl:
                     sweeps,
                     time.monotonic() - started_at
                     - sweeps * max(points, 1) * dwell_per_point_s,
+                    points=points,
                 )
                 self._report_eds_timing(femtus, eds, "completed", started_at,
                                         dwell_s)
@@ -2145,6 +2189,7 @@ class JEOLControl:
                 self._note_sweep_cost(
                     done,
                     hard_limit - done * max(points, 1) * dwell_per_point_s,
+                    points=points,
                 )
             else:
                 print(

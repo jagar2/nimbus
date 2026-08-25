@@ -506,10 +506,10 @@ def test_a_map_budget_counts_the_dwell_at_every_point(monkeypatch):
         points_per_sweep=256,
     )
 
-    # 300 / (0.45 + 256 * 0.09) = 12.8, not 300 / 0.45 = 667. The points term
-    # is the whole cost of a map: 256 pixels at the 90 ms ceiling is 23 s a
-    # sweep before any per-sweep overhead is counted at all.
-    assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 13
+    # 300 / (256 * (0.05 move + 0.09 dwell)) = 8.4. A map's cost is per POINT
+    # throughout — placement as well as dwell — so the per-sweep startup that
+    # governs a point spectrum does not appear here at all.
+    assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 8
 
 
 def test_a_dwell_above_the_ceiling_is_warned_about(capsys, monkeypatch):
