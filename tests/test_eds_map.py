@@ -415,3 +415,23 @@ def test_a_point_spectrum_carries_its_survey_and_its_point():
     # Back to the pixel it came from, in the frame the caller is given.
     assert spectrum.point_px == wanted
     assert spectrum.haadf.image.shape == frame.image.shape
+
+
+def test_no_experiment_carries_a_default_eds_dwell():
+    """How long to collect belongs to the operator, on every vendor.
+
+    Three defaults were baked in — 50 s for a point spectrum, 5 s per particle,
+    1 s per point of a rastered map — and none had an instrument behind it.
+    The right duration follows from the count rate, which is a property of the
+    spectrometer, the beam current and the specimen.
+    """
+    import inspect
+
+    from nimbus.experiments.multi_modal_particle.particle_loop import (
+        run_particle_loop,
+    )
+    from nimbus.experiments.point_eds import run_point_eds
+
+    for fn in (run_point_eds, run_particle_loop, run_eds_map):
+        default = inspect.signature(fn).parameters["eds_dwell"].default
+        assert default is None, f"{fn.__name__} still defaults eds_dwell={default!r}"

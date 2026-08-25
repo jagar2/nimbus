@@ -150,6 +150,13 @@ def run_eds_map(
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
+    # The mechanism is checked FIRST. Otherwise a bad method reports a missing
+    # dwell, which sends the caller to fix the wrong argument.
+    if method not in ("rastered", "native"):
+        raise ValueError(
+            f"method must be 'rastered' or 'native', got {method!r}"
+        )
+
     # NO DEFAULT DWELL EXISTS ACROSS VENDORS, so there is not one here.
     #
     # This briefly defaulted to 0.05 s, which is an F200 number — the ceiling
@@ -184,7 +191,11 @@ def run_eds_map(
                 f"eds_dwell_per_pixel must be positive, got {eds_dwell_per_pixel!r}"
             )
     elif eds_dwell is None:
-        eds_dwell = 1.0
+        raise TypeError(
+            "method='rastered' needs eds_dwell — seconds of EDS at each point "
+            "of the loop. This silently defaulted to 1.0 s, which is a number "
+            "with no instrument behind it."
+        )
     if sweeps < 1:
         raise ValueError(f"sweeps must be at least 1, got {sweeps!r}")
 

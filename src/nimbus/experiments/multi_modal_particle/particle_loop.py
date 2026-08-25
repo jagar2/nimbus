@@ -218,7 +218,11 @@ def run_particle_loop(
     # Per-particle acquisition params.
     per_particle_haadf_dwell: float = 3e-5,
     run_eds: bool = True,
-    eds_dwell: float = 5.0,
+    #: **No default.** How long an EDS spectrum needs is set by the count
+    #: rate, which is a property of this spectrometer, this beam current and
+    #: this specimen — not something that can be written down here for every
+    #: instrument. Required whenever ``run_eds`` is on.
+    eds_dwell: Optional[float] = None,
     dispersion_index: int = 13,
     spot_size: int = 3,
     run_ed: bool = False,
@@ -258,6 +262,12 @@ def run_particle_loop(
 
     if run_eds and not isinstance(microscope, EDSSpectrometer):
         raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
+    if run_eds and eds_dwell is None:
+        raise TypeError(
+            "particle_loop needs eds_dwell — seconds of EDS at each particle. "
+            "There is no default: the count rate that decides it belongs to "
+            "the spectrometer, the beam current and the specimen."
+        )
     if run_ed and not isinstance(microscope, Diffractor):
         raise TypeError("run_ed=True requires a Diffractor microscope.")
 

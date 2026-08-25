@@ -55,7 +55,11 @@ def run_point_eds(
     shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
     run_eds: bool = True,
-    eds_dwell: float = 50.0,
+    #: **No default.** How long an EDS spectrum needs is set by the count
+    #: rate, which is a property of this spectrometer, this beam current and
+    #: this specimen — not something that can be written down here for every
+    #: instrument. Required whenever ``run_eds`` is on.
+    eds_dwell: Optional[float] = None,
     #: FEMTUS collection mode: "Sweep" repeats the region ``eds_sweep_count``
     #: times, "Endless" runs until stopped. The right choice differs between a
     #: point and a map, so it is the caller's.
@@ -92,6 +96,22 @@ def run_point_eds(
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    if run_eds and eds_dwell is None:
+        if eds_dwell_time_raw is None:
+            raise TypeError(
+                "run_point_eds needs eds_dwell — seconds of EDS collection. "
+                "There is no default: how long a spectrum needs is set by the "
+                "count rate, which belongs to the spectrometer, the beam "
+                "current and the specimen, and a duration that suits one "
+                "instrument is not a sensible default for another. Pass "
+                "eds_dwell_time_raw with eds_sweep_count instead to specify "
+                "the acquisition exactly rather than as a duration."
+            )
+        # A verbatim dwell and an explicit sweep count already determine the
+        # acquisition, so there is no budget to divide up. Zero rather than
+        # None: it is passed on as a duration and means "not sized by time".
+        eds_dwell = 0.0
 
     if save_dir is not None:
         warn_save_dir_deprecated("point_eds")

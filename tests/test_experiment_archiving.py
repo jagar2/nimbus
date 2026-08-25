@@ -45,14 +45,11 @@ EXPERIMENTS = {
         mic, sample_id=SAMPLE, shape=(32, 32), **kw
     ),
     "point_eds": lambda mic, **kw: run_point_eds(
-        mic, sample_id=SAMPLE, beam_position_m=(0.0, 0.0), shape=(32, 32), **kw
-    ),
+        mic, sample_id=SAMPLE, beam_position_m=(0.0, 0.0), shape=(32, 32), **kw, eds_dwell=1.0),
     "eds_map": lambda mic, **kw: run_eds_map(
-        mic, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32), **kw
-    ),
+        mic, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32), **kw, eds_dwell=1.0),
     "particle_loop": lambda mic, **kw: run_particle_loop(
-        mic, sample_id=SAMPLE, shape=(32, 32), **kw
-    ),
+        mic, sample_id=SAMPLE, shape=(32, 32), **kw, eds_dwell=1.0),
     "tilt_series": lambda mic, **kw: run_tilt_series(
         mic,
         sample_id=SAMPLE,

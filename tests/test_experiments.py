@@ -18,8 +18,7 @@ def test_point_eds_returns_haadf_and_eds_by_default():
         sample_id="fkf-test-20260808-01",
         beam_position_m=(0.0, 0.0),
         shape=(32, 32),
-        run_ed=False,
-    )
+        run_ed=False, eds_dwell=1.0)
     assert result.haadf is not None
     assert result.eds is not None
     assert result.ed is None
@@ -79,8 +78,7 @@ def test_survey_for_particles_then_run_loop_two_step():
             survey=survey,
             particle_indices=[0, 2],   # only first and third blob
             run_eds=True,
-            run_ed=False,
-        )
+            run_ed=False, eds_dwell=1.0)
         assert len(result.acquisitions) == 2
         assert result.acquisitions[0].pixel_position == (10, 20)
         assert result.acquisitions[1].pixel_position == (50, 60)
@@ -133,8 +131,7 @@ def test_particle_loop_returns_one_acquisition_per_blob():
             sample_id="fkf-test-20260808-01",
             shape=(64, 64),
             run_eds=True,
-            run_ed=False,
-        )
+            run_ed=False, eds_dwell=1.0)
         assert len(result.acquisitions) == 2
         assert result.acquisitions[0].pixel_position == (10, 20)
         assert result.acquisitions[1].pixel_position == (40, 50)
