@@ -6,6 +6,11 @@ from typing import Protocol
 import numpy as np
 
 from .._optional import missing
+from ..microscopes.capabilities import (
+    FocusControl,
+    STEMImager,
+    require_capability,
+)
 from ..microscopes.types import HAADFFrame
 
 try:
@@ -46,6 +51,11 @@ def evaluate_focus_quality(
     Reference: Optical-property objective from
     https://doi.org/10.1016/0304-3991(90)90081-V.
     """
+    for cap, name in ((FocusControl, "FocusControl"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"evaluate_focus_quality requires a {name} microscope.")
+    require_capability(microscope, "defocus", "autofocus")
+
     microscope.set_defocus(float(defocus))
     frame = microscope.acquire_haadf(dwell, shape, offset)
     image = frame.image
@@ -78,6 +88,11 @@ def bayesian_optimisation(
 
     Reference: https://doi.org/10.1088/1361-6528/acf938
     """
+    for cap, name in ((FocusControl, "FocusControl"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"bayesian_optimisation requires a {name} microscope.")
+    require_capability(microscope, "defocus", "autofocus")
+
     if rng is None:
         rng = np.random.default_rng()
 
@@ -161,6 +176,11 @@ def autofocus_variance(
     (2·fine_half_range/fine_step) + 2`` acquisitions, so keep ``dwell`` low
     (this runs every tilt).
     """
+    for cap, name in ((FocusControl, "FocusControl"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"autofocus_variance requires a {name} microscope.")
+    require_capability(microscope, "defocus", "autofocus")
+
     if coarse_half_range > max_half_range:
         raise ValueError(
             f"coarse_half_range {coarse_half_range * 1e9:.0f} nm exceeds the "

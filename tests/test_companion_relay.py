@@ -1010,6 +1010,7 @@ class TestKernelIdentity:
 
 class TestPublisherIdentity:
     def test_a_dead_publisher_cannot_blank_the_live_one(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
         from nimbus.companion.server import _Hub, _handle
 
         hub = _Hub()
@@ -1046,6 +1047,7 @@ class TestPublisherIdentity:
         assert hub.publisher_status == "disconnected"
 
     def test_a_publisher_without_an_id_is_still_believed(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
         # An older kernel build is not an attacker.
         from nimbus.companion.server import _Hub, _handle
 

@@ -30,6 +30,7 @@ import sys
 
 import zmq
 
+from ..lutscan import point_lut
 from ..runlock import RunLock
 
 # PyJEM imports are guarded so this module stays importable on a development
@@ -43,6 +44,17 @@ except ImportError:  # pragma: no cover
     TEM3 = None
     detector = None
     _HAS_PYJEM = False
+
+# detectorext is the MDP-capable module: set_mdp_enable, set_LUTscansetting,
+# get_selectdata. Imported separately because it is absent on some installs and
+# the TEM raster path must keep working without it.
+try:  # pragma: no cover
+    from PyJEM import detectorext
+
+    _HAS_DETECTOREXT = True
+except ImportError:  # pragma: no cover
+    detectorext = None
+    _HAS_DETECTOREXT = False
 
 # Offline stubs, for development without an instrument. Same API surface,
 # canned values. Selected with --offline.
@@ -112,6 +124,7 @@ class JEOLControl:
         self.offline = offline
         self._tem3 = tem3
         self._detector_mod = det
+        self._detectorext_mod = None if offline else detectorext
 
         self._stage = tem3.Stage3()
         self._eos = tem3.EOS3()
@@ -142,7 +155,130 @@ class JEOLControl:
             "gun_type": gun_type,
             "gun_type_error": error,
             "offline": self.offline,
+            "capabilities": self.capabilities(),
         }
+
+    #: Optional hardware whose presence the client cannot infer from its own
+    #: class. Reported as ``True``, ``False`` or ``None`` — None meaning the
+    #: question could not be answered, which is a different claim from "absent"
+    #: and must not be collapsed into it.
+    def capabilities(self):
+        """What this instrument actually has, probed rather than assumed.
+
+        **The gap this closes.** Capabilities are structural today: the client
+        class defines ``acquire_eds``, so ``isinstance(mic, EDSSpectrometer)``
+        is ``True`` on every F200 whether or not a spectrometer is fitted, let
+        alone inserted. That is why "EDS detector is not ready" arrived in the
+        middle of an acquisition, after a survey had been rastered, rather than
+        at connect — the class could not have known and nothing asked.
+
+        Each probe fails independently and records why. A capability that
+        cannot be determined is reported as ``None``: refusing an acquisition
+        because a *check* failed would be worse than the silence it replaces,
+        and an operator can act on "unknown" in a way they cannot act on a
+        wrong ``False``.
+        """
+        capabilities = {}
+        reasons = {}
+
+        def probe(name, fn):
+            try:
+                capabilities[name] = bool(fn())
+            except Exception as exc:
+                capabilities[name] = None
+                reasons[name] = "%s: %s" % (type(exc).__name__, exc)
+
+        # An external scan controller — the MDP on this instrument. Reachable
+        # is not the same as present, so both are asked.
+        probe(
+            "external_scan_controller",
+            lambda: self._detectorext_mod is not None
+            and bool(self._detectorext_mod.check_connection()),
+        )
+        # The spectrometer service answering at all.
+        probe("eds", self._probe_eds)
+        # And whether its detector is in place, which is the one that stopped
+        # an acquisition mid-flight.
+        probe("eds_inserted", self._probe_eds_inserted)
+        probe("detector_mechanics", self._probe_detector_mechanics)
+
+        if reasons:
+            print("[INFO] capabilities not determined: %r" % (reasons,))
+        return {"present": capabilities, "undetermined": reasons}
+
+    def _probe_eds(self):
+        from PyJEM import eds
+
+        return bool(eds.acquisition.check_communication())
+
+    #: ``get_detector_status()['Position']`` codes, from the PyJEM reference.
+    #: Four elements, one per detector slot.
+    #:
+    #: **This decoding is vendor-specific and stays on this side of the
+    #: protocol.** What crosses the wire is a plain true/false/unknown, so a
+    #: TFS server can answer the same question from a completely different
+    #: encoding without anything above the vendor layer learning that JEOL
+    #: numbers its detector states.
+    _EDS_POSITION_UNKNOWN = -1
+    _EDS_POSITION_BAKE = 0
+    _EDS_POSITION_SAMPLE_CHANGED = 1
+    _EDS_POSITION_RETRACT = 2
+    _EDS_POSITION_INSERT = 3
+
+    #: ``MovingPosition``: -1 unknown, 0 stopped, 1 moving.
+    _EDS_MOVING = 1
+
+    def _probe_eds_inserted(self):
+        """Whether an EDS detector is in the column and settled.
+
+        **Only ``3`` (Insert) counts.** An earlier version of this asked
+        whether the position was ``>= 0``, which is true for Bake, for
+        SampleChanged and for **Retract** — so a retracted detector would have
+        been declared present and the capability check would have waved through
+        the acquisition it exists to stop. Wrong in the direction that costs a
+        run.
+
+        A detector mid-travel raises rather than answering, so the capability
+        comes back undetermined: it is neither in nor out, and saying either
+        would be a guess about where it will end up.
+        """
+        from PyJEM import eds
+
+        status = eds.acquisition.get_detector_status() or {}
+        positions = [int(p) for p in (status.get("Position") or [])]
+        moving = [int(m) for m in (status.get("MovingPosition") or [])]
+        errors = status.get("DetectorErrorCode") or []
+
+        if not positions:
+            raise RuntimeError("no Position in the detector status: %r" % (status,))
+
+        if any(code for code in errors if code):
+            raise RuntimeError(
+                "the EDS detector reports error codes %r; not treating its "
+                "position as meaningful" % (errors,)
+            )
+
+        if any(m == self._EDS_MOVING for m in moving):
+            raise RuntimeError(
+                "an EDS detector is moving (MovingPosition=%r); it is neither "
+                "in nor out and saying either would be a guess" % (moving,)
+            )
+
+        if any(p == self._EDS_POSITION_INSERT for p in positions):
+            return True
+
+        # Every slot unknown means the question was not answered, not that the
+        # detector is out. Raising sends it back as undetermined.
+        if all(p == self._EDS_POSITION_UNKNOWN for p in positions):
+            raise RuntimeError(
+                "every EDS detector slot reports Unknown (%r)" % (positions,)
+            )
+
+        return False
+
+    def _probe_detector_mechanics(self):
+        det, _name = self._haadf()
+        return hasattr(det, "insert") and hasattr(det, "retract")
 
     # --- stage ----------------------------------------------------------
 
@@ -435,6 +571,238 @@ class JEOLControl:
         blanked = self._coerce_bool(self._def3.GetBeamBlank())
         return blanked
 
+    # --- MDP beam control -----------------------------------------------
+    #
+    # The MDP scan controller and the TEM raster CANNOT run at the same time.
+    # EDS is scanned by the MDP, so anything that positions the beam for a
+    # spectrum runs here and nothing in it may touch Detector3 — two
+    # controllers driving one beam is the state that hung an acquisition on
+    # 2026-08-19, mid-session, at a call that had worked all day.
+
+    #: Mains-locked. 0 = Power, 1 = Inside, 4-7 = External. External means the
+    #: scan waits on a trigger that nothing here sends, so it would hang.
+    _MDP_SYNCMODE = 0
+
+    #: 4 is free-form scanning, which is what a lookup table is. The documented
+    #: values are 0 Scan, 1 Spot, 3 Area; 4 is undocumented and is what the
+    #: vendor's own LUT example uses.
+    _MDP_SCANMODE_LUT = 4
+
+    #: Names the MDP might call its bright/annular-field detector, best first.
+    #:
+    #: **The two controllers have different namespaces.** ``detector`` reports
+    #: ``['HAADF', 'Screen Camera', 'Scan External 1', 'Scan External 2']`` on
+    #: the F200 while ``detectorext`` reports ``['ADF1', 'EXT1', 'EXT2']`` — so
+    #: asking the MDP for "HAADF" names something it has never heard of.
+    #: Measured 2026-08-20; before that this was hard-coded to the TEM's name.
+    _MDP_DETECTOR_NAMES = ("ADF1", "HAADF", "ADF", "DF", "BF")
+
+    def _mdp_detector_name(self, ext):
+        """Pick the MDP's own name for the annular-field detector.
+
+        By name from its own attached list, never by index: index 0 is whatever
+        happens to be first and differs between installations — the same reason
+        ``_haadf`` does this on the TEM side.
+        """
+        attached = list(ext.get_attached_detector())
+        for wanted in self._MDP_DETECTOR_NAMES:
+            if wanted in attached:
+                return wanted
+        raise RuntimeError(
+            "no annular-field detector among the MDP's attached detectors: %r. "
+            "Tried %r. The MDP names its detectors differently from TEM Center, "
+            "so a name that works there may not work here."
+            % (attached, list(self._MDP_DETECTOR_NAMES))
+        )
+
+    @contextlib.contextmanager
+    def _mdp_session(self, channel=1, detector_name=None):
+        """Hand the beam to the MDP for the duration, then hand it back.
+
+        **Restoring is not hygiene here.** ``set_mdp_enable(1)`` takes the scan
+        away from TEM Center; a run that exits without clearing it leaves the
+        next TEM-side ``snapshot_rawdata()`` blocking forever, on an instrument
+        that looks fine. That is not a lost acquisition, it is a microscope
+        somebody has to go and rescue. So the teardown runs on every path and
+        each step is independent — a failure to stop the live scan must not
+        prevent the MDP being released.
+
+        Same shape as ``_beam_unblanked``: take control, do the work, put back
+        what was there.
+        """
+        ext = self._detectorext()
+        if detector_name is None:
+            detector_name = self._mdp_detector_name(ext)
+        ext.assign_channel(detector_name, channel)
+        assigned = ext.get_assignChannels()
+        name = assigned.get(str(channel)) or assigned.get(channel)
+        if not name:
+            raise RuntimeError(
+                "no detector on MDP channel %r after assigning %r; "
+                "get_assignChannels() returned %r"
+                % (channel, detector_name, assigned)
+            )
+
+        ext.set_mdp_enable(1)
+        try:
+            det = ext.Detector(name)
+            det.set_syncmode(self._MDP_SYNCMODE)
+            det.set_scanmode(self._MDP_SCANMODE_LUT)
+            yield det
+        finally:
+            # Independent, and in this order: stop the beam moving, put the
+            # scan mode back, then release the controller. Each in its own
+            # try so an early failure cannot strand the later ones.
+            for label, action in (
+                ("livestop", lambda: ext.Detector(name).livestop()),
+                ("set_scanmode(0)", lambda: ext.Detector(name).set_scanmode(0)),
+                ("set_mdp_enable(0)", lambda: ext.set_mdp_enable(0)),
+            ):
+                try:
+                    action()
+                except Exception as exc:
+                    print(
+                        "[ERROR] MDP teardown step %s failed: %s: %s — the TEM "
+                        "raster may be unusable until the server is restarted"
+                        % (label, type(exc).__name__, exc)
+                    )
+
+    def _reassert_unblanked(self, when):
+        """Confirm the beam is still unblanked, and unblank it if not.
+
+        Distinct from ``_beam_unblanked``, which reads once at the start and
+        restores at the end. Anything that changes instrument state in between
+        — handing the scan to another controller, most obviously — can move the
+        blanker without that being visible to a check made beforehand.
+
+        Reports what it found either way. "It was already unblanked" is a
+        result: it rules out blanking as the cause of an empty spectrum, which
+        is otherwise indistinguishable from a dozen other causes.
+        """
+        try:
+            blanked = self.get_beam_blanked()
+        except Exception as exc:
+            print("[WARN] could not re-read the blanker %s: %s: %s"
+                  % (when, type(exc).__name__, exc))
+            return None
+
+        print("[INFO] blanker %s: blanked=%r" % (when, blanked))
+        if not blanked:
+            return False
+
+        print("[WARN] the beam was re-blanked after the unblank — unblanking "
+              "again %s" % (when,))
+        state = self.set_beam_blanked(False)
+        if state is not False:
+            raise RuntimeError(
+                "the beam is blanked %s and will not unblank. Refusing rather "
+                "than acquiring a spectrum of nothing." % (when,)
+            )
+        return True
+
+    def _detectorext(self):
+        """The MDP-capable detector module.
+
+        Separate from ``PyJEM.detector``: ``detectorext`` is what carries
+        ``set_mdp_enable``, ``set_LUTscansetting`` and ``get_selectdata``, and
+        the two modules address different controllers.
+        """
+        if self._detectorext_mod is None:
+            raise RuntimeError(
+                "PyJEM.detectorext is unavailable, so the MDP scan controller "
+                "cannot be reached. EDS and any beam-positioned acquisition "
+                "run through the MDP, not the TEM raster."
+            )
+        return self._detectorext_mod
+
+    def release_mdp(self):
+        """Give the scan back to TEM Center, whatever state it is in.
+
+        The recovery an operator actually reaches for. Called at startup so
+        restarting the server clears a stranded MDP, and exposed as an
+        instruction so it can be done without a restart.
+        """
+        try:
+            self._detectorext().set_mdp_enable(0)
+            return True
+        except Exception as exc:
+            print("[WARN] could not release MDP: %s: %s" % (type(exc).__name__, exc))
+            return False
+
+    # --- discovery ------------------------------------------------------
+    #
+    # probe_current is the one field dose depends on and the one nimbus cannot
+    # read. It is currently an operator-supplied 0.04 nA at a 40 um condenser
+    # aperture, marked PROVISIONAL, and screen_current is declared "not yet
+    # mapped to a PyJEM accessor" further down. Whether PyJEM exposes either is
+    # an open question and guessing at method names would be the wrong way to
+    # answer it.
+
+    #: What a current-like reading might be called. Matched against names that
+    #: actually exist on the live objects, never used to construct a call.
+    _CURRENT_WORDS = ("current", "screen", "faraday", "dose")
+
+    def discover_currents(self):
+        """Report which current-like readings this PyJEM actually exposes.
+
+        **Discovery, not invention.** This enumerates ``dir()`` on the live
+        TEM3 objects and calls what is genuinely there. No PyJEM method name is
+        written down anywhere in nimbus on the strength of a guess — a name
+        invented and then reported as fact is worse than an unanswered
+        question, because it looks like evidence.
+
+        Only zero-argument methods whose names begin with ``Get`` are called.
+        That is JEOL's own convention for a readout, and it is what keeps this
+        inside the no-touch rule: nothing named ``Set`` is ever reached, so
+        discovery cannot move a lens, a stage or an aperture.
+
+        A method that raises is recorded with its exception rather than
+        skipped. "Present but refuses in this mode" is a different and more
+        useful answer than "absent", and it is exactly the distinction that
+        made ``set_imaging_area`` look like a hang.
+        """
+        objects = {
+            "Stage3": self._stage,
+            "EOS3": self._eos,
+            "Lens3": self._lens,
+            "HT3": self._ht,
+            "GUN3": self._gun,
+            "Scan3": self._scan,
+            "Detector3": self._det3,
+            "Def3": self._def3,
+        }
+
+        findings = []
+        for owner, obj in objects.items():
+            for name in sorted(dir(obj)):
+                if not name.startswith("Get"):
+                    continue
+                lowered = name.lower()
+                if not any(word in lowered for word in self._CURRENT_WORDS):
+                    continue
+
+                entry = {"owner": owner, "name": name, "value": None, "error": None}
+                try:
+                    method = getattr(obj, name)
+                    if not callable(method):
+                        entry["error"] = "attribute is not callable"
+                    else:
+                        entry["value"] = repr(method())
+                except TypeError as exc:
+                    # Almost certainly needs arguments. Recorded rather than
+                    # guessed at: calling it with invented arguments is how a
+                    # read-only sweep stops being read-only.
+                    entry["error"] = "needs arguments? %s: %s" % (
+                        type(exc).__name__,
+                        exc,
+                    )
+                except Exception as exc:
+                    entry["error"] = "%s: %s" % (type(exc).__name__, exc)
+                findings.append(entry)
+
+        print("[INFO] discover_currents: %d candidate(s)" % len(findings))
+        return {"findings": findings, "matched_on": list(self._CURRENT_WORDS)}
+
     def set_beam_blanked(self, blanked):
         """Blank or unblank, and report the state afterwards.
 
@@ -556,7 +924,7 @@ class JEOLControl:
     _PIXEL_SIZE_BOUNDS_M = (1e-12, 1e-4)
 
 
-    def _pixel_size_m(self, shape):
+    def _pixel_size_m(self, shape, det=None, samples_per_field=1):
         """Metres per scan pixel, or None if it cannot be established.
 
         Derived from ``OutputImageInformation.PixelsPerMeter`` and the
@@ -623,31 +991,70 @@ class JEOLControl:
         acquires from the wrong place while looking successful.
         """
         try:
-            det, _name = self._haadf()
+            # ``det`` is passed when the frame came from a different scan
+            # controller. The MDP reports its own PixelsPerMeter - 5120 at a
+            # 1024 imaging area, which is the same 4 um field the TEM detector
+            # reports as 2560 at 512 - so reading the TEM's value for an MDP
+            # frame would give a pixel size off by the ratio of their rasters.
+            if det is None:
+                det, _name = self._haadf()
             settings = det.get_detectorsetting()
             info = settings.get("OutputImageInformation") or {}
             per_metre = info.get("PixelsPerMeter") or {}
             horizontal = float(per_metre.get("Horizontal"))
             vertical = float(per_metre.get("Vertical"))
             magnification = float(self._eos.GetMagValue()[0])
-        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
+            print("[WARN] no pixel size: %s: %s" % (type(exc).__name__, exc))
             return None
-        except Exception:
+        except Exception as exc:
             # A vendor transport error is a missing value here, not a crash.
+            print("[WARN] no pixel size: %s: %s" % (type(exc).__name__, exc))
             return None
 
         if horizontal <= 0 or magnification <= 0:
+            print(
+                "[WARN] no pixel size: PixelsPerMeter=%r magnification=%r"
+                % (horizontal, magnification)
+            )
             return None
 
         # Non-square pixels cannot be expressed as one scalar, and quietly
         # using the horizontal would put the beam in the wrong place along one
         # axis only - the hardest kind of error to see in an image.
+        # The MDP reported horizontal=81920.0 vertical=5.0 on the F200. Five
+        # pixels per metre is 20 cm pixels; that is an unpopulated field, not a
+        # real anisotropy, and refusing on it discards a calibration that is
+        # otherwise fine. A vertical wildly below the horizontal is treated as
+        # absent — but one that is merely *different* still refuses, because
+        # genuine non-square pixels cannot be expressed as one scalar and
+        # quietly using the horizontal would misplace the beam along one axis.
+        if 0 < vertical < horizontal / 100.0:
+            print(
+                "[INFO] PixelsPerMeter vertical=%r is implausible beside "
+                "horizontal=%r; treating it as unreported"
+                % (vertical, horizontal)
+            )
+            vertical = 0.0
+
         if vertical > 0 and abs(horizontal - vertical) / horizontal > 1e-3:
+            print(
+                "[WARN] no pixel size: non-square pixels, PixelsPerMeter "
+                "horizontal=%r vertical=%r" % (horizontal, vertical)
+            )
             return None
 
-        pixel_size = 1.0 / (horizontal * magnification)
+        # ``samples_per_field`` is 1 where PixelsPerMeter counts raster pixels
+        # — the TEM detector — and the raster width where it counts the field,
+        # which is what the MDP reports. See _mdp_raster.
+        pixel_size = float(samples_per_field) / (horizontal * magnification)
         low, high = self._PIXEL_SIZE_BOUNDS_M
         if not (low < pixel_size < high):
+            print(
+                "[WARN] no pixel size: 1/(%r x %r) = %r m is outside the "
+                "plausible range (%r, %r)"
+                % (horizontal, magnification, pixel_size, low, high)
+            )
             return None
         return pixel_size
 
@@ -772,12 +1179,26 @@ class JEOLControl:
             "set_imaging_area(%d, %d)" % (cols, rows),
         )
 
-        if beam_m is None:
-            det.set_scanmode(0)  # 0 = Scan
-        else:
-            row, col = self._beam_m_to_scan_px(beam_m, (rows, cols))
-            det.set_scanmode(1)  # 1 = Spot
-            det.set_spotposition(X=col, Y=row)
+        # Resolved BEFORE acquiring, so an unparkable request is refused in a
+        # second rather than after a full frame. Applied afterwards — see below.
+        spot = None if beam_m is None else self._beam_m_to_scan_px(beam_m, (rows, cols))
+
+        # IMAGE FIRST, THEN PARK.
+        #
+        # **This was backwards until 2026-08-19**, and it meant point_eds never
+        # worked on JEOL at all: the beam was parked first with
+        # ``set_scanmode(1)`` (Spot), and ``snapshot_rawdata()`` was then asked
+        # for a frame that a stationary beam cannot produce. The client saw
+        # ``TypeError: cannot unpack non-iterable NoneType``, several layers
+        # from the cause.
+        #
+        # The contract is the TFS server's, stated in its own acquire_haadf:
+        # "the beam-park happens *after* acquisition (the survey is taken
+        # normally) — the semantics are 'image, then park the beam for a
+        # follow-up', not 'acquire HAADF with beam parked'." The two servers
+        # must mean the same thing by the same argument, or an experiment that
+        # works on one silently misbehaves on the other.
+        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
 
         # Unblank only if blanked, and restore afterwards. A HAADF cannot be
         # acquired through a blanked beam, and a frame of noise archives
@@ -786,55 +1207,1220 @@ class JEOLControl:
             raw = det.snapshot_rawdata()
 
         image = self._decode_frame(raw, cols, rows)
+
+        if spot is not None:
+            row, col = spot
+            # Both returns checked. These are detector setters, so they report
+            # failure in band like every other one — and a silently unparked
+            # beam is the worst case there is: the spectrum that follows comes
+            # from wherever the beam happened to be, and nothing in the archive
+            # says so.
+            self._require_ok(det.set_scanmode(1), "set_scanmode(1)")  # 1 = Spot
+            self._require_ok(
+                det.set_spotposition(X=col, Y=row),
+                "set_spotposition(X=%d, Y=%d)" % (col, row),
+            )
+
         return image, self._pixel_size_m(shape)
 
     # --- EDS ------------------------------------------------------------
 
-    def acquire_eds(self, beam_m, dwell_s, dispersion_index=None, spot_size=None):
-        """Point EDS at a beam position.
+    #: How long past the requested dwell to wait before stopping the
+    #: acquisition ourselves.
+    #:
+    #: **Short, because stopping is the normal ending.** The F200 does not
+    #: self-terminate a point acquisition — it ran 65s past a 5s dwell — so this
+    #: is not a timeout guarding an exceptional case, it is how long to let the
+    #: spectrometer settle before ending a run that was always going to be
+    #: ended deliberately. The old 60s made every point cost a minute of extra
+    #: irradiation, which for a map of a few hundred points is the difference
+    #: between a session and an overnight run.
+    _EDS_POLL_GRACE_S = 5.0
+    _EDS_POLL_INTERVAL_S = 0.2
 
-        Energy calibration is returned as ``None``: PyJEM exposes no
-        eV-per-channel or offset anywhere in its eds tree, so there is nothing
-        to read. Inventing one would put a plausible, wrong energy axis on
-        every spectrum.
+    #: What FEMTUS's Conditions.DwellTime is counted in.
+    #:
+    #: **Contested, and not answerable from the API.** The vendor page for
+    #: femtus.acquisition.get_settings says microseconds; the operator says
+    #: milliseconds. get_settings cannot settle it, because it reports the
+    #: FEMTUS UI's conditions rather than what was sent. A 5 s dwell sent as
+    #: 5_000_000 produced a spectrum with no counts in FEMTUS's own worksheet,
+    #: which is what an out-of-range value clamped to nothing looks like.
+    #:
+    #: One named place, so testing the other reading is a one-line change
+    #: rather than an archaeology exercise. ``dwell_time_raw`` bypasses it
+    #: entirely for an experiment.
+    _EDS_DWELL_PER_SECOND = 1e6      # microseconds, per the vendor page
+
+    #: Per-point dwell, in microseconds, when a total time is asked for.
+    #:
+    #: **DwellTime is per point and has a ceiling.** Two runs settle it: 5000
+    #: gave 8 counts, and 5000000 gave **zero** — a thousand times the dwell
+    #: produced fewer counts, so the large value is out of range and clamped or
+    #: refused. Total collection is ``Count x DwellTime``, so a long
+    #: acquisition is many sweeps of a short dwell, not one enormous dwell.
+    #:
+    #: 5000 us is used because it is the value that demonstrably collected: 8
+    #: counts in 5 ms is about 1600 counts/s, an ordinary EDS rate.
+    _EDS_DWELL_PER_POINT_US = 5000
+
+    def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
+                    spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0,
+                    collection_mode="Sweep", sweep_count=1, dwell_time_raw=None):
+        """Point EDS through the MDP, with its own HAADF survey first.
+
+        **The sequence, established on the instrument on 2026-08-20:**
+
+        1. take the beam with the MDP
+        2. raster a HAADF through the MDP — *this is the survey*
+        3. hand the position to FEMTUS as a ``Point`` region and let it acquire
+        4. give the beam back
+
+        The survey is the part four earlier attempts were missing. FEMTUS
+        refused ``Scan/Start`` with ``{'Except': 'Survey live image is not
+        available.'}``, and it does not mean the TEM's live view — starting one
+        of those changed nothing. It means the MDP's own HAADF, and FEMTUS's
+        ``Region`` is a region *in that image*. The survey does not have to keep
+        scanning afterwards; it only has to exist.
+
+        That also retires the coordinate mystery. ``Region`` is in **MDP
+        imaging-area pixels**, and this sets the imaging area itself, so the
+        space is known rather than inferred. The live instrument's
+        ``Left: 863, Top: 676`` was simply an MDP raster larger than the 512 TEM
+        scan it was being compared against.
+
+        ``beam_fraction`` is ``(x, y)`` in ``[-1, 1]`` — a fraction of the scan
+        field, not metres and not pixels. Metres would need a pixel calibration
+        that is still open on this instrument, and pixels would tie the caller
+        to a raster size it does not choose. A fraction is the one thing every
+        scan engine has, and it survives a change of survey size.
+
+        Nothing here touches ``Detector3``. EDS is scanned by the MDP, and two
+        controllers driving one beam is the state that hung an acquisition
+        mid-session on 2026-08-19.
         """
-        from PyJEM import eds  # local: only needed on the EDS path
+        from PyJEM import eds, femtus  # local: only needed on the EDS path
 
-        shape = self._current_scan_shape()
-        row, col = self._beam_m_to_scan_px(beam_m, shape)
-        det, _name = self._haadf()
-        det.set_scanmode(1)
-        det.set_spotposition(X=col, Y=row)
+        rows, cols = int(survey_shape[0]), int(survey_shape[1])
+        left, top = self._fraction_to_pixel(beam_fraction, (rows, cols))
 
-        eds.acquisition.set_acquisition_settings(
-            {"CollectionMode": "LiveTime", "EDSOutput": "Spectrum"}
+        # Spectrum, not DataCube: this is a single point. The live instrument
+        # was found configured for DataCube at 2048 channels, which is the
+        # mapping path's setting and would return a cube for one position.
+        settings = eds.acquisition.set_acquisition_settings(
+            {
+                "CollectionMode": "LiveTime",
+                "EDSOutput": "Spectrum",
+                "SpectrumEnergyRange": 2048,
+                "EnableCubeExport": False,
+            }
         )
-        result = eds.acquisition.get_acquisition_result(
-            eds.acquisition.get_acquisition_status()
-        )
-        return result, None, None
+        print("[INFO] eds settings applied: %r" % (settings,))
 
-    def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us, haadf_shape):
-        """Native spectrum image via EDSOutput=DataCube.
+        # Read BEFORE the beam is taken and a survey rastered. FEMTUS refuses a
+        # start with "EDS detector is not ready" when the spectrometer is not
+        # in place, and finding that out afterwards costs a scan and the
+        # specimen exposure that bought it.
+        #
+        # Reported rather than interpreted: the Position encoding is not
+        # documented and guessing which integer means inserted would turn a
+        # clear vendor message into a wrong nimbus one. Inserting is on the
+        # no-touch list either way, so the operator is the one who acts on it.
+        try:
+            detector_status = eds.acquisition.get_detector_status()
+            print("[INFO] eds detector status before acquiring: %r"
+                  % (detector_status,))
+        except Exception as exc:
+            detector_status = "unreadable: %s: %s" % (type(exc).__name__, exc)
+            print("[WARN] could not read the EDS detector status: %s" % (exc,))
 
-        JEOL supports this server-side, the same shape as TIA's AcquireSet —
-        and with the same limitation: one call, no sub-acquisition streaming,
-        so nothing can watch it progress.
+        region = {
+            "Left": left,
+            "Top": top,
+            "Width": 1,
+            "Height": 1,
+            "Points": None,
+            "Shape": "Point",
+        }
+
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._eds_detector_status = detector_status
+            # The survey. Its imaging area defines the pixel space `region` is
+            # expressed in, which is why it is set here and not assumed.
+            # RE-CHECK THE BLANKER BEFORE THE SURVEY.
+            #
+            # This used to run after it, which left the survey itself exposed to
+            # exactly the condition it guards against — and the first survey the
+            # MDP returned came back completely black.
+            self._reassert_unblanked("before the MDP survey")
+
+            survey, survey_pixel_size = self._mdp_raster(
+                det, rows, cols, survey_dwell_us
+            )
+
+            # RE-CHECK THE BLANKER, INSIDE THE SESSION.
+            #
+            # The unblank above happens before set_mdp_enable(1) hands the scan
+            # to the MDP, and the first spectra came back empty while FEMTUS's
+            # own worksheet showed no counts. A beam blanked by the handover
+            # would produce exactly that: an acquisition that runs, ends, and
+            # collects nothing, with the state we read beforehand still saying
+            # "unblanked".
+            #
+            # Reading is free and the answer is worth having either way — if it
+            # reports unblanked, the empty spectra are not a blanking problem
+            # and that rules out a whole line of enquiry.
+            self._reassert_unblanked("before the EDS acquisition")
+
+            counts, ending = self._femtus_acquire(
+                femtus, eds, region=region, dwell_s=dwell_s,
+                detectors=["EDS"], label="point",
+                collection_mode=collection_mode, sweep_count=sweep_count,
+                dwell_time_raw=dwell_time_raw,
+            )
+
+        # ``ending`` travels with the data. A spectrum cut short by a timeout
+        # is a different measurement from one that ran to term, and the counts
+        # alone cannot say which it was.
+        return counts, None, None, survey, survey_pixel_size, ending
+
+    @staticmethod
+    def _fraction_to_pixel(fraction, shape):
+        """(x, y) in [-1, 1] -> (Left, Top) in imaging-area pixels.
+
+        Refuses outside the field rather than clipping: a clipped position
+        acquires from somewhere the caller did not ask for, and the archive
+        would still record what was requested.
         """
-        from PyJEM import eds
+        x, y = float(fraction[0]), float(fraction[1])
+        if not (-1.0 <= x <= 1.0) or not (-1.0 <= y <= 1.0):
+            raise ValueError(
+                "beam fraction (%r, %r) is outside the scan field [-1, 1]. "
+                "Refusing rather than clipping." % (x, y)
+            )
+        rows, cols = int(shape[0]), int(shape[1])
+        left = int(round((x + 1.0) / 2.0 * (cols - 1)))
+        top = int(round((y + 1.0) / 2.0 * (rows - 1)))
+        return left, top
 
-        eds.acquisition.set_acquisition_settings(
+    def acquire_haadf_mdp(self, dwell_us, shape):
+        """A HAADF rastered by the MDP rather than by TEM Center.
+
+        The same raster ``acquire_eds`` takes as its survey, exposed on its own
+        so the two controllers can be compared at one field. They have
+        different detectors, different gain, different imaging areas and
+        different PixelsPerMeter, and nothing has ever put their output side by
+        side — which bears on both the beam↔image mapping and the unexplained
+        2.5x scale discrepancy.
+
+        Takes the beam and gives it back, like every MDP path here.
+        """
+        rows, cols = int(shape[0]), int(shape[1])
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the MDP raster")
+            image, pixel_size = self._mdp_raster(det, rows, cols, dwell_us)
+        return image, pixel_size
+
+    def acquire_signal_at(self, positions, dwell_us=30.0, samples_per_point=8):
+        """Detector signal at each of ``positions``, in normalised coordinates.
+
+        The primitive the beam↔image check needs, and the reason the lookup
+        table is worth having: the MDP visits exactly the points it is given,
+        in the order given, and ``get_selectdata`` returns one value per point.
+        Position and reading line up by construction — no image to register, no
+        pixel calibration in the way.
+
+        **This tests the mapping the beam actually uses.** An EDS verdict tests
+        FEMTUS's ``Region`` space instead, which is a different coordinate
+        system on a different controller and cannot answer the question.
+
+        ``samples_per_point`` repeats each position, because one sample of a
+        noisy detector is not a measurement. The mean of each run is returned.
+        """
+        table = []
+        for x, y in positions:
+            table.extend(point_lut(float(x), float(y), samples_per_point))
+
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the signal probe")
+            values = self._mdp_lut_scan(det, table, dwell_us)
+
+        import numpy as np
+
+        per_point = np.asarray(values, dtype=float).reshape(
+            len(positions), samples_per_point
+        )
+        means = per_point.mean(axis=1)
+        print(
+            "[INFO] signal at %d position(s): %s"
+            % (len(positions), ", ".join("%.1f" % v for v in means))
+        )
+        return [float(v) for v in means]
+
+    def _mdp_lut_scan(self, det, table, dwell_us):
+        """Run one pass of ``table`` and return a value per entry.
+
+        Shared by the raster and the point probe: the only difference between
+        imaging and sampling is which table is sent, which is the property that
+        makes the lookup table worth using for both.
+        """
+        from ..lutscan import lut_scan_settings
+
+        self._require_ok(
+            det.set_exposuretime_value(float(dwell_us)),
+            "set_exposuretime_value(%r)" % (dwell_us,),
+        )
+        ext = self._detectorext()
+        self._require_ok(
+            ext.set_LUTscansetting(lut_scan_settings(table)),
+            "set_LUTscansetting(%d points)" % (len(table),),
+        )
+        self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+
+        det.livestart()
+        try:
+            self._wait_for_mdp_scan(det, len(table), dwell_us)
+            raw = det.get_selectdata(0, len(table) - 1)
+        finally:
+            try:
+                det.livestop()
+            except Exception as exc:
+                print("[WARN] livestop after the LUT scan failed: %s: %s"
+                      % (type(exc).__name__, exc))
+
+        return self._decode_mdp_samples(raw, len(table), det)
+
+    def _mdp_raster(self, det, rows, cols, dwell_us):
+        """A HAADF through the MDP coils, by lookup table.
+
+        **Not ``snapshot_rawdata``.** That is the TEM-side one-shot, and under
+        the MDP it returned a single line: a 512x512 imaging area whose
+        ``OutputImageInformation.ImageSize`` came back ``{Width: 200, Height:
+        1}``, which is what the operator saw in FEMTUS as "about two lines".
+        The imaging area was applied correctly; the readout was the wrong one.
+
+        The MDP's own readout is ``get_selectdata(start, end)`` — documented
+        "MDP only" — and it pairs with a lookup table and ``livestart``, which
+        is what the vendor's own MDP example does. An earlier version of this
+        function reasoned that a plain raster does not need a table; that was
+        wrong, because the table is not there to describe the raster, it is
+        what makes the positions readable back one-for-one.
+        """
+        from ..lutscan import lut_scan_settings, raster_lut, reconstruct
+
+        table = raster_lut(rows, cols)
+
+        # A HAADF at zero gain is black, and the MDP keeps its own gain and
+        # offset: the instrument reported GainIndex 0 and OffsetIndex 0 on the
+        # MDP side while the TEM detector was running at 49168 of 65535.
+        # Reported rather than set — what the right value is depends on the
+        # specimen and the operator's eye, and picking one here would be nimbus
+        # deciding how an image should look.
+        try:
+            current = det.get_detectorsetting() or {}
+            gain, offset = current.get("GainIndex"), current.get("OffsetIndex")
+            print("[INFO] MDP detector gain=%r offset=%r" % (gain, offset))
+            if not gain:
+                print(
+                    "[WARN] the MDP detector gain is %r. A HAADF acquired at "
+                    "zero gain is black regardless of what the beam is doing — "
+                    "set it in TEM Center or pass gain_index." % (gain,)
+                )
+        except Exception as exc:
+            print("[WARN] could not read the MDP detector gain: %s" % (exc,))
+
+        self._require_ok(
+            det.set_exposuretime_value(float(dwell_us)),
+            "set_exposuretime_value(%r)" % (dwell_us,),
+        )
+        self._require_ok(
+            det.set_imaging_area(Width=cols, Height=rows),
+            "set_imaging_area(%d, %d)" % (cols, rows),
+        )
+        ext = self._detectorext()
+        self._require_ok(
+            ext.set_LUTscansetting(lut_scan_settings(table)),
+            "set_LUTscansetting(%d points)" % (len(table),),
+        )
+        self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+
+        det.livestart()
+        try:
+            self._wait_for_mdp_scan(det, len(table), dwell_us)
+            raw = det.get_selectdata(0, len(table) - 1)
+        finally:
+            try:
+                det.livestop()
+            except Exception as exc:
+                print("[WARN] livestop after the MDP raster failed: %s: %s"
+                      % (type(exc).__name__, exc))
+
+        values = self._decode_mdp_samples(raw, len(table), det)
+        image = reconstruct(values, rows, cols)
+
+        # Read after the area is set, and from the MDP's own detector:
+        # PixelsPerMeter is reported alongside the ImageSize it describes, and
+        # the two controllers raster at different sizes.
+        # THE MDP REPORTS PixelsPerMeter PER FIELD, NOT PER RASTER PIXEL.
+        #
+        # Measured 2026-08-24 by acquiring one field through both controllers.
+        # They showed the same field; the scale bars differed by exactly the
+        # raster width:
+        #
+        #     TEM  512 px, mag 30000  ->  ppm    2560,  1.302e-08 m/px
+        #     MDP  512 px, mag 30000  ->  ppm 1310720,  2.543e-11 m/px
+        #     1310720 / 2560 = 512 = N
+        #
+        # So the MDP's value has to be multiplied by the number of samples
+        # across the field. That is a reason rather than a fudge: it makes the
+        # field of view independent of how finely it is sampled, which is what
+        # a field of view has to be.
+        #
+        # Cross-checked against an independent earlier reading — N=128,
+        # mag=300000, ppm=81920 — which yields a 0.667 um field, exactly the
+        # TEM's field at that magnification. Two (N, mag) pairs, both landing
+        # on the calibration that reproduces FEMTUS's own numbers.
+        pixel_size = self._pixel_size_m(
+            (rows, cols), det=det, samples_per_field=cols
+        )
+        if pixel_size:
+            print(
+                "[INFO] MDP raster: %.4g m/px over %d samples = %.4g m field"
+                % (pixel_size, cols, pixel_size * cols)
+            )
+        return image, pixel_size
+
+    def _wait_for_mdp_scan(self, det, points, dwell_us):
+        """Wait one pass of the lookup table, then let the caller read.
+
+        **There is no completion signal, and LiveStatus is not one.**
+        ``livestart()`` begins *continuous* live imaging — the table is rastered
+        over and over — so LiveStatus reports "LiveStarted" until something
+        stops it. An earlier version here polled for "LiveStopped" and waited
+        for a state that could not arrive; the vendor's own MDP example says
+        what to do instead, in as many words: "grab the data after the scan has
+        been done (maybe you have to use time.sleep())".
+
+        The duration is not guessed. Two independent figures agree on the F200:
+
+            262144 points x 30 us          = 7.86 s
+            ScanFrameTime.FrameTime50Hz    = 7864.85 ms = 7.86 s
+
+        so ScanFrameTime is in milliseconds and describes one pass of the table.
+        Taking the larger of the two covers a dwell the instrument has not
+        applied yet, and the margin covers the start of the raster.
+
+        Polling was also the wrong shape for another reason: it asked
+        get_detectorsetting every 50 ms for the whole scan, which is several
+        hundred calls into a service that is busy driving the beam.
+        """
+        import time
+
+        settings = det.get_detectorsetting() or {}
+        frame = settings.get("ScanFrameTime") or {}
+        by_frame_time = float(frame.get("FrameTime50Hz") or 0.0) / 1000.0
+        by_points = points * float(dwell_us) / 1e6
+        expected_s = max(by_frame_time, by_points)
+
+        if expected_s <= 0:
+            raise RuntimeError(
+                "cannot tell how long the MDP raster will take: %d points at "
+                "%r us and ScanFrameTime=%r. Refusing rather than reading at an "
+                "arbitrary moment, which would return part of the field as if "
+                "it were the whole of it." % (points, dwell_us, frame)
+            )
+
+        wait_s = expected_s * self._MDP_SCAN_MARGIN + self._MDP_SCAN_SETTLE_S
+        print(
+            "[INFO] MDP raster: %d points, expecting %.2fs "
+            "(frame time %.2fs, points x dwell %.2fs); waiting %.2fs"
+            % (points, expected_s, by_frame_time, by_points, wait_s)
+        )
+        time.sleep(wait_s)
+
+    #: Fraction over the expected pass to allow before reading. The raster does
+    #: not start the instant livestart returns.
+    _MDP_SCAN_MARGIN = 1.25
+    _MDP_SCAN_SETTLE_S = 0.5
+
+    def _decode_mdp_samples(self, raw, expected, det):
+        """``get_selectdata`` bytes -> one value per lookup-table point."""
+        import numpy as np
+
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "MDP get_selectdata returned a status instead of data: %r" % (raw,)
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                "MDP get_selectdata returned %s, expected bytes: %.200r"
+                % (type(raw).__name__, raw)
+            )
+
+        samples = np.frombuffer(raw, dtype="<i2")
+        if samples.size != expected:
+            settings = det.get_detectorsetting() or {}
+            info = settings.get("OutputImageInformation") or {}
+            raise RuntimeError(
+                "MDP returned %d samples for a %d-point lookup table. "
+                "LiveStatus=%r, ImagingArea=%r, ImageSize=%r, DataBits=%r"
+                % (
+                    samples.size, expected,
+                    settings.get("LiveStatus"),
+                    settings.get("ImagingArea"),
+                    info.get("ImageSize"),
+                    info.get("DataBits"),
+                )
+            )
+        return samples
+
+    def _decode_mdp_frame(self, det, raw, cols, rows, settings):
+        """Bytes from an MDP raster -> a 2-D array, or a useful refusal.
+
+        Kept apart from ``_decode_frame`` because the failure it has to explain
+        is different. On the TEM side a wrong length means the detector was not
+        active; here it means the MDP rastered something other than what was
+        asked for, or the read happened before the scan finished — and which of
+        those it was is worth saying, because they have different fixes.
+        """
+        import numpy as np
+
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "MDP returned a status instead of image data: %r"
+                % (raw.get("status", raw),)
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                "MDP snapshot_rawdata returned %s, expected bytes: %r"
+                % (type(raw).__name__, raw)
+            )
+
+        samples = np.frombuffer(raw, dtype="<i2")
+        expected = rows * cols
+        if samples.size == expected:
+            return samples.reshape((cols, rows))
+
+        # Everything known about the mismatch, in one place. The alternative is
+        # another round trip to the instrument to find out which of these it
+        # was, and those have been expensive.
+        info = settings.get("OutputImageInformation") or {}
+        raise RuntimeError(
+            "MDP raster returned %d samples (%d bytes) for a %dx%d imaging "
+            "area, which needs %d. LiveStatus=%r, scanMode=%r, MdpEnable=%r, "
+            "ImagingArea=%r, OutputImageInformation.ImageSize=%r, "
+            "DataBits=%r. Either the scan had not finished when the buffer was "
+            "read, or the MDP rastered a different area than it reports."
+            % (
+                samples.size,
+                len(bytes(raw)),
+                cols,
+                rows,
+                expected,
+                settings.get("LiveStatus"),
+                settings.get("scanMode"),
+                settings.get("MdpEnable"),
+                settings.get("ImagingArea"),
+                info.get("ImageSize"),
+                info.get("DataBits"),
+            )
+        )
+
+    def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label,
+                        collection_mode="Sweep", sweep_count=1,
+                        dwell_time_raw=None, want_descriptor=False):
+        """Start a FEMTUS acquisition over ``region`` and return its data.
+
+        ``collection_mode`` is FEMTUS's own ``Mode``, passed through. "Sweep"
+        and "Endless" have both been seen on this instrument; anything else is
+        sent verbatim rather than refused here, because rejecting a mode the
+        vendor supports and this file has not heard of would be nimbus
+        inventing a limit. A mode FEMTUS will not take comes back as a 400
+        carrying the payload, which beats a guess.
+
+        **Which mode to use is the caller's decision.** A point spectrum wants a
+        total duration; a map wants a per-pixel dwell repeated across a field.
+        No default is right for both, and choosing one silently is how a map
+        ends up with a point's timing.
+        """
+        # A requested total is split into a per-point dwell and a sweep count.
+        # Sending the whole total as DwellTime asks for a single point dwell of
+        # several seconds, which the hardware will not do - it returned zero
+        # counts for 5000000 us having returned 8 for 5000.
+        if dwell_time_raw is not None:
+            dwell_time = int(dwell_time_raw)
+            sweeps = int(sweep_count)
+        else:
+            # A requested time is a WALL-CLOCK budget, converted through the
+            # measured cost of a sweep. It is not a live time and it is not a
+            # dwell: a sweep costs about 0.45 s regardless of a 5 ms dwell, so
+            # dividing the request by the dwell asked for a thousand sweeps and
+            # six minutes when five seconds was meant.
+            dwell_time = int(self._EDS_DWELL_PER_POINT_US)
+            sweeps = max(
+                int(sweep_count),
+                int(round(float(dwell_s) / self._seconds_per_sweep())),
+            )
+            # No count prediction. Counts per sweep depend on the specimen and
+            # the beam, not the instrument — the 6.3 this used to quote came
+            # from Au on carbon, and printing it for any other sample would be
+            # inventing an expectation.
+            print(
+                "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us "
+                "(at up to %.2fs per sweep)"
+                % (label, float(dwell_s), sweeps, dwell_time,
+                   self._seconds_per_sweep())
+            )
+
+        if dwell_time > self._EDS_DWELL_CEILING_US:
+            print(
+                "[WARN] DwellTime %d us is above %d, where this instrument "
+                "stopped collecting: 5000 gave 6.3 counts per sweep and 50000 "
+                "gave one count in ten sweeps. Expect an empty spectrum."
+                % (dwell_time, self._EDS_DWELL_CEILING_US)
+            )
+        payload = {
+            "Detectors": list(detectors),
+            "Region": region,
+            "Conditions": {
+                "CollectionMode": {
+                    "Mode": collection_mode,
+                    "Count": int(sweeps),
+                },
+                "DwellTime": dwell_time,
+                "IsPlayback": False,
+                "PixelResolution": 1,
+            },
+            "DriftCorrection": {"Type": "None", "Interval": 1,
+                                "CorrectionRegion": None},
+        }
+
+        try:
+            started = femtus.acquisition.start(payload)
+        except Exception as exc:
+            # The payload, in the failure. FEMTUS answers a bad request with a
+            # 400 and a one-line Except that does not say what it objected to,
+            # and each round trip to find out costs a walk to the instrument.
+            raise RuntimeError(
+                "FEMTUS refused Scan/Start for the %s acquisition (%s: %s). "
+                "Sent: %r. EDS detector status before the attempt: %r — if "
+                "FEMTUS says the detector is not ready, insert it from the "
+                "vendor software; EDS insertion is on the no-touch list and "
+                "this will not do it."
+                % (label, type(exc).__name__, exc, payload,
+                   getattr(self, "_eds_detector_status", "not read"))
+            ) from exc
+
+        acquisition_id = (started or {}).get("AcquisitionID")
+        if not acquisition_id:
+            raise RuntimeError(
+                "FEMTUS did not return an AcquisitionID from Scan/Start: %r. "
+                "Nothing was acquired." % (started,)
+            )
+
+        # NOT a read-back of what was just sent. get_settings() reports the
+        # conditions configured in the FEMTUS UI — the vendor documents it as
+        # "you cannot retrieve the conditions unless they are configured in the
+        # FEMTUS UI" — and it answered {'Settings': []} while an acquisition
+        # started from here was running. So there is no way to confirm from the
+        # API that FEMTUS honoured Mode or DwellTime as sent.
+        #
+        # Logged anyway, labelled for what it is: when the UI *has* conditions
+        # configured, knowing they differ from ours is worth having.
+        print("[INFO] eds %s: sent region=%r dwell_s=%r" % (label, region, dwell_s))
+        try:
+            configured = femtus.acquisition.get_settings()
+            if (configured or {}).get("Settings"):
+                print("[INFO] FEMTUS UI conditions (not ours): %r" % (configured,))
+        except Exception as exc:  # never fail an acquisition over a log line
+            print("[WARN] could not read the FEMTUS UI conditions: %s" % (exc,))
+
+        ending = self._wait_for_eds(femtus, eds, dwell_s, sweeps=sweeps)
+        result = eds.acquisition.get_acquisition_result(acquisition_id)
+        counts, descriptor = self._spectrum_from_result(
+            femtus, result, want_cube=want_descriptor
+        )
+        if want_descriptor:
+            return counts, ending, descriptor
+        return counts, ending
+
+    #: Starting guess at the wall-clock cost of one sweep, **as an upper
+    #: bound rather than an estimate**.
+    #:
+    #: The F200 measured 0.40–0.44 s per sweep at one magnification, one dwell
+    #: and one count rate. That is a single instrument on a single day, and
+    #: nothing here should depend on it being right elsewhere — so this is
+    #: deliberately several times larger than what was measured.
+    #:
+    #: **Completion is not timed.** It is ``AcquisitionRunning`` going false,
+    #: which is the same on every machine. This value only sizes the limit
+    #: after which a *stalled* acquisition is abandoned, so being too generous
+    #: costs nothing on a healthy instrument and being too tight silently
+    #: truncates a good acquisition. The asymmetry decides the direction.
+    _EDS_SECONDS_PER_SWEEP_SEED = 2.0
+
+    #: Refined from this instrument as it runs. The seed is only ever used
+    #: until a real acquisition has been timed, after which the machine speaks
+    #: for itself — which is the only way this can be right on hardware nobody
+    #: here has seen.
+    _observed_seconds_per_sweep = None
+
+    def _seconds_per_sweep(self):
+        observed = self._observed_seconds_per_sweep
+        if observed is None:
+            return self._EDS_SECONDS_PER_SWEEP_SEED
+        # Still a bound, not a prediction: allow for a slower sweep than the
+        # fastest one seen.
+        return max(observed * 2.0, 0.05)
+
+    def _note_sweep_cost(self, sweeps, wall_s):
+        """Record what a sweep actually cost on this instrument."""
+        if sweeps <= 0 or wall_s <= 0:
+            return
+        per_sweep = wall_s / sweeps
+        previous = self._observed_seconds_per_sweep
+        self._observed_seconds_per_sweep = (
+            per_sweep if previous is None else max(previous, per_sweep)
+        )
+        print(
+            "[INFO] EDS: %.3fs per sweep this run (%d sweeps in %.1fs); "
+            "using %.2fs as the bound from here"
+            % (per_sweep, sweeps, wall_s, self._seconds_per_sweep())
+        )
+
+    #: Above this the F200's spectrometer stopped collecting: DwellTime 5000
+    #: gave 6.3 counts per sweep, 50000 gave one count in ten sweeps. The
+    #: ceiling is somewhere between and has not been narrowed.
+    #:
+    #: **A warning, never a limit.** It is one instrument's measurement and
+    #: another may differ, so refusing on it would impose the F200's ceiling on
+    #: hardware that does not share it. Saying what was seen here, and letting
+    #: the operator proceed, is the honest use of a single data point.
+    _EDS_DWELL_CEILING_US = 5000
+
+    def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1):
+        """Wait for the acquisition to finish its sweeps.
+
+        Returns ``"completed"`` or ``"stopped"``.
+
+        **It does self-terminate**, which two earlier versions of this function
+        assumed it did not. 10 sweeps finished in 4.4 s and 100 in 40 s, both
+        well inside their limits. The reason it looked otherwise is that we
+        never waited long enough: the wait was sized from the requested dwell,
+        and the cost of an acquisition is its *sweeps*.
+
+        **``ElapsedLiveTime`` is unusable here.** It reads 0 for the whole
+        acquisition — the vendor documents the time fields as reflecting the
+        *previous* result when one is not running, so they are only populated
+        after the end. The version before this waited on it and it never once
+        moved.
+
+        So: poll ``AcquisitionRunning``, and size the limit from the sweeps.
+        """
+        import time
+
+        started_at = time.monotonic()
+        per_sweep = self._seconds_per_sweep()
+        expected_s = max(sweeps, 1) * per_sweep
+        hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
+        print(
+            "[INFO] EDS: %d sweeps at up to %.2fs each; abandoning as stalled "
+            "after %.0fs. Completion is the instrument saying so, not this "
+            "clock." % (sweeps, per_sweep, hard_limit)
+        )
+
+        last = {}
+        while time.monotonic() - started_at < hard_limit:
+            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            last = status or last
+            if not status.get("AcquisitionRunning"):
+                self._note_sweep_cost(sweeps, time.monotonic() - started_at)
+                self._report_eds_timing(femtus, eds, "completed", started_at,
+                                        dwell_s)
+                return "completed"
+            time.sleep(self._EDS_POLL_INTERVAL_S)
+
+        print(
+            "[WARN] EDS still running after %.0fs for %d sweeps (last status "
+            "%r); stopping it and keeping what it collected"
+            % (hard_limit, sweeps, last)
+        )
+        femtus.acquisition.stop()
+        self._settle_after_stop(femtus)
+        self._report_eds_timing(femtus, eds, "stopped", started_at, dwell_s)
+        return "stopped"
+
+    #: Multiple of the expected sweep time to allow before calling it stalled.
+    _EDS_REALTIME_FACTOR = 3.0
+
+    def _settle_after_stop(self, femtus):
+        """Let the service finalise before the result is asked for.
+
+        Reading immediately after a stop is how a partial spectrum, or none at
+        all, gets archived as a complete one.
+        """
+        import time
+
+        for _ in range(int(5.0 / max(self._EDS_POLL_INTERVAL_S, 0.05)) + 1):
+            status = (femtus.acquisition.get_status() or {}).get("Status", {})
+            if not status.get("AcquisitionRunning"):
+                return
+            time.sleep(max(self._EDS_POLL_INTERVAL_S, 0.05))
+
+    @staticmethod
+    def _report_eds_timing(femtus, eds, ending, started_at, requested):
+        """What the two statuses say once it is over.
+
+        The EDS time fields are only meaningful *after* an acquisition — they
+        read 0 throughout — so this is the one moment they are worth printing.
+        """
+        import time
+
+        try:
+            scan = (femtus.acquisition.get_status() or {}).get("Status", {})
+        except Exception:
+            scan = {}
+        try:
+            spectro = eds.acquisition.get_acquisition_status() or {}
+        except Exception:
+            spectro = {}
+        print(
+            "[INFO] EDS %s in %.1fs wall clock; EDS reports live=%r real=%r; "
+            "scan reports sweeps=%r elapsed=%r"
+            % (
+                ending, time.monotonic() - started_at,
+                spectro.get("ElapsedLiveTime"), spectro.get("ElapsedRealTime"),
+                scan.get("SweepCount"), scan.get("ElapsedSeconds"),
+            )
+        )
+
+    #: Entity accessors to resolve a result Id through, best first.
+    #:
+    #: ``get_acquisition_result`` returns ``{Id, DataType}`` where the Id is a
+    #: **result entity**, not a clump — calling ``get_clump_num_array`` on it
+    #: answers 404 "The entity of ID is not found." The numbers live one hop
+    #: further in, behind whichever accessor owns that entity: a spectrum is a
+    #: graph, so ``get_graph_content`` is tried first.
+    _CLUMP_RESOLVERS = ("get_graph_content", "get_data_set", "get_clump")
+
+    @staticmethod
+    def _find_clump_ids(payload):
+        """Every clump Id anywhere in a FEMTUS entity, outermost first.
+
+        Walked structurally rather than by a fixed path. FEMTUS nests a Clump
+        under ``Children`` for a graph and directly for a data set, and a path
+        written for one shape silently finds nothing in the other — which is
+        indistinguishable from an empty result.
+        """
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                clump = node.get("Clump")
+                if isinstance(clump, dict) and clump.get("Id"):
+                    found.append(clump["Id"])
+                if node.get("ClumpType") and node.get("Id"):
+                    found.append(node["Id"])
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item)
+
+        walk(payload)
+        # De-duplicate, keeping order.
+        return list(dict.fromkeys(found))
+
+    def _counts_for_entity(self, femtus, entity_id):
+        """Result entity Id -> the array of counts behind it.
+
+        Every accessor tried is reported on failure. The alternative is another
+        round trip to the instrument to find out which hop was missing, and
+        those have cost most of two sessions.
+        """
+        attempts = []
+        for name in self._CLUMP_RESOLVERS:
+            resolver = getattr(femtus, name, None)
+            if resolver is None:
+                attempts.append("%s: absent" % name)
+                continue
+            try:
+                payload = resolver(entity_id)
+            except Exception as exc:
+                attempts.append("%s: %s: %s" % (name, type(exc).__name__, exc))
+                continue
+
+            clump_ids = self._find_clump_ids(payload)
+            if not clump_ids:
+                attempts.append("%s: no Clump in %r" % (name, payload))
+                continue
+
+            for clump_id in clump_ids:
+                try:
+                    return self._counts_for_clump(femtus, clump_id)
+                except Exception as exc:  # noqa: PERF203 - each is reported
+                    attempts.append(
+                        "%s -> clump %s: %s: %s"
+                        % (name, clump_id, type(exc).__name__, exc)
+                    )
+
+        raise RuntimeError(
+            "could not turn result entity %s into counts. Tried: %s"
+            % (entity_id, "; ".join(attempts))
+        )
+
+    #: Keys that mark a clump reply as a DESCRIPTION of an array rather than
+    #: the array. ``get_clump_num_array`` returns these — Dimensions,
+    #: ElementCount, ElementSize, ElementType, WholeSize — and the values come
+    #: from the separate accessor.
+    _CLUMP_DESCRIPTOR_KEYS = frozenset({"ElementCount", "ElementType", "Dimensions"})
+
+    def _counts_for_clump(self, femtus, clump_id):
+        """Clump Id -> counts, through the descriptor and then the accessor.
+
+        ``get_clump_num_array`` does not return an array despite its name. It
+        returns a description of one: ElementCount, ElementSize, ElementType,
+        Dimensions, WholeSize. The values are behind
+        ``get_clump_num_array_accessor``, which is a third hop after the result
+        entity and the clump.
+
+        The accessor's arguments are read from its own signature rather than
+        assumed. Guessing an offset-and-count convention wrong would return a
+        slice of the spectrum and nothing would say so.
+        """
+        reply = femtus.get_clump_num_array(clump_id)
+
+        if not (isinstance(reply, dict)
+                and self._CLUMP_DESCRIPTOR_KEYS & set(reply)):
+            # Some other shape: let the normaliser judge it.
+            return self._as_counts(reply), {}
+
+        accessor = getattr(femtus, "get_clump_num_array_accessor", None)
+        if accessor is None:
+            raise RuntimeError(
+                "get_clump_num_array described an array rather than returning "
+                "one (%r) and PyJEM.femtus has no "
+                "get_clump_num_array_accessor to read it with. Available: %r"
+                % (reply, sorted(n for n in dir(femtus) if "clump" in n.lower()))
+            )
+
+        count = int(reply.get("ElementCount") or 0)
+        attempts = []
+        for args in self._accessor_arguments(accessor, clump_id, count):
+            try:
+                values = accessor(*args)
+            except Exception as exc:
+                attempts.append("%r: %s: %s" % (args, type(exc).__name__, exc))
+                continue
+            counts = self._as_counts(values, descriptor=reply)
+            self._last_descriptor = reply
+            # The descriptor and what came of it, together. A spectrum summing
+            # to something near 2**32 is a dtype misread rather than a
+            # measurement, and only these two lines side by side show that.
+            print(
+                "[INFO] clump %s: descriptor=%r -> %d channels, dtype=%s, "
+                "min=%r max=%r sum=%r"
+                % (clump_id, reply, counts.size, counts.dtype,
+                   counts.min(), counts.max(), counts.sum())
+            )
+            return counts, reply
+
+        raise RuntimeError(
+            "could not read clump %s through get_clump_num_array_accessor. "
+            "Descriptor: %r. Tried: %s"
+            % (clump_id, reply, "; ".join(attempts))
+        )
+
+    @staticmethod
+    def _accessor_arguments(accessor, clump_id, count):
+        """Argument tuples to try, narrowest plausible set first.
+
+        Derived from the accessor's own signature where one is available —
+        PyJEM is Python, so it usually is — rather than from a guess about the
+        vendor's calling convention.
+        """
+        import inspect
+
+        try:
+            parameters = [
+                name
+                for name, p in inspect.signature(accessor).parameters.items()
+                if p.kind
+                in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                and p.default is p.empty
+            ]
+        except (TypeError, ValueError):
+            parameters = []
+
+        required = len(parameters)
+        if required == 1:
+            return [(clump_id,)]
+        if required == 2:
+            return [(clump_id, count)]
+        if required >= 3:
+            return [(clump_id, 0, max(count - 1, 0)), (clump_id, 0, count)]
+        # Unknown: try the shapes the rest of this API uses.
+        return [(clump_id,), (clump_id, 0, max(count - 1, 0)), (clump_id, count)]
+
+    #: FEMTUS ElementType -> numpy dtype. **Named, not inferred.**
+    #:
+    #: The F200 returns ``'Single'`` for a spectrum: .NET's name for a 32-bit
+    #: float. An earlier version tested for "float" or "double" as substrings,
+    #: which "Single" matches neither, so a float32 buffer was read as int32
+    #: and a 2048-channel spectrum summed to 2097152000 — with a maximum of
+    #: 1065353216, which is the int32 bit pattern of 1.0f and the giveaway.
+    #:
+    #: A table of names the vendor actually uses, because the failure mode of
+    #: guessing is a spectrum full of plausible numbers that mean nothing.
+    _ELEMENT_DTYPES = {
+        "single": "f4",
+        "float": "f4",
+        "double": "f8",
+        "byte": "u1",
+        "sbyte": "i1",
+        "int16": "i2", "short": "i2",
+        "uint16": "u2", "ushort": "u2",
+        "int32": "i4", "int": "i4",
+        "uint32": "u4", "uint": "u4",
+        "int64": "i8", "long": "i8",
+        "uint64": "u8", "ulong": "u8",
+    }
+
+    @staticmethod
+    def _numpy_dtype_for(descriptor):
+        """The dtype a clump descriptor calls for, or a refusal naming it.
+
+        Both the name and the size have to agree. A name this table knows but
+        whose ElementSize contradicts it means the mapping has drifted from the
+        vendor's, and reading on regardless is how a spectrum of noise gets
+        archived as a measurement.
+        """
+        raw_name = str(descriptor.get("ElementType") or "").strip()
+        size = descriptor.get("ElementSize")
+        code = JEOLControl._ELEMENT_DTYPES.get(raw_name.lower())
+
+        if code is None:
+            raise RuntimeError(
+                "cannot read the clump buffer: ElementType=%r ElementSize=%r "
+                "is not a type this server knows. Refusing rather than "
+                "guessing a dtype, which would produce a spectrum of plausible "
+                "numbers that mean nothing. Known: %r"
+                % (raw_name, size, sorted(JEOLControl._ELEMENT_DTYPES))
+            )
+
+        expected_size = int(code[1:])
+        if size is not None and int(size) != expected_size:
+            raise RuntimeError(
+                "the clump descriptor disagrees with itself: ElementType=%r "
+                "implies %d bytes but ElementSize=%r. Refusing: one of the two "
+                "is wrong and reading either way produces nonsense."
+                % (raw_name, expected_size, size)
+            )
+        return "<" + code
+
+    @staticmethod
+    def _as_counts(value, descriptor=None):
+        """Whatever the clump accessor returns -> a 1-D array of counts.
+
+        The first spectrum this path retrieved arrived as something numpy
+        wrapped into a **0-dimensional** array, which then raised
+        ``IndexError: tuple index out of range`` deep inside the NXem writer
+        asking for ``shape[-1]``. The name says "num_array" but the accessor
+        does not guarantee one, and a scalar dressed as a spectrum is worse
+        than a refusal: it reaches the archive before anything notices.
+
+        Refuses with the type and a truncated repr rather than coercing. If
+        this is a dict or a byte buffer the shape of it decides how to read it,
+        and guessing a dtype would produce a plausible spectrum of noise.
+        """
+        import numpy as np
+
+        # Raw bytes, with the descriptor saying how to read them.
+        if isinstance(value, (bytes, bytearray, memoryview)) and descriptor:
+            dtype = JEOLControl._numpy_dtype_for(descriptor)
+            return np.frombuffer(bytes(value), dtype=dtype)
+
+        # A container that plainly holds the numbers.
+        if isinstance(value, dict):
+            for key in ("Data", "data", "Values", "values", "Counts", "counts"):
+                if key in value:
+                    return JEOLControl._as_counts(value[key])
+            raise RuntimeError(
+                "the clump accessor returned a dict with no recognised data "
+                "key. Keys: %r" % (sorted(value),)
+            )
+
+        array = np.asarray(value)
+        if array.ndim == 0:
+            raise RuntimeError(
+                "the clump accessor returned a scalar, not a spectrum: "
+                "type=%s repr=%.200r" % (type(value).__name__, value)
+            )
+        array = array.ravel()
+        if array.size < 2:
+            raise RuntimeError(
+                "the clump accessor returned %d value(s); a spectrum needs "
+                "channels. type=%s repr=%.200r"
+                % (array.size, type(value).__name__, value)
+            )
+        if not np.issubdtype(array.dtype, np.number):
+            raise RuntimeError(
+                "the clump accessor returned a non-numeric array of dtype %s. "
+                "repr=%.200r" % (array.dtype, value)
+            )
+        return array
+
+    def _spectrum_from_result(self, femtus, result, want_cube=False):
+        """Pull the counts out of a Scan/Acquisition result.
+
+        ``get_acquisition_result`` returns only ``{Id, DataType}`` pairs and the
+        Id is a result entity rather than a clump, so the numbers are two hops
+        away. A spectrum silently replaced by metadata archives successfully and
+        means nothing, which is why every step here refuses loudly instead.
+        """
+        entries = (result or {}).get("Results") or []
+        kinds = [str(e.get("DataType", "")).upper() for e in entries]
+        print("[INFO] eds result DataTypes: %r"
+              % ([e.get("DataType") for e in entries],))
+
+        # A DataCube acquisition returns several products — the cube itself
+        # plus images integrated along the energy axis. Preference is TIERED
+        # rather than a set: "EDS_Map_Image" contains "MAP" but is a picture,
+        # so a flat match on ("CUBE", "MAP") picks exactly the thing a spectrum
+        # image was meant to replace. Each tier is exhausted before the next.
+        tiers = (
+            (("CUBE",), ("SPECTRUM",), ("MAP",))
+            if want_cube
+            else (("SPECTRUM",),)
+        )
+        chosen = []
+        for tier in tiers:
+            chosen = [
+                entry
+                for entry, kind in zip(entries, kinds)
+                if any(word in kind for word in tier)
+            ]
+            if chosen:
+                break
+        if not chosen:
+            raise RuntimeError(
+                "no %s in the EDS result: %r. DataTypes present: %r"
+                % ("cube" if want_cube else "spectrum", result,
+                   [e.get("DataType") for e in entries])
+            )
+
+        return self._counts_for_entity(femtus, chosen[0].get("Id"))
+
+    def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us,
+                        haadf_shape, collection_mode="Sweep", sweep_count=1,
+                        dwell_time_raw=None, region=None):
+        """A spectrum image, rastered by FEMTUS rather than point by point.
+
+        **Rewritten 2026-08-21.** The previous version had the same defects as
+        point EDS did: it never started an acquisition and passed a status dict
+        where a UUID belongs. It had never run.
+
+        Why this path matters. Point-by-point mapping costs about 0.45 s per
+        sweep and needs many sweeps for usable counts, which puts a 32x32 map
+        over five hours. Handing FEMTUS a **Rectangle** region and letting it
+        raster the grid itself is a different mechanism entirely, and the only
+        one likely to make mapping practical.
+
+        ``EnableCubeExport`` is **True**: the vendor documents ``False`` as
+        returning "a 2D image integrated along the energy axis", which is a
+        picture rather than a spectrum image. The whole point of a map is the
+        per-pixel spectra.
+
+        The cube's shape is taken from the clump descriptor and **checked**
+        against the region asked for, not assumed. This is the first time this
+        path has run, so a plausible reshape of the wrong data is the failure
+        to guard against.
+        """
+        from PyJEM import eds, femtus
+
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        survey_rows, survey_cols = int(haadf_shape[0]), int(haadf_shape[1])
+
+        settings = eds.acquisition.set_acquisition_settings(
             {
                 "CollectionMode": "LiveTime",
                 "EDSOutput": "DataCube",
+                "SpectrumEnergyRange": 2048,
                 "EnableCubeExport": True,
             }
         )
-        result = eds.acquisition.get_acquisition_result(
-            eds.acquisition.get_acquisition_status()
-        )
-        haadf, pixel_size = self.acquire_haadf(haadf_dwell_us, haadf_shape)
-        return result, None, None, haadf, pixel_size
+        print("[INFO] eds map settings applied: %r" % (settings,))
+
+        try:
+            print("[INFO] eds detector status: %r"
+                  % (eds.acquisition.get_detector_status(),))
+        except Exception as exc:
+            print("[WARN] could not read the EDS detector status: %s" % (exc,))
+
+        # The region is in the MDP survey's pixel space, so it defaults to the
+        # whole of it — a map of the field that was just imaged.
+        if region is None:
+            region = {
+                "Left": 0, "Top": 0,
+                "Width": survey_cols, "Height": survey_rows,
+                "Points": None, "Shape": "Rectangle",
+            }
+
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the EDS map")
+            survey, survey_pixel_size = self._mdp_raster(
+                det, survey_rows, survey_cols, haadf_dwell_us
+            )
+
+            counts, ending, descriptor = self._femtus_acquire(
+                femtus, eds, region=region, dwell_s=eds_dwell_s,
+                detectors=["EDS"], label="map",
+                collection_mode=collection_mode, sweep_count=sweep_count,
+                dwell_time_raw=dwell_time_raw, want_descriptor=True,
+            )
+
+        cube = self._reshape_cube(counts, descriptor, rows, cols)
+        return cube, None, None, survey, survey_pixel_size, ending
+
+    @staticmethod
+    def _reshape_cube(values, descriptor, rows, cols):
+        """Flat samples -> ``(rows, cols, channels)``, from the descriptor.
+
+        The descriptor's own ``Dimensions`` decide the shape; the requested
+        grid only has to be consistent with it. Reshaping to what was asked for
+        rather than what arrived is the mistake the MDP survey already made
+        once, when a 512x512 request came back as 200 samples.
+        """
+        import numpy as np
+
+        flat = np.asarray(values).ravel()
+        dimensions = [int(d) for d in (descriptor or {}).get("Dimensions") or []]
+        print("[INFO] eds cube: %d samples, descriptor Dimensions=%r, "
+              "requested grid %dx%d" % (flat.size, dimensions, rows, cols))
+
+        if rows * cols == 0:
+            raise RuntimeError("a map needs a non-empty grid")
+        if flat.size % (rows * cols):
+            raise RuntimeError(
+                "%d samples do not divide into a %dx%d grid (%d per pixel "
+                "would leave %d over). Descriptor Dimensions=%r. Refusing "
+                "rather than reshaping: a cube built from the wrong layout "
+                "looks like data and is not."
+                % (flat.size, rows, cols, flat.size // (rows * cols),
+                   flat.size % (rows * cols), dimensions)
+            )
+
+        channels = flat.size // (rows * cols)
+        if dimensions and sorted(dimensions) != sorted(
+            [d for d in (rows, cols, channels) if d != 1]
+        ) and channels not in dimensions:
+            print(
+                "[WARN] the descriptor's Dimensions %r do not obviously match "
+                "%dx%dx%d. Reshaped as (rows, cols, channels); check the map "
+                "against the survey before trusting its orientation."
+                % (dimensions, rows, cols, channels)
+            )
+        return flat.reshape((rows, cols, channels))
 
     def start_live_scan(self, dwell_us, shape, offset=(0.0, 0.0)):
         det, _name = self._haadf()
@@ -858,6 +2444,7 @@ _READ_ONLY = frozenset(
         "get_instrument_state",
         "get_screen_position",
         "get_beam_blanked",
+        "discover_currents",
         "lock_status",
     }
 )
@@ -884,6 +2471,31 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "pinged", "reply_data": None}
     elif instruction == "identify":
         return {"reply_message": "ok", "reply_data": microscope.identify()}
+    elif instruction == "discover_currents":
+        return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
+    elif instruction == "acquire_eds_map":
+        data = microscope.acquire_eds_map(
+            msg["scan_shape"],
+            msg["eds_dwell_s"],
+            msg["haadf_dwell_us"],
+            msg["haadf_shape"],
+            msg.get("collection_mode", "Sweep"),
+            msg.get("sweep_count", 1),
+            msg.get("dwell_time_raw"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_haadf_mdp":
+        data = microscope.acquire_haadf_mdp(msg["dwell_us"], msg["shape"])
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_signal_at":
+        data = microscope.acquire_signal_at(
+            msg["positions"],
+            msg.get("dwell_us", 30.0),
+            msg.get("samples_per_point", 8),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "release_mdp":
+        return {"reply_message": "ok", "reply_data": microscope.release_mdp()}
     elif instruction == "get_stage_pos":
         return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
     elif instruction == "move_stage_delta":
@@ -940,11 +2552,20 @@ def _dispatch(microscope, msg, lock=None):
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_eds":
+        # beam_fraction, not beam_m: the position is a fraction of the scan
+        # field. Metres would need a pixel calibration that is still open on
+        # this instrument, and the MDP survey's size is chosen here rather than
+        # by the caller.
         data = microscope.acquire_eds(
-            msg["beam_m"],
+            msg["beam_fraction"],
             msg["dwell_s"],
             msg.get("dispersion_index"),
             msg.get("spot_size"),
+            msg.get("survey_shape", (512, 512)),
+            msg.get("survey_dwell_us", 7.0),
+            msg.get("collection_mode", "Sweep"),
+            msg.get("sweep_count", 1),
+            msg.get("dwell_time_raw"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "start_live_scan":
@@ -979,6 +2600,14 @@ def main(model, port=7002, offline=False, bind="*"):
         )
 
     microscope = JEOLControl(model, offline=offline)
+
+    # Clear a stranded MDP before serving anything. If a previous run exited
+    # without releasing it, the scan still belongs to the MDP and the first
+    # TEM-side acquisition blocks forever on an instrument that looks fine.
+    # Restarting the server is what an operator does when something hangs, so
+    # it is the right place for the recovery to live.
+    if not offline:
+        microscope.release_mdp()
     lock = RunLock()
     info = microscope.identify()
     ctx = zmq.Context()

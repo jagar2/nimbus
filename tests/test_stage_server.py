@@ -22,6 +22,10 @@ def test_the_bundle_has_exactly_the_files_the_server_needs(tmp_path):
         "__init__.py",
         "__init__.py",
         "__init__.py",
+        # Beam positions for the MDP lookup-table scan. In the bundle because
+        # the server uses it, and the server imports nothing from the rest of
+        # nimbus — anything it needs has to travel with it.
+        "lutscan.py",
         "runlock.py",
         "server.py",
     ]
