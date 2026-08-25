@@ -1257,13 +1257,24 @@ class JEOLControl:
     #: **Not the same enum as the acquisition payload's
     #: ``Conditions.CollectionMode.Mode``**, which takes "Sweep". This one is
     #: typed ``EdsAcquisitionLibrary.Acquisitions.CollectionMode`` and rejected
-    #: "Sweep" with an HTTP 400 on 2026-08-25, which is the only hard fact
-    #: available about its membership. "LiveTime" is kept because it is the one
-    #: value observed to be accepted, not because the enum is understood.
+    #: "Sweep" with an HTTP 400 on 2026-08-25.
     #:
-    #: Named rather than inlined so that the next time the two are mistaken for
-    #: each other, the distinction is in the way.
+    #: The vendor documents two members, **both per scan point**:
+    #:
+    #:   ``LiveTime``  — "Effective measurement time per scan point"
+    #:   ``RealTime``  — "Fixed duration per operation point"
+    #:
+    #: ``LiveTime`` is dead-time corrected, so the wall-clock cost of reaching
+    #: it is set by the specimen and the count rate rather than by anything
+    #: sent from here. ``RealTime`` is a fixed duration and therefore the only
+    #: one whose cost can be predicted before the run. That distinction is
+    #: untested on this instrument, which is why the caller can choose.
     _EDS_SETTINGS_COLLECTION_MODE = "LiveTime"
+
+    #: The members the vendor documents. Checked before sending, because the
+    #: instrument answers a bad value with an HTTP 400 that aborts the whole
+    #: acquisition after the survey has already been taken.
+    _EDS_SETTINGS_COLLECTION_MODES = ("LiveTime", "RealTime")
 
     #: Per-point dwell, in microseconds, when a total time is asked for.
     #:
@@ -2002,15 +2013,26 @@ class JEOLControl:
                 "and the sweep arithmetic above describes nothing."
                 % (done, sweeps, hard_limit)
             )
-            # Learn from this one too. Recording only on the completion path
-            # meant an acquisition that always timed out could never correct
-            # the estimate that was timing it out. Guarded on Sweep mode: a
-            # LiveTime run sits at SweepCount 1 for its whole duration and
-            # would poison the bound with a per-sweep cost of the entire wait.
-            self._note_sweep_cost(
-                done,
-                hard_limit - done * max(points, 1) * dwell_per_point_s,
-            )
+            # AT LEAST TWO SWEEPS, or this is not a measurement of a sweep.
+            #
+            # SweepCount 1 means the first sweep has *started*, not that it
+            # finished, so dividing the whole wait by 1 measures how long we
+            # were willing to wait — not what a sweep costs. It did exactly
+            # that on 2026-08-25: 200.5s recorded from a single unfinished
+            # sweep, and the bound went to 401s for every later acquisition on
+            # that server, point spectra included. Two boundaries are the
+            # minimum that bracket one complete sweep.
+            if done >= 2:
+                self._note_sweep_cost(
+                    done,
+                    hard_limit - done * max(points, 1) * dwell_per_point_s,
+                )
+            else:
+                print(
+                    "[INFO] not recording a sweep cost from %d sweep(s): the "
+                    "first has started but not been seen to finish, so this "
+                    "run says nothing about what a sweep costs." % (done,)
+                )
         femtus.acquisition.stop()
         self._settle_after_stop(femtus)
         self._report_eds_timing(femtus, eds, "stopped", started_at, dwell_s)
@@ -2380,7 +2402,7 @@ class JEOLControl:
     def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us,
                         haadf_shape, collection_mode="Sweep", sweep_count=1,
                         dwell_time_raw=None, region=None,
-                        dwell_per_pixel_s=None):
+                        dwell_per_pixel_s=None, settings_mode=None):
         """A spectrum image, rastered by FEMTUS rather than point by point.
 
         **Rewritten 2026-08-21.** The previous version had the same defects as
@@ -2444,9 +2466,17 @@ class JEOLControl:
         #
         # "LiveTime" is kept because it is the only value observed to be
         # accepted here, not because it is understood.
+        settings_mode = settings_mode or self._EDS_SETTINGS_COLLECTION_MODE
+        if settings_mode not in self._EDS_SETTINGS_COLLECTION_MODES:
+            raise ValueError(
+                "settings_mode must be one of %r, got %r. A value outside the "
+                "enum is refused by the instrument with an HTTP 400, and it "
+                "does so *after* the survey has been acquired."
+                % (list(self._EDS_SETTINGS_COLLECTION_MODES), settings_mode)
+            )
         settings = eds.acquisition.set_acquisition_settings(
             {
-                "CollectionMode": self._EDS_SETTINGS_COLLECTION_MODE,
+                "CollectionMode": settings_mode,
                 "EDSOutput": "DataCube",
                 "SpectrumEnergyRange": 2048,
                 "EnableCubeExport": True,
@@ -2460,10 +2490,17 @@ class JEOLControl:
             "[INFO] eds map modes: settings CollectionMode=%r (EDS subsystem, "
             "reports %r), payload Mode=%r x %d — different enums, not a "
             "conflict"
-            % (self._EDS_SETTINGS_COLLECTION_MODE,
-               (settings or {}).get("CollectionMode"),
+            % (settings_mode, (settings or {}).get("CollectionMode"),
                collection_mode, int(sweep_count))
         )
+        if settings_mode == "LiveTime":
+            print(
+                "[INFO] LiveTime is 'effective measurement time per scan "
+                "point' and is corrected for dead time, so how long it takes "
+                "to reach is set by the specimen and the count rate, not by "
+                "anything sent from here. RealTime is a fixed duration per "
+                "point and is the predictable one."
+            )
 
         try:
             print("[INFO] eds detector status: %r"
@@ -2637,6 +2674,7 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("sweep_count", 1),
             msg.get("dwell_time_raw"),
             dwell_per_pixel_s=msg.get("dwell_per_pixel_s"),
+            settings_mode=msg.get("settings_mode"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_haadf_mdp":

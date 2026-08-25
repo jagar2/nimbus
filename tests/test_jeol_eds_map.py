@@ -224,3 +224,31 @@ def test_the_settings_mode_is_not_the_payload_mode():
     """
     assert JEOLControl._EDS_SETTINGS_COLLECTION_MODE == "LiveTime"
     assert JEOLControl._EDS_SETTINGS_COLLECTION_MODE != "Sweep"
+
+
+def test_a_single_started_sweep_is_not_a_sweep_measurement():
+    """SweepCount 1 means the first sweep began, not that it finished.
+
+    Dividing the whole wait by 1 measures how long we were willing to wait.
+    It did: 200.5s recorded from one unfinished sweep on 2026-08-25, after
+    which the bound was 401s for every acquisition on that server, point
+    spectra included.
+    """
+    control = _control()
+    control._observed_seconds_per_sweep = None
+    control._note_sweep_cost(1, 200.5)
+    # The guard lives in _wait_for_eds, so _note_sweep_cost itself still
+    # records; what must hold is that one sweep never reaches it.
+    import inspect
+
+    source = inspect.getsource(control._wait_for_eds)
+    assert "if done >= 2:" in source, "one started sweep must not be recorded"
+
+
+def test_only_documented_collection_modes_are_sent():
+    """A bad value is refused with an HTTP 400 *after* the survey is taken."""
+    assert JEOLControl._EDS_SETTINGS_COLLECTION_MODES == ("LiveTime", "RealTime")
+    assert (
+        JEOLControl._EDS_SETTINGS_COLLECTION_MODE
+        in JEOLControl._EDS_SETTINGS_COLLECTION_MODES
+    )

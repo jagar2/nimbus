@@ -60,6 +60,20 @@ def run_eds_map(
     #: ``"LiveTime"`` collects to a live-time target instead, in which case
     #: ``sweeps`` is that target and not a pass count.
     eds_collection_mode: str = "Sweep",
+    #: JEOL ``"native"`` only. The EDS subsystem's own collection mode, which
+    #: is a **different setting** from ``eds_collection_mode`` above. The
+    #: vendor documents two members, both per scan point:
+    #:
+    #:   ``"LiveTime"`` — effective measurement time per scan point, corrected
+    #:     for dead time. How long it takes to reach is set by the specimen
+    #:     and the count rate, so a map's duration cannot be predicted.
+    #:   ``"RealTime"`` — a fixed duration per point, and therefore the only
+    #:     one whose cost is knowable in advance.
+    #:
+    #: ``None`` leaves the server's default (``"LiveTime"``, the only value
+    #: yet observed to work). Untested on the F200 — a map that dwells far
+    #: longer per pixel than requested is the reason this is exposed.
+    eds_settings_mode: Optional[str] = None,
     haadf_dwell: float = 3e-5,
     haadf_shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -187,6 +201,12 @@ def run_eds_map(
                 # loud, at the point of asking, and naming the parameter.
                 if eds_collection_mode != "Sweep":
                     eds_kwargs["collection_mode"] = eds_collection_mode
+                # Also JEOL-only, and also absent from the protocol: it names
+                # an enum in FEMTUS's EDS library. Forwarded only when asked
+                # for, so a non-JEOL mapper raises on an argument it does not
+                # take rather than being handed a vendor's vocabulary.
+                if eds_settings_mode is not None:
+                    eds_kwargs["settings_mode"] = eds_settings_mode
                 # Seconds go down the wire and the server converts, because
                 # what FEMTUS counts DwellTime in is contested (vendor says
                 # microseconds, operator says milliseconds) and the constant
