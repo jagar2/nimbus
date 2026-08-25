@@ -35,8 +35,11 @@ class SpectraMicroscope(TFSMicroscopeBase):
     HAADF_DETECTOR_NAME: str = "HAADF"
     DIFFRACTION_CAMERA_NAME: str = "BM-Ceta"
     HAADF_SIGNAL_NAME: str = "Analog3"
-    DEFAULT_DISPERSION_INDEX: int = 14
-    DEFAULT_STEM_SPOT_SIZE: int = 3
+    # Phase 4 choices, 2026-08-24: the Themis carry-over 14 was OUT OF RANGE
+    # on this scope (TIA reports 9 dispersions, indices 0-8). Index 0 is
+    # '5 eV/ch, 6.0 us'; STEM spot 5 is the working spot on this gun.
+    DEFAULT_DISPERSION_INDEX: int = 0
+    DEFAULT_STEM_SPOT_SIZE: int = 5
     DEFAULT_ED_SPOT_SIZE: int = 9
     MODEL_NAME: str = "spectra"
 
