@@ -1980,17 +1980,21 @@ class JEOLControl:
     #: Starting guess at the wall-clock cost of one sweep, **as an upper
     #: bound rather than an estimate**.
     #:
-    #: The F200 measured 0.40–0.44 s per sweep at one magnification, one dwell
-    #: and one count rate. That is a single instrument on a single day, and
-    #: nothing here should depend on it being right elsewhere — so this is
-    #: deliberately several times larger than what was measured.
+    #: **A BEST ESTIMATE, not a bound.** The F200 measured 0.40–0.44 s per
+    #: sweep, and 0.65 s in a later session; 0.65 is used.
     #:
-    #: **Completion is not timed.** It is ``AcquisitionRunning`` going false,
-    #: which is the same on every machine. This value only sizes the limit
-    #: after which a *stalled* acquisition is abandoned, so being too generous
-    #: costs nothing on a healthy instrument and being too tight silently
-    #: truncates a good acquisition. The asymmetry decides the direction.
-    _EDS_SECONDS_PER_SWEEP_SEED = 2.0
+    #: This was 2.0, "deliberately several times larger than what was
+    #: measured", on the reasoning that it only sized a stall limit where
+    #: being generous costs nothing. **That stopped being true when the same
+    #: number began sizing the sweep count.** There the asymmetry runs the
+    #: other way: overstating what a sweep costs understates how many fit in a
+    #: budget, and a 30 s point spectrum ran for 9.1 s because 2.0 s bought
+    #: fourteen sweeps where the instrument had time for forty.
+    #:
+    #: One number cannot be conservative in two directions at once, so the
+    #: safety factor is applied where a bound is wanted (``bound=True``,
+    #: used by the wait) and not where an estimate is (the sweep count).
+    _EDS_SECONDS_PER_SWEEP_SEED = 0.65
 
     #: Refined from this instrument as it runs. The seed is only ever used
     #: until a real acquisition has been timed, after which the machine speaks
@@ -2007,13 +2011,18 @@ class JEOLControl:
     #: acquisition; see _capture_energy_calibration.
     _last_energy_calibration = None
 
-    def _seconds_per_sweep(self):
+    def _seconds_per_sweep(self, bound=False):
+        """Cost of one single-point sweep.
+
+        ``bound=True`` allows for a slower sweep than any seen and is what a
+        stall limit wants. The sweep *count* wants the estimate: inflating the
+        cost there silently shortens the acquisition.
+        """
         observed = self._observed_seconds_per_sweep
-        if observed is None:
-            return self._EDS_SECONDS_PER_SWEEP_SEED
-        # Still a bound, not a prediction: allow for a slower sweep than the
-        # fastest one seen.
-        return max(observed * 2.0, 0.05)
+        value = (
+            self._EDS_SECONDS_PER_SWEEP_SEED if observed is None else observed
+        )
+        return max(value * (2.0 if bound else 1.0), 0.05)
 
     def _note_sweep_cost(self, sweeps, wall_s, points=1):
         """Record what this instrument actually cost, per GEOMETRY.
@@ -2045,7 +2054,8 @@ class JEOLControl:
             print(
                 "[INFO] EDS: %.4fs per point this run (%d sweeps x %d points "
                 "in %.1fs); using %.3fs per point from here"
-                % (per_point, sweeps, points, wall_s, self._seconds_per_point())
+                % (per_point, sweeps, points, wall_s,
+                   self._seconds_per_point(bound=True))
             )
             return
         per_sweep = wall_s / sweeps
@@ -2056,15 +2066,20 @@ class JEOLControl:
         print(
             "[INFO] EDS: %.3fs per sweep this run (%d single-point sweeps in "
             "%.1fs); using %.2fs as the bound from here"
-            % (per_sweep, sweeps, wall_s, self._seconds_per_sweep())
+            % (per_sweep, sweeps, wall_s, self._seconds_per_sweep(bound=True))
         )
 
-    def _seconds_per_point(self):
-        """Per-pixel cost of a map, measured where possible."""
+    def _seconds_per_point(self, bound=False):
+        """Per-pixel cost of a map, measured where possible.
+
+        Same split as ``_seconds_per_sweep``: a bound for the stall limit, the
+        estimate for the arithmetic that decides how much gets collected.
+        """
         observed = self._observed_seconds_per_point
-        if observed is None:
-            return self._EDS_MAP_SECONDS_PER_POINT
-        return max(observed * 2.0, 0.005)
+        value = (
+            self._EDS_MAP_SECONDS_PER_POINT if observed is None else observed
+        )
+        return max(value * (2.0 if bound else 1.0), 0.005)
 
     #: Above this the F200's spectrometer stopped collecting: DwellTime 5000
     #: gave 6.3 counts per sweep, 50000 gave one count in ten sweeps. The
@@ -2114,10 +2129,10 @@ class JEOLControl:
             # came from point spectra, where there is only one point and the
             # distinction cannot show up.
             per_sweep = max(points, 1) * (
-                self._seconds_per_point() + dwell_per_point_s
+                self._seconds_per_point(bound=True) + dwell_per_point_s
             )
         else:
-            per_sweep = self._seconds_per_sweep() + dwell_per_point_s
+            per_sweep = self._seconds_per_sweep(bound=True) + dwell_per_point_s
         expected_s = max(sweeps, 1) * per_sweep
         hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
         if timeout_s is not None:

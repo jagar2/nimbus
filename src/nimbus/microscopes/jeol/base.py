@@ -280,7 +280,11 @@ class JEOLMicroscopeBase:
                 unit="m",
                 rot90_k=self.HAADF_ROT90_K,
             ),
-            beam_positions_m=np.empty((rows, cols, 2), dtype=float) * np.nan,
+            # np.full, not np.empty * np.nan: the latter READS UNINITIALISED
+            # MEMORY, and if those bytes happen to form a signalling NaN the
+            # multiply emits 'invalid value encountered in multiply'. It did,
+            # nondeterministically, in the middle of a demonstration run.
+            beam_positions_m=np.full((rows, cols, 2), np.nan, dtype=float),
             scan_shape=(rows, cols),
             # Rotated to match the survey the caller receives. The raw region
             # is in the unrotated survey's pixels, and drawing that box on the

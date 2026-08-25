@@ -1020,9 +1020,11 @@ def test_the_dead_time_ratio_is_reported(capsys, monkeypatch):
 def test_the_seed_is_a_bound_and_is_replaced_by_measurement(monkeypatch):
     """0.45 s per sweep was one instrument, one magnification, one count rate.
 
-    Nothing may depend on it being right elsewhere, so the seed is deliberately
-    several times larger than what was measured and is superseded as soon as a
-    real acquisition has been timed.
+    Nothing may depend on it being right elsewhere, so a measurement supersedes
+    the seed as soon as one exists — and the safety factor is applied where a
+    BOUND is wanted, not where an estimate is. One number cannot be
+    conservative in both directions: inflating the cost of a sweep lengthens
+    the stall limit (harmless) and shortens the acquisition (not).
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     control = _control(eds, femtus)
@@ -1033,8 +1035,11 @@ def test_the_seed_is_a_bound_and_is_replaced_by_measurement(monkeypatch):
     control._note_sweep_cost(sweeps=100, wall_s=40.0)      # 0.4 s each
 
     assert control._observed_seconds_per_sweep == pytest.approx(0.4)
-    assert control._seconds_per_sweep() == pytest.approx(0.8), (
-        "the refined value must still be a bound, not a prediction"
+    assert control._seconds_per_sweep() == pytest.approx(0.4), (
+        "the sweep count must use the estimate, or it under-collects"
+    )
+    assert control._seconds_per_sweep(bound=True) == pytest.approx(0.8), (
+        "the stall limit must still allow for a slower sweep than any seen"
     )
 
 

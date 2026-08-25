@@ -297,7 +297,7 @@ def test_a_map_pays_its_overhead_at_every_point():
 
     source = inspect.getsource(JEOLControl._wait_for_eds)
     assert "if points > 1:" in source
-    assert "_seconds_per_point()" in source
+    assert "_seconds_per_point(bound=True)" in source
 
 
 def test_a_map_dwell_above_the_ceiling_is_refused():
