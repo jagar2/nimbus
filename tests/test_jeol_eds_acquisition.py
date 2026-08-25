@@ -465,9 +465,9 @@ def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
     five seconds was meant.
 
     A sweep costs its overhead **plus the dwell at every point it visits**, so
-    over one point 45 s buys 45/(0.45 + 0.005) = 98.9 sweeps, not 45/0.45.
-    The 1% here is the same term that is worth 3.8x on a 256-point map; see
-    ``test_a_map_budget_counts_the_dwell_at_every_point``.
+    over one point 45 s buys 45/(0.45 + 0.09) = 83 sweeps, not 45/0.45. The
+    dwell is 90 ms because that is the instrument's ceiling; it was 5000,
+    which is 5 s and 55x over it, and so was never really dwelt at all.
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     control = _control(eds, femtus)
@@ -476,8 +476,8 @@ def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
     _acquire(control, eds, femtus, dwell=45.0, monkeypatch=monkeypatch)
 
     conditions = femtus.started["Conditions"]
-    assert conditions["DwellTime"] == 5000
-    assert conditions["CollectionMode"]["Count"] == 99, "45 s at 0.455 s each"
+    assert conditions["DwellTime"] == 90, "the ceiling, not the old 5000"
+    assert conditions["CollectionMode"]["Count"] == 83, "45 s at 0.54 s each"
 
 
 def test_a_map_budget_counts_the_dwell_at_every_point(monkeypatch):
@@ -502,21 +502,28 @@ def test_a_map_budget_counts_the_dwell_at_every_point(monkeypatch):
         femtus, eds,
         region={"Left": 0, "Top": 0, "Width": 16, "Height": 16,
                 "Points": None, "Shape": "Rectangle"},
-        dwell_s=30.0, detectors=["EDS"], label="map",
+        dwell_s=300.0, detectors=["EDS"], label="map",
         points_per_sweep=256,
     )
 
-    # 30 / (0.45 + 256 * 0.005) = 17.3, not 30 / 0.45 = 67.
-    assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 17
+    # 300 / (0.45 + 256 * 0.09) = 12.8, not 300 / 0.45 = 667. The points term
+    # is the whole cost of a map: 256 pixels at the 90 ms ceiling is 23 s a
+    # sweep before any per-sweep overhead is counted at all.
+    assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 13
 
 
 def test_a_dwell_above_the_ceiling_is_warned_about(capsys, monkeypatch):
-    """5000 gave 6.3 counts per sweep; 50000 gave one count in ten sweeps."""
+    """The ceiling is 90 ms, which the FEMTUS GUI itself enforces.
+
+    Over-range values are the dangerous case: they are accepted and then
+    collect nothing, so the run completes and the cube is the right shape and
+    every pixel is zero.
+    """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch,
              dwell_time_raw=50000, sweep_count=10)
 
-    assert "stopped collecting" in capsys.readouterr().out
+    assert "collect nothing" in capsys.readouterr().out
 
 
 def test_a_raw_dwell_is_sent_verbatim_with_the_given_sweeps(monkeypatch):

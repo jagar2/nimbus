@@ -46,11 +46,15 @@ def run_eds_map(
     #: milliseconds — so 0.5 s here is what reached 13 of 64 pixels in 11 s,
     #: while 5 s reached none at all.
     #:
-    #: The default is the one value observed to collect. Shorter dwells are
-    #: likely fine and untested; the floor is 1 ms, below which the request
-    #: rounds to no dwell and is refused. Positioning dominates either way:
-    #: 256 pixels cost ~90 s per sweep however short the dwell.
-    eds_dwell_per_pixel: float = 0.5,
+    #: **The ceiling is 90 ms** — the FEMTUS GUI will not accept more, and
+    #: over-range values are taken by the API and then collect nothing. 0.5 s
+    #: was briefly the default here and is over it. The floor is 1 ms, below
+    #: which the request rounds to no dwell.
+    #:
+    #: Positioning dominates either way: 256 pixels cost ~90 s per sweep
+    #: however short the dwell, so a longer dwell is nearly free until the
+    #: ceiling.
+    eds_dwell_per_pixel: float = 0.05,
     #: ``"native"`` only: passes over the whole grid. Total collection is
     #: ``sweeps x pixels x eds_dwell_per_pixel``. More sweeps of a short dwell
     #: beat one long dwell — they spread drift across passes so a moving

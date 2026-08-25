@@ -1250,7 +1250,17 @@ class JEOLControl:
     #: One named place, so testing the other reading is a one-line change
     #: rather than an archaeology exercise. ``dwell_time_raw`` bypasses it
     #: entirely for an experiment.
-    _EDS_DWELL_PER_SECOND = 1e6      # microseconds, per the vendor page
+    #: **MILLISECONDS. Settled 2026-08-25 by measurement, against the vendor
+    #: page.** Three 8x8 probe maps, each given the same ~11 s:
+    #:
+    #:   DwellTime 500            -> 13 of 64 pixels, 0.846 s/pixel
+    #:   DwellTime 5000           ->  0 of 64 pixels
+    #:   DwellTime 5000, RealTime ->  0 of 64 pixels
+    #:
+    #: Microseconds cannot produce that: 500 and 5000 us are 4.5 ms apart and
+    #: a pixel costs 846 ms, so both would have reached thirteen. The operator
+    #: read it as milliseconds from the beginning.
+    _EDS_DWELL_PER_SECOND = 1e3
 
     #: What a **map's** DwellTime is counted in. MEASURED, not documented.
     #:
@@ -1266,7 +1276,7 @@ class JEOLControl:
     #: positioning is the 0.846s measured. The operator read it as
     #: milliseconds from the start and the point path's timing is what argued
     #: otherwise; see the note on that contradiction below.
-    _EDS_MAP_DWELL_PER_SECOND = 1e3
+    _EDS_MAP_DWELL_PER_SECOND = 1e3   # the same unit; kept for the map's messages
 
     #: Wall clock to place and settle the beam at one map pixel, on top of its
     #: dwell. From the same probe: 0.846 s/pixel measured at a 0.5 s dwell.
@@ -1317,9 +1327,17 @@ class JEOLControl:
     #: refused. Total collection is ``Count x DwellTime``, so a long
     #: acquisition is many sweeps of a short dwell, not one enormous dwell.
     #:
-    #: 5000 us is used because it is the value that demonstrably collected: 8
-    #: counts in 5 ms is about 1600 counts/s, an ordinary EDS rate.
-    _EDS_DWELL_PER_POINT_US = 5000
+    #: **Was 5000, which is 5 seconds and 55x over the 90 ms ceiling.** That
+    #: is why a point spectrum returned in 0.44 s per sweep while appearing to
+    #: ask for five: the value was out of range, so the sweep cost its overhead
+    #: and never really dwelt, and 100 sweeps collected 613 counts where a
+    #: dwell at the ceiling should collect far more. The "8 counts at 5000, one
+    #: count in ten sweeps at 50000" measurement was two over-range values
+    #: being compared with each other.
+    #:
+    #: Set at the ceiling: a point spectrum wants as much dwell per sweep as
+    #: the instrument allows.
+    _EDS_DWELL_PER_POINT_RAW = 90
 
     def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
                     spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0,
@@ -1815,7 +1833,7 @@ class JEOLControl:
             # dwell: a sweep costs about 0.45 s regardless of a 5 ms dwell, so
             # dividing the request by the dwell asked for a thousand sweeps and
             # six minutes when five seconds was meant.
-            dwell_time = int(self._EDS_DWELL_PER_POINT_US)
+            dwell_time = int(self._EDS_DWELL_PER_POINT_RAW)
             # DIVIDE BY WHAT A SWEEP COSTS *HERE*, NOT BY THE OVERHEAD.
             #
             # A sweep visits every point in the region, so it costs its startup
@@ -1845,12 +1863,25 @@ class JEOLControl:
                    max(int(points_per_sweep), 1), cost_per_sweep)
             )
 
-        if dwell_time > self._EDS_DWELL_CEILING_US:
+        if dwell_time > self._EDS_DWELL_CEILING:
+            # WARNED HERE, REFUSED AT THE SECONDS BOUNDARY.
+            #
+            # ``dwell_time_raw`` exists so an operator can drive the instrument
+            # past what is known about it, and one instrument's ceiling must
+            # not become every instrument's limit — the F200's 90 ms need not
+            # bind an ARM200F. So a verbatim value is sent verbatim.
+            #
+            # The refusal lives where a dwell arrives in *seconds*, which is
+            # the ordinary path: see acquire_eds_map. That is where an
+            # over-range value would otherwise be taken silently and collect
+            # nothing at all.
             print(
-                "[WARN] DwellTime %d us is above %d, where this instrument "
-                "stopped collecting: 5000 gave 6.3 counts per sweep and 50000 "
-                "gave one count in ten sweeps. Expect an empty spectrum."
-                % (dwell_time, self._EDS_DWELL_CEILING_US)
+                "[WARN] DwellTime %d is above the %d ms ceiling this "
+                "instrument's GUI enforces, and over-range values are taken "
+                "and then collect nothing: 5000 reached 0 of 64 map pixels "
+                "twice. Sending it because it was given verbatim. Expect an "
+                "empty spectrum."
+                % (dwell_time, self._EDS_DWELL_CEILING)
             )
         payload = {
             "Detectors": list(detectors),
@@ -1978,7 +2009,7 @@ class JEOLControl:
     #: another may differ, so refusing on it would impose the F200's ceiling on
     #: hardware that does not share it. Saying what was seen here, and letting
     #: the operator proceed, is the honest use of a single data point.
-    _EDS_DWELL_CEILING_US = 5000
+    _EDS_DWELL_CEILING = 90
 
     def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1, points=1,
                       dwell_per_point_s=0.0, mode="Sweep", timeout_s=None):
@@ -2505,6 +2536,19 @@ class JEOLControl:
             dwell_time_raw = int(
                 round(float(dwell_per_pixel_s) * self._EDS_MAP_DWELL_PER_SECOND)
             )
+            if dwell_time_raw > self._EDS_DWELL_CEILING:
+                raise ValueError(
+                    "dwell_per_pixel=%rs is %d ms, above this instrument's "
+                    "%d ms ceiling. The FEMTUS GUI will not accept more, and "
+                    "over-range values do not error: they are taken and then "
+                    "collect nothing. 5 s reached 0 of 64 pixels twice, while "
+                    "0.5 s reached 13. Ask for %.3f s or less. (dwell_time_raw "
+                    "still sends a value verbatim, for probing an instrument "
+                    "whose ceiling differs.)"
+                    % (dwell_per_pixel_s, dwell_time_raw,
+                       self._EDS_DWELL_CEILING,
+                       self._EDS_DWELL_CEILING / self._EDS_MAP_DWELL_PER_SECOND)
+                )
             if dwell_time_raw < 1:
                 raise ValueError(
                     "dwell_per_pixel=%rs rounds to DwellTime 0, which asks for "

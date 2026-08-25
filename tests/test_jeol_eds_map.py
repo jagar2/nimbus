@@ -298,3 +298,16 @@ def test_a_map_pays_its_overhead_at_every_point():
     source = inspect.getsource(JEOLControl._wait_for_eds)
     assert "if points > 1:" in source
     assert "_EDS_MAP_SECONDS_PER_POINT" in source
+
+
+def test_a_map_dwell_above_the_ceiling_is_refused():
+    """Refused on the seconds path, where an operator is not experimenting.
+
+    The verbatim dwell_time_raw knob still warns and sends, so one
+    instrument's ceiling does not become every instrument's limit.
+    """
+    control = _control()
+    with pytest.raises(ValueError, match="90 ms ceiling"):
+        control.acquire_eds_map(
+            (8, 8), None, 7.0, (128, 128), dwell_per_pixel_s=5.0
+        )
