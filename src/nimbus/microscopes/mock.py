@@ -35,6 +35,14 @@ class MockMicroscope:
     #: NXem fabrication/model.
     MODEL_NAME: str = "mock"
 
+    #: Declared the way every real client declares them, so an experiment can
+    #: ask the instrument what it defaults to instead of carrying a constant
+    #: of its own. These match this class's own method signatures; they were
+    #: only in those signatures before, which meant the mock could not answer
+    #: a question both real vendors can.
+    DEFAULT_DISPERSION_INDEX: int = 14
+    DEFAULT_STEM_SPOT_SIZE: int = 3
+
     FOCUS_OPTIMUM: float = 0.0
     FOCUS_SIGMA: float = 2e-7
     NOISE_LEVEL: float = 0.01

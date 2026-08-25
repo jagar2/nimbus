@@ -68,8 +68,16 @@ def run_point_eds(
     #: FEMTUS DwellTime sent verbatim, bypassing the conversion from seconds.
     #: For settling the contested unit on the instrument.
     eds_dwell_time_raw: Optional[int] = None,
-    dispersion_index: int = 13,
-    spot_size: int = 3,
+    #: **Defer to the instrument.** ``None`` lets each client resolve its own
+    #: ``DEFAULT_DISPERSION_INDEX`` — 0 on JEOL, 14 on TFS. This was hardcoded
+    #: to 13, which is neither: a shared-layer constant was overriding both
+    #: vendors' declared defaults with a number belonging to no instrument.
+    dispersion_index: Optional[int] = None,
+    #: ``None`` defers to the instrument's ``DEFAULT_STEM_SPOT_SIZE``. Both
+    #: vendors currently declare 3, which is exactly why hardcoding it here
+    #: was easy to miss — it would have silently diverged the moment one
+    #: changed.
+    spot_size: Optional[int] = None,
     run_ed: bool = False,
     ed_exposure: float = 0.5,
     ed_image_size: int = 2,
@@ -96,6 +104,16 @@ def run_point_eds(
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    # Resolved FROM THE INSTRUMENT, not from a constant here. Passing None
+    # down would let each client apply its own default, but then the archive
+    # would record None where a number was used — and what was actually
+    # applied is the thing a reader needs. Asking the microscope keeps the
+    # vendor as the source and the record honest.
+    if dispersion_index is None:
+        dispersion_index = getattr(microscope, "DEFAULT_DISPERSION_INDEX", None)
+    if spot_size is None:
+        spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
 
     if run_eds and eds_dwell is None:
         if eds_dwell_time_raw is None:

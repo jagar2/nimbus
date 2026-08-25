@@ -479,3 +479,36 @@ def test_the_dwell_ceiling_is_enforced_only_by_the_instrument_that_has_one():
             if "_EDS_DWELL_CEILING" in code:
                 offenders.append(f"{path.relative_to(root)}:{n}")
     assert not offenders, f"a dwell ceiling leaked out of the JEOL server: {offenders}"
+
+
+def test_no_experiment_overrides_the_instruments_own_defaults():
+    """13 belonged to no instrument: JEOL declares 0, TFS declares 14.
+
+    A constant in the shared layer was overriding both vendors' declared
+    defaults with a number from neither, on every point spectrum and every
+    particle in a loop.
+    """
+    import inspect
+
+    from nimbus.experiments.multi_modal_particle.particle_loop import (
+        run_particle_loop,
+    )
+    from nimbus.experiments.point_eds import run_point_eds
+
+    for fn in (run_point_eds, run_particle_loop, run_eds_map):
+        params = inspect.signature(fn).parameters
+        for name in ("dispersion_index", "spot_size"):
+            assert params[name].default is None, (
+                f"{fn.__name__} forces {name}={params[name].default!r} instead "
+                "of asking the instrument"
+            )
+
+
+def test_each_vendor_receives_its_own_dispersion_index():
+    """Resolved from the microscope, so the archive records what was used."""
+    from nimbus.microscopes.jeol.base import JEOLMicroscopeBase
+    from nimbus.microscopes.tfs.base import TFSMicroscopeBase
+
+    assert JEOLMicroscopeBase.DEFAULT_DISPERSION_INDEX == 0
+    assert TFSMicroscopeBase.DEFAULT_DISPERSION_INDEX == 14
+    assert MockMicroscope.DEFAULT_DISPERSION_INDEX == 14

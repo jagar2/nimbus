@@ -153,6 +153,16 @@ def run_eds_map(
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
+    # Resolved FROM THE INSTRUMENT, not from a constant here. Passing None
+    # down would let each client apply its own default, but then the archive
+    # would record None where a number was used — and what was actually
+    # applied is the thing a reader needs. Asking the microscope keeps the
+    # vendor as the source and the record honest.
+    if dispersion_index is None:
+        dispersion_index = getattr(microscope, "DEFAULT_DISPERSION_INDEX", None)
+    if spot_size is None:
+        spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
+
     # The mechanism is checked FIRST. Otherwise a bad method reports a missing
     # dwell, which sends the caller to fix the wrong argument.
     if method not in ("rastered", "native"):
