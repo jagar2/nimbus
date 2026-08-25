@@ -512,3 +512,95 @@ def test_each_vendor_receives_its_own_dispersion_index():
     assert JEOLMicroscopeBase.DEFAULT_DISPERSION_INDEX == 0
     assert TFSMicroscopeBase.DEFAULT_DISPERSION_INDEX == 14
     assert MockMicroscope.DEFAULT_DISPERSION_INDEX == 14
+
+
+# --- Front-end portability --------------------------------------------------
+
+
+def _both_vendors():
+    """A JEOL and a TFS client over fakes, ready for the same call."""
+    from nimbus.microscopes.jeol import F200Microscope
+
+    class Cap(InProcessTransport):
+        def __init__(self, replies):
+            self._replies = replies
+
+        def send(self, msg):
+            return {"reply_message": "ok",
+                    "reply_data": self._replies.get(msg["type"])}
+
+    jeol = F200Microscope(Cap({
+        "identify": {"model": "f200", "capabilities": {
+            "eds": True, "eds_inserted": True,
+            "external_scan_controller": True}},
+        "acquire_eds": (np.arange(8.0), 5.0, 0.0, np.zeros((16, 16)), 1e-9,
+                        "completed"),
+        "acquire_eds_map": (np.zeros((2, 2, 8)), 5.0, 0.0, np.zeros((16, 16)),
+                            1e-9, "completed", (7, 7, 2, 2)),
+        "get_instrument_state": {}, "get_stage_pos": (0.0,) * 5,
+        "get_screen_position": 2,
+    }), verify_gun=False)
+
+    class _Themis(TFSMicroscopeBase):
+        HAADF_ROT90_K = 0
+
+    tfs = _Themis(Cap({
+        "point_edx": (np.arange(8.0), 5.0),
+        "eds_map": (np.zeros((2, 2, 8)), 5.0, np.zeros((16, 16)), 1e-9, "m",
+                    np.zeros((2, 2, 2))),
+        "HAADF_beampos": (np.zeros((16, 16)), 1e-9, 1e-9, "m"),
+        "HAADF": (np.zeros((16, 16)), 1e-9, 1e-9, "m"),
+        "get_instrument_state": {}, "get_stage_pos": (0.0,) * 5,
+        "get_screen_position": 2,
+    }))
+    return jeol, tfs
+
+
+def test_one_point_eds_call_runs_on_both_vendors(tmp_path):
+    """The front end is portable in shape, whatever differs underneath.
+
+    JEOL positions EDS through an external controller addressed as a fraction
+    of the field; TFS parks the beam in metres. Passing both leaves one call
+    that runs on either — which is the property that makes a workflow written
+    for one instrument usable on the other.
+    """
+    from nimbus.experiments.point_eds import run_point_eds
+
+    for microscope in _both_vendors():
+        run_point_eds(
+            microscope, sample_id="fkf-test-20260808-01",
+            beam_position_m=(1e-7, 2e-7), beam_fraction=(0.25, -0.5),
+            shape=(16, 16), eds_dwell=30.0, data_root=tmp_path,
+        )
+
+
+def test_one_native_map_call_runs_on_both_vendors(tmp_path):
+    """Same, for a spectrum image, at the one sweep every mapper supports."""
+    for microscope in _both_vendors():
+        run_eds_map(
+            microscope, sample_id="fkf-test-20260808-01", method="native",
+            scan_shape=(2, 2), haadf_shape=(16, 16), haadf_dwell=1e-5,
+            eds_dwell_per_pixel=0.05, sweeps=1, data_root=tmp_path,
+        )
+
+
+def test_where_the_vendors_differ_it_refuses_rather_than_substitutes(tmp_path):
+    """Divergence must be loud. That is the whole design.
+
+    TIA makes one pass over its position collection, and FEMTUS's collection
+    mode is its own vocabulary. Neither can be honoured on the other, and
+    quietly doing something else is how a cube ends up with a tenth of the
+    requested statistics and no sign of it.
+    """
+    jeol, tfs = _both_vendors()
+    common = dict(sample_id="fkf-test-20260808-01", method="native",
+                  scan_shape=(2, 2), haadf_shape=(16, 16), haadf_dwell=1e-5,
+                  eds_dwell_per_pixel=0.05, data_root=tmp_path)
+
+    run_eds_map(jeol, sweeps=4, **common)                    # fine on JEOL
+    with pytest.raises(NotImplementedError, match="one pass"):
+        run_eds_map(tfs, sweeps=4, **common)
+
+    run_eds_map(jeol, eds_settings_mode="RealTime", **common)   # FEMTUS only
+    with pytest.raises(TypeError):
+        run_eds_map(tfs, eds_settings_mode="RealTime", **common)
