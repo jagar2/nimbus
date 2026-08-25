@@ -94,6 +94,12 @@ MATERIAL_VOCABULARY: Final[frozenset[str]] = frozenset(
         "si",
         "sio2",
         "steel",
+        # Carbon. Covers the lacey and holey carbon support films every
+        # calibration and commissioning run on this instrument uses, which had
+        # no token and so were being recorded as something else or as "test".
+        # A support film is real data even when it is not the specimen of
+        # interest — the EDS demonstration dataset is taken on one.
+        "c",
         "test",  # for mock runs and test fixtures; never real data
     }
 )
