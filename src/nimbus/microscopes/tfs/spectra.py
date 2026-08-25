@@ -43,8 +43,12 @@ class SpectraMicroscope(TFSMicroscopeBase):
     DEFAULT_ED_SPOT_SIZE: int = 9
     MODEL_NAME: str = "spectra"
 
-    # Unknown orientation, not a claim that no rotation is needed — measure
-    # on-scope the way the Themis (1) and JEOL values were.
+    # Measured on the Talos 2026-08-24 by a 1.03 um stage shift at 8.55 um
+    # FOV: content moved (52.9, 7.3) px, i.e. along +rows with the 7 px
+    # cross-term fully explained by the -0.145 rad scan rotation. Stage x is
+    # already the row axis of the raw AutoScript frame, so no 90-degree
+    # rotation is needed. The one thing this measurement cannot fix is a
+    # 180-degree flip (0 vs 2) — the first live targeting test settles that.
     HAADF_ROT90_K: int = 0
 
     @classmethod
