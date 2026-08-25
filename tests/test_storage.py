@@ -271,3 +271,46 @@ def test_an_unset_data_root_stops_the_run_before_it_starts(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match=DATA_ROOT_ENV_VAR):
         with archived_run("demo", sample_id=SAMPLE):
             pass
+
+
+def test_preview_markers_land_where_they_are_asked_to():
+    """The box and the crosshair are checked against rendered pixels.
+
+    A marker drawn in the wrong place still produces a plausible picture, and
+    a figure nobody questions is worse than no figure at all.
+    """
+    import numpy as np
+    import pytest
+
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    from nimbus.nxem.preview import write_preview
+
+    survey = np.random.default_rng(0).normal(1000, 120, (128, 128))
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        box = write_preview(
+            survey, f"{tmp}/r.png", pixel_size_m=5.2e-8,
+            region_px=(56, 56, 16, 16),
+        )
+        pt = write_preview(
+            survey, f"{tmp}/p.png", pixel_size_m=5.2e-8, point_px=(64, 64),
+        )
+
+        def marked(path):
+            a = np.asarray(Image.open(path))
+            red = (a[..., 0] > 180) & (a[..., 1] < 90) & (a[..., 2] < 90)
+            ys, xs = np.nonzero(red)
+            return ys, xs
+
+        ys, xs = marked(box)
+        # The rectangle's own edges; the label sits above and to the right.
+        assert xs.min() == 56 and ys.max() == 71
+
+        ys, xs = marked(pt)
+        # Centred on the point, with a gap so the target pixel stays visible.
+        assert abs((ys.min() + ys.max()) / 2 - 64) <= 1
+        assert abs((xs.min() + xs.max()) / 2 - 64) <= 1
+        assert not ((ys == 64) & (xs == 64)).any(), "marker covers its target"

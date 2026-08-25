@@ -342,3 +342,21 @@ def test_a_server_without_the_region_warns_rather_than_inventing_one():
             haadf_shape=(16, 16),
         )
     assert m.region_px is None, "invented a region it was not told"
+
+
+def test_every_experiment_offers_a_preview():
+    """A run with no quick-look is a run nobody checks.
+
+    eds_map wrote none while every other experiment did, so a spectrum image
+    archived with no way to see at a glance where it came from — or whether
+    the survey was black, which is how several on-scope attempts were wasted.
+    """
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parent.parent / "src/nimbus/experiments"
+    missing = [
+        p.parent.name
+        for p in sorted(root.glob("*/*.py"))
+        if p.name != "__init__.py" and "offer_preview" not in p.read_text()
+    ]
+    assert not missing, f"experiments with no preview: {missing}"

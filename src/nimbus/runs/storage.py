@@ -129,18 +129,30 @@ class RunArchive:
     #: place the archive does rather than being restated.
     snapshot: dict | None = None
     #: Set by ``offer_preview``; rendered on exit once the sink has closed.
-    _preview_source: tuple[Any, float | None] | None = None
+    _preview_source: tuple[Any, float | None, Any, Any] | None = None
 
-    def offer_preview(self, image: Any, pixel_size_m: float | None = None) -> None:
+    def offer_preview(
+        self,
+        image: Any,
+        pixel_size_m: float | None = None,
+        *,
+        region_px: tuple[int, int, int, int] | None = None,
+        point_px: tuple[int, int] | None = None,
+    ) -> None:
         """Nominate a frame for the quick-look image.
 
         Optional, and only the first offer is taken. A tilt series has fifty
         frames and one preview; taking the first means the file is written even
         if the run is interrupted, and means the same frame every time rather
         than whichever happened to be last.
+
+        ``region_px`` and ``point_px`` mark where on this frame the measurement
+        was taken — a box for a spectrum image, a crosshair for a point
+        spectrum. A survey with no marker records the area but not the place,
+        which is the thing an operator actually wants to know later.
         """
         if self._preview_source is None:
-            self._preview_source = (image, pixel_size_m)
+            self._preview_source = (image, pixel_size_m, region_px, point_px)
 
 
 @contextlib.contextmanager
@@ -226,12 +238,14 @@ def archived_run(
     if preview and archive._preview_source is not None:
         from ..nxem.preview import write_preview
 
-        image, pixel_size_m = archive._preview_source
+        image, pixel_size_m, region_px, point_px = archive._preview_source
         archive.preview = write_preview(
             image,
             directory / f"{PREVIEW_STEM}.{preview}",
             pixel_size_m=pixel_size_m,
             fmt=preview,
+            region_px=region_px,
+            point_px=point_px,
         )
 
     write_manifest(

@@ -100,11 +100,22 @@ def write_preview(
     *,
     pixel_size_m: float | None = None,
     fmt: str = "png",
+    region_px: tuple[int, int, int, int] | None = None,
+    point_px: tuple[int, int] | None = None,
 ) -> Path | None:
     """Write a stretched 8-bit preview with a scale bar. ``None`` if skipped.
 
     Returns the path written, or ``None`` when Pillow is unavailable — the
     caller should treat that as a missing convenience, not a failed run.
+
+    ``region_px`` is ``(left, top, width, height)`` and ``point_px`` is
+    ``(row, col)``, both in pixels of ``image`` as passed. They mark **where
+    on the survey the measurement was taken** — the box for a spectrum image,
+    the crosshair for a point spectrum.
+
+    Without them a survey is only a picture of the area. An operator looking
+    at a run a month later cannot tell which part of it the spectrum came
+    from, and that is the question they will actually have.
     """
     try:
         from PIL import Image, ImageDraw
@@ -139,6 +150,37 @@ def write_preview(
         )
         draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255))
         draw.text((x0, y0 - pad - 13), label, fill=(255, 255, 255))
+
+    # Drawn after the scale bar so a marker near the corner is not hidden by
+    # it, and in colour so it cannot be mistaken for image content.
+    _MARK = (255, 40, 40)
+
+    if region_px is not None:
+        left, top, box_w, box_h = (int(v) for v in region_px)
+        outline = max(1, min(width, height) // 200)
+        draw.rectangle(
+            [left, top, left + box_w - 1, top + box_h - 1],
+            outline=_MARK,
+            width=outline,
+        )
+        # A 16x16 map inside a 128x128 survey is a small box; label it so the
+        # picture says what it is without a caption.
+        draw.text((left, max(0, top - 12)), f"{box_w}x{box_h}", fill=_MARK)
+
+    if point_px is not None:
+        row, col = int(point_px[0]), int(point_px[1])
+        arm = max(4, min(width, height) // 25)
+        gap = max(2, arm // 3)
+        thickness = max(1, min(width, height) // 250)
+        # A cross with a gap at the centre: a filled marker hides the very
+        # pixel it is pointing at, which is the one being asked about.
+        for x0, y0, x1, y1 in (
+            (col - arm, row, col - gap, row),
+            (col + gap, row, col + arm, row),
+            (col, row - arm, col, row - gap),
+            (col, row + gap, col, row + arm),
+        ):
+            draw.line([x0, y0, x1, y1], fill=_MARK, width=thickness)
 
     target = Path(path)
     canvas.save(target, format=fmt.upper() if fmt.lower() != "tiff" else "TIFF")

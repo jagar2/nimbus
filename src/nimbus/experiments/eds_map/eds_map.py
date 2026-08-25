@@ -254,6 +254,21 @@ def run_eds_map(
                     f"method must be 'rastered' or 'native', got {method!r}"
                 )
 
+            # A MAP GETS A PREVIEW, WITH ITS REGION DRAWN ON IT.
+            #
+            # This experiment wrote no preview at all while every other one
+            # did, so the only quick-look for a spectrum image was nothing —
+            # and the question an operator has a month later is not what the
+            # cube contains but which part of the specimen it came from. The
+            # survey answers that only once the box is on it.
+            survey = getattr(eds_map, "haadf", None)
+            if survey is not None and getattr(survey, "image", None) is not None:
+                run_files.offer_preview(
+                    survey.image,
+                    getattr(survey, "pixel_size_m", None),
+                    region_px=getattr(eds_map, "region_px", None),
+                )
+
             map_metadata = acquisition_metadata(
                 microscope,
                 sample_id=sample_id,

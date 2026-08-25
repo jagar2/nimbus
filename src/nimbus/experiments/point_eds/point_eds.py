@@ -167,7 +167,26 @@ def run_point_eds(
             # black?" can only be answered by opening HDF5 — which is how a
             # black survey went unnoticed through several on-scope attempts.
             if haadf is not None:
-                run_files.offer_preview(haadf.image, haadf.pixel_size_m)
+                # Mark where the beam actually went. The survey alone says
+                # which area was looked at; the crosshair says which point the
+                # spectrum belongs to, and only one of those is recoverable
+                # afterwards.
+                #
+                # ``beam_fraction`` is the position as sent, so the marker
+                # follows the same number the instrument was given rather than
+                # a second calculation that could drift from it.
+                point_px = None
+                if beam_fraction is not None:
+                    from ...microscopes.geometry import normalised_to_pixel
+
+                    point_px = normalised_to_pixel(
+                        beam_fraction,
+                        haadf.image.shape,
+                        getattr(haadf, "rot90_k", 0),
+                    )
+                run_files.offer_preview(
+                    haadf.image, haadf.pixel_size_m, point_px=point_px
+                )
 
             ed: Optional[DiffractionFrame] = None
             if run_ed:
