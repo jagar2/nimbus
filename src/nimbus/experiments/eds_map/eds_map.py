@@ -41,10 +41,16 @@ def run_eds_map(
     #: once per sweep. This is the knob that sets count rate and beam damage,
     #: and it is the one every EDS mapping package asks the operator for.
     #:
-    #: 5 ms is the value that demonstrably collects on the F200: 5000 gave
-    #: 8 counts where 5000000 gave zero, so the useful range is milliseconds
-    #: and not seconds.
-    eds_dwell_per_pixel: float = 5e-3,
+    #: **MEASURED on the F200, 2026-08-25.** A map pixel costs its dwell plus
+    #: about 0.35 s of beam placement, and FEMTUS counts a map's DwellTime in
+    #: milliseconds — so 0.5 s here is what reached 13 of 64 pixels in 11 s,
+    #: while 5 s reached none at all.
+    #:
+    #: The default is the one value observed to collect. Shorter dwells are
+    #: likely fine and untested; the floor is 1 ms, below which the request
+    #: rounds to no dwell and is refused. Positioning dominates either way:
+    #: 256 pixels cost ~90 s per sweep however short the dwell.
+    eds_dwell_per_pixel: float = 0.5,
     #: ``"native"`` only: passes over the whole grid. Total collection is
     #: ``sweeps x pixels x eds_dwell_per_pixel``. More sweeps of a short dwell
     #: beat one long dwell — they spread drift across passes so a moving

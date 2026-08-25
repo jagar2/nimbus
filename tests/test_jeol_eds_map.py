@@ -269,3 +269,32 @@ def test_an_explicit_budget_overrides_the_sweep_model():
     for fn in (JEOLControl._wait_for_eds, JEOLControl._femtus_acquire,
                JEOLControl.acquire_eds_map):
         assert "timeout_s" in inspect.signature(fn).parameters, fn.__name__
+
+
+def test_a_map_dwell_is_milliseconds_and_cannot_round_to_zero():
+    """Measured, not documented. See _EDS_MAP_DWELL_PER_SECOND.
+
+    500 reached 13 of 64 pixels in 11s; 5000 reached none in the same window.
+    Microseconds cannot produce that difference, because 500us and 5000us are
+    4.5ms apart and each pixel costs 846ms.
+    """
+    assert JEOLControl._EDS_MAP_DWELL_PER_SECOND == 1e3
+    # 0.5 ms would round to DwellTime 0 — no dwell at all.
+    control = _control()
+    with pytest.raises(ValueError, match="milliseconds"):
+        control.acquire_eds_map(
+            (8, 8), None, 7.0, (128, 128), dwell_per_pixel_s=5e-4
+        )
+
+
+def test_a_map_pays_its_overhead_at_every_point():
+    """256 pixels cost ~90s of positioning however short the dwell.
+
+    The one-overhead-per-sweep model came from point spectra, where there is
+    only one point and the difference cannot appear.
+    """
+    import inspect
+
+    source = inspect.getsource(JEOLControl._wait_for_eds)
+    assert "if points > 1:" in source
+    assert "_EDS_MAP_SECONDS_PER_POINT" in source

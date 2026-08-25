@@ -1252,6 +1252,39 @@ class JEOLControl:
     #: entirely for an experiment.
     _EDS_DWELL_PER_SECOND = 1e6      # microseconds, per the vendor page
 
+    #: What a **map's** DwellTime is counted in. MEASURED, not documented.
+    #:
+    #: Three 8x8 probe maps on 2026-08-25, each given the same ~11s:
+    #:
+    #:   DwellTime 500   -> 13 of 64 pixels, 0.846 s/pixel
+    #:   DwellTime 5000  ->  0 of 64 pixels
+    #:   DwellTime 5000, RealTime -> 0 of 64 pixels
+    #:
+    #: Microseconds is impossible: 500us and 5000us differ by 4.5ms per pixel,
+    #: which is invisible beside 0.846s, so both would have reached 13. One
+    #: reached none. Milliseconds fits directly — 500ms of dwell plus ~0.35s of
+    #: positioning is the 0.846s measured. The operator read it as
+    #: milliseconds from the start and the point path's timing is what argued
+    #: otherwise; see the note on that contradiction below.
+    _EDS_MAP_DWELL_PER_SECOND = 1e3
+
+    #: Wall clock to place and settle the beam at one map pixel, on top of its
+    #: dwell. From the same probe: 0.846 s/pixel measured at a 0.5 s dwell.
+    #:
+    #: This dominates a map. 256 pixels cost ~90s of positioning however short
+    #: the dwell, which is why a map's cost is points x (overhead + dwell) and
+    #: not one overhead per sweep.
+    _EDS_MAP_SECONDS_PER_POINT = 0.35
+
+    #: UNRESOLVED: point EDS contradicts the millisecond reading.
+    #:
+    #: A point spectrum at DwellTime 5000 costs ~0.44s per sweep (100 sweeps in
+    #: 40s). Milliseconds would make that 5s per sweep. Either a 1-point region
+    #: is governed differently, or the point path has been sitting at a ceiling
+    #: value all along and collecting the 8 counts per sweep that were measured
+    #: rather than what a correct dwell would give. Not guessed at here: the
+    #: point path keeps its own measured behaviour until a probe settles it.
+
     #: ``CollectionMode`` for ``eds.acquisition.set_acquisition_settings``.
     #:
     #: **Not the same enum as the acquisition payload's
@@ -1753,7 +1786,8 @@ class JEOLControl:
     def _femtus_acquire(self, femtus, eds, *, region, dwell_s, detectors, label,
                         collection_mode="Sweep", sweep_count=1,
                         dwell_time_raw=None, want_descriptor=False,
-                        points_per_sweep=1, timeout_s=None):
+                        points_per_sweep=1, timeout_s=None,
+                        dwell_per_point_s_actual=None):
         """Start a FEMTUS acquisition over ``region`` and return its data.
 
         ``collection_mode`` is FEMTUS's own ``Mode``, passed through. "Sweep"
@@ -1877,7 +1911,11 @@ class JEOLControl:
         ending = self._wait_for_eds(
             femtus, eds, dwell_s, sweeps=sweeps,
             points=max(int(points_per_sweep), 1),
-            dwell_per_point_s=dwell_time / self._EDS_DWELL_PER_SECOND,
+            dwell_per_point_s=(
+                dwell_per_point_s_actual
+                if dwell_per_point_s_actual is not None
+                else dwell_time / self._EDS_DWELL_PER_SECOND
+            ),
             mode=collection_mode, timeout_s=timeout_s,
         )
         result = eds.acquisition.get_acquisition_result(acquisition_id)
@@ -1970,7 +2008,20 @@ class JEOLControl:
         # briefly — turned a 26-second map into a 6.4-hour wait, because the
         # measured 0.45 s is what a sweep costs to *start*, not what each point
         # costs.
-        per_sweep = self._seconds_per_sweep() + max(points, 1) * dwell_per_point_s
+        if points > 1:
+            # A MAP PAYS ITS OVERHEAD AT EVERY POINT, NOT ONCE PER SWEEP.
+            #
+            # Measured 2026-08-25: 0.846 s/pixel at a 0.5 s dwell, so ~0.35 s
+            # goes on placing and settling the beam at each pixel. For 256
+            # pixels that is 90 s of positioning per sweep whatever the dwell,
+            # and it swamps everything else. The one-overhead-per-sweep model
+            # came from point spectra, where there is only one point and the
+            # distinction cannot show up.
+            per_sweep = max(points, 1) * (
+                self._EDS_MAP_SECONDS_PER_POINT + dwell_per_point_s
+            )
+        else:
+            per_sweep = self._seconds_per_sweep() + dwell_per_point_s
         expected_s = max(sweeps, 1) * per_sweep
         hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
         if timeout_s is not None:
@@ -2441,27 +2492,39 @@ class JEOLControl:
         path has run, so a plausible reshape of the wrong data is the failure
         to guard against.
         """
-        from PyJEM import eds, femtus
-
         rows, cols = int(scan_shape[0]), int(scan_shape[1])
         survey_rows, survey_cols = int(haadf_shape[0]), int(haadf_shape[1])
 
-        # A dwell given in seconds is converted HERE, through the one constant
-        # that records what FEMTUS counts DwellTime in. The client sends
-        # seconds precisely so that this open question has a single home:
-        # if the operator's millisecond reading turns out to be right, this
-        # file changes and nothing else does.
+        # BEFORE THE INSTRUMENT IS TOUCHED. A dwell that cannot be expressed
+        # should be refused here, not after a survey has been acquired and the
+        # beam moved — that is how the bad CollectionMode cost a whole run.
+        #
+        # The seconds arrive from the client and are converted here, through
+        # the one constant that records what a map's DwellTime is counted in.
         if dwell_per_pixel_s is not None and dwell_time_raw is None:
             dwell_time_raw = int(
-                round(float(dwell_per_pixel_s) * self._EDS_DWELL_PER_SECOND)
+                round(float(dwell_per_pixel_s) * self._EDS_MAP_DWELL_PER_SECOND)
             )
+            if dwell_time_raw < 1:
+                raise ValueError(
+                    "dwell_per_pixel=%rs rounds to DwellTime 0, which asks for "
+                    "no dwell at all. The unit here is milliseconds (measured, "
+                    "not documented), so the smallest expressible dwell is "
+                    "%gs." % (dwell_per_pixel_s, 1 / self._EDS_MAP_DWELL_PER_SECOND)
+                )
+            # Positioning, not dwell, is what a map mostly costs.
+            per_point = self._EDS_MAP_SECONDS_PER_POINT + float(dwell_per_pixel_s)
             print(
-                "[INFO] eds map: %.4gs per pixel -> DwellTime %d, %d sweep(s) "
-                "over %d pixels = %.1fs of collection"
+                "[INFO] eds map: %.4gs per pixel -> DwellTime %d (milliseconds, "
+                "measured). %d sweep(s) x %d pixels x (%.2fs move + %.4gs dwell) "
+                "= %.0fs expected"
                 % (float(dwell_per_pixel_s), dwell_time_raw, int(sweep_count),
-                   rows * cols,
-                   int(sweep_count) * rows * cols * float(dwell_per_pixel_s))
+                   rows * cols, self._EDS_MAP_SECONDS_PER_POINT,
+                   float(dwell_per_pixel_s),
+                   int(sweep_count) * rows * cols * per_point)
             )
+
+        from PyJEM import eds, femtus
 
         # THE TWO CollectionMode FIELDS ARE DIFFERENT ENUMS. Do not unify them.
         #
@@ -2565,6 +2628,7 @@ class JEOLControl:
                 collection_mode=collection_mode, sweep_count=sweep_count,
                 dwell_time_raw=dwell_time_raw, want_descriptor=True,
                 points_per_sweep=rows * cols, timeout_s=timeout_s,
+                dwell_per_point_s_actual=dwell_per_pixel_s,
             )
 
 
