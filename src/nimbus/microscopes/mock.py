@@ -227,6 +227,9 @@ class MockMicroscope:
         offset: tuple[float, float] = (0.0, 0.0),
         dispersion_index: int = 14,
         spot_size: int = 3,
+        dwell_per_pixel: float | None = None,
+        sweep_count: int = 1,
+        collection_mode: str = "Sweep",
     ) -> EDSMap:
         self._record(
             "acquire_eds_map",
@@ -237,6 +240,9 @@ class MockMicroscope:
             offset=offset,
             dispersion_index=dispersion_index,
             spot_size=spot_size,
+            dwell_per_pixel=dwell_per_pixel,
+            sweep_count=sweep_count,
+            collection_mode=collection_mode,
         )
         rows, cols = int(scan_shape[0]), int(scan_shape[1])
         haadf = self.acquire_haadf(haadf_dwell, haadf_shape, offset)

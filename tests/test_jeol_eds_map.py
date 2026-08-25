@@ -58,16 +58,42 @@ def test_an_empty_grid_is_refused():
         JEOLControl._reshape_cube(np.arange(10), {}, 0, 5)
 
 
-def test_a_descriptor_that_disagrees_warns_but_still_returns(capsys):
-    """Warned, not refused. The descriptor's own naming is unknown on this
-    path, so treating a mismatch as fatal would block a map that is fine — but
-    an unremarked one would let a transposed cube reach an archive.
+def test_the_descriptor_decides_the_shape_not_the_request():
+    """The first real map returned Dimensions [1, 128, 128, 2048] while the
+    caller had asked for 16x16 — because the region sent was the whole survey.
+
+    An earlier version warned and then reshaped to the *requested* grid anyway,
+    giving (16, 16, 131072): arithmetically valid and nonsense. The descriptor
+    is what the instrument returned, so it wins.
     """
     cube = JEOLControl._reshape_cube(
-        np.arange(3 * 3 * 4), {"Dimensions": [36]}, 3, 3
+        np.arange(128 * 128 * 4), {"Dimensions": [1, 128, 128, 4]}, 128, 128
     )
+    assert cube.shape == (128, 128, 4)
+
+
+def test_a_grid_the_instrument_did_not_map_is_an_error():
+    """Not a warning. A cube reshaped to a shape the data does not have is
+    indistinguishable from a real one."""
+    with pytest.raises(RuntimeError, match="asked for a 16x16"):
+        JEOLControl._reshape_cube(
+            np.arange(128 * 128 * 4), {"Dimensions": [1, 128, 128, 4]}, 16, 16
+        )
+
+
+def test_a_leading_singleton_axis_is_dropped():
+    """FEMTUS prefixes one; it carries no information."""
+    cube = JEOLControl._reshape_cube(
+        np.arange(2 * 3 * 4), {"Dimensions": [1, 2, 3, 4]}, 2, 3
+    )
+    assert cube.shape == (2, 3, 4)
+
+
+def test_without_usable_dimensions_it_divides_and_says_so(capsys):
+    cube = JEOLControl._reshape_cube(np.arange(36), {"Dimensions": [36]}, 3, 3)
+
     assert cube.shape == (3, 3, 4)
-    assert "do not obviously match" in capsys.readouterr().out
+    assert "no 3-D Dimensions" in capsys.readouterr().out
 
 
 # --- choosing the right product ------------------------------------------
@@ -140,3 +166,43 @@ def test_a_result_with_nothing_usable_names_what_it_had():
 
     with pytest.raises(RuntimeError, match="EDS_CountLine"):
         _control()._spectrum_from_result(femtus, result, want_cube=True)
+
+
+# --- what a map sweep costs ----------------------------------------------
+
+
+def test_a_sweep_costs_its_overhead_once_not_once_per_point():
+    """The bug that turned a 26-second map into a 6.4-hour wait.
+
+    The measured 0.45 s is what a sweep costs to *start*. Multiplying it by the
+    point count made a 16x16 map at 15 sweeps expect 7680 s, so the limit was
+    23045 s — and the operator noticed only because it was visibly slower than
+    the 128x128 run it replaced.
+    """
+    control = JEOLControl.__new__(JEOLControl)
+    control._observed_seconds_per_sweep = None
+    control._EDS_SECONDS_PER_SWEEP_SEED = 2.0
+
+    overhead = control._seconds_per_sweep()
+    points, dwell_per_point, sweeps = 16 * 16, 5000 / 1e6, 15
+
+    per_sweep = overhead + points * dwell_per_point
+    assert per_sweep < 4.0, "a sweep must not cost overhead x points"
+    assert sweeps * per_sweep < 60.0, (
+        "a 16x16 map at 15 sweeps is under a minute of work"
+    )
+
+
+def test_the_measured_cost_excludes_the_dwell():
+    """Otherwise the bound inflates every run.
+
+    _note_sweep_cost records what a sweep cost to start. Folding the dwell into
+    it would make the next map's estimate grow with the last map's size.
+    """
+    control = JEOLControl.__new__(JEOLControl)
+    control._observed_seconds_per_sweep = None
+
+    # 10 sweeps, 100 points, 5 ms each = 5 s of dwell; 4 s of overhead.
+    control._note_sweep_cost(10, 9.0 - 10 * 100 * 0.005)
+
+    assert control._observed_seconds_per_sweep == pytest.approx(0.4)

@@ -34,7 +34,32 @@ def run_eds_map(
     sample_source: SampleSource | None = None,
     method: str = "rastered",
     scan_shape: tuple[int, int] = (32, 32),
-    eds_dwell: float = 1.0,
+    #: ``"rastered"`` only: seconds of EDS at each point of the client-side
+    #: loop. **Rejected for ``"native"``** — see ``eds_dwell_per_pixel``.
+    eds_dwell: Optional[float] = None,
+    #: ``"native"`` only: seconds the beam rests on each pixel of the grid,
+    #: once per sweep. This is the knob that sets count rate and beam damage,
+    #: and it is the one every EDS mapping package asks the operator for.
+    #:
+    #: 5 ms is the value that demonstrably collects on the F200: 5000 gave
+    #: 8 counts where 5000000 gave zero, so the useful range is milliseconds
+    #: and not seconds.
+    eds_dwell_per_pixel: float = 5e-3,
+    #: ``"native"`` only: passes over the whole grid. Total collection is
+    #: ``sweeps x pixels x eds_dwell_per_pixel``. More sweeps of a short dwell
+    #: beat one long dwell — they spread drift across passes so a moving
+    #: specimen blurs rather than smears, and the dwell has a hardware ceiling
+    #: that a single long dwell runs into.
+    #:
+    #: **Defaults to one pass** because that is the only value every mapper
+    #: supports: TIA's ``AcquireSet`` makes a single pass over its position
+    #: collection and refuses more. A JEOL map usually wants tens — a 16x16 at
+    #: 5 ms is 1.3 s of collection in one pass, which is not a spectrum.
+    sweeps: int = 1,
+    #: ``"native"`` only. ``"Sweep"`` repeats the grid ``sweeps`` times;
+    #: ``"LiveTime"`` collects to a live-time target instead, in which case
+    #: ``sweeps`` is that target and not a pass count.
+    eds_collection_mode: str = "Sweep",
     haadf_dwell: float = 3e-5,
     haadf_shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -56,7 +81,14 @@ def run_eds_map(
         (mechanism B, one server-side ``AcquireSet``).
     scan_shape
         ``(rows, cols)`` of the spectrum image.
-    eds_dwell, haadf_dwell, haadf_shape, offset, dispersion_index, spot_size
+    eds_dwell
+        ``"rastered"`` only. Seconds of EDS per point of the client-side loop.
+    eds_dwell_per_pixel, sweeps, eds_collection_mode
+        ``"native"`` only. The two numbers that determine a map, given
+        explicitly rather than derived from a time budget. Predicted duration
+        is ``sweeps x (sweep overhead + rows x cols x eds_dwell_per_pixel)``,
+        which the server prints before it blocks.
+    haadf_dwell, haadf_shape, offset, dispersion_index, spot_size
         Acquisition parameters forwarded to the chosen mechanism.
     save_dir
         If given, the map is written as a quantem Zarr archive at
@@ -66,10 +98,44 @@ def run_eds_map(
     -------
     EDSMap with ``cube`` shaped ``(rows, cols, channels)`` and a companion
     HAADF.
+
+    Notes
+    -----
+    **A time budget is the wrong abstraction for a map.** It was the only knob
+    here, and the package chose both numbers that actually matter — a hardcoded
+    5 ms per pixel and a sweep count obtained by dividing the budget by an
+    estimated sweep cost. Neither was the operator's, and the estimate was
+    wrong in a way that stopped maps part-way through. A point spectrum is
+    genuinely a duration, so ``run_point_eds`` keeps ``eds_dwell``; a map is a
+    dwell and a number of passes.
     """
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
+
+    # REFUSE rather than ignore. ``eds_dwell`` meant a wall-clock budget for
+    # the native path and does not survive the change; silently dropping it
+    # would leave a caller asking for 30 seconds and getting whatever the new
+    # defaults imply, which is precisely the class of failure this API change
+    # exists to remove.
+    if method == "native" and eds_dwell is not None:
+        raise TypeError(
+            "eds_dwell is a time budget and does not apply to method="
+            "'native'. A native map takes eds_dwell_per_pixel (seconds at "
+            "each pixel) and sweeps (passes over the grid): total collection "
+            "is sweeps x pixels x eds_dwell_per_pixel. For "
+            f"{scan_shape[0]}x{scan_shape[1]}, eds_dwell_per_pixel="
+            f"{eds_dwell_per_pixel!r} and sweeps={sweeps!r} collect "
+            f"{sweeps * scan_shape[0] * scan_shape[1] * eds_dwell_per_pixel:.1f}s."
+        )
+    if method == "rastered" and eds_dwell is None:
+        eds_dwell = 1.0
+    if sweeps < 1:
+        raise ValueError(f"sweeps must be at least 1, got {sweeps!r}")
+    if eds_dwell_per_pixel <= 0:
+        raise ValueError(
+            f"eds_dwell_per_pixel must be positive, got {eds_dwell_per_pixel!r}"
+        )
 
     if save_dir is not None:
         warn_save_dir_deprecated("eds_map")
@@ -113,12 +179,33 @@ def run_eds_map(
                     eds_kwargs["dispersion_index"] = dispersion_index
                 if spot_size is not None:
                     eds_kwargs["spot_size"] = spot_size
+                # ``collection_mode`` is FEMTUS's own vocabulary and is not in
+                # the EDSMapper protocol, so it is forwarded only when the
+                # caller asked for something other than the default. An
+                # instrument that has never heard of it then raises TypeError
+                # on an argument it does not take, which is the right outcome:
+                # loud, at the point of asking, and naming the parameter.
+                if eds_collection_mode != "Sweep":
+                    eds_kwargs["collection_mode"] = eds_collection_mode
+                # Seconds go down the wire and the server converts, because
+                # what FEMTUS counts DwellTime in is contested (vendor says
+                # microseconds, operator says milliseconds) and the constant
+                # that decides it lives there. Converting here would put the
+                # open question in two places.
+                #
+                # ``eds_dwell`` carries the resulting total so the archive
+                # records a duration; it sizes nothing — the dwell and the
+                # sweep count do.
                 eds_map = microscope.acquire_eds_map(
                     scan_shape=scan_shape,
-                    eds_dwell=eds_dwell,
+                    eds_dwell=(
+                        sweeps * scan_shape[0] * scan_shape[1] * eds_dwell_per_pixel
+                    ),
                     haadf_dwell=haadf_dwell,
                     haadf_shape=haadf_shape,
                     offset=offset,
+                    sweep_count=sweeps,
+                    dwell_per_pixel=eds_dwell_per_pixel,
                     **eds_kwargs,
                 )
             else:

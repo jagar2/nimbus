@@ -463,6 +463,11 @@ def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
     with sweeps at roughly 6.3 each. Dividing a requested time by the dwell —
     what this did before — asked for a thousand sweeps and six minutes when
     five seconds was meant.
+
+    A sweep costs its overhead **plus the dwell at every point it visits**, so
+    over one point 45 s buys 45/(0.45 + 0.005) = 98.9 sweeps, not 45/0.45.
+    The 1% here is the same term that is worth 3.8x on a 256-point map; see
+    ``test_a_map_budget_counts_the_dwell_at_every_point``.
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     control = _control(eds, femtus)
@@ -472,7 +477,37 @@ def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
 
     conditions = femtus.started["Conditions"]
     assert conditions["DwellTime"] == 5000
-    assert conditions["CollectionMode"]["Count"] == 100, "45 s at 0.45 s each"
+    assert conditions["CollectionMode"]["Count"] == 99, "45 s at 0.455 s each"
+
+
+def test_a_map_budget_counts_the_dwell_at_every_point(monkeypatch):
+    """The overhead-vs-per-point confusion, in the asking rather than the wait.
+
+    A 256-point sweep at 5 ms costs 0.45 + 1.28 = 1.73 s, not 0.45 s. Dividing
+    a 30-second budget by the bare overhead asked for 67 sweeps — nearly two
+    minutes of work — and the map was stopped part-way with 236 counts. The
+    wait function had been taught this; the sweep count had not.
+    """
+    eds, femtus = _FakeEDS(), _FakeFemtus()
+    control = _control(eds, femtus)
+    control._EDS_SECONDS_PER_SWEEP_SEED = 0.45
+
+    import sys
+    import types
+
+    module = types.ModuleType("PyJEM")
+    module.eds, module.femtus = eds, femtus
+    monkeypatch.setitem(sys.modules, "PyJEM", module)
+    control._femtus_acquire(
+        femtus, eds,
+        region={"Left": 0, "Top": 0, "Width": 16, "Height": 16,
+                "Points": None, "Shape": "Rectangle"},
+        dwell_s=30.0, detectors=["EDS"], label="map",
+        points_per_sweep=256,
+    )
+
+    # 30 / (0.45 + 256 * 0.005) = 17.3, not 30 / 0.45 = 67.
+    assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 17
 
 
 def test_a_dwell_above_the_ceiling_is_warned_about(capsys, monkeypatch):
