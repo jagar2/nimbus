@@ -183,6 +183,94 @@ def test_the_named_error_is_still_an_importerror(without_analysis):
     assert issubclass(MissingAnalysisDependency, ImportError)
 
 
+def test_an_install_hint_replaces_the_pip_line():
+    """Not every optional dependency is a pip install.
+
+    PyJEM ships with the microscope software; telling someone to pip install
+    it is worse than saying nothing, so the caller can supply the real
+    instruction instead.
+    """
+    from nimbus._optional import MissingOptionalDependency, missing
+
+    error = missing(
+        "Talking to the JEOL",
+        ImportError("No module named 'PyJEM'"),
+        extra="jeol",
+        install_hint="PyJEM ships with the microscope software.",
+    )
+
+    assert isinstance(error, MissingOptionalDependency)
+    message = str(error)
+    assert "PyJEM ships with the microscope software." in message
+    assert "pip install" not in message
+
+
+# --- the companion server, which is a web app the kernel does not need ----
+
+
+#: Every top-level module the ``companion`` extra provides.
+COMPANION_MODULES = ("fastapi", "uvicorn")
+
+
+@pytest.fixture
+def without_companion(monkeypatch):
+    """Make fastapi and uvicorn unimportable for the duration of a test."""
+    for name in list(sys.modules):
+        if name.startswith("nimbus") or name.split(".")[0] in COMPANION_MODULES:
+            monkeypatch.delitem(sys.modules, name, raising=False)
+
+    blocked = tuple(COMPANION_MODULES)
+    real_import = builtins.__import__
+
+    def guarded(name, *args, **kwargs):
+        if name.split(".")[0] in blocked:
+            raise ImportError(f"No module named {name.split('.')[0]!r}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    yield
+
+
+def test_the_kernel_half_of_the_companion_imports_without_the_web_stack(
+    without_companion,
+):
+    """``mirror``/``attend``/``CompanionView`` run in the notebook kernel.
+
+    The kernel publishes frames over ZMQ; only the process that serves them to
+    a browser needs fastapi. Importing the package must not drag the web half
+    in behind it.
+    """
+    companion = importlib.import_module("nimbus.companion")
+
+    assert set(companion.__all__) == {"CompanionView", "attend", "mirror"}
+    for name in COMPANION_MODULES:
+        assert name not in sys.modules, f"{name} was imported as a side effect"
+
+
+def test_the_companion_server_names_the_extra_it_needs(without_companion):
+    """Starting the server without fastapi says which install fixes it."""
+    from nimbus._optional import MissingOptionalDependency
+
+    with pytest.raises(MissingOptionalDependency) as excinfo:
+        importlib.import_module("nimbus.companion.server")
+
+    message = str(excinfo.value)
+    assert "companion server" in message
+    assert "pip install 'nimbus[companion]'" in message
+
+
+def test_the_acquisition_chain_survives_the_web_stack_being_absent(without_companion):
+    """The companion extra is not a back door into the acquisition path."""
+    for module in (
+        "nimbus.microscopes.jeol",
+        "nimbus.microscopes.transport",
+        "nimbus.metadata.snapshot",
+        "nimbus.experiments.single_frame",
+        "nimbus.tools.acquire",
+    ):
+        importlib.import_module(module)
+
+
 # --- the lazy re-exports, which are the easy thing to undo ----------------
 
 
@@ -216,15 +304,32 @@ def test_the_lazy_exports_still_export(without_analysis):
 
     assert set(workflows.__all__) == {
         "AlignmentResult",
+        "EucentricOutOfFrame",
+        "EucentricResult",
         "GridScanResult",
+        "LiveView",
+        "StageBookmark",
+        "TiltDisplacement",
         "align_to_reference",
         "bayesian_optimisation",
         "eds_map_scan",
         "evaluate_focus_quality",
+        "find_eucentric_height",
         "haadf_grid_scan",
+        "live_view",
         "measure_actual_displacement",
+        "measure_tilt_displacement",
+        "remote_recenter",
+        "restore_state",
+        "save_state",
     }
-    assert processing.__all__ == ["ParticleFinding"]
+    assert set(processing.__all__) == {
+        "ParticleFinding",
+        "StackAlignment",
+        "align_tilt_stack",
+        "align_tracked_result",
+        "save_aligned_stack",
+    }
 
     # A lazily-exported name from a light module resolves normally.
     assert callable(workflows.eds_map_scan)

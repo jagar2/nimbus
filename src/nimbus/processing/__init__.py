@@ -9,16 +9,26 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["ParticleFinding"]
+_LAZY: dict[str, str] = {
+    "ParticleFinding": "particle_finding",
+    "StackAlignment": "tilt_stack",
+    "align_tilt_stack": "tilt_stack",
+    "align_tracked_result": "tilt_stack",
+    "save_aligned_stack": "tilt_stack",
+}
+
+__all__ = sorted(_LAZY)
 
 
 def __getattr__(name: str) -> Any:
-    if name == "ParticleFinding":
-        from .particle_finding import ParticleFinding
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
 
-        globals()[name] = ParticleFinding
-        return ParticleFinding
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
 
 
 def __dir__() -> list[str]:

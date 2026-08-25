@@ -12,6 +12,48 @@ from .types import (
 )
 
 
+class CapabilityUnavailableError(RuntimeError):
+    """The instrument declared it cannot do what was asked.
+
+    Raised at the point of asking rather than at the point of failing, so an
+    operator finds out before an acquisition has spent specimen exposure on it.
+    """
+
+
+def has_capability(microscope: object, name: str) -> bool | None:
+    """Whether the instrument declared ``name``.
+
+    ``True``, ``False``, or **``None`` for "could not be determined"** —
+    which is a different claim from absent and must not collapse into it.
+    A server too old to declare anything returns ``None`` for everything,
+    so nothing that predates this negotiation starts refusing.
+    """
+    return getattr(microscope, "declared_capabilities", {}).get(name)
+
+
+def require_capability(microscope: object, name: str, what_for: str) -> None:
+    """Refuse now if the instrument has said it cannot do this.
+
+    Refuses only on a declared **False**. Unknown proceeds: a capability
+    probe that failed is not evidence of absent hardware, and blocking an
+    acquisition because a check errored would be worse than the silence
+    this replaces.
+
+    The point is *when* it fails. "EDS detector is not ready" arrived after
+    the beam had been taken and a survey rastered; asked at connect it
+    costs nothing and the operator can go and insert it.
+    """
+    declared = has_capability(microscope, name)
+    if declared is False:
+        reason = getattr(microscope, "undetermined_capabilities", {}).get(name)
+        raise CapabilityUnavailableError(
+            f"this instrument reports no {name!r}, which {what_for} "
+            f"requires. Refusing before the beam is touched"
+            + (f" ({reason})" if reason else "")
+            + "."
+        )
+
+
 @runtime_checkable
 class STEMImager(Protocol):
     def acquire_haadf(
@@ -117,6 +159,38 @@ class FocusControl(Protocol):
 
 
 @runtime_checkable
+class BeamShiftable(Protocol):
+    """Backlash-free fine field-of-view corrector via ``Illumination.Shift``.
+
+    In STEM a static probe deflection translates the whole FOV on the sample.
+    Values are native TIA shift units; the image-metres mapping is calibrated
+    per session (see the beam-shift calibration workflow), not assumed.
+    """
+
+    def get_beam_shift(self) -> dict[str, float]: ...
+
+    def set_beam_shift(self, x: float, y: float) -> dict[str, float]: ...
+
+    def add_beam_shift(self, dx: float, dy: float) -> dict[str, float]: ...
+
+
+@runtime_checkable
+class MagnificationReadable(Protocol):
+    """STEM magnification read-back (``Illumination.StemMagnification``).
+
+    Separate from ``set_stem_magnification``: a client may be able to command
+    a magnification on a server that predates the read-back route, so the
+    remote view can't assume one implies the other.
+
+    Scope: client-side shape check only, as for :class:`BeamBlanker` — the
+    remote answer comes from
+    ``TFSMicroscopeBase.probe_stem_magnification()``.
+    """
+
+    def get_stem_magnification(self) -> float: ...
+
+
+@runtime_checkable
 class InstrumentState(Protocol):
     """Read the instrument's scalar state in a **single** round trip.
 
@@ -184,6 +258,10 @@ class BeamBlanker(Protocol):
     blanked deliberately — a beam-sensitive specimen, or stepping away — does
     not return to an irradiated sample. Leaving the beam on is the risk;
     reading the blanker never was.
+
+    ``isinstance`` here is a client-side shape check only: it passes even when
+    the server on the other end of the socket predates the blanker routes.
+    The remote truth comes from ``TFSMicroscopeBase.probe_beam_blank()``.
     """
 
     def get_beam_blanked(self) -> bool: ...

@@ -22,6 +22,8 @@ from typing import Any
 
 from .eds_map_scan import eds_map_scan
 from .grid_scan import GridScanResult, haadf_grid_scan
+from .live_view import LiveView, live_view, remote_recenter
+from .stage_bookmark import StageBookmark, restore_state, save_state
 
 #: Exported name -> submodule that defines it. Heavy modules only; none of
 #: these names collides with the module it comes from.
@@ -31,10 +33,26 @@ _LAZY: dict[str, str] = {
     "AlignmentResult": "stage_alignment",
     "align_to_reference": "stage_alignment",
     "measure_actual_displacement": "stage_alignment",
+    "EucentricOutOfFrame": "eucentric",
+    "EucentricResult": "eucentric",
+    "TiltDisplacement": "eucentric",
+    "find_eucentric_height": "eucentric",
+    "measure_tilt_displacement": "eucentric",
 }
 
 __all__ = sorted(
-    [*_LAZY, "eds_map_scan", "GridScanResult", "haadf_grid_scan"]
+    [
+        *_LAZY,
+        "eds_map_scan",
+        "GridScanResult",
+        "haadf_grid_scan",
+        "LiveView",
+        "live_view",
+        "remote_recenter",
+        "StageBookmark",
+        "save_state",
+        "restore_state",
+    ]
 )
 
 

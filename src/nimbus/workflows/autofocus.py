@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
 
 from .._optional import missing
+from ..microscopes.capabilities import (
+    FocusControl,
+    STEMImager,
+    require_capability,
+)
 from ..microscopes.types import HAADFFrame
 
 try:
@@ -45,6 +51,11 @@ def evaluate_focus_quality(
     Reference: Optical-property objective from
     https://doi.org/10.1016/0304-3991(90)90081-V.
     """
+    for cap, name in ((FocusControl, "FocusControl"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"evaluate_focus_quality requires a {name} microscope.")
+    require_capability(microscope, "defocus", "autofocus")
+
     microscope.set_defocus(float(defocus))
     frame = microscope.acquire_haadf(dwell, shape, offset)
     image = frame.image
@@ -77,6 +88,11 @@ def bayesian_optimisation(
 
     Reference: https://doi.org/10.1088/1361-6528/acf938
     """
+    for cap, name in ((FocusControl, "FocusControl"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"bayesian_optimisation requires a {name} microscope.")
+    require_capability(microscope, "defocus", "autofocus")
+
     if rng is None:
         rng = np.random.default_rng()
 
@@ -113,3 +129,104 @@ def bayesian_optimisation(
                     break
 
     return float(X[-1, 0])
+
+
+@dataclass(slots=True)
+class AutofocusResult:
+    """Outcome of a two-stage variance autofocus."""
+
+    best_defocus: float
+    best_score: float
+    start_defocus: float
+    coarse: list[tuple[float, float]]  # (defocus_m, score) per coarse probe
+    fine: list[tuple[float, float]]    # (defocus_m, score) per fine probe
+
+
+def autofocus_variance(
+    microscope: _Focusable,
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float] = (0.0, 0.0),
+    center_defocus: float | None = None,
+    coarse_half_range: float = 200e-9,
+    coarse_step: float = 25e-9,
+    fine_step: float | None = 5e-9,
+    fine_half_range: float | None = None,
+    max_half_range: float = 300e-9,
+    restore_if_worse: bool = True,
+) -> AutofocusResult:
+    """Two-stage variance ("passive") autofocus — ThermoFisher AutoTomo style.
+
+    Stage 1 (coarse): sweep defocus in ``coarse_step`` increments over
+    ``center ± coarse_half_range`` and take the maximum normalised-variance
+    frame. Stage 2 (fine): re-sweep ``fine_step`` increments over
+    ``coarse_best ± fine_half_range`` (default ± one coarse step). Set
+    ``fine_step=None`` to skip the fine stage (coarse-only). The scope is left at
+    the best defocus found — or restored to ``center`` if every probe was worse
+    and ``restore_if_worse`` is set.
+
+    ``center_defocus`` defaults to the current defocus, read via the no-op
+    ``change_defocus(0.0)``. Reuses :func:`evaluate_focus_quality` (normalised
+    variance ``var/mean**2``, the metric TFS/optical autofocus maximises).
+
+    Keep the ranges tight: SAFETY.md caps the defocus search at a few hundred
+    nm to avoid stressing the C1 lens loop — ``coarse_half_range`` above
+    ``max_half_range`` raises. Cost is ``~(2·coarse_half_range/coarse_step) +
+    (2·fine_half_range/fine_step) + 2`` acquisitions, so keep ``dwell`` low
+    (this runs every tilt).
+    """
+    for cap, name in ((FocusControl, "FocusControl"), (STEMImager, "STEMImager")):
+        if not isinstance(microscope, cap):
+            raise TypeError(f"autofocus_variance requires a {name} microscope.")
+    require_capability(microscope, "defocus", "autofocus")
+
+    if coarse_half_range > max_half_range:
+        raise ValueError(
+            f"coarse_half_range {coarse_half_range * 1e9:.0f} nm exceeds the "
+            f"{max_half_range * 1e9:.0f} nm safety cap (C1 lens stress)."
+        )
+
+    if center_defocus is None:
+        # change_defocus(0.0) is a no-op that returns the current defocus.
+        center_defocus = float(microscope.change_defocus(0.0))  # type: ignore[attr-defined]
+    start_defocus = float(center_defocus)
+
+    def _sweep(center: float, half: float, step: float) -> list[tuple[float, float]]:
+        n = int(np.floor(half / step))
+        grid = float(center) + step * np.arange(-n, n + 1)
+        return [
+            (
+                float(d),
+                evaluate_focus_quality(microscope, float(d), dwell, shape, offset),
+            )
+            for d in grid
+        ]
+
+    coarse = _sweep(center_defocus, coarse_half_range, coarse_step)
+    coarse_best_df, coarse_best_score = max(coarse, key=lambda t: t[1])
+
+    if fine_step is None:
+        fine: list[tuple[float, float]] = []
+        best_df, best_score = coarse_best_df, coarse_best_score
+    else:
+        if fine_half_range is None:
+            fine_half_range = coarse_step
+        fine = _sweep(coarse_best_df, fine_half_range, fine_step)
+        best_df, best_score = max(coarse + fine, key=lambda t: t[1])
+
+    if restore_if_worse:
+        start_score = evaluate_focus_quality(
+            microscope, start_defocus, dwell, shape, offset
+        )
+        if start_score >= best_score:
+            best_df, best_score = start_defocus, start_score
+
+    microscope.set_defocus(float(best_df))
+    return AutofocusResult(
+        best_defocus=float(best_df),
+        best_score=float(best_score),
+        start_defocus=start_defocus,
+        coarse=coarse,
+        fine=fine,
+    )

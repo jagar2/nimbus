@@ -54,6 +54,15 @@ class TFSMicroscopeBase:
 
     def _call(self, msg_type: str, **kwargs: Any) -> Any:
         reply = self._transport.send({"type": msg_type, **kwargs})
+        message = reply.get("reply_message", "")
+        # The server wraps any handler exception as {"reply_message": "error: ...",
+        # "reply_data": None} and unknown instructions as "Unknown instruction: ...".
+        # Surface both instead of silently returning None (which then blows up far
+        # from the real cause, e.g. StagePosition(*None)).
+        if isinstance(message, str) and (
+            message.startswith("error:") or message.startswith("Unknown instruction")
+        ):
+            raise RuntimeError(f"instrument server rejected {msg_type!r}: {message}")
         return reply.get("reply_data")
 
     def get_stage_position(self) -> StagePosition:
@@ -121,11 +130,118 @@ class TFSMicroscopeBase:
         return state
 
     def set_stem_magnification(self, mag: float) -> float:
+        """Set the STEM magnification (server writes ``Illumination.StemMagnification``).
+
+        ``STEM_MAGNIFICATIONS``, when non-empty, is a *known subset* for the
+        instrument — not exhaustive (real STEM ranges run to hundreds of kx and
+        the full set is instrument-specific; runtime probing is deferred). The
+        server accepts any positive value and snaps to its nearest available
+        magnification, so a value outside the known set **warns** rather than
+        raising — hard-rejecting a real working mag (e.g. 160000x) was worse than
+        letting it through. Returns the resulting projection magnification.
+        """
+        mag = float(mag)
+        if not mag > 0:
+            raise ValueError(f"STEM magnification must be positive, got {mag}")
         if self.STEM_MAGNIFICATIONS and mag not in self.STEM_MAGNIFICATIONS:
-            raise ValueError(
-                f"Magnification {mag} not in valid set {self.STEM_MAGNIFICATIONS}"
+            import warnings
+
+            warnings.warn(
+                f"STEM magnification {mag:g}x is not in this instrument's known set "
+                f"{self.STEM_MAGNIFICATIONS}; sending anyway (the scope uses its "
+                f"nearest available mag).",
+                stacklevel=2,
             )
         return float(self._call("set_stem_magnification", magIndex=mag))
+
+    def get_stem_magnification(self) -> float:
+        """Read the current STEM magnification (server reads
+        ``Illumination.StemMagnification``)."""
+        data = self._call("get_stem_magnification")
+        # No float() coercion: the wire contract is a plain Python float, and
+        # anything else (None from a stale server, a numpy scalar that would
+        # not survive the numpy<2/2.x pickle boundary) is a protocol error we
+        # must surface rather than launder into a number.
+        if type(data) is not float:
+            raise RuntimeError(
+                f"get_stem_magnification: expected a plain float from the "
+                f"server, got {data!r}"
+            )
+        return data
+
+    def set_beam_blanked(self, blanked: bool) -> bool:
+        """Blank (``blanked=True``) or unblank the beam.
+
+        The server writes ``Illumination.BeamBlanked``, reads it back, and
+        raises if it cannot confirm the requested state — so a value returned
+        here is always a state the column actually reported.
+
+        Dose-safety constraints: ``blanked`` must be a real ``bool`` (``None`` must
+        never coerce to ``False`` and silently unblank), and the reply must be
+        a plain ``bool`` (also keeps numpy scalars off the pickle wire — the
+        scope-side server runs numpy<2; see the numpy-wire-version-mismatch
+        note).
+        """
+        if not isinstance(blanked, bool):
+            raise TypeError(
+                f"set_beam_blanked(blanked=...) requires a bool, got {blanked!r} "
+                f"({type(blanked).__name__})"
+            )
+        data = self._call("blank_beam", on=blanked)
+        if type(data) is not bool:
+            raise RuntimeError(
+                f"set_beam_blanked: expected a plain bool from the server, got "
+                f"{data!r} — beam blank state is UNKNOWN"
+            )
+        return data
+
+    def get_beam_blanked(self) -> bool:
+        """True when the beam is currently blanked (``Illumination.BeamBlanked``).
+
+        Never reports a state it did not read: a non-bool reply (e.g. ``None``
+        from a server that predates this route) raises instead of reading as
+        "not blanked".
+        """
+        data = self._call("get_beam_blank")
+        if type(data) is not bool:
+            raise RuntimeError(
+                f"get_beam_blanked: expected a plain bool from the server, got "
+                f"{data!r} — beam blank state is UNKNOWN"
+            )
+        return data
+
+    # ----- remote capability probes ---------------------------------------
+    # The Protocols in ``microscopes.capabilities`` only prove this class has
+    # the right methods; they pass even when the server on the other end of
+    # the socket predates the route. These probes make one cheap real call and
+    # report what the *remote* actually supports.
+
+    def probe_beam_blank(self) -> bool:
+        """True when the connected server answers the beam-blanker routes.
+
+        One ``get_beam_blanked()`` call — a single ``get_beam_blank`` wire
+        round trip (a property read, no column motion).
+        Returns ``False`` on any ``RuntimeError`` — an old server replying
+        "Unknown instruction", a wrapped COM error, or a state the server
+        could not confirm. All of those mean "do not offer blanker control".
+        """
+        try:
+            self.get_beam_blanked()
+        except RuntimeError:
+            return False
+        return True
+
+    def probe_stem_magnification(self) -> bool:
+        """True when the connected server answers ``get_stem_magnification``.
+
+        One property-read round trip; ``False`` on any ``RuntimeError`` (see
+        :meth:`probe_beam_blank`).
+        """
+        try:
+            self.get_stem_magnification()
+        except RuntimeError:
+            return False
+        return True
 
     def acquire_haadf(
         self,
@@ -335,6 +451,20 @@ class TFSMicroscopeBase:
 
     def set_rotation_center(self, x: float, y: float) -> dict[str, float]:
         return self._call("RotationCenter", new_center=(x, y))
+
+    def get_beam_shift(self) -> dict[str, float]:
+        """Read the current STEM beam shift (``Illumination.Shift``), native units."""
+        return self._call("BeamShift", new_shift=None)
+
+    def set_beam_shift(self, x: float, y: float) -> dict[str, float]:
+        # float() casts strip numpy scalars so the numpy<2 server can unpickle
+        # (see the numpy-wire-version-mismatch note).
+        return self._call("BeamShift", new_shift=(float(x), float(y)))
+
+    def add_beam_shift(self, dx: float, dy: float) -> dict[str, float]:
+        """Increment the beam shift by (dx, dy) in native shift units."""
+        cur = self.get_beam_shift()
+        return self.set_beam_shift(cur["X"] + float(dx), cur["Y"] + float(dy))
 
     def screen_up(self) -> None:
         self._call("screen_up")

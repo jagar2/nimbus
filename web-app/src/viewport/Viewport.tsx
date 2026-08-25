@@ -1,0 +1,637 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
+import { useAppState } from '../store';
+import type { AppState, Frame } from '../store';
+import { acquireGateTooltip, requestLive, useLivePending } from '../drive';
+import { frameKey, maybeAutoWindow, useWindowing, windowStore } from '../windowStore';
+import type { Windowing } from '../windowStore';
+import {
+  MAX_POINTS,
+  addPoint,
+  clearSegment,
+  probeSidecar,
+  runSegment,
+  toggleSegment,
+  undoPoint,
+  useSegment,
+  type Mask,
+  type PromptPoint,
+} from '../segment';
+import { renderFrame } from './render';
+import { scaleBar } from './scalebar';
+import { formatAge, useFrameAge } from './staleness';
+import './Viewport.css';
+
+const ZOOM_MIN = 0.25;
+const ZOOM_MAX = 16;
+const PIXELATED_ABOVE = 4;
+const MINUS = '−';
+
+/**
+ * Overlay colours.
+ *
+ * These are the design tokens resolved to sRGB: canvas colour parsing is not
+ * the place to discover that a browser lacks `oklch()`, and an unparseable
+ * fillStyle fails *silently* — it keeps the previous colour, which would paint
+ * a mask outline in whatever was drawn before it. Keep them in step with
+ * `tokens.css` by hand.
+ *
+ * `SAM2_HUE` is the fourth provenance hue, oklch(0.72 0.12 200). It is
+ * PROVISIONAL: the design system has no token for segmentation yet, so it lives
+ * here and in `roi.css` and nowhere else until one is minted.
+ */
+const SAM2_HUE = '#14bbc2'; // oklch(0.72 0.12 200)
+const POSITIVE_POINT = '#9792ec'; // --accent
+const NEGATIVE_POINT = '#f47b74'; // --stale
+const PLATE_INK = '#f4f2fb';
+
+interface View {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+const FIT: View = { zoom: 1, panX: 0, panY: 0 };
+
+function fixed(value: number, digits: number): string {
+  return value.toFixed(digits).replace('-', MINUS);
+}
+
+function signed(value: number, digits: number): string {
+  const text = Math.abs(value).toFixed(digits);
+  return `${value < 0 ? MINUS : '+'}${text}`;
+}
+
+function wallClock(ts: number): string {
+  if (!Number.isFinite(ts)) return '--:--:--';
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => n.toString().padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** "live polling · dwell 4 µs" — what produced this frame, in the operator's words. */
+function acquisitionContext(frame: Frame): string {
+  const { title, source, dwellUs } = frame.meta;
+  let base = title;
+  if (!base) base = source === 'live_view' ? 'live polling' : `${source} frames`;
+  if (dwellUs != null) {
+    const dwell = dwellUs >= 10 ? dwellUs.toFixed(0) : dwellUs.toFixed(1).replace(/\.0$/, '');
+    return `${base} · dwell ${dwell} µs`;
+  }
+  return base;
+}
+
+/**
+ * Paint the segmentation layer.
+ *
+ * This canvas is a *sibling* of the image canvas inside the panned element, at
+ * the detector's own resolution, so masks and prompts are drawn in source pixel
+ * coordinates and follow the image through every zoom and pan for free. The
+ * image canvas is never touched: overlay work must never cost a re-render of
+ * the frame itself.
+ *
+ * `unit` is one CSS pixel expressed in source pixels. Every stroke width and
+ * font size is multiplied by it, so the outlines stay 1.5 screen pixels thick
+ * whether the operator is at 0.25× or 16×.
+ */
+function drawOverlay(
+  canvas: HTMLCanvasElement,
+  srcW: number,
+  srcH: number,
+  masks: Mask[],
+  points: PromptPoint[],
+  unit: number,
+  masksCurrent: boolean,
+): void {
+  if (canvas.width !== srcW) canvas.width = srcW;
+  if (canvas.height !== srcH) canvas.height = srcH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, srcW, srcH);
+
+  // Masks describe the frame they were computed from. Once a newer frame has
+  // arrived they are a reading of something that is no longer on screen, so
+  // they fade rather than pretending to still fit.
+  ctx.globalAlpha = masksCurrent ? 1 : 0.4;
+
+  for (const mask of masks) {
+    ctx.beginPath();
+    ctx.moveTo(mask.polygon[0][0], mask.polygon[0][1]);
+    for (let i = 1; i < mask.polygon.length; i += 1) {
+      ctx.lineTo(mask.polygon[i][0], mask.polygon[i][1]);
+    }
+    ctx.closePath();
+    // A whisper of fill so overlapping masks read as regions, not wireframes.
+    ctx.fillStyle = `${SAM2_HUE}1f`;
+    ctx.fill();
+    ctx.strokeStyle = SAM2_HUE;
+    ctx.lineWidth = 1.5 * unit;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+
+  // Score chips last, so no outline crosses one.
+  const fontPx = 10 * unit;
+  ctx.font = `600 ${fontPx}px ui-monospace, monospace`;
+  ctx.textBaseline = 'middle';
+  for (const mask of masks) {
+    const label = mask.score.toFixed(2);
+    const padX = 4 * unit;
+    const w = ctx.measureText(label).width + padX * 2;
+    const h = fontPx + 5 * unit;
+    const x = Math.min(Math.max(mask.centroid[0] - w / 2, 0), Math.max(0, srcW - w));
+    const y = Math.min(Math.max(mask.centroid[1] - h / 2, 0), Math.max(0, srcH - h));
+    const r = 3 * unit;
+
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(18, 16, 26, 0.72)';
+    ctx.fill();
+    ctx.strokeStyle = `${SAM2_HUE}66`;
+    ctx.lineWidth = 1 * unit;
+    ctx.stroke();
+
+    ctx.fillStyle = PLATE_INK;
+    ctx.fillText(label, x + padX, y + h / 2);
+  }
+
+  // Prompts are the operator's own clicks on the frame in front of them: always
+  // at full strength, whatever the masks are doing.
+  ctx.globalAlpha = 1;
+  for (const point of points) {
+    ctx.beginPath();
+    ctx.arc(point.x, point.y, 3.5 * unit, 0, Math.PI * 2);
+    ctx.fillStyle = point.label === 1 ? POSITIVE_POINT : NEGATIVE_POINT;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 1.25 * unit;
+    ctx.stroke();
+  }
+}
+
+/**
+ * LIVE / PAUSED — the only control in the header, and the one place the app says
+ * out loud whether the beam is on the sample.
+ *
+ * Hidden entirely while `live` is null: before the companion's first burst we do
+ * not know, and a chip that guessed would be making a claim about dose. Gated
+ * with the *acquire* gate, because resuming is stale-exempt by contract — it is
+ * how you escape a paused, ageing view, not another way to drive one.
+ */
+function LiveChip({ state }: { state: AppState }) {
+  const pending = useLivePending();
+  const live = state.live;
+  if (live === null) return null;
+
+  const gate = acquireGateTooltip(state);
+  const blankCapable = state.capabilities.beam_blank === true;
+  const disabled = gate !== undefined || pending;
+
+  // Only claim the beam is blanked where the scope can actually blank it.
+  // Elsewhere "PAUSED" is the whole of what we know.
+  const label = live ? 'LIVE' : blankCapable ? 'PAUSED — beam blanked' : 'PAUSED';
+
+  const action = live
+    ? 'pauses scanning — takes the beam off the sample'
+    : 'resumes scanning — beam on the sample, costs dose';
+  const title = gate ?? (pending ? 'waiting for the companion…' : action);
+
+  return (
+    <button
+      type="button"
+      className="vp-livechip"
+      data-state={live ? 'live' : 'paused'}
+      data-pending={pending ? 'true' : 'false'}
+      disabled={disabled}
+      aria-pressed={live}
+      aria-label={live ? 'Live scanning — click to pause' : 'Paused — click to resume scanning'}
+      title={title}
+      onClick={() => requestLive(!live)}
+    >
+      <span className="vp-dot" />
+      {label}
+    </button>
+  );
+}
+
+export default function Viewport() {
+  const state = useAppState();
+  const { frame, stage } = state;
+  /**
+   * A paused view is *expected* to age, so the staleness treatments stand down:
+   * the operator asked for this frame to be the last one. Nothing about the
+   * movement gate changes — `canMove` still refuses a stale frame, and that, not
+   * a red banner, is what keeps a paused view from being driven against.
+   */
+  const paused = state.live === false;
+  const windowing = useWindowing();
+  const { ageSec, level } = useFrameAge();
+
+  const seg = useSegment();
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const squareRef = useRef<HTMLDivElement | null>(null);
+
+  const [view, setView] = useState<View>(FIT);
+  const [dragging, setDragging] = useState(false);
+  const [boxWidth, setBoxWidth] = useState(0);
+  const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  // The pointer handlers are stable callbacks, so anything they need that
+  // changes every render is read through a ref rather than a dependency.
+  const segRef = useRef(seg);
+  segRef.current = seg;
+  const shapeRef = useRef<[number, number] | null>(null);
+  shapeRef.current = frame ? frame.meta.shape : null;
+
+  // Painted signature, so a windowing change that produced no actual change
+  // (auto-window landing on the same values) does not repaint.
+  const paintedRef = useRef<{ frame: Frame; win: Windowing } | null>(null);
+
+  useEffect(() => {
+    if (!frame) {
+      paintedRef.current = null;
+      return;
+    }
+    maybeAutoWindow(frame.data, frameKey(frame.meta));
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const win = windowStore.get();
+    const painted = paintedRef.current;
+    if (painted && painted.frame === frame && painted.win === win) return;
+    const [h, w] = frame.meta.shape;
+    renderFrame(canvas, frame.data, w, h, win);
+    paintedRef.current = { frame, win };
+  }, [frame, windowing]);
+
+  // Is there a SAM2 sidecar on this machine at all? Asked once per page.
+  useEffect(() => {
+    probeSidecar();
+  }, []);
+
+  // The overlay is its own canvas at the detector's resolution. It is repainted
+  // for masks, prompts and zoom changes only — the image canvas above never
+  // re-renders for any of it.
+  useEffect(() => {
+    const canvas = overlayRef.current;
+    if (!canvas || !frame) return;
+    const [h, w] = frame.meta.shape;
+    const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
+    drawOverlay(
+      canvas,
+      w,
+      h,
+      seg.masks,
+      seg.points,
+      unit,
+      seg.frameId === null || seg.frameId === frame.meta.frameId,
+    );
+  }, [frame, seg.masks, seg.points, seg.frameId, boxWidth, view.zoom]);
+
+  // Track the on-screen size of the image box so the scale bar is honest.
+  useLayoutEffect(() => {
+    const el = squareRef.current;
+    if (!el) {
+      setBoxWidth(0);
+      return;
+    }
+    const measure = () => setBoxWidth(el.getBoundingClientRect().width);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [frame != null]);
+
+  // Wheel zoom needs a non-passive listener to suppress page scroll.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const square = squareRef.current;
+      if (!square) return;
+      const rect = square.getBoundingClientRect();
+      const mx = e.clientX - (rect.left + rect.width / 2);
+      const my = e.clientY - (rect.top + rect.height / 2);
+      const current = viewRef.current;
+      const factor = Math.exp(-e.deltaY * 0.0015);
+      const zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, current.zoom * factor));
+      if (zoom === current.zoom) return;
+      const ratio = zoom / current.zoom;
+      setView({
+        zoom,
+        panX: mx - (mx - current.panX) * ratio,
+        panY: my - (my - current.panY) * ratio,
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [frame != null]);
+
+  /**
+   * Screen -> source pixels.
+   *
+   * `.vp-pan` is transformed `translate(pan) scale(zoom)` about the centre of
+   * `.vp-square`, and the image canvas fills it, so undoing that transform in
+   * centred coordinates and rescaling by the source size is the whole mapping.
+   * It is the exact inverse of what the wheel handler above composes — a prompt
+   * point must land on the same feature at 16× as it does at 1×.
+   */
+  const toSourcePixel = useCallback((clientX: number, clientY: number): [number, number] | null => {
+    const square = squareRef.current;
+    const shape = shapeRef.current;
+    if (!square || !shape) return null;
+    const rect = square.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const [srcH, srcW] = shape;
+    const v = viewRef.current;
+
+    const mx = clientX - (rect.left + rect.width / 2);
+    const my = clientY - (rect.top + rect.height / 2);
+    const ux = (mx - v.panX) / v.zoom + rect.width / 2;
+    const uy = (my - v.panY) / v.zoom + rect.height / 2;
+
+    const x = (ux / rect.width) * srcW;
+    const y = (uy / rect.height) * srcH;
+    // A click just outside the letterboxed image is a miss, not an edge pixel.
+    if (x < 0 || y < 0 || x >= srcW || y >= srcH) return null;
+    return [Math.floor(x), Math.floor(y)];
+  }, []);
+
+  const onPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+
+    // Segment mode owns the left button: a click places a prompt, and panning
+    // is off for as long as it is on, so a click can never be half a drag.
+    // Wheel zoom is untouched — you still need to zoom in to click precisely.
+    if (segRef.current.enabled) {
+      const at = toSourcePixel(e.clientX, e.clientY);
+      if (at) addPoint(at[0], at[1], e.shiftKey ? 0 : 1);
+      return;
+    }
+
+    const current = viewRef.current;
+    dragRef.current = { x: e.clientX, y: e.clientY, panX: current.panX, panY: current.panY };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+  }, [toSourcePixel]);
+
+  const onPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const start = dragRef.current;
+    if (!start) return;
+    setView((v) => ({
+      ...v,
+      panX: start.panX + (e.clientX - start.x),
+      panY: start.panY + (e.clientY - start.y),
+    }));
+  }, []);
+
+  const endDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDragging(false);
+  }, []);
+
+  // Losing the capture (browser gesture, device removal) never fires pointerup,
+  // so without this the stage would stay stuck in grabbing mode.
+  const onLostCapture = useCallback(() => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    setDragging(false);
+  }, []);
+
+  // Double-click refits the view — except in segment mode, where the second
+  // click is just another prompt point and yanking the view out from under the
+  // operator mid-prompt would be the opposite of helpful.
+  const onDoubleClick = useCallback(() => {
+    if (segRef.current.enabled) return;
+    setView(FIT);
+  }, []);
+
+  const bar = useMemo(() => {
+    if (!frame || boxWidth <= 0) return null;
+    const { pixelSizeM, shape } = frame.meta;
+    if (!pixelSizeM || !isFinite(pixelSizeM) || pixelSizeM <= 0) return null;
+    const result = scaleBar(pixelSizeM, boxWidth, view.zoom, shape[1]);
+    return result.lengthPx > 0 ? result : null;
+  }, [frame, boxWidth, view.zoom]);
+
+  if (!frame) {
+    return (
+      <section className="vp">
+        <header className="vp-head">
+          <span className="vp-detector">HAADF</span>
+          <span className="vp-context">no frames yet</span>
+          <span className="vp-spacer" />
+          <LiveChip state={state} />
+        </header>
+        <div className="vp-stage">
+          <p className="vp-empty">
+            waiting for the first frame — start a publisher in the kernel
+          </p>
+        </div>
+      </section>
+    );
+  }
+
+  const meta = frame.meta;
+  const [height, width] = meta.shape;
+  const pixelated = view.zoom > PIXELATED_ABOVE;
+  // The letterbox follows the detector, not the panel: a 1024x512 scan is wide,
+  // and squaring it would stretch every feature two-to-one vertically.
+  const aspect = height > 0 && width > 0 ? width / height : 1;
+
+  // One level drives the filter, the ring and the badges. Paused is its own
+  // value rather than a masquerade as "fresh": the image is not current, it is
+  // simply not *unexpectedly* old, and the ring says so in a neutral hue.
+  const viewLevel = paused ? 'paused' : (level ?? 'fresh');
+
+  const zoomText =
+    view.zoom === 1
+      ? '1.0× · scroll to zoom'
+      : `${view.zoom.toFixed(1)}× · ${width === height ? `${width}²` : `${width}×${height}`} source`;
+
+  return (
+    <section className="vp">
+      <header className="vp-head">
+        <span className="vp-detector">HAADF</span>
+        <span className="vp-context">{acquisitionContext(frame)}</span>
+        <span className="vp-spacer" />
+
+        {/* The segmentation tool only exists when its sidecar answered. There is
+            no disabled-and-explained state here: unlike a missing microscope
+            capability, a missing local helper is not something the operator can
+            act on from this screen, and it commands nothing. */}
+        {seg.available === true && (
+          <div className="vp-seg" role="group" aria-label="Segmentation">
+            {seg.error && <span className="vp-seg-note">{seg.error}</span>}
+            {seg.enabled && (
+              <>
+                <span className="vp-seg-count">
+                  {seg.points.length}/{MAX_POINTS} pts
+                </span>
+                <button
+                  type="button"
+                  className="vp-seg-btn"
+                  disabled={seg.points.length === 0 || seg.running}
+                  title="Remove the last prompt point"
+                  onClick={undoPoint}
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  className="vp-seg-btn"
+                  disabled={seg.running}
+                  title="Clear prompt points and masks"
+                  onClick={clearSegment}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  className="vp-seg-btn vp-seg-run"
+                  disabled={seg.points.length === 0 || seg.running}
+                  data-running={seg.running ? 'true' : 'false'}
+                  title="Segment this frame from the prompt points"
+                  onClick={() => void runSegment(frame)}
+                >
+                  {seg.running ? 'Segmenting…' : 'Run'}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="vp-seg-btn"
+              aria-pressed={seg.enabled}
+              title={
+                seg.enabled
+                  ? 'Leave segment mode — panning comes back'
+                  : 'Click points on the image to segment. Shift-click marks background. Panning is off while this is on.'
+              }
+              onClick={toggleSegment}
+            >
+              Segment
+            </button>
+          </div>
+        )}
+
+        <LiveChip state={state} />
+
+        {/* While paused the chip states the fact instead of counting up at the
+            operator: the age of a frame nobody is replacing is not news, and a
+            creeping amber number would train them to ignore the one that is. */}
+        {paused ? (
+          <span className="vp-agechip" data-level="paused">
+            <span className="vp-dot" />
+            paused · frame #{meta.frameId.toLocaleString('en-US')}
+          </span>
+        ) : (
+          ageSec != null &&
+          level != null && (
+            <span className="vp-agechip" data-level={level}>
+              <span className="vp-dot" />
+              {formatAge(ageSec)}
+            </span>
+          )
+        )}
+        <span className="vp-frameid">
+          #{meta.frameId} · {wallClock(meta.ts)}
+        </span>
+      </header>
+
+      <div
+        ref={stageRef}
+        className="vp-stage vp-grab"
+        data-dragging={dragging ? 'true' : 'false'}
+        data-segment={seg.enabled ? 'true' : 'false'}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onLostPointerCapture={onLostCapture}
+        onDoubleClick={onDoubleClick}
+      >
+        <div
+          ref={squareRef}
+          className="vp-square"
+          style={{ '--vp-aspect': String(aspect) } as CSSProperties}
+        >
+          <div
+            className="vp-pan"
+            data-level={viewLevel}
+            style={{
+              transform: `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`,
+            }}
+          >
+            <canvas ref={canvasRef} className="vp-canvas" data-pixelated={String(pixelated)} />
+            {/* Overlay layer: same panned box, same source grid, never part of
+                the image repaint. */}
+            <canvas ref={overlayRef} className="vp-overlay-canvas" />
+          </div>
+
+          <div className="vp-ring" data-level={viewLevel} />
+
+          <div className="vp-overlay vp-tl">
+            <div className="vp-magline">
+              {meta.magKx != null ? (
+                <>
+                  <span className="vp-mag">{`${meta.magKx.toFixed(0)} kx`}</span>
+                  <span className="vp-unconf">unconfirmed</span>
+                </>
+              ) : (
+                <span className="vp-nomag">mag unknown</span>
+              )}
+            </div>
+            <div className="vp-sub">
+              {width} × {height}
+              {meta.dwellUs != null ? ` · dwell ${meta.dwellUs} µs` : ''}
+            </div>
+            {stage && (
+              <div className="vp-stageline">
+                {`x ${fixed(stage.x * 1e6, 3)}  y ${fixed(stage.y * 1e6, 3)}  ` +
+                  `z ${fixed(stage.z * 1e6, 3)}  α ${signed((stage.alpha * 180) / Math.PI, 1)}°`}
+              </div>
+            )}
+          </div>
+
+          {bar && (
+            <div className="vp-overlay vp-bl">
+              <div className="vp-bar" style={{ width: `${Math.round(bar.lengthPx)}px` }} />
+              <div className="vp-barlabel">{bar.label}</div>
+            </div>
+          )}
+
+          <div className="vp-overlay vp-br">{zoomText}</div>
+
+          {!paused && level === 'aging' && (
+            <div className="vp-aging-badge">AGING — LOOK BEFORE YOU CLICK</div>
+          )}
+
+        </div>
+
+        {!paused && level === 'stale' && ageSec != null && (
+          <div className="vp-stale-banner">
+            <span className="vp-stale-word">STALE</span>
+            <span className="vp-stale-text">
+              no frame for <code>{Number.isFinite(ageSec) ? `${Math.round(ageSec)} s` : 'an unknown time'}</code> —
+              this is not what the microscope is looking at now
+            </span>
+            <span className="vp-stale-id">frame #{meta.frameId.toLocaleString('en-US')}</span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

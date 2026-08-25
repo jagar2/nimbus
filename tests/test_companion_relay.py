@@ -1,0 +1,2131 @@
+"""Pen arbitration, the command relay and the attend() loop.
+
+The server half needs the ``companion`` extra; the ``attend()`` tests do not —
+they run the loop against a stub microscope and a stub relay, which is the
+point of the relay being injectable.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import numpy as np
+import pytest
+import zmq
+
+from nimbus.companion import CompanionView
+from nimbus.companion.attend import KernelRelay, attend, probe_capabilities
+from nimbus.companion.control import (
+    KERNEL_LOST_REASON,
+    STALE_AFTER,
+    ControlPlane,
+    validate_params,
+)
+from nimbus.microscopes.tfs.transport import InstrumentBusyError
+from nimbus.microscopes.types import HAADFFrame, StagePosition
+
+from .portutils import closed_port, reserved_port
+
+# Both deliberately unlistened: drawn from closed_port() rather than written
+# as literals so no other test file can pick the same numbers and listen.
+VOID_ADDRESS = f"tcp://127.0.0.1:{closed_port()}"
+DEAD_KERNEL_URL = f"http://127.0.0.1:{closed_port()}"
+
+PEN = {"holder": "Cedric", "kind": "web", "reason": "aligning"}
+
+
+def _free_address() -> str:
+    return f"tcp://127.0.0.1:{reserved_port()}"
+
+
+# -- control plane, no server -----------------------------------------------
+
+
+def _plane(**kw) -> ControlPlane:
+    sent: list[dict] = []
+    plane = ControlPlane(sent.append)
+    plane.sent = sent  # type: ignore[attr-defined]
+    plane.kernel_attached = kw.get("kernel", True)
+    return plane
+
+
+def _submit(plane, **kw):
+    args = {
+        "kind": "move_stage_by",
+        "params": {"dx_m": 1e-7, "dy_m": 0.0},
+        "frame_id": 7,
+        "latest_frame_id": 7,
+        "latest_frame_age": 1.0,
+    }
+    args.update(kw)
+    return plane.submit(
+        args.pop("kind"), args.pop("params"), args.pop("frame_id"), **args
+    )
+
+
+class TestPen:
+    def test_claim_is_exclusive_and_idempotent(self):
+        plane = _plane()
+        status, body = plane.claim(**PEN)
+        assert status == 200 and body["pen"]["holder"] == "Cedric"
+        since = body["pen"]["since"]
+
+        # Same session re-claiming (a browser reload) keeps its own pen.
+        status, body = plane.claim(**PEN)
+        assert status == 200 and body["pen"]["since"] == since
+
+        status, body = plane.claim(holder="Ada", kind="web", reason="mine now")
+        assert status == 409
+        assert body["heldBy"]["holder"] == "Cedric"
+
+    def test_release_only_by_the_holder(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.release("Ada", "web")
+        assert plane.pen is not None
+        plane.release("Cedric", "web")
+        assert plane.pen is None
+        plane.release("Cedric", "web")  # releasing nothing is not an error
+
+    def test_break_glass_seizes_and_logs(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, body = plane.break_glass("Ada", "web", "sample is drifting")
+        assert status == 200
+        assert plane.pen["holder"] == "Ada"
+        row = plane.commands[-1]
+        assert row["kind"] == "break_glass"
+        assert row["status"] == "done"
+        assert row["params"]["previous"]["holder"] == "Cedric"
+        assert row["reason"] == "sample is drifting"
+        assert body["row"] == row
+        assert {m["type"] for m in plane.sent} >= {"pen", "command"}
+
+
+class TestVeto:
+    def test_no_pen_no_command(self):
+        plane = _plane()
+        status, body = _submit(plane)
+        assert status == 409 and body["reason"] == "pen not held"
+        assert plane.commands[-1]["status"] == "rejected"
+        assert not plane.queue
+
+    def test_no_kernel_is_a_409_not_a_queued_command(self):
+        plane = _plane(kernel=False)
+        plane.claim(**PEN)
+        status, body = _submit(plane)
+        assert status == 409
+        assert body["reason"].startswith("no kernel attached")
+        assert not plane.queue
+
+    def test_stale_frame_id_and_stale_clock_are_both_rejected(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, body = _submit(plane, frame_id=6, latest_frame_id=7)
+        assert status == 409 and "stale frame" in body["reason"]
+
+        status, body = _submit(plane, latest_frame_age=STALE_AFTER + 1)
+        assert status == 409 and "stale frame" in body["reason"]
+
+        status, body = _submit(plane, latest_frame_id=None)
+        assert status == 409 and "stale frame" in body["reason"]
+
+        # Same command against the current, fresh frame goes through.
+        assert _submit(plane)[0] == 200
+
+    def test_stale_view_still_allows_the_commands_that_fix_it(self):
+        # Acquiring is how an operator escapes a stale view, and blanking is a
+        # safety action — neither may be gated on freshness (contract v2
+        # amendment). Both keep the frame id they were aimed at, as provenance.
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"beam_blank": True})
+        for kind, params in (("acquire_frame", {}), ("set_blank", {"on": True})):
+            status, _ = _submit(
+                plane, kind=kind, params=params, frame_id=3,
+                latest_frame_id=99, latest_frame_age=STALE_AFTER + 600,
+            )
+            assert status == 200, kind
+            assert plane.commands[-1]["frameId"] == 3
+
+        # With no frame at all either — a session that has never published one.
+        assert _submit(plane, kind="acquire_frame", params={}, frame_id=None,
+                       latest_frame_id=None, latest_frame_age=None)[0] == 200
+
+        # The exemption is staleness only: pen and kernel still gate them.
+        plane.release("Cedric", "web")
+        assert _submit(plane, kind="acquire_frame", params={})[0] == 409
+
+    def test_capability_gate_and_unknown_kind(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, body = _submit(plane, kind="set_blank", params={"on": True})
+        assert status == 409 and "beam_blank" in body["reason"]
+
+        plane.set_capabilities({"beam_blank": True, "mag_read": False})
+        assert _submit(plane, kind="set_blank", params={"on": True})[0] == 200
+
+        status, body = _submit(plane, kind="wiggle_it")
+        assert status == 409 and "unknown command kind" in body["reason"]
+
+    def test_actor_is_the_pen_holder(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _submit(plane)
+        assert plane.commands[-1]["actor"] == {"holder": "Cedric", "kind": "web"}
+
+
+class TestLifecycle:
+    def test_queue_take_and_complete(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _, body = _submit(plane)
+        cmd_id = body["id"]
+        assert plane.commands[-1]["status"] == "queued"
+
+        rows = plane.take_queued()
+        assert [r["id"] for r in rows] == [cmd_id]
+        assert plane.commands[-1]["status"] == "executing"
+        assert plane.take_queued() == []
+
+        plane.complete(cmd_id, "done", ms=12.5)
+        row = plane.commands[-1]
+        assert (row["status"], row["ms"]) == ("done", 12.5)
+
+        assert plane.complete(cmd_id, "sideways")[0] == 400
+        assert plane.complete("cmd_999", "done") == (200, {
+            "ok": False, "reason": "unknown command 'cmd_999'"})
+
+    def test_ring_is_bounded(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        for _ in range(250):
+            _submit(plane)
+        assert len(plane.commands) == 200
+
+    def test_kernel_attach_flips_on_silence(self):
+        plane = _plane(kernel=False)
+        plane.kernel_attached = False
+        plane.note_kernel(now=100.0)
+        assert plane.kernel_attached
+        plane.expire_kernel(15.0, now=110.0)
+        assert plane.kernel_attached
+        plane.expire_kernel(15.0, now=130.0)
+        assert not plane.kernel_attached
+        assert plane.sent[-1] == {
+            "type": "kernel", "attached": False, "kernel_id": None}
+
+
+# -- the HTTP surface -------------------------------------------------------
+
+
+class TestRelayServer:
+    @pytest.fixture(autouse=True)
+    def _needs_fastapi(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+
+    @pytest.fixture()
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from nimbus.companion.server import create_app
+
+        app = create_app(
+            frames_address=_free_address(),
+            static_dir="/nonexistent-dir",
+            publisher_timeout=15.0,
+        )
+        with TestClient(app) as client:
+            client.app_ref = app  # type: ignore[attr-defined]
+            yield client
+
+    @staticmethod
+    def _fake_frame(app, frame_id: int = 1, age: float = 0.0) -> None:
+        """Park a frame in the hub without a publisher: command validation
+        only ever looks at the id and the arrival time."""
+        header = {
+            "type": "frame", "frame_id": frame_id, "ts": time.time(),
+            "dtype": "float32", "shape": [2, 2], "pixel_size_m": 1e-9,
+            "unit": "m", "dwell_us": None, "mag_kx": None, "title": None,
+            "info": None, "source": "test", "received_at": time.time() - age,
+        }
+        app.state.hub.last_frame = (header, np.zeros((2, 2), np.float32).tobytes())
+
+    def test_pen_endpoints(self, client):
+        assert client.post("/api/pen/claim", json=PEN).status_code == 200
+        clash = client.post(
+            "/api/pen/claim", json={"holder": "Ada", "kind": "web", "reason": "x"}
+        )
+        assert clash.status_code == 409
+        assert clash.json()["heldBy"]["holder"] == "Cedric"
+
+        seize = client.post(
+            "/api/pen/break_glass",
+            json={"holder": "Ada", "kind": "web", "reason": "drifting"},
+        )
+        assert seize.status_code == 200
+        assert seize.json()["pen"]["holder"] == "Ada"
+
+        assert client.post(
+            "/api/pen/release", json={"holder": "Ada", "kind": "web"}
+        ).status_code == 200
+        assert client.get("/api/state").json()["pen"] is None
+
+    def test_command_needs_pen_kernel_and_a_fresh_frame(self, client):
+        app = client.app_ref
+        body = {"kind": "move_stage_by", "params": {"dx_m": 1e-7}, "frame_id": 1}
+
+        assert client.post("/api/command", json=body).json()["reason"] == "pen not held"
+        client.post("/api/pen/claim", json=PEN)
+
+        reason = client.post("/api/command", json=body).json()["reason"]
+        assert reason.startswith("no kernel attached")
+
+        # Any /api/kernel/* call attaches the relay.
+        assert client.get("/api/kernel/commands").json() == {"commands": []}
+        assert client.get("/api/state").json()["kernel"]["attached"] is True
+
+        self._fake_frame(app, frame_id=4, age=STALE_AFTER + 5)
+        assert "stale frame" in client.post(
+            "/api/command", json={**body, "frame_id": 4}
+        ).json()["reason"]
+
+        self._fake_frame(app, frame_id=4, age=0.5)
+        assert "stale frame" in client.post("/api/command", json=body).json()["reason"]
+
+        ok = client.post("/api/command", json={**body, "frame_id": 4})
+        assert ok.status_code == 200
+        assert ok.json() == {"id": ok.json()["id"], "status": "queued"}
+
+    def test_acquire_and_blank_are_exempt_from_the_stale_rule(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands")
+        self._fake_frame(app, frame_id=4, age=STALE_AFTER + 60)
+
+        acquired = client.post(
+            "/api/command",
+            json={"kind": "acquire_frame", "params": {}, "frame_id": 1},
+        )
+        assert acquired.status_code == 200
+
+        # set_blank is exempt from staleness but not from the capability gate.
+        blank = {"kind": "set_blank", "params": {"on": True}, "frame_id": 1}
+        assert "beam_blank" in client.post("/api/command", json=blank).json()["reason"]
+        app.state.hub.control.set_capabilities({"beam_blank": True})
+        assert client.post("/api/command", json=blank).status_code == 200
+
+        # A move against the same stale frame is still refused.
+        assert client.post(
+            "/api/command",
+            json={"kind": "move_stage_by", "params": {"dx_m": 1e-7}, "frame_id": 4},
+        ).status_code == 409
+
+    def test_full_round_trip_is_visible_to_the_browser(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands")
+        self._fake_frame(app, frame_id=9)
+
+        with client.websocket_connect("/ws") as ws:
+            _burst(ws)
+            posted = client.post(
+                "/api/command",
+                json={"kind": "change_defocus", "params": {"delta_m": 5e-8},
+                      "frame_id": 9},
+            ).json()
+            cmd_id = posted["id"]
+
+            queued = _next(ws, "command")
+            assert queued["row"]["status"] == "queued"
+            assert queued["row"]["actor"] == {"holder": "Cedric", "kind": "web"}
+
+            handed = client.get("/api/kernel/commands?wait=0.2").json()["commands"]
+            assert [r["id"] for r in handed] == [cmd_id]
+            assert handed[0]["params"] == {"delta_m": 5e-8}
+            assert _next(ws, "command")["row"]["status"] == "executing"
+
+            done = client.post(
+                "/api/kernel/result", json={"id": cmd_id, "status": "done", "ms": 42.0}
+            )
+            assert done.status_code == 200
+            final = _next(ws, "command")["row"]
+            assert (final["status"], final["ms"]) == ("done", 42.0)
+
+        # And a browser that connects afterwards is told the whole story.
+        with client.websocket_connect("/ws") as ws2:
+            burst = _burst(ws2, commands=1)
+            rows = [m["row"] for m in burst if m["type"] == "command"]
+            assert [r["id"] for r in rows] == [cmd_id]
+            assert rows[0]["status"] == "done"
+            assert {m["type"] for m in burst} >= {
+                "hello", "publisher", "pen", "capabilities", "kernel", "dose"
+            }
+            pen = [m for m in burst if m["type"] == "pen"][0]["pen"]
+            assert pen["holder"] == "Cedric"
+
+    def test_long_poll_returns_early_when_a_command_arrives(self, client):
+        # The poll has to be *in flight* for this to mean anything: a command
+        # queued first would be handed over immediately by the first
+        # take_queued() and the wakeup path would never run. So the GET goes on
+        # its own thread, and the command is posted once it is parked.
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands")
+        self._fake_frame(app, frame_id=2)
+
+        got: list[dict] = []
+        started = threading.Event()
+
+        def poller() -> None:
+            started.set()
+            got.append(client.get("/api/kernel/commands?wait=10").json())
+
+        thread = threading.Thread(target=poller, daemon=True)
+        t0 = time.monotonic()
+        thread.start()
+        started.wait(2.0)
+        time.sleep(0.3)  # let the request reach the wait, not just the thread
+        assert not got, "the poll returned before anything was queued"
+
+        posted = client.post(
+            "/api/command",
+            json={"kind": "acquire_frame", "params": {}, "frame_id": 2},
+        ).json()
+        thread.join(5.0)
+        elapsed = time.monotonic() - t0
+
+        assert got, "the long poll never returned"
+        assert [r["id"] for r in got[0]["commands"]] == [posted["id"]]
+        assert elapsed < 8.0, "the poll waited out its budget instead of waking"
+
+    def test_capabilities_and_dose_reach_the_browser(self, client):
+        from nimbus.companion.server import _handle
+
+        hub = client.app_ref.state.hub
+        _handle(hub, [b"hello", json.dumps(
+            {"source": "attend", "capabilities": {"beam_blank": True,
+                                                  "mag_read": False}}).encode()])
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "dose", "auto_stop_in_sec": 120.0, "beam_on": True}).encode()])
+
+        state = client.get("/api/state").json()
+        assert state["capabilities"] == {"beam_blank": True, "mag_read": False}
+        assert state["dose"] == {"auto_stop_in_sec": 120.0, "beam_on": True}
+        assert state["mode"] == "mirror"
+
+        with client.websocket_connect("/ws") as ws:
+            burst = _burst(ws)
+            caps = [m for m in burst if m["type"] == "capabilities"][0]
+            dose = [m for m in burst if m["type"] == "dose"][0]
+            assert caps["capabilities"]["beam_blank"] is True
+            assert dose["auto_stop_in_sec"] == 120.0 and dose["beam_on"] is True
+
+        # A dose message must not evict the cached stage position.
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "stage", "ts": 1.0,
+             "stage": {"x": 1.0, "y": 0.0, "z": 0.0, "alpha": 0.0,
+                       "beta": 0.0}}).encode()])
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "dose", "auto_stop_in_sec": 1.0, "beam_on": True}).encode()])
+        assert hub.last_state["kind"] == "stage"
+
+    def test_api_routes_survive_a_mounted_web_app(self, tmp_path):
+        from fastapi.testclient import TestClient
+
+        from nimbus.companion.server import create_app
+
+        (tmp_path / "index.html").write_text("<html>app</html>")
+        app = create_app(frames_address=_free_address(), static_dir=str(tmp_path))
+        with TestClient(app) as client:
+            assert "app" in client.get("/").text
+            assert client.get("/api/state").json()["pen"] is None
+
+
+# hello, publisher, pen, capabilities, kernel, dose, bookmarks — always, in
+# that order.
+BURST_TEXT_MESSAGES = 8
+
+
+def _burst(ws, commands: int = 0) -> list[dict]:
+    """Read the initial burst's text messages (the cached frame, if any,
+    arrives as bytes and is skipped)."""
+    out: list[dict] = []
+    while len(out) < BURST_TEXT_MESSAGES + commands:
+        message = ws.receive()
+        if message.get("bytes"):
+            continue
+        out.append(json.loads(message["text"]))
+    return out
+
+
+def _next_any(ws, tries: int = 20) -> dict:
+    """The next text message, skipping the cached binary frame."""
+    for _ in range(tries):
+        message = ws.receive()
+        if message.get("bytes"):
+            continue
+        return json.loads(message["text"])
+    raise AssertionError("no text message arrived")
+
+
+def _next(ws, kind: str, tries: int = 20) -> dict:
+    for _ in range(tries):
+        message = ws.receive()
+        if message.get("bytes"):
+            continue
+        payload = json.loads(message["text"])
+        if payload["type"] == kind:
+            return payload
+    raise AssertionError(f"no {kind!r} message arrived")
+
+
+# -- attend() ---------------------------------------------------------------
+
+
+class StubRelay:
+    """The HTTP layer, without HTTP: hands out scripted batches and records
+    every result reported back."""
+
+    def __init__(self, batches: list[list[dict]] | None = None) -> None:
+        self.batches = list(batches or [])
+        self.results: list[tuple[str, str, str | None]] = []
+        self.polls = 0
+
+    def poll(self, wait: float = 0.0) -> list[dict]:
+        self.polls += 1
+        return self.batches.pop(0) if self.batches else []
+
+    def report(self, cmd_id, status, ms=None, reason=None) -> None:
+        assert ms is None or ms >= 0.0
+        self.results.append((cmd_id, status, reason))
+
+
+BUSY_MESSAGE = (
+    "LockError: instrument is in use by 'tara@analysis-pc:1234:ab12ef' (tara). "
+    "This request was refused so it cannot interleave with their run."
+)
+BUSY_REASON = "instrument held by tara@analysis-pc:1234:ab12ef"
+
+
+class StubScope:
+    """Minimal microscope: records calls, can be told to raise on one.
+
+    ``blank=False`` / ``mag=False`` shadow the method with ``None`` — that is
+    what a client talking to a server without the NIMB-10 routes looks like to
+    the capability probe, which asks whether the attribute is *callable*.
+    """
+
+    def __init__(self, *, blank: bool = True, mag: bool = True,
+                 raises_on: str | None = None, busy_on: str | None = None,
+                 delay: float = 0.05) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.raises_on = raises_on
+        self.busy_on = busy_on
+        self.delay = delay
+        self.frames = 0
+        if not blank:
+            self.set_beam_blanked = None
+        if not mag:
+            self.get_stem_magnification = None
+
+    def _record(self, name: str, **kw) -> None:
+        self.calls.append((name, kw))
+        if self.raises_on == name:
+            raise RuntimeError("themis_server rejected the move")
+        if self.busy_on == name:
+            raise InstrumentBusyError(BUSY_MESSAGE)
+
+    def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0), park_beam_at=None):
+        self._record("acquire_haadf", dwell=dwell, shape=shape)
+        self.frames += 1
+        time.sleep(self.delay)  # a frame takes time; the loop is not a spin
+        return HAADFFrame(
+            image=np.zeros(shape, dtype=np.float32), pixel_size_m=1e-9, unit="m"
+        )
+
+    def get_stage_position(self) -> StagePosition:
+        return StagePosition(0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0, speed=None):
+        self._record("move_stage_by", dx=dx, dy=dy, dz=dz)
+
+    def change_defocus(self, df_m):
+        self._record("change_defocus", df_m=df_m)
+
+    def add_beam_shift(self, dx, dy):
+        self._record("add_beam_shift", dx=dx, dy=dy)
+
+    def set_beam_blanked(self, blanked):
+        self._record("set_beam_blanked", on=blanked)
+
+    def get_stem_magnification(self):
+        self._record("get_stem_magnification")
+        return 160000.0
+
+
+def _cmd(n: int, kind: str, **params) -> dict:
+    return {"id": f"cmd_{n}", "kind": kind, "params": params, "status": "executing"}
+
+
+class TestAttend:
+    def test_hello_announces_the_probed_capabilities(self, monkeypatch):
+        # hello leaves the socket before any subscriber can have handshaked,
+        # so assert on what was sent rather than on what a SUB receives.
+        sent: list[list[bytes]] = []
+        monkeypatch.setattr(
+            CompanionView, "_send", lambda self, parts: sent.append(parts)
+        )
+        CompanionView(
+            VOID_ADDRESS, source="caps",
+            capabilities={"beam_blank": True, "mag_read": 0},
+        )
+        info = json.loads(sent[0][1])
+        assert info["capabilities"] == {"beam_blank": True, "mag_read": False}
+        # Unchanged for a publisher that does not advertise any.
+        sent.clear()
+        CompanionView(VOID_ADDRESS, source="plain")
+        assert "capabilities" not in json.loads(sent[0][1])
+
+    def test_probe_capabilities_reflects_the_client(self):
+        assert probe_capabilities(StubScope()) == {
+            "beam_blank": True, "mag_read": True}
+        assert probe_capabilities(StubScope(blank=False, mag=False)) == {
+            "beam_blank": False, "mag_read": False}
+
+    def test_commands_execute_in_order_and_are_reported(self):
+        scope = StubScope()
+        relay = StubRelay([[
+            _cmd(1, "move_stage_by", dx_m=1e-7, dy_m=-2e-7),
+            _cmd(2, "change_defocus", delta_m=5e-8),
+            _cmd(3, "add_beam_shift", dx_m=1e-9, dy_m=0.0),
+            _cmd(4, "acquire_frame"),
+            _cmd(5, "set_blank", on=True),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+
+        names = [name for name, _ in scope.calls
+                 if name != "get_stem_magnification"]
+        assert names[:1] == ["acquire_haadf"]  # the loop's own frame first
+        assert [n for n in names if n != "acquire_haadf"] == [
+            # acquire_frame blanks the beam behind itself, then cmd 5 blanks
+            # again on the operator's own say-so.
+            "move_stage_by", "change_defocus", "add_beam_shift",
+            "set_beam_blanked", "set_beam_blanked",
+        ]
+        assert [r[1] for r in relay.results] == ["done"] * 5
+        # The loop's own frames plus the one the command asked for.
+        assert scope.frames >= 2
+
+    def test_a_raising_microscope_call_is_an_error_row_not_a_crash(self):
+        scope = StubScope(raises_on="move_stage_by")
+        relay = StubRelay([[
+            _cmd(1, "move_stage_by", dx_m=1e-7),
+            _cmd(2, "change_defocus", delta_m=1e-8),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+
+        assert relay.results[0][0] == "cmd_1"
+        assert relay.results[0][1] == "error"
+        assert "themis_server rejected" in relay.results[0][2]
+        # The loop carried on to the next command in the same batch.
+        assert relay.results[1] == ("cmd_2", "done", None)
+
+    def test_uncapable_and_unknown_commands_are_rejected_locally(self):
+        scope = StubScope(blank=False)
+        relay = StubRelay([[
+            _cmd(1, "set_blank", on=True),
+            _cmd(2, "restore_bookmark", bookmark_id="b1"),
+            _cmd(3, "teleport"),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+        assert [r[1] for r in relay.results] == ["rejected"] * 3
+        assert "beam blanker" in relay.results[0][2]
+
+    def test_max_seconds_stops_the_loop(self):
+        scope = StubScope()
+        relay = StubRelay()
+        t0 = time.monotonic()
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.3, poll_wait=0.0, publish_stage=False)
+        elapsed = time.monotonic() - t0
+        assert 0.2 < elapsed < 5.0
+        assert scope.frames > 1
+        assert relay.polls == scope.frames
+
+    def test_dose_and_capabilities_go_out_on_the_wire(self):
+        # A SUB socket only forwards its subscription while the application is
+        # calling into it, so the reader has to run *during* the loop (same
+        # slow-joiner dance as test_companion.py's mirror test). The thread
+        # touches only the SUB socket; the microscope stays on the main thread.
+        ctx = zmq.Context.instance()
+        sub = ctx.socket(zmq.SUB)
+        sub.setsockopt(zmq.SUBSCRIBE, b"")
+        port = sub.bind_to_random_port("tcp://127.0.0.1")
+        sub.setsockopt(zmq.RCVTIMEO, 50)
+        received: list[list[bytes]] = []
+
+        def reader() -> None:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    received.append(sub.recv_multipart())
+                except zmq.Again:
+                    continue
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        try:
+            attend(StubScope(), address=f"tcp://127.0.0.1:{port}", relay=StubRelay(),
+                   shape=(8, 8), max_seconds=1.0, poll_wait=0.0, publish_stage=False)
+            t.join()
+        finally:
+            sub.close(linger=0)
+
+        hello = [json.loads(m[1]) for m in received if m[0] == b"hello"]
+        doses = [
+            json.loads(m[1]) for m in received
+            if m[0] == b"state" and json.loads(m[1]).get("kind") == "dose"
+        ]
+        mags = [json.loads(m[1])["mag_kx"] for m in received if m[0] == b"frame"]
+
+        assert doses, "no dose state was published"
+        assert doses[0]["beam_on"] is True
+        assert 0.0 < doses[0]["auto_stop_in_sec"] <= 1.0
+        assert doses[-1]["beam_on"] is False
+        assert doses[-1]["auto_stop_in_sec"] is None
+        # 160000x readback lands on the wire as kilo-x.
+        assert mags and mags[-1] == pytest.approx(160.0)
+        # hello is sent before any subscriber can have handshaked, so it may or
+        # may not be seen; when it is, it carries the probed capabilities.
+        for info in hello:
+            assert info["capabilities"] == {"beam_blank": True, "mag_read": True}
+
+    def test_a_dead_companion_is_survivable(self):
+        # Nothing is listening on either port: the loop must still run.
+        relay = KernelRelay(DEAD_KERNEL_URL, timeout=0.2)
+        scope = StubScope()
+        attend(scope, address=VOID_ADDRESS, relay=relay, shape=(8, 8),
+               max_seconds=0.3, poll_wait=0.0, publish_stage=False)
+        assert scope.frames > 0
+        assert relay.failures > 0
+        assert relay.poll() == []
+        relay.report("cmd_1", "done", ms=1.0)  # silent
+
+    def test_keyboard_interrupt_propagates(self):
+        class Impatient(StubRelay):
+            def poll(self, wait: float = 0.0):
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            attend(StubScope(), address=_free_address(), relay=Impatient(),
+                   shape=(8, 8), poll_wait=0.0, publish_stage=False)
+
+
+# -- hardening: sessions, identity, limits ----------------------------------
+#
+# Everything below was written against a review of the first cut. The threat
+# model is unchanged and deliberate — one operator, one workstation, reached
+# over a port forward — so none of this is authentication. It is the smaller
+# set of properties that still have to hold under that model: two tabs cannot
+# inherit each other's pen, two kernels cannot both drive the scope, a command
+# is never executed on coerced numbers, and nothing unbounded is stored.
+
+
+def _park_frame(app, frame_id: int = 1, age: float = 0.0) -> None:
+    """A frame in the hub without a publisher, at a chosen age."""
+    header = {
+        "type": "frame", "frame_id": frame_id, "ts": time.time(),
+        "dtype": "float32", "shape": [2, 2], "pixel_size_m": 1e-9,
+        "unit": "m", "dwell_us": None, "mag_kx": None, "title": None,
+        "info": None, "source": "test", "received_at": time.time() - age,
+    }
+    app.state.hub.last_frame = (header, np.zeros((2, 2), np.float32).tobytes())
+    app.state.hub.last_frame_mono = time.monotonic() - age
+
+
+class TestSessionBoundPen:
+    def test_session_binds_the_pen_and_rev_only_ever_climbs(self):
+        plane = _plane()
+        status, body = plane.claim("Cedric", "web", "aligning", session="tab-a")
+        assert status == 200
+        assert body["pen"]["session"] == "tab-a"
+        first_rev = body["pen"]["rev"]
+        assert first_rev == body["rev"] == 1
+
+        # Same name, same kind, different tab: not the holder.
+        status, body = plane.claim("Cedric", "web", "me too", session="tab-b")
+        assert status == 409 and body["heldBy"]["session"] == "tab-a"
+        # And it cannot release someone else's pen either.
+        plane.release("Cedric", "web", session="tab-b")
+        assert plane.pen is not None
+
+        # The owning tab re-claims idempotently, without burning a revision.
+        status, body = plane.claim("Cedric", "web", "aligning", session="tab-a")
+        assert status == 200 and body["pen"]["rev"] == first_rev
+
+        plane.release("Cedric", "web", session="tab-a")
+        assert plane.pen is None
+        # Release is a transition too — the browser has no pen object to read a
+        # revision from, so it rides in the envelope.
+        assert plane.sent[-1] == {"type": "pen", "pen": None, "rev": first_rev + 1}
+        assert plane.pen_rev == first_rev + 1
+
+        plane.claim("Ada", "web", "mine now", session="tab-b")
+        assert plane.pen_rev == first_rev + 2
+        plane.break_glass("Cedric", "web", "taking it back", session="tab-a")
+        assert plane.pen_rev == first_rev + 3
+        revs = [m["rev"] for m in plane.sent if m["type"] == "pen"]
+        assert revs == sorted(revs) and len(set(revs)) == len(revs)
+
+    def test_a_command_from_another_session_is_refused(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+        status, body = _submit(plane, session="tab-b")
+        assert status == 409
+        assert body["reason"] == "pen held from another session"
+        assert not plane.queue
+
+        # No session at all is no better: binding means the name stops being
+        # enough on its own.
+        assert _submit(plane)[0] == 409
+        assert _submit(plane, session="tab-a")[0] == 200
+
+    def test_an_unbound_pen_still_accepts_any_session(self):
+        # The notebook and agent clients do not carry one; a pen claimed
+        # without a session must not lock them out.
+        plane = _plane()
+        plane.claim(**PEN)
+        assert _submit(plane)[0] == 200
+        assert _submit(plane, session="anything")[0] == 200
+
+    def test_break_glass_refuses_when_the_holder_moved_under_you(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning")
+        status, body = plane.break_glass(
+            "Ada", "web", "drifting", expected_holder="Someone Else"
+        )
+        assert status == 409
+        assert body["error"] == "holder changed"
+        assert plane.pen["holder"] == "Cedric"  # untouched
+
+        status, body = plane.break_glass(
+            "Ada", "web", "drifting", expected_holder="Cedric"
+        )
+        assert status == 200 and plane.pen["holder"] == "Ada"
+
+        # Naming a holder when the pen is free is also a mismatch.
+        plane.release("Ada", "web")
+        assert plane.break_glass("Ada", "web", "x", expected_holder="Cedric")[0] == 409
+        # And with no expectation stated it always succeeds, as before.
+        assert plane.break_glass("Ada", "web", "x")[0] == 200
+
+
+class TestClientRef:
+    def test_client_ref_is_stored_and_echoed_on_every_transition(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _, body = _submit(plane, client_ref="click-17")
+        cmd_id = body["id"]
+        assert plane.commands[-1]["clientRef"] == "click-17"
+
+        # The ring stores rows by reference, so snapshot each broadcast as it
+        # happens rather than reading the same mutated row three times.
+        seen: list[dict] = []
+        plane.broadcast = lambda m: seen.append(json.loads(json.dumps(m)))
+        plane.take_queued()
+        plane.complete(cmd_id, "done", ms=3.0)
+        rows = [m["row"] for m in seen if m["type"] == "command"]
+        assert [r["status"] for r in rows] == ["executing", "done"]
+        assert all(r["clientRef"] == "click-17" for r in rows)
+
+    def test_a_rejected_command_carries_it_too(self):
+        # The rejection is exactly the case an optimistic UI has to reconcile.
+        plane = _plane()
+        status, _ = _submit(plane, client_ref="click-18")
+        assert status == 409
+        assert plane.commands[-1]["clientRef"] == "click-18"
+
+    def test_it_is_bounded(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _submit(plane, client_ref="x" * 500)
+        assert len(plane.commands[-1]["clientRef"]) == 64
+
+
+class TestStrictParameters:
+    @pytest.mark.parametrize(
+        "kind,params,expect",
+        [
+            ("move_stage_by", {"dx_m": "1e-7"}, "dx_m"),
+            ("move_stage_by", {"dx_m": True}, "dx_m"),
+            ("move_stage_by", {"dx_m": float("nan")}, "dx_m"),
+            ("move_stage_by", {"dy_m": float("inf")}, "dy_m"),
+            ("move_stage_by", {}, "one of"),
+            ("move_stage_z", {}, "dz_m is required"),
+            ("change_defocus", {"delta_m": None}, "delta_m"),
+            ("add_beam_shift", {"dx_m": 1e-9}, "dy_m is required"),
+            ("set_blank", {}, "on is required"),
+            ("set_blank", {"on": 1}, "on must be true or false"),
+            ("set_blank", {"on": "true"}, "on must be true or false"),
+        ],
+    )
+    def test_bad_parameters_name_the_field(self, kind, params, expect):
+        bad = validate_params(kind, params)
+        assert bad is not None and expect in bad
+
+    @pytest.mark.parametrize(
+        "kind,params",
+        [
+            ("move_stage_by", {"dx_m": 1e-7, "dy_m": 0, "dz_m": -1}),
+            ("move_stage_z", {"dz_m": 1e-6}),
+            ("change_defocus", {"delta_m": 5e-8}),
+            ("add_beam_shift", {"dx_m": 0.0, "dy_m": 1e-9}),
+            ("acquire_frame", {}),
+            ("set_blank", {"on": False}),
+        ],
+    )
+    def test_good_parameters_pass(self, kind, params):
+        assert validate_params(kind, params) is None
+
+    def test_the_companion_rejects_them_at_intake(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, body = _submit(plane, params={"dx_m": "a lot"})
+        assert status == 409
+        assert "invalid parameters" in body["reason"] and "dx_m" in body["reason"]
+        assert not plane.queue
+
+    def test_the_kernel_rejects_them_again_before_touching_the_scope(self):
+        # Both layers, on purpose: the companion is a separate process on a
+        # separate release schedule, and this is the last checkpoint before a
+        # number reaches the stage.
+        scope = StubScope()
+        relay = StubRelay([[
+            _cmd(1, "move_stage_by", dx_m="1e-7"),
+            _cmd(2, "set_blank", on="yes"),
+            _cmd(3, "change_defocus"),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+
+        assert [r[1] for r in relay.results] == ["rejected"] * 3
+        assert "dx_m" in relay.results[0][2]
+        assert "on" in relay.results[1][2]
+        assert "delta_m" in relay.results[2][2]
+        # Nothing was executed on a coerced default.
+        assert [name for name, _ in scope.calls if name.startswith("move")] == []
+        assert [name for name, _ in scope.calls if name == "set_beam_blanked"] == []
+
+
+class TestKernelIdentity:
+    def test_a_newer_loop_displaces_the_old_one(self):
+        plane = _plane(kernel=False)
+        plane.kernel_attached = False
+        assert plane.note_kernel("k1") is False
+        assert plane.kernel_id == "k1"
+        assert plane.note_kernel("k1") is False
+
+        assert plane.note_kernel("k2") is False  # the newcomer takes the relay
+        assert plane.kernel_id == "k2"
+        # …and the loop it replaced is told, every time it asks.
+        assert plane.note_kernel("k1") is True
+        assert plane.note_kernel("k1") is True
+        assert plane.kernel_id == "k2"
+
+    def test_an_in_flight_result_survives_displacement(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _, body = _submit(plane)
+        cmd_id = body["id"]
+        plane.note_kernel("k1")
+        rows = plane.take_queued("k1")
+        assert [r["id"] for r in rows] == [cmd_id]
+
+        # k2 arrives mid-move. The row it did not take is not its business…
+        plane.note_kernel("k2")
+        assert plane.complete(cmd_id, "done", ms=5.0, kernel_id="k2")[0] == 200
+
+        # …but k1, which actually did the move, still gets to say how it ended.
+        _, body = _submit(plane)
+        second = body["id"]
+        plane.take_queued("k1")
+        assert plane.complete(second, "done", ms=7.0, kernel_id="k1")[0] == 200
+        assert plane.commands[-1]["status"] == "done"
+
+        # A result from a kernel that never took the command and does not hold
+        # the relay is refused outright.
+        _, body = _submit(plane)
+        third = body["id"]
+        plane.take_queued("k2")
+        status, payload = plane.complete(third, "done", kernel_id="k1")
+        assert status == 409 and payload["displaced"] is True
+
+    def test_displacement_terminates_the_old_loop_s_executing_commands(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _, body = _submit(plane)
+        cmd_id = body["id"]
+        plane.note_kernel("k1")
+        plane.take_queued("k1")
+        assert plane.commands[-1]["status"] == "executing"
+
+        plane.note_kernel("k2")
+        row = plane.commands[-1]
+        assert row["status"] == "error"
+        assert row["reason"] == KERNEL_LOST_REASON
+        # The browser is told about the row, and about the new relay.
+        assert any(
+            m["type"] == "command" and m["row"]["id"] == cmd_id for m in plane.sent
+        )
+        assert plane.sent[-1] == {
+            "type": "kernel", "attached": True, "kernel_id": "k2"}
+
+    def test_a_silent_kernel_terminates_them_too(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _submit(plane)
+        plane.note_kernel("k1", now=100.0)
+        plane.take_queued("k1")
+
+        plane.expire_kernel(15.0, now=200.0)
+        assert not plane.kernel_attached
+        row = plane.commands[-1]
+        assert (row["status"], row["reason"]) == ("error", KERNEL_LOST_REASON)
+
+    def test_anonymous_callers_are_never_displaced(self):
+        # An older kernel build, or a curl at the endpoint while debugging.
+        plane = _plane(kernel=False)
+        plane.kernel_attached = False
+        assert plane.note_kernel() is False
+        assert plane.note_kernel(None) is False
+        assert plane.kernel_id is None
+        assert plane.kernel_attached
+
+
+class TestPublisherIdentity:
+    def test_a_dead_publisher_cannot_blank_the_live_one(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+        from nimbus.companion.server import _Hub, _handle
+
+        hub = _Hub()
+        _handle(hub, [b"hello", json.dumps(
+            {"source": "old", "publisher_id": "p1",
+             "capabilities": {"beam_blank": True}}).encode()])
+        _handle(hub, [b"hello", json.dumps(
+            {"source": "new", "publisher_id": "p2"}).encode()])
+        assert hub.publisher_source == "new"
+
+        # p1's goodbye, arriving late, must not take p2's badge down.
+        _handle(hub, [b"bye", json.dumps({"publisher_id": "p1"}).encode()])
+        assert hub.publisher_status == "connected"
+        # Nor may its stale dose state overwrite the running guardrail…
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "dose", "publisher_id": "p2", "auto_stop_in_sec": 90.0,
+             "beam_on": True}).encode()])
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "dose", "publisher_id": "p1", "auto_stop_in_sec": None,
+             "beam_on": False}).encode()])
+        assert hub.control.dose == {"auto_stop_in_sec": 90.0, "beam_on": True}
+        # …or its capabilities.
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "capabilities", "publisher_id": "p1",
+             "capabilities": {"beam_blank": False}}).encode()])
+        assert hub.control.capabilities == {"beam_blank": True}
+
+        # The current publisher, of course, is believed.
+        _handle(hub, [b"state", json.dumps(
+            {"kind": "capabilities", "publisher_id": "p2",
+             "capabilities": {"beam_blank": False, "mag_read": False}}).encode()])
+        assert hub.control.capabilities == {"beam_blank": False, "mag_read": False}
+        _handle(hub, [b"bye", json.dumps({"publisher_id": "p2"}).encode()])
+        assert hub.publisher_status == "disconnected"
+
+    def test_a_publisher_without_an_id_is_still_believed(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+        # An older kernel build is not an attacker.
+        from nimbus.companion.server import _Hub, _handle
+
+        hub = _Hub()
+        _handle(hub, [b"hello", json.dumps({"source": "legacy"}).encode()])
+        assert hub.publisher_status == "connected"
+        _handle(hub, [b"bye", json.dumps({"source": "legacy"}).encode()])
+        assert hub.publisher_status == "disconnected"
+
+    def test_the_publisher_stamps_its_id_on_hello_bye_and_state(self, monkeypatch):
+        sent: list[list[bytes]] = []
+        monkeypatch.setattr(
+            CompanionView, "_send", lambda self, parts: sent.append(parts)
+        )
+        view = CompanionView(VOID_ADDRESS, source="ids")
+        view.publish_state("dose", auto_stop_in_sec=1.0, beam_on=True)
+        view.publish_capabilities({"beam_blank": True})
+        view.publish_stage({"x": 0.0, "y": 0.0, "z": 0.0, "alpha": 0.0, "beta": 0.0})
+        # close() sends bye through the socket directly, not through _send.
+        ids = {json.loads(parts[1])["publisher_id"] for parts in sent}
+        assert ids == {view.publisher_id}
+        assert len(view.publisher_id) > 16
+
+
+class TestKernelToken:
+    """Who may act as the kernel.
+
+    Not authentication — there are no accounts here, by design — but the relay
+    endpoints are the one surface where an unauthenticated caller does real
+    damage: it can be handed the operator's queued commands and report them
+    done while the microscope never hears about them. Loopback callers pass
+    freely so the notebook stays zero-config; anything off-box has to present
+    the token the companion printed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _needs_fastapi(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+
+    @staticmethod
+    def _app(token="s3cret"):
+        from nimbus.companion.server import create_app
+
+        return create_app(
+            frames_address=_free_address(),
+            static_dir="/nonexistent-dir",
+            kernel_token=token,
+        )
+
+    def test_loopback_needs_no_token_and_the_lan_does(self):
+        from fastapi.testclient import TestClient
+
+        app = self._app()
+        with TestClient(app, client=("127.0.0.1", 5555)) as local:
+            assert local.get("/api/kernel/commands").status_code == 200
+        with TestClient(app, client=("192.168.1.44", 5555)) as lan:
+            denied = lan.get("/api/kernel/commands")
+            assert denied.status_code == 403
+            assert "token" in denied.json()["reason"]
+            assert lan.post(
+                "/api/kernel/result", json={"id": "cmd_1", "status": "done"}
+            ).status_code == 403
+            # With the token, the same caller is the kernel.
+            ok = lan.get(
+                "/api/kernel/commands", headers={"X-Kernel-Token": "s3cret"}
+            )
+            assert ok.status_code == 200
+            # A wrong one is refused wherever it comes from.
+            assert lan.get(
+                "/api/kernel/commands", headers={"X-Kernel-Token": "guess"}
+            ).status_code == 403
+        with TestClient(app, client=("127.0.0.1", 5555)) as local:
+            assert local.get(
+                "/api/kernel/commands", headers={"X-Kernel-Token": "guess"}
+            ).status_code == 403
+
+    def test_no_token_configured_means_no_check(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self._app(token=None), client=("10.0.0.9", 1)) as client:
+            assert client.get("/api/kernel/commands").status_code == 200
+
+    def test_the_loopback_predicate(self):
+        from nimbus.companion.tokens import is_loopback
+
+        assert is_loopback("127.0.0.1")
+        assert is_loopback("::1")
+        assert is_loopback("::ffff:127.0.0.1")
+        assert is_loopback("LOCALHOST")
+        assert not is_loopback("192.168.1.44")
+        assert not is_loopback("testclient")
+        assert not is_loopback(None)
+        assert not is_loopback("")
+
+    def test_the_token_file_round_trips_at_0600(self, tmp_path, monkeypatch):
+        import os
+
+        from nimbus.companion.tokens import (
+            TOKEN_FILE_ENV,
+            generate_kernel_token,
+            kernel_token_path,
+            read_kernel_token,
+            write_kernel_token,
+        )
+
+        target = tmp_path / "companion-kernel-token"
+        monkeypatch.setenv(TOKEN_FILE_ENV, str(target))
+        assert kernel_token_path() == target
+        assert read_kernel_token() is None  # nothing written yet
+
+        token = generate_kernel_token()
+        assert write_kernel_token(token) == target
+        assert read_kernel_token() == token
+        assert os.stat(target).st_mode & 0o777 == 0o600
+
+    def test_attend_reads_the_token_file_by_itself(self, tmp_path, monkeypatch):
+        """Zero-config on the workstation: the companion writes the token, the
+        loop picks it up without the operator typing anything."""
+        import sys
+
+        from nimbus.companion.attend import KernelRelay
+        from nimbus.companion.tokens import TOKEN_FILE_ENV, write_kernel_token
+
+        monkeypatch.setenv(TOKEN_FILE_ENV, str(tmp_path / "token"))
+        write_kernel_token("from-the-file")
+
+        # The relay does not go looking on its own — attend() hands it over.
+        assert KernelRelay(DEAD_KERNEL_URL).token is None
+
+        # ``nimbus.companion.attend`` the attribute is the *function*: the
+        # package re-exports it. Reach the module through sys.modules.
+        module = sys.modules["nimbus.companion.attend"]
+        seen: list = []
+        real = module.KernelRelay
+
+        def spy(*args, **kwargs):
+            made = real(*args, **kwargs)
+            seen.append(made)
+            return made
+
+        monkeypatch.setattr(module, "KernelRelay", spy)
+        # Nothing is listening on that URL, which is the point: the loop survives
+        # that, and the token and identity are what we are asserting.
+        attend(StubScope(), address=_free_address(), http=DEAD_KERNEL_URL,
+               shape=(8, 8), max_seconds=0.05, poll_wait=0.0, publish_stage=False)
+        assert seen and seen[0].token == "from-the-file"
+        assert len(seen[0].kernel_id) > 16
+
+        # An explicit token wins over the file, for a notebook on another host.
+        seen.clear()
+        attend(StubScope(), address=_free_address(), http=DEAD_KERNEL_URL,
+               shape=(8, 8), max_seconds=0.05, poll_wait=0.0, publish_stage=False,
+               token="typed-by-hand")
+        assert seen[0].token == "typed-by-hand"
+
+
+class TestResourceCaps:
+    @pytest.fixture(autouse=True)
+    def _needs_fastapi(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+
+    def test_over_the_client_limit_is_refused_with_a_reason(self):
+        from fastapi.testclient import TestClient
+
+        from nimbus.companion.server import create_app
+
+        app = create_app(
+            frames_address=_free_address(),
+            static_dir="/nonexistent-dir",
+            max_clients=2,
+        )
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws") as a, \
+                 client.websocket_connect("/ws") as b:
+                assert a.receive_json()["type"] == "hello"
+                assert b.receive_json()["type"] == "hello"
+                with client.websocket_connect("/ws") as third:
+                    refused = third.receive_json()
+                    assert refused["type"] == "error"
+                    assert refused["error"] == "too many clients"
+                    assert "--max-clients" in refused["reason"]
+
+    def test_stored_strings_are_bounded(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        _submit(plane, params={"dx_m": 1e-7, "note": "n" * 10_000})
+        row = plane.commands[-1]
+        assert len(row["params"]["note"]) == 2048
+
+        # A params object with a silly number of keys is refused outright.
+        status, body = _submit(plane, params={f"k{i}": 1.0 for i in range(50)})
+        assert status == 409 and "at most" in body["reason"]
+
+        plane.take_queued()
+        plane.complete("cmd_1", "error", reason="e" * 10_000)
+        assert len(plane.commands[0]["reason"]) <= 2048
+
+
+class TestBurstCatchUp:
+    @pytest.fixture(autouse=True)
+    def _needs_fastapi(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+
+    def test_a_resync_follows_the_initial_burst(self):
+        from fastapi.testclient import TestClient
+
+        from nimbus.companion.server import create_app
+
+        app = create_app(frames_address=_free_address(), static_dir="/nonexistent-dir")
+        with TestClient(app) as client:
+            client.post("/api/pen/claim", json={**PEN, "session": "tab-a"})
+            client.get("/api/kernel/commands?kernel_id=k1")
+            _park_frame(app, frame_id=5)
+            client.post(
+                "/api/command",
+                json={"kind": "acquire_frame", "params": {}, "frame_id": 5,
+                      "session": "tab-a", "client_ref": "click-1"},
+            )
+
+            with client.websocket_connect("/ws") as ws:
+                burst = _burst(ws, commands=1)
+                assert [m["type"] for m in burst][:7] == [
+                    "hello", "publisher", "pen", "capabilities", "kernel",
+                    "dose", "live",
+                ]
+                # …and then, unprompted, the same world again: the window this
+                # closes is a transition shed from the bounded outbox while the
+                # burst was still being written.
+                resync = [_next_any(ws) for _ in range(7)]
+                kinds = [m["type"] for m in resync]
+                assert kinds == [
+                    "pen", "kernel", "dose", "capabilities", "live", "command",
+                    "bookmarks",
+                ]
+                assert resync[0]["pen"]["session"] == "tab-a"
+                assert resync[0]["rev"] == 1
+                assert resync[1]["attached"] is True
+                assert resync[5]["row"]["clientRef"] == "click-1"
+
+    def test_the_resync_is_bounded_to_the_last_rows(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        for _ in range(30):
+            _submit(plane, kind="acquire_frame", params={})
+        messages = plane.resync_messages()
+        rows = [m for m in messages if m["type"] == "command"]
+        assert len(rows) == 10
+        assert rows[-1]["row"]["id"] == plane.commands[-1]["id"]
+
+
+class SleepyRelay(StubRelay):
+    """A relay whose poll actually blocks for the wait it was given — the only
+    way to see whether the loop is capping its long poll."""
+
+    def __init__(self, batches=None) -> None:
+        super().__init__(batches)
+        self.waits: list[float] = []
+
+    def poll(self, wait: float = 0.0) -> list[dict]:
+        self.waits.append(wait)
+        time.sleep(wait)
+        return super().poll(wait)
+
+
+class TestDoseDeadline:
+    def test_the_long_poll_never_outlives_the_dose_budget(self):
+        # The guardrail is about how long the beam is on the sample, so it has
+        # to bound the *waiting* too: a 30 s long poll with one second of
+        # budget left would keep scanning for thirty times as long as asked.
+        scope = StubScope()
+        relay = SleepyRelay()
+        t0 = time.monotonic()
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=1.0, poll_wait=30.0, publish_stage=False)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.0, f"loop ran {elapsed:.1f}s on a 1s budget"
+        assert relay.waits, "the loop never polled"
+        assert max(relay.waits) <= 1.0
+        assert relay.waits[-1] < 1.0  # each wait shrinks with the budget
+
+    def test_commands_past_the_deadline_are_answered_not_executed(self):
+        # A batch handed over just before the deadline must not keep driving
+        # the scope afterwards — but every row still gets a verdict, so the
+        # browser is not left with commands spinning forever.
+        class SlowScope(StubScope):
+            def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0,
+                              speed=None):
+                super().move_stage_by(dx=dx, dy=dy, dz=dz)
+                time.sleep(0.3)
+
+        scope = SlowScope(delay=0.01)
+        relay = StubRelay([[
+            _cmd(1, "move_stage_by", dx_m=1e-7),
+            _cmd(2, "move_stage_by", dx_m=1e-7),
+            _cmd(3, "move_stage_by", dx_m=1e-7),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.35, poll_wait=0.0, publish_stage=False)
+
+        statuses = [r[1] for r in relay.results]
+        assert statuses[0] == "done"
+        assert "rejected" in statuses
+        rejected = [r for r in relay.results if r[1] == "rejected"]
+        assert all(r[2] == "dose budget exhausted" for r in rejected)
+        assert len([c for c, _ in scope.calls if c == "move_stage_by"]) < 3
+
+    def test_the_beam_is_always_reported_off_at_the_end(self, monkeypatch):
+        states: list[dict] = []
+        monkeypatch.setattr(
+            CompanionView, "publish_state",
+            lambda self, kind, **fields: states.append({"kind": kind, **fields}),
+        )
+        attend(StubScope(), address=_free_address(), relay=StubRelay(),
+               shape=(8, 8), max_seconds=0.2, poll_wait=0.0, publish_stage=False)
+        doses = [s for s in states if s["kind"] == "dose"]
+        assert doses[-1] == {
+            "kind": "dose", "auto_stop_in_sec": None, "beam_on": False}
+        # …and the live flag goes down last of all: no loop, no live view.
+        assert states[-1] == {"kind": "live", "on": False}
+
+
+class TestRelayRobustness:
+    def test_a_displaced_loop_stops_relaying_and_keeps_publishing(self):
+        class Displacing(StubRelay):
+            """Displaced from the second poll on, as the companion would."""
+
+            def poll(self, wait: float = 0.0):
+                rows = super().poll(wait)
+                if self.polls >= 2:
+                    self.displaced = True
+                    return []
+                return rows
+
+        scope = StubScope(delay=0.01)
+        relay = Displacing([[_cmd(1, "change_defocus", delta_m=1e-8)]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.4, poll_wait=0.0, publish_stage=False)
+
+        assert relay.results == [("cmd_1", "done", None)]
+        # It stopped asking for work…
+        assert relay.polls == 2
+        # …and kept the live view running, which is harmless and useful.
+        assert scope.frames > 2
+
+    def test_a_relay_that_raises_costs_a_cycle_not_the_loop(self):
+        class Flaky(StubRelay):
+            def poll(self, wait: float = 0.0):
+                self.polls += 1
+                if self.polls % 2:
+                    raise RuntimeError("connection reset by peer")
+                return []
+
+            def report(self, cmd_id, status, ms=None, reason=None):
+                raise RuntimeError("nobody home")
+
+        scope = StubScope(delay=0.01)
+        relay = Flaky()
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+        assert scope.frames > 2 and relay.polls > 2
+
+    def test_report_is_retried_once_then_dropped(self):
+        attempts: list[dict] = []
+        link = KernelRelay(DEAD_KERNEL_URL, timeout=0.1, kernel_id="k1")
+        real = link._request
+
+        def counting(path, body=None, query=None, timeout=None):
+            attempts.append({"path": path, "body": body})
+            return real(path, body=body, query=query, timeout=timeout)
+
+        link._request = counting  # type: ignore[method-assign]
+        link.report("cmd_1", "done", ms=1.0)
+        assert len(attempts) == 2  # nothing is listening: one try, one retry
+        assert attempts[0]["body"]["kernel_id"] == "k1"
+
+        # A companion that answers is not retried.
+        attempts.clear()
+        link._request = lambda *a, **kw: attempts.append(kw) or {"ok": True}
+        link.report("cmd_2", "done")
+        assert len(attempts) == 1
+
+    def test_an_oversized_response_is_treated_as_a_failure(self, monkeypatch):
+        import io
+
+        from nimbus.companion.attend import MAX_RESPONSE_BYTES
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        huge = b'{"commands": [' + b" " * (MAX_RESPONSE_BYTES + 10) + b"]}"
+        module = __import__("sys").modules["nimbus.companion.attend"]
+        monkeypatch.setattr(
+            module.urllib.request, "urlopen",
+            lambda *a, **kw: FakeResponse(huge),
+        )
+        link = KernelRelay(DEAD_KERNEL_URL, kernel_id="k1")
+        assert link.poll(0.0) == []
+        assert link.failures == 1
+
+    def test_request_construction_failures_never_escape(self):
+        # A base URL nobody validated, a wait that is not a number, a body that
+        # will not encode: all of them raise before a socket exists, and none
+        # of them may reach the acquire loop.
+        link = KernelRelay("not a url at all", timeout=0.1, kernel_id="k1")
+        assert link.poll(float("nan")) == []
+        link.report("cmd_1", "done", ms=float("nan"))
+        assert link._request("/api/kernel/result", body={"o": object()}) is None
+        assert link.failures > 0
+
+
+class TestMagHonesty:
+    def test_a_failed_readback_takes_the_capability_down_with_it(self):
+        class NoMagServer(StubScope):
+            def get_stem_magnification(self):
+                raise RuntimeError("themis_server has no get_stem_magnification")
+
+        published: list[dict] = []
+        views: list[CompanionView] = []
+        scope = NoMagServer(delay=0.01)
+
+        class Recorder(CompanionView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                views.append(self)
+
+            def publish_capabilities(self, caps):
+                published.append(dict(caps))
+                super().publish_capabilities(caps)
+
+        module = __import__("sys").modules["nimbus.companion.attend"]
+        real = module.CompanionView
+        module.CompanionView = Recorder
+        try:
+            attend(scope, address=_free_address(), relay=StubRelay(), shape=(8, 8),
+                   max_seconds=0.2, poll_wait=0.0, publish_stage=False)
+        finally:
+            module.CompanionView = real
+
+        assert published and published[0]["mag_read"] is False
+        # And the label is dropped rather than frozen at its last good value:
+        # a magnification that has stopped being read must not keep being shown.
+        assert views[0].mag_kx is None
+
+
+class TestKernelHandover:
+    """The whole displacement story over real HTTP."""
+
+    @pytest.fixture(autouse=True)
+    def _needs_fastapi(self):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+
+    @pytest.fixture()
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from nimbus.companion.server import create_app
+
+        app = create_app(
+            frames_address=_free_address(), static_dir="/nonexistent-dir")
+        with TestClient(app) as client:
+            client.app_ref = app  # type: ignore[attr-defined]
+            yield client
+
+    def test_a_second_attend_takes_the_relay_and_the_first_is_told(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json={**PEN, "session": "tab-a"})
+        assert client.get("/api/kernel/commands?kernel_id=k1").json() == {
+            "commands": []}
+        _park_frame(app, frame_id=3)
+
+        posted = client.post(
+            "/api/command",
+            json={"kind": "move_stage_by", "params": {"dx_m": 1e-7, "dy_m": 0.0},
+                  "frame_id": 3, "session": "tab-a", "client_ref": "click-9"},
+        ).json()
+        cmd_id = posted["id"]
+        taken = client.get("/api/kernel/commands?kernel_id=k1").json()["commands"]
+        assert [r["id"] for r in taken] == [cmd_id]
+        assert taken[0]["clientRef"] == "click-9"
+
+        # A restarted notebook, with the old cell still running.
+        assert client.get("/api/kernel/commands?kernel_id=k2").json() == {
+            "commands": []}
+        displaced = client.get("/api/kernel/commands?kernel_id=k1").json()
+        assert displaced == {"displaced": True, "commands": []}
+        assert client.get("/api/state").json()["kernel"]["kernel_id"] == "k2"
+
+        # The move k1 had in flight was closed as unknown when it lost the
+        # relay — the operator is told to go and look…
+        row = [r for r in client.get("/api/state").json()["commands"]
+               if r["id"] == cmd_id][0]
+        assert row["status"] == "error"
+        assert "verify the stage/beam state" in row["reason"]
+
+        # …and yet k1's own verdict, when it arrives, is still accepted: it is
+        # the only process that knows what actually happened.
+        late = client.post(
+            "/api/kernel/result",
+            json={"id": cmd_id, "status": "done", "ms": 12.0, "kernel_id": "k1"},
+        )
+        assert late.status_code == 200 and late.json()["ok"] is True
+        row = [r for r in client.get("/api/state").json()["commands"]
+               if r["id"] == cmd_id][0]
+        assert row["status"] == "done"
+
+    def test_a_stranger_cannot_close_a_command_it_never_took(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands?kernel_id=k1")
+        _park_frame(app, frame_id=1)
+        posted = client.post(
+            "/api/command",
+            json={"kind": "acquire_frame", "params": {}, "frame_id": 1},
+        ).json()
+        client.get("/api/kernel/commands?kernel_id=k1")
+
+        client.get("/api/kernel/commands?kernel_id=k2")  # k2 takes over
+        refused = client.post(
+            "/api/kernel/result",
+            json={"id": posted["id"], "status": "done", "kernel_id": "k3"},
+        )
+        assert refused.status_code == 409 and refused.json()["displaced"] is True
+
+    def test_frame_freshness_uses_the_monotonic_clock(self, client):
+        # Wall time is display-only: an NTP step (or a laptop waking up) must
+        # not be able to make a five-minute-old frame look commandable.
+        app = client.app_ref
+        _park_frame(app, frame_id=1, age=0.0)
+        hub = app.state.hub
+        hub.last_frame_mono = time.monotonic() - (STALE_AFTER + 10)
+        # The header still says "just now" — and the guard is not fooled.
+        assert time.time() - hub.last_frame[0]["received_at"] < 1.0
+        assert hub.latest_frame_age() > STALE_AFTER
+
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands?kernel_id=k1")
+        rejected = client.post(
+            "/api/command",
+            json={"kind": "move_stage_by", "params": {"dx_m": 1e-7}, "frame_id": 1},
+        )
+        assert rejected.status_code == 409
+        assert "stale frame" in rejected.json()["reason"]
+
+    def test_the_session_gate_holds_over_http(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json={**PEN, "session": "tab-a"})
+        client.get("/api/kernel/commands?kernel_id=k1")
+        _park_frame(app, frame_id=2)
+        body = {"kind": "move_stage_by", "params": {"dx_m": 1e-7, "dy_m": 0.0},
+                "frame_id": 2}
+
+        wrong = client.post("/api/command", json={**body, "session": "tab-b"})
+        assert wrong.status_code == 409
+        assert wrong.json()["reason"] == "pen held from another session"
+        assert client.post("/api/command", json={**body, "session": "tab-a"}
+                           ).status_code == 200
+
+        # The pen REST surface echoes the session and the revision.
+        state = client.get("/api/state").json()
+        assert state["pen"]["session"] == "tab-a"
+        assert state["pen"]["rev"] == state["penRev"] == 1
+
+        seized = client.post(
+            "/api/pen/break_glass",
+            json={"holder": "Ada", "kind": "web", "reason": "drifting",
+                  "expected_holder": "Nobody"},
+        )
+        assert seized.status_code == 409
+        assert seized.json()["error"] == "holder changed"
+        seized = client.post(
+            "/api/pen/break_glass",
+            json={"holder": "Ada", "kind": "web", "reason": "drifting",
+                  "session": "tab-b", "expected_holder": "Cedric"},
+        )
+        assert seized.status_code == 200
+        assert seized.json()["pen"]["session"] == "tab-b"
+        assert seized.json()["rev"] == 2
+
+        released = client.post(
+            "/api/pen/release",
+            json={"holder": "Ada", "kind": "web", "session": "tab-b"},
+        ).json()
+        assert released == {"pen": None, "rev": 3}
+
+    def test_the_server_rejects_bad_parameters_at_intake(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands?kernel_id=k1")
+        _park_frame(app, frame_id=1)
+
+        bad = client.post(
+            "/api/command",
+            json={"kind": "move_stage_by", "params": {"dx_m": "1e-7"},
+                  "frame_id": 1, "client_ref": "click-3"},
+        )
+        assert bad.status_code == 409
+        assert "dx_m" in bad.json()["reason"]
+        # Rejections are audited, and carry the correlation id back.
+        row = client.get("/api/state").json()["commands"][-1]
+        assert row["status"] == "rejected" and row["clientRef"] == "click-3"
+        # Nothing was queued for the kernel to pick up.
+        assert client.get("/api/kernel/commands?kernel_id=k1").json()[
+            "commands"] == []
+
+
+# -- the live flag ----------------------------------------------------------
+#
+# ``set_live`` is how a paused view is resumed, and ``acquire_frame`` is how it
+# gets paused: one deliberate frame, then the beam goes away. The tests below
+# are about that pairing — that the blank actually happens, that the resume
+# actually undoes it, and that a paused loop is still a *relay* rather than a
+# dead one.
+
+
+@pytest.fixture()
+def fast_pause(monkeypatch):
+    """Shorten the paused loop's 1 Hz cadence so a test can watch several
+    iterations inside a fraction of a second."""
+    import importlib
+
+    # The *module*, not the function of the same name that the package
+    # re-exports (``import a.b as c`` would hand us the function).
+    attend_module = importlib.import_module("nimbus.companion.attend")
+    monkeypatch.setattr(attend_module, "PAUSED_PERIOD", 0.01)
+    return attend_module
+
+
+def _states(monkeypatch) -> list[dict]:
+    """Capture everything the loop puts on the state channel."""
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        CompanionView, "publish_state",
+        lambda self, kind, **fields: seen.append({"kind": kind, **fields}),
+    )
+    return seen
+
+
+class TestSetLiveValidation:
+    @pytest.mark.parametrize("on", [True, False])
+    def test_a_bool_is_the_only_thing_it_takes(self, on):
+        assert validate_params("set_live", {"on": on}) is None
+
+    def test_the_flag_is_required(self):
+        assert validate_params("set_live", {}) == "on is required"
+
+    @pytest.mark.parametrize("value", [1, 0, "true", "on", None, 1.0, []])
+    def test_a_truthy_thing_is_not_a_bool(self, value):
+        reason = validate_params("set_live", {"on": value})
+        assert reason is not None and "must be true or false" in reason
+
+    def test_it_needs_the_pen(self):
+        plane = _plane()
+        status, body = _submit(plane, kind="set_live", params={"on": True})
+        assert status == 409 and body["reason"] == "pen not held"
+
+    def test_it_needs_a_kernel(self):
+        plane = _plane(kernel=False)
+        plane.claim(**PEN)
+        status, body = _submit(plane, kind="set_live", params={"on": True})
+        assert status == 409 and "no kernel attached" in body["reason"]
+
+    def test_it_is_exempt_from_staleness(self):
+        """The whole point: a paused view *is* stale, and this is the button
+        that fixes it."""
+        plane = _plane()
+        plane.claim(**PEN)
+        status, _ = _submit(
+            plane, kind="set_live", params={"on": True},
+            frame_id=None, latest_frame_id=None, latest_frame_age=None,
+        )
+        assert status == 200
+        status, _ = _submit(
+            plane, kind="set_live", params={"on": False},
+            frame_id=1, latest_frame_id=99, latest_frame_age=STALE_AFTER + 600,
+        )
+        assert status == 200
+
+    def test_it_is_not_capability_gated(self):
+        """Resuming a live view is not a blanker operation — a scope without
+        one still gets to start and stop scanning."""
+        plane = _plane()
+        plane.claim(**PEN)
+        assert plane.capabilities == {}
+        status, _ = _submit(plane, kind="set_live", params={"on": True})
+        assert status == 200
+
+
+class TestLiveCache:
+    def test_the_plane_caches_and_broadcasts_it(self):
+        plane = _plane()
+        assert plane.live is False  # no kernel has said otherwise yet
+        assert plane.live_message() == {"type": "live", "on": False}
+        plane.set_live({"kind": "live", "on": True})
+        assert plane.live is True
+        assert plane.sent[-1] == {"type": "live", "on": True}
+        plane.set_live({"on": False})
+        assert plane.sent[-1] == {"type": "live", "on": False}
+
+    def test_a_non_dict_is_ignored(self):
+        plane = _plane()
+        plane.set_live("live please")
+        assert plane.live is False and plane.sent == []
+
+    def test_it_rides_the_resync_and_the_snapshot(self):
+        plane = _plane()
+        plane.set_live({"on": True})
+        kinds = [m["type"] for m in plane.resync_messages()]
+        assert "live" in kinds
+        assert plane.snapshot()["live"] is True
+
+
+class TestLiveLoop:
+    def test_an_acquire_pauses_the_loop_and_blanks_the_beam(
+        self, monkeypatch, fast_pause
+    ):
+        states = _states(monkeypatch)
+        scope = StubScope()
+        relay = StubRelay([[_cmd(1, "acquire_frame")]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.4, poll_wait=0.0, publish_stage=False)
+
+        names = [n for n, _ in scope.calls if n != "get_stem_magnification"]
+        # One loop frame, then the commanded one, then the blanker — and
+        # nothing after it.
+        assert names == ["acquire_haadf", "acquire_haadf", "set_beam_blanked"]
+        assert scope.calls[-1][1] == {"on": True}
+        assert scope.frames == 2
+        assert relay.results[0] == (
+            "cmd_1", "done", fast_pause.NOT_ARCHIVED_REASON)
+        # The browser is told the view has stopped, not left to guess from a
+        # frame that simply stops arriving.
+        live = [s for s in states if s["kind"] == "live"]
+        assert live[0] == {"kind": "live", "on": True}
+        assert live[-1] == {"kind": "live", "on": False}
+
+    def test_a_failed_acquire_still_tries_to_stop_the_dose(self, fast_pause):
+        scope = StubScope(raises_on="acquire_haadf")
+        relay = StubRelay([[_cmd(1, "acquire_frame")]])
+        # The loop's *own* first acquisition raises too, which is not caught —
+        # so drive the dispatcher directly, where the command path is.
+        state = fast_pause._LoopState()
+        link = StubRelay()
+        fast_pause._run_one(
+            scope, _View(), link, _cmd(1, "acquire_frame"),
+            dwell=1e-6, shape=(8, 8), offset=(0.0, 0.0),
+            caps={"beam_blank": True}, state=state,
+        )
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "error")
+        assert "themis_server rejected" in reason
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+        assert state.live is False and state.blanked is True
+
+    def test_a_blanker_failure_after_a_good_acquire_is_reported(self, fast_pause):
+        scope = StubScope(raises_on="set_beam_blanked")
+        state = fast_pause._LoopState()
+        link = StubRelay()
+        view = _View()
+        fast_pause._run_one(
+            scope, view, link, _cmd(1, "acquire_frame"),
+            dwell=1e-6, shape=(8, 8), offset=(0.0, 0.0),
+            caps={"beam_blank": True}, state=state,
+        )
+        # The frame arrived, the beam did not go away, and the operator hears
+        # about it rather than the row going green.
+        assert len(view.frames) == 1
+        assert link.results[0][1] == "error"
+        assert "themis_server rejected" in link.results[0][2]
+        assert state.live is False
+
+    def test_a_scope_without_a_blanker_just_pauses(self, monkeypatch, fast_pause):
+        states = _states(monkeypatch)
+        scope = StubScope(blank=False)
+        relay = StubRelay([[_cmd(1, "acquire_frame")]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.3, poll_wait=0.0, publish_stage=False)
+
+        assert scope.frames == 2
+        assert relay.results[0][1] == "done"
+        # No blanker means the beam is honestly still on the sample, and the
+        # dose state says so even though the loop has stopped scanning.
+        assert [s for s in states if s["kind"] == "dose"][-2]["beam_on"] is True
+
+    def test_set_live_true_unblanks_and_resumes(self, fast_pause):
+        scope = StubScope()
+        relay = StubRelay([
+            [_cmd(1, "acquire_frame")],
+            [_cmd(2, "set_live", on=True)],
+        ])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.5, poll_wait=0.0, publish_stage=False)
+
+        blanks = [kw["on"] for name, kw in scope.calls if name == "set_beam_blanked"]
+        assert blanks == [True, False]  # blanked by the acquire, undone by the resume
+        assert [r[1] for r in relay.results] == ["done", "done"]
+        # Scanning again: more frames than the two the acquire accounted for.
+        assert scope.frames > 2
+
+    def test_set_live_false_stops_and_blanks(self, fast_pause):
+        scope = StubScope()
+        relay = StubRelay([[_cmd(1, "set_live", on=False)]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.4, poll_wait=0.0, publish_stage=False)
+
+        assert scope.frames == 1  # the one taken before the command arrived
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+        assert relay.results[0] == ("cmd_1", "done", None)
+
+    def test_resuming_an_unblanked_beam_does_not_touch_the_blanker(self, fast_pause):
+        """The loop drives the blanker only to undo something it did: an
+        operator who unblanked by hand is left alone."""
+        scope = StubScope()
+        relay = StubRelay([
+            [_cmd(1, "set_live", on=False)],
+            [_cmd(2, "set_blank", on=False)],
+            [_cmd(3, "set_live", on=True)],
+        ])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.6, poll_wait=0.0, publish_stage=False)
+
+        blanks = [kw["on"] for name, kw in scope.calls if name == "set_beam_blanked"]
+        assert blanks == [True, False]  # the pause, then the manual unblank
+        assert [r[1] for r in relay.results] == ["done"] * 3
+
+    def test_a_paused_loop_still_executes_commands_and_publishes_stage(
+        self, monkeypatch, fast_pause
+    ):
+        stages: list = []
+        monkeypatch.setattr(
+            CompanionView, "publish_stage", lambda self, pos: stages.append(pos)
+        )
+        scope = StubScope()
+        relay = StubRelay([
+            [_cmd(1, "set_live", on=False)],
+            [],
+            [_cmd(2, "move_stage_by", dx_m=1e-7)],
+        ])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.5, poll_wait=0.0, publish_stage=True)
+
+        # The relay stayed attached: a command queued while paused still ran.
+        assert relay.results[-1] == ("cmd_2", "done", None)
+        assert ("move_stage_by", {"dx": 1e-7, "dy": 0.0, "dz": 0.0}) in scope.calls
+        # …and the stage readout kept ticking over even with no frames.
+        assert len(stages) > 2
+        assert scope.frames == 1
+
+    def test_the_dose_reports_the_beam_off_while_paused_and_blanked(
+        self, monkeypatch, fast_pause
+    ):
+        states = _states(monkeypatch)
+        scope = StubScope()
+        relay = StubRelay([[_cmd(1, "set_live", on=False)]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.4, poll_wait=0.0, publish_stage=False)
+
+        doses = [s for s in states if s["kind"] == "dose"]
+        assert doses[0]["beam_on"] is True  # the first frame, beam on
+        # Everything after the pause: no beam, and no countdown to run down.
+        assert all(d["beam_on"] is False for d in doses[1:])
+        assert all(d["auto_stop_in_sec"] is None for d in doses[1:])
+        # The deadline still ends the loop — it is a session guardrail, not an
+        # exposure meter.
+        assert states[-1] == {"kind": "live", "on": False}
+
+    def test_the_live_flag_is_re_announced_with_the_capabilities(
+        self, monkeypatch, fast_pause
+    ):
+        states = _states(monkeypatch)
+        caps: list = []
+        monkeypatch.setattr(
+            CompanionView, "publish_capabilities", lambda self, c: caps.append(dict(c))
+        )
+        scope = StubScope(delay=0.0)
+        attend(scope, address=_free_address(), relay=StubRelay(), shape=(8, 8),
+               max_seconds=0.5, poll_wait=0.0, publish_stage=False)
+
+        # One re-announce per thirty iterations, and the live flag rides with
+        # every one of them — a browser that missed the transition is corrected
+        # without waiting for the next one.
+        assert len(caps) >= 2
+        assert len([s for s in states if s["kind"] == "live"]) >= len(caps)
+
+
+class TestInstrumentBusy:
+    def test_a_locked_out_command_is_rejected_not_errored(self, fast_pause):
+        scope = StubScope(busy_on="move_stage_by")
+        relay = StubRelay([[
+            _cmd(1, "move_stage_by", dx_m=1e-7),
+            _cmd(2, "change_defocus", delta_m=1e-8),
+        ]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.25, poll_wait=0.0, publish_stage=False)
+
+        assert relay.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+        assert relay.results[1] == ("cmd_2", "done", None)
+        assert scope.frames > 1
+
+    def test_a_refusal_without_a_holder_still_names_the_situation(self, fast_pause):
+        reason = fast_pause._busy_reason(
+            InstrumentBusyError("LockError: this request would drive the instrument")
+        )
+        assert reason == "instrument held by another client"
+
+    def test_a_busy_acquire_pauses_the_view_and_resumes_when_freed(
+        self, monkeypatch, fast_pause
+    ):
+        class Contended(StubScope):
+            def __init__(self) -> None:
+                super().__init__(busy_on="acquire_haadf", delay=0.0)
+                self.refusals = 0
+
+            def acquire_haadf(self, dwell, shape, offset=(0.0, 0.0),
+                              park_beam_at=None):
+                if self.refusals >= 2:
+                    self.busy_on = None
+                else:
+                    self.refusals += 1
+                return super().acquire_haadf(dwell, shape, offset, park_beam_at)
+
+        states = _states(monkeypatch)
+        scope = Contended()
+        relay = StubRelay([[], [], [], [_cmd(1, "change_defocus", delta_m=1e-8)]])
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.4, poll_wait=0.0, publish_stage=False)
+
+        assert scope.refusals == 2
+        assert scope.frames > 0
+        live = [s for s in states if s["kind"] == "live"]
+        assert live[0] == {"kind": "live", "on": False, "reason": BUSY_REASON}
+        assert [s for s in live if "reason" in s] == [live[0]]
+        assert any(s["on"] is True for s in live)
+        assert len([s for s in states if s["kind"] == "dose"]) > 2
+        assert relay.results[-1] == ("cmd_1", "done", None)
+
+
+class _View:
+    """Just enough CompanionView for the dispatcher."""
+
+    def __init__(self) -> None:
+        self.dwell_us = None
+        self.frames: list = []
+
+    def publish_frame(self, frame, *, title=None, info=None) -> None:
+        self.frames.append((frame, title))
+
+
+ARCHIVE_SAMPLE = "fkf-au-20260823-01"
+
+
+def _one_run(root, sample_id=ARCHIVE_SAMPLE):
+    runs = list((root / sample_id).iterdir())
+    assert len(runs) == 1, f"expected one run, found {[r.name for r in runs]}"
+    return runs[0]
+
+
+def _acquire(module, scope, view, link, tmp_path, **kw):
+    module._run_one(
+        scope, view, link, _cmd(1, "acquire_frame", **kw.pop("params", {})),
+        dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+        caps={"beam_blank": True}, state=module._LoopState(),
+        data_root=tmp_path, **kw,
+    )
+
+
+class TestAcquireArchives:
+    """A browser-commanded frame is a run, not just pixels.
+
+    With ``attend(sample_id=...)`` an ``acquire_frame`` goes through
+    ``run_single_frame`` and leaves a run directory, manifest and ``.nxs``;
+    without one it is publish-only and the reported reason says so. The
+    run id landing in the report reason matters more than it looks: that
+    reason becomes the audit row, which is the only click→record link the
+    operator ever gets.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_sample_id_turns_the_command_into_a_run(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME, STORE_NAME
+
+        scope, view, link = StubScope(), _View(), StubRelay()
+        _acquire(fast_pause, scope, view, link, tmp_path,
+                 sample_id=ARCHIVE_SAMPLE)
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        run = _one_run(tmp_path)
+        assert run.name in reason
+        assert (run / STORE_NAME).is_dir()
+        assert (run / MANIFEST_NAME).is_file()
+        assert (run / ARCHIVE_NAME).is_file()
+        assert [title for _, title in view.frames] == [
+            "attend · acquired on request"]
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_the_archive_holds_the_image(self, fast_pause, tmp_path):
+        import h5py
+
+        from nimbus.runs.storage import ARCHIVE_NAME
+
+        _acquire(fast_pause, StubScope(), _View(), StubRelay(), tmp_path,
+                 sample_id=ARCHIVE_SAMPLE)
+
+        frames = []
+
+        def collect(_name, obj):
+            shape = getattr(obj, "shape", ())
+            if isinstance(obj, h5py.Dataset) and len(shape) >= 2:
+                frames.append(obj[...])
+
+        with h5py.File(_one_run(tmp_path) / ARCHIVE_NAME, "r") as handle:
+            handle.visititems(collect)
+        assert any(f.shape == (32, 32) for f in frames)
+
+    def test_without_a_sample_id_nothing_is_written_and_the_row_says_so(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(), _View(), StubRelay()
+        _acquire(fast_pause, scope, view, link, tmp_path)
+
+        assert list(tmp_path.iterdir()) == []
+        assert link.results[0] == (
+            "cmd_1", "done", fast_pause.NOT_ARCHIVED_REASON)
+        assert len(view.frames) == 1
+        assert ("acquire_haadf", {"dwell": 1e-6, "shape": (32, 32)}) in (
+            scope.calls)
+
+    def test_a_note_reaches_the_manifest(self, fast_pause, tmp_path):
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        _acquire(fast_pause, StubScope(), _View(), StubRelay(), tmp_path,
+                 sample_id=ARCHIVE_SAMPLE, params={"note": "  the good one  "})
+
+        manifest = json.loads(
+            (_one_run(tmp_path) / MANIFEST_NAME).read_text())
+        assert manifest["note"] == "the good one"
+
+    def test_a_whitespace_only_note_is_absence_not_an_empty_note(
+        self, fast_pause, tmp_path
+    ):
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        _acquire(fast_pause, StubScope(), _View(), StubRelay(), tmp_path,
+                 sample_id=ARCHIVE_SAMPLE, params={"note": "   "})
+
+        manifest = json.loads(
+            (_one_run(tmp_path) / MANIFEST_NAME).read_text())
+        assert "note" in manifest and manifest["note"] is None
+
+    def test_a_busy_instrument_is_a_rejection_with_no_finished_archive(
+        self, fast_pause, tmp_path
+    ):
+        """The run directory exists but nothing in it claims success.
+
+        The runs machinery creates the directory before the instrument is
+        touched and, on failure, marks the store incomplete and skips the
+        ``.nxs`` and manifest — the intended half-run state, resumable and
+        visibly unfinished, not a leak from attend.
+        """
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope = StubScope(busy_on="acquire_haadf")
+        link = StubRelay()
+        _acquire(fast_pause, scope, _View(), link, tmp_path,
+                 sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+        run = _one_run(tmp_path)
+        assert not (run / ARCHIVE_NAME).exists()
+        assert not (run / MANIFEST_NAME).exists()

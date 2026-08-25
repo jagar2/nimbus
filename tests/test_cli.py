@@ -45,7 +45,14 @@ def test_the_tools_directory_is_covered():
         for p in pathlib.Path(nimbus.tools.__file__).parent.glob("*.py")
         if not p.stem.startswith("__")
     }
-    declared = set(COMMANDS)
+    # Only tools/ modules are held to the on-disk/table invariant; a
+    # subcommand living elsewhere (companion) is out of its scope, and
+    # test_every_declared_command_resolves_to_a_real_main still imports it.
+    declared = {
+        name
+        for name, (module_name, _help) in COMMANDS.items()
+        if module_name.startswith("nimbus.tools.")
+    }
 
     assert on_disk == declared, (
         f"tools/ and the command table disagree: only on disk {on_disk - declared}, "
@@ -148,3 +155,24 @@ def test_the_dispatcher_does_not_import_the_tools_eagerly():
         f"the dispatcher imports {top_level} at module level; tools must be "
         "loaded lazily inside the subcommand"
     )
+
+
+def test_companion_help_costs_nothing_to_print():
+    import subprocess
+
+    probe = (
+        "import sys\n"
+        "from nimbus.tools.__main__ import main\n"
+        "try:\n"
+        "    main(['companion', '--help'])\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "assert 'fastapi' not in sys.modules, sorted(sys.modules)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert "--frames-port" in done.stdout
+    assert "usage: nimbus companion" in done.stdout

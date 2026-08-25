@@ -120,12 +120,26 @@ def test_tfs_base_acquire_haadf_parses_into_dataclass():
     assert frame.image.shape == (32, 32)
 
 
-def test_tfs_base_validates_magnification():
+def test_tfs_base_warns_on_out_of_set_magnification():
+    """A non-empty known set is advisory: in-set is silent, out-of-set warns but
+    still dispatches (the scope snaps to nearest); non-positive raises."""
+    import warnings
+
     class FakeThemis(TFSMicroscopeBase):
         STEM_MAGNIFICATIONS = (2500.0, 5000.0)
 
-    handlers = {"set_stem_magnification": lambda msg: float(msg["magIndex"])}
-    mic = FakeThemis(InProcessTransport(handlers))
-    mic.set_stem_magnification(2500.0)
-    with pytest.raises(ValueError):
+    seen = {}
+
+    def handle(msg):
+        seen.update(msg)
+        return float(msg["magIndex"])
+
+    mic = FakeThemis(InProcessTransport({"set_stem_magnification": handle}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # in-set must NOT warn
+        mic.set_stem_magnification(2500.0)
+    with pytest.warns(UserWarning, match="not in this instrument's known set"):
         mic.set_stem_magnification(1234.0)
+    assert seen.get("magIndex") == 1234.0  # dispatched anyway
+    with pytest.raises(ValueError):
+        mic.set_stem_magnification(-1.0)

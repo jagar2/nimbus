@@ -1503,10 +1503,16 @@ def test_the_blank_state_is_read_by_content_not_truthiness(raw, expected):
 
 def test_the_client_satisfies_the_blanker_capability():
     from nimbus.microscopes.capabilities import BeamBlanker
-    from nimbus.microscopes.mock import MockMicroscope
+
+    # MockMicroscope used to be the negative witness here, but it grew
+    # blanker support with the companion work, so no shipping class lacks
+    # the methods any more; a local stub keeps the optionality assertion.
+    class _NoBlanker:
+        def get_stage_position(self):
+            raise NotImplementedError
 
     assert isinstance(_f200(), BeamBlanker)
-    assert not isinstance(MockMicroscope(), BeamBlanker), (
+    assert not isinstance(_NoBlanker(), BeamBlanker), (
         "the capability must stay optional"
     )
 

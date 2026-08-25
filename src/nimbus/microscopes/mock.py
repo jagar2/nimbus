@@ -44,6 +44,7 @@ class MockMicroscope:
         self._defocus = 5e-7
         self._mag = 10_000.0
         self._screen = ScreenPosition.UP
+        self._blanked = False
         self._rng = rng or np.random.default_rng(0)
         self.calls: list[tuple[str, dict]] = []
 
@@ -124,6 +125,38 @@ class MockMicroscope:
         self._record("set_stem_magnification", mag=mag)
         self._mag = float(mag)
         return self._mag
+
+    def get_stem_magnification(self) -> float:
+        self._record("get_stem_magnification")
+        return float(self._mag)
+
+    def set_beam_blanked(self, blanked: bool) -> bool:
+        # Same fail-closed contract as the real client wrapper: a non-bool
+        # (notably None) must not coerce to False and "unblank".
+        if not isinstance(blanked, bool):
+            raise TypeError(
+                f"set_beam_blanked(blanked=...) requires a bool, got {blanked!r} "
+                f"({type(blanked).__name__})"
+            )
+        self._record("set_beam_blanked", blanked=blanked)
+        self._blanked = blanked
+        return self._blanked
+
+    def get_beam_blanked(self) -> bool:
+        self._record("get_beam_blanked")
+        return self._blanked
+
+    # Capability probes: the mock implements both routes natively, so these
+    # are unconditionally True. They exist so callers can probe uniformly
+    # across the mock and the remote TFS wrapper (where availability depends
+    # on the server version actually running on the scope PC).
+    def probe_beam_blank(self) -> bool:
+        self._record("probe_beam_blank")
+        return True
+
+    def probe_stem_magnification(self) -> bool:
+        self._record("probe_stem_magnification")
+        return True
 
     def _synthetic_focus_quality(self) -> float:
         offset = self._defocus - self.FOCUS_OPTIMUM

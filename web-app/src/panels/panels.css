@@ -1,0 +1,264 @@
+/* Shared chrome for the right-rail panels. */
+
+.panel {
+  --ui: var(--font-ui, "Plus Jakarta Sans", system-ui, sans-serif);
+  --mono: var(--font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, monospace);
+
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.panel-head {
+  flex: 0 0 auto;
+  height: 31px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-eyebrow {
+  font-family: var(--ui);
+  font-weight: 700;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.panel-caption {
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: 9.5px;
+  color: var(--ink-4);
+}
+
+/* ------------------------------------------------------------- right rail */
+
+.rail {
+  /* The shell grid gives the rail its 400px column; cap it in case it is ever
+     dropped into a wider box. */
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 400px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  /* The rail is allowed to scroll when drive + stage + windowing + dose do not
+     fit; the page itself never does. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.rail-spacer {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* -------------------------------------------------------------- histogram */
+
+.hist {
+  position: relative;
+  height: 110px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.hist-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hist-label {
+  position: absolute;
+  bottom: 4px;
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-4);
+  pointer-events: none;
+}
+
+.hist-label.is-min { left: 6px; }
+.hist-label.is-max { right: 6px; }
+
+.hist-empty {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-family: var(--ui);
+  font-size: 11px;
+  color: var(--ink-4);
+}
+
+/* ---------------------------------------------------------------- sliders */
+
+.slider-row {
+  display: grid;
+  grid-template-columns: 58px 1fr 72px;
+  align-items: center;
+  gap: 8px;
+}
+
+.slider-label {
+  font-family: var(--ui);
+  font-weight: 500;
+  font-size: 10.5px;
+  color: var(--ink-2);
+}
+
+.slider-value {
+  font-family: var(--mono);
+  font-weight: 600;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  text-align: right;
+}
+
+.slider {
+  width: 100%;
+  height: 18px;
+  accent-color: var(--accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+.slider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ---------------------------------------------------------------- buttons */
+
+.btn-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn {
+  font-family: var(--ui);
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--ink-2);
+  background: var(--surface-3);
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  padding: 7px 10px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.btn:hover {
+  background: var(--border);
+  border-color: var(--ink-4);
+  color: var(--ink);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.btn[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent-deep);
+  color: oklch(0.16 0.02 285);
+}
+
+/* -------------------------------------------------------- colormap picker */
+
+.cmap-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cmap {
+  width: 38px;
+  height: 12px;
+  border-radius: 3px;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  outline-offset: 1px;
+}
+
+.cmap[aria-pressed="true"] {
+  outline: 1.5px solid var(--accent);
+}
+
+.cmap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------ stage cards */
+
+.stage-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.stage-card {
+  background: var(--bg);
+  border-radius: 8px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stage-axis {
+  font-family: var(--ui);
+  font-weight: 700;
+  font-size: 9px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-4);
+}
+
+.stage-value {
+  font-family: var(--mono);
+  font-weight: 600;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.stage-value.is-empty {
+  color: var(--ink-4);
+}
+
+/* Reserved even when empty (the tilt card carries its ° on the value) so the
+   cards in a row keep the same height. */
+.stage-unit {
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: 9.5px;
+  line-height: 1.5;
+  min-height: 15px;
+  color: var(--ink-4);
+}
