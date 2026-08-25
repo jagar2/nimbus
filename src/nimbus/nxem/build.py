@@ -265,6 +265,22 @@ def build_nxem_tree(
     if eds_cube is not None:
         cube = event.group("spectrum_image", "NXspectrum")
         cube.children["spectrum_2d"] = _spectrum_2d(eds_cube)
+        # WHERE the map was taken, not just what it collected. The survey and
+        # the cube are both archived; without this the relationship between
+        # them is gone, and no later processing recovers it.
+        #
+        # In pixels of the companion HAADF as archived, rotation applied, so a
+        # reader can draw the box without knowing the vendor's conventions.
+        region = getattr(eds_cube, "region_px", None)
+        if region is not None:
+            left, top, width, height = (int(v) for v in region)
+            cube.children["region_of_interest"] = collection(
+                left_pixel=left,
+                top_pixel=top,
+                width_pixels=width,
+                height_pixels=height,
+                reference_frame="companion HAADF survey, as stored",
+            )
 
     if eds_spectrum is not None or eds_cube is not None:
         _eds_indexing(entry, snapshot)

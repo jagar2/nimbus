@@ -37,6 +37,7 @@ from ..capabilities import (
     has_capability,
     require_capability,
 )
+from ..geometry import rotate_region_px
 from ..transport import Transport
 from ..types import (
     EDSMap,
@@ -244,7 +245,22 @@ class JEOLMicroscopeBase:
                 "the EDS map returned no data — check the server console."
             )
 
-        cube, dispersion_ev, offset_ev, survey, survey_pixel_size, ending = data
+        # Tolerate a server that predates the region: an instrument PC is
+        # updated by hand and by a different person, so the two halves are
+        # routinely out of step. Missing means unknown, not zero.
+        region_px = None
+        if len(data) >= 7:
+            cube, dispersion_ev, offset_ev, survey, survey_pixel_size, ending, \
+                region_px = data[:7]
+        else:
+            cube, dispersion_ev, offset_ev, survey, survey_pixel_size, ending = data
+            warnings.warn(
+                "this server does not report the map's region, so the result "
+                "cannot say where in the survey it was taken. Update the "
+                "instrument PC's server.py.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         if ending == "stopped":
             warnings.warn(
                 "the EDS map did not end on its own and was stopped after its "
@@ -266,6 +282,17 @@ class JEOLMicroscopeBase:
             ),
             beam_positions_m=np.empty((rows, cols, 2), dtype=float) * np.nan,
             scan_shape=(rows, cols),
+            # Rotated to match the survey the caller receives. The raw region
+            # is in the unrotated survey's pixels, and drawing that box on the
+            # rotated image would land somewhere else while looking entirely
+            # plausible.
+            region_px=(
+                rotate_region_px(
+                    region_px, np.asarray(survey).shape, self.HAADF_ROT90_K
+                )
+                if region_px is not None
+                else None
+            ),
         )
 
     def acquire_haadf_mdp(

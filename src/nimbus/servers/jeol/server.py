@@ -2688,7 +2688,16 @@ class JEOLControl:
 
 
         cube = self._reshape_cube(counts, descriptor, rows, cols)
-        return cube, None, None, survey, survey_pixel_size, ending
+        # The region goes back with the data. It is the only record of
+        # WHERE the map was taken, and it exists nowhere else once this
+        # call returns: FEMTUS was told it, the log printed it, and both
+        # are gone by the time anyone reads the archive.
+        region_px = (
+            int(region["Left"]), int(region["Top"]),
+            int(region["Width"]), int(region["Height"]),
+        )
+        return (cube, None, None, survey, survey_pixel_size, ending,
+                region_px)
 
     @staticmethod
     def _reshape_cube(values, descriptor, rows, cols):

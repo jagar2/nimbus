@@ -62,6 +62,19 @@ class EDSMap:
     beam_positions_m: np.ndarray  # (rows, cols, 2)
     scan_shape: tuple[int, int]  # (rows, cols)
 
+    #: Where the map sits in its own survey: ``(left, top, width, height)`` in
+    #: pixels of ``haadf.image`` **as returned**, rotation already applied.
+    #:
+    #: This is what lets a map be drawn as a box on its survey. Without it a
+    #: spectrum image records what was collected but not where, which no
+    #: amount of later processing can recover — the survey and the cube are
+    #: both intact and the relationship between them is simply gone.
+    #:
+    #: ``None`` where the mechanism does not report one: the software-rastered
+    #: path knows its positions in metres instead (``beam_positions_m``), and
+    #: on JEOL the reverse is true.
+    region_px: tuple[int, int, int, int] | None = None
+
 
 @dataclass(slots=True)
 class DiffractionFrame:

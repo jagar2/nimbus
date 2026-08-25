@@ -279,3 +279,66 @@ def test_a_native_map_sends_the_operators_dwell_and_sweeps():
     assert kwargs["collection_mode"] == "Sweep"
     # Total collection, recorded rather than obeyed: 7 x 16 x 2 ms.
     assert kwargs["eds_dwell"] == pytest.approx(0.224)
+
+
+# --- Where the map was taken -----------------------------------------------
+
+
+def test_the_region_survives_the_wire_and_the_rotation():
+    """A map must record where in its survey it came from.
+
+    The server computes the region, sends it to FEMTUS and logs it; before
+    this it returned none of that, so a completed archive held the survey and
+    the cube with no way to relate them.
+    """
+    from nimbus.microscopes.jeol import F200Microscope
+
+    rows, cols, channels = 4, 4, 8
+    survey = np.zeros((128, 128))
+
+    def identify(msg):
+        return {"model": "f200", "capabilities": {
+            "eds": True, "eds_inserted": True,
+            "external_scan_controller": True}}
+
+    def handler(msg):
+        return (
+            np.zeros((rows, cols, channels)), 5.0, 0.0, survey, 1e-9, "completed",
+            (56, 60, 4, 4),
+        )
+
+    client = F200Microscope(InProcessTransport(
+        {"acquire_eds_map": handler, "identify": identify}))
+    m = client.acquire_eds_map(
+        scan_shape=(rows, cols), eds_dwell=1.0, haadf_dwell=1e-5,
+        haadf_shape=(128, 128),
+    )
+    assert m.region_px is not None, "the region was dropped"
+    left, top, w, h = m.region_px
+    assert (w, h) == (4, 4)
+    # Inside the survey, and consistent with whatever rotation was applied.
+    assert 0 <= left and left + w <= m.haadf.image.shape[1]
+    assert 0 <= top and top + h <= m.haadf.image.shape[0]
+
+
+def test_a_server_without_the_region_warns_rather_than_inventing_one():
+    """The two halves are updated by hand, separately, and drift."""
+    from nimbus.microscopes.jeol import F200Microscope
+
+    def identify(msg):
+        return {"model": "f200", "capabilities": {
+            "eds": True, "eds_inserted": True,
+            "external_scan_controller": True}}
+
+    def handler(msg):
+        return (np.zeros((2, 2, 4)), 5.0, 0.0, np.zeros((16, 16)), 1e-9,
+                "completed")
+
+    client = F200Microscope(InProcessTransport(
+        {"acquire_eds_map": handler, "identify": identify}))
+    with pytest.warns(RuntimeWarning, match="region"):
+        m = client.acquire_eds_map(
+            scan_shape=(2, 2), eds_dwell=1.0, haadf_dwell=1e-5,
+            haadf_shape=(16, 16),
+        )
+    assert m.region_px is None, "invented a region it was not told"

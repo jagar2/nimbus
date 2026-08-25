@@ -98,3 +98,30 @@ def pixel_to_normalised(
         normalised_axis(col_orig, cols_orig),
         normalised_axis(row_orig, rows_orig),
     )
+
+
+def rotate_region_px(
+    region: tuple[int, int, int, int],
+    survey_shape: tuple[int, int],
+    rot90_k: int,
+) -> tuple[int, int, int, int]:
+    """Carry a ``(left, top, width, height)`` box through ``np.rot90``.
+
+    An EDS map's region is expressed in the *raw* survey's pixels, but the
+    companion HAADF is rotated by ``rot90_k`` before anyone sees it. Drawing
+    the raw box on the rotated image puts it somewhere else entirely — and it
+    would look plausible, which is the dangerous part.
+
+    ``survey_shape`` is the raw ``(rows, cols)``, before rotation.
+    """
+    left, top, width, height = (int(v) for v in region)
+    rows, cols = int(survey_shape[0]), int(survey_shape[1])
+    k = int(rot90_k) % 4
+    if k == 0:
+        return left, top, width, height
+    if k == 1:
+        # np.rot90(m)[i, j] == m[j, cols - 1 - i]: a column becomes a row.
+        return top, cols - left - width, height, width
+    if k == 2:
+        return cols - left - width, rows - top - height, width, height
+    return rows - top - height, left, height, width
