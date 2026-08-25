@@ -207,6 +207,7 @@ class JEOLMicroscopeBase:
         collection_mode: str = "Sweep",
         sweep_count: int = 1,
         dwell_time_raw: int | None = None,
+        dwell_per_pixel: float | None = None,
     ) -> EDSMap:
         """A spectrum image rastered by the external scan controller.
 
@@ -225,6 +226,13 @@ class JEOLMicroscopeBase:
         calibration is its own and the map's positions are its grid, not
         metres; fabricating metre coordinates from the TEM raster's scale would
         register the map to the wrong field.
+
+        ``dwell_per_pixel`` is **seconds**, converted on the server. It is the
+        operator's number and it bypasses the budget-to-sweeps conversion, so
+        ``sweep_count`` passes over the grid at exactly that dwell.
+        ``eds_dwell`` is then only the resulting total, recorded rather than
+        obeyed. ``dwell_time_raw`` remains the verbatim escape hatch for
+        settling what FEMTUS counts DwellTime in.
         """
         self.require_capability("eds", "EDS mapping")
         self.require_capability("eds_inserted", "EDS mapping")
@@ -239,6 +247,7 @@ class JEOLMicroscopeBase:
             collection_mode=collection_mode,
             sweep_count=sweep_count,
             dwell_time_raw=dwell_time_raw,
+            dwell_per_pixel_s=dwell_per_pixel,
         )
         if data is None:
             raise RuntimeError(

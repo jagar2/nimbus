@@ -1758,19 +1758,33 @@ class JEOLControl:
             # dividing the request by the dwell asked for a thousand sweeps and
             # six minutes when five seconds was meant.
             dwell_time = int(self._EDS_DWELL_PER_POINT_US)
+            # DIVIDE BY WHAT A SWEEP COSTS *HERE*, NOT BY THE OVERHEAD.
+            #
+            # A sweep visits every point in the region, so it costs its startup
+            # overhead once plus the dwell at each point. Dividing a budget by
+            # the overhead alone is the same overhead-vs-per-point confusion
+            # that once turned a 26-second map into a 6.4-hour wait — fixed
+            # then in the waiting, left here in the asking. For a 256-point map
+            # at 5 ms the two differ by about 3.8x, so a 30-second request
+            # scheduled nearly two minutes of work.
+            cost_per_sweep = (
+                self._seconds_per_sweep()
+                + max(int(points_per_sweep), 1) * dwell_time / self._EDS_DWELL_PER_SECOND
+            )
             sweeps = max(
                 int(sweep_count),
-                int(round(float(dwell_s) / self._seconds_per_sweep())),
+                int(round(float(dwell_s) / cost_per_sweep)),
+                1,
             )
             # No count prediction. Counts per sweep depend on the specimen and
             # the beam, not the instrument — the 6.3 this used to quote came
             # from Au on carbon, and printing it for any other sample would be
             # inventing an expectation.
             print(
-                "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us "
-                "(at up to %.2fs per sweep)"
+                "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us over %d "
+                "point(s) (at up to %.2fs per sweep)"
                 % (label, float(dwell_s), sweeps, dwell_time,
-                   self._seconds_per_sweep())
+                   max(int(points_per_sweep), 1), cost_per_sweep)
             )
 
         if dwell_time > self._EDS_DWELL_CEILING_US:
@@ -1839,7 +1853,8 @@ class JEOLControl:
         ending = self._wait_for_eds(
             femtus, eds, dwell_s, sweeps=sweeps,
             points=max(int(points_per_sweep), 1),
-            dwell_per_point_s=dwell_time / 1e6,
+            dwell_per_point_s=dwell_time / self._EDS_DWELL_PER_SECOND,
+            mode=collection_mode,
         )
         result = eds.acquisition.get_acquisition_result(acquisition_id)
         counts, descriptor = self._spectrum_from_result(
@@ -1904,7 +1919,7 @@ class JEOLControl:
     _EDS_DWELL_CEILING_US = 5000
 
     def _wait_for_eds(self, femtus, eds, dwell_s, sweeps=1, points=1,
-                      dwell_per_point_s=0.0):
+                      dwell_per_point_s=0.0, mode="Sweep"):
         """Wait for the acquisition to finish its sweeps.
 
         Returns ``"completed"`` or ``"stopped"``.
@@ -1956,11 +1971,33 @@ class JEOLControl:
                 return "completed"
             time.sleep(self._EDS_POLL_INTERVAL_S)
 
+        # SweepCount is the diagnostic, so say it rather than leaving it to be
+        # picked out of the status dump. A run that asked for many sweeps and
+        # reports one has not been sweeping at all, which is a different fault
+        # from a run that swept and ran out of time.
+        done = last.get("SweepCount")
         print(
-            "[WARN] EDS still running after %.0fs for %d sweeps (last status "
-            "%r); stopping it and keeping what it collected"
-            % (hard_limit, sweeps, last)
+            "[WARN] EDS still running after %.0fs for %d requested sweeps "
+            "(instrument reports SweepCount=%r; last status %r); stopping it "
+            "and keeping what it collected"
+            % (hard_limit, sweeps, done, last)
         )
+        if str(mode) == "Sweep" and isinstance(done, int) and 0 < done < sweeps:
+            print(
+                "[WARN] %d of %d sweeps in %.0fs. If SweepCount is stuck at 1 "
+                "the instrument is not in Sweep mode, whatever was asked for, "
+                "and the sweep arithmetic above describes nothing."
+                % (done, sweeps, hard_limit)
+            )
+            # Learn from this one too. Recording only on the completion path
+            # meant an acquisition that always timed out could never correct
+            # the estimate that was timing it out. Guarded on Sweep mode: a
+            # LiveTime run sits at SweepCount 1 for its whole duration and
+            # would poison the bound with a per-sweep cost of the entire wait.
+            self._note_sweep_cost(
+                done,
+                hard_limit - done * max(points, 1) * dwell_per_point_s,
+            )
         femtus.acquisition.stop()
         self._settle_after_stop(femtus)
         self._report_eds_timing(femtus, eds, "stopped", started_at, dwell_s)
@@ -2329,7 +2366,8 @@ class JEOLControl:
 
     def acquire_eds_map(self, scan_shape, eds_dwell_s, haadf_dwell_us,
                         haadf_shape, collection_mode="Sweep", sweep_count=1,
-                        dwell_time_raw=None, region=None):
+                        dwell_time_raw=None, region=None,
+                        dwell_per_pixel_s=None):
         """A spectrum image, rastered by FEMTUS rather than point by point.
 
         **Rewritten 2026-08-21.** The previous version had the same defects as
@@ -2357,15 +2395,68 @@ class JEOLControl:
         rows, cols = int(scan_shape[0]), int(scan_shape[1])
         survey_rows, survey_cols = int(haadf_shape[0]), int(haadf_shape[1])
 
+        # A dwell given in seconds is converted HERE, through the one constant
+        # that records what FEMTUS counts DwellTime in. The client sends
+        # seconds precisely so that this open question has a single home:
+        # if the operator's millisecond reading turns out to be right, this
+        # file changes and nothing else does.
+        if dwell_per_pixel_s is not None and dwell_time_raw is None:
+            dwell_time_raw = int(
+                round(float(dwell_per_pixel_s) * self._EDS_DWELL_PER_SECOND)
+            )
+            print(
+                "[INFO] eds map: %.4gs per pixel -> DwellTime %d, %d sweep(s) "
+                "over %d pixels = %.1fs of collection"
+                % (float(dwell_per_pixel_s), dwell_time_raw, int(sweep_count),
+                   rows * cols,
+                   int(sweep_count) * rows * cols * float(dwell_per_pixel_s))
+            )
+
+        # THE SETTINGS MODE AND THE PAYLOAD MODE MUST AGREE.
+        #
+        # This asked for "LiveTime" here and sent Mode="Sweep" in the payload,
+        # and the instrument honoured *this* one. The evidence is unambiguous:
+        # a run that requested 15 sweeps reported ``SweepCount: 1`` after
+        # ``ElapsedSeconds: 152.5`` and was still running. It was never
+        # sweeping, so Count was read as a live-time target and every sweep
+        # calculation described a quantity the hardware was not using.
+        #
+        # There is no read-back that can confirm which mode FEMTUS actually
+        # applied (get_settings reports the UI's conditions, not ours), so the
+        # only defence is to send one mode from one place.
         settings = eds.acquisition.set_acquisition_settings(
             {
-                "CollectionMode": "LiveTime",
+                "CollectionMode": collection_mode,
                 "EDSOutput": "DataCube",
                 "SpectrumEnergyRange": 2048,
                 "EnableCubeExport": True,
             }
         )
         print("[INFO] eds map settings applied: %r" % (settings,))
+
+        # UNCONFIRMED: whether DataCube export requires LiveTime.
+        #
+        # "LiveTime" was hardcoded here from the beginning and nothing records
+        # why. If cube export only works in that mode, this returns something
+        # other than what was asked for, or the cube comes back empty — and
+        # then the timing model has to be rewritten in live-time terms rather
+        # than sweeps. Compared out loud so the next run answers it instead of
+        # leaving it to be inferred from a shape.
+        applied = (settings or {}).get("CollectionMode")
+        if applied is not None and str(applied) != str(collection_mode):
+            print(
+                "[WARN] asked for CollectionMode=%r and the EDS subsystem "
+                "reports %r. It did not take. If the cube is empty or the "
+                "sweeps do not advance, DataCube export likely requires %r, "
+                "and the map's timing must be expressed as a live time rather "
+                "than as sweeps."
+                % (collection_mode, applied, applied)
+            )
+        else:
+            print(
+                "[INFO] eds map collection mode: %r (settings agree with the "
+                "acquisition payload)" % (collection_mode,)
+            )
 
         try:
             print("[INFO] eds detector status: %r"
@@ -2538,6 +2629,7 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("collection_mode", "Sweep"),
             msg.get("sweep_count", 1),
             msg.get("dwell_time_raw"),
+            dwell_per_pixel_s=msg.get("dwell_per_pixel_s"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "acquire_haadf_mdp":

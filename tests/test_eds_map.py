@@ -12,6 +12,7 @@ off-hardware (Windows/TIA only), same as every other server method.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from nimbus.experiments.eds_map import run_eds_map
 from nimbus.microscopes.capabilities import EDSMapper
@@ -169,7 +170,9 @@ def test_run_eds_map_dispatches_to_both_mechanisms():
         sample_id="fkf-test-20260808-01",
         method="native",
         scan_shape=(3, 4),
-        eds_dwell=1.0,
+        # A map takes a dwell and a pass count, not a budget.
+        eds_dwell_per_pixel=5e-3,
+        sweeps=10,
         haadf_dwell=1e-5,
         haadf_shape=(16, 16),
     )
@@ -183,3 +186,96 @@ def test_run_eds_map_rejects_bad_method():
     mic = MockMicroscope(rng=np.random.default_rng(0))
     with pytest.raises(ValueError):
         run_eds_map(mic, sample_id="fkf-test-20260808-01", method="bogus")
+
+
+def test_tfs_refuses_multiple_sweeps_rather_than_dropping_them():
+    """TIA makes one pass; asking for more must fail, not quietly under-collect.
+
+    A cube with a tenth of the requested statistics looks exactly like a
+    correct one, which is why this refuses at the point of asking.
+    """
+
+    class _ThemisLike(TFSMicroscopeBase):
+        HAADF_ROT90_K = 0
+
+    client = _ThemisLike(InProcessTransport({}))
+    with pytest.raises(NotImplementedError, match="one pass"):
+        client.acquire_eds_map(
+            scan_shape=(2, 2),
+            eds_dwell=1.0,
+            haadf_dwell=1e-5,
+            haadf_shape=(8, 8),
+            sweep_count=10,
+        )
+
+
+def test_tfs_takes_dwell_per_pixel_as_its_own_dwell():
+    """The two names mean the same thing on TIA, so the explicit one wins."""
+
+    class _ThemisLike(TFSMicroscopeBase):
+        HAADF_ROT90_K = 0
+
+    seen = {}
+
+    def handler(msg):
+        seen.update(msg)
+        return (
+            np.zeros((2, 2, 4)), 5.0, np.zeros((8, 8)), 1e-9, "m",
+            np.zeros((2, 2, 2)),
+        )
+
+    client = _ThemisLike(InProcessTransport({"eds_map": handler}))
+    client.acquire_eds_map(
+        scan_shape=(2, 2),
+        eds_dwell=1.0,
+        haadf_dwell=1e-5,
+        haadf_shape=(8, 8),
+        dwell_per_pixel=3e-3,
+    )
+    assert seen["eds_dwell"] == 3e-3
+
+
+def test_a_native_map_refuses_a_time_budget():
+    """Rejected, not ignored.
+
+    ``eds_dwell`` sized a native map by being divided into sweeps, and that
+    arithmetic is gone. Silently dropping it would leave a caller asking for
+    30 seconds and getting whatever the defaults imply — the same shape of
+    failure as a parameter that is accepted and never sent.
+    """
+    import pytest
+
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    with pytest.raises(TypeError, match="eds_dwell_per_pixel"):
+        run_eds_map(
+            mic,
+            sample_id="fkf-test-20260808-01",
+            method="native",
+            scan_shape=(3, 4),
+            eds_dwell=30.0,
+        )
+
+
+def test_a_native_map_sends_the_operators_dwell_and_sweeps():
+    """The two numbers reach the microscope unmodified.
+
+    The point of the change: no budget conversion stands between what the
+    operator asked for and what the instrument is told.
+    """
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    run_eds_map(
+        mic,
+        sample_id="fkf-test-20260808-01",
+        method="native",
+        scan_shape=(4, 4),
+        eds_dwell_per_pixel=2e-3,
+        sweeps=7,
+        haadf_dwell=1e-5,
+        haadf_shape=(16, 16),
+    )
+    kwargs = next(kw for name, kw in mic.calls if name == "acquire_eds_map")
+    assert kwargs["dwell_per_pixel"] == 2e-3
+    assert kwargs["sweep_count"] == 7
+    assert kwargs["collection_mode"] == "Sweep"
+    # Total collection, recorded rather than obeyed: 7 x 16 x 2 ms.
+    assert kwargs["eds_dwell"] == pytest.approx(0.224)
