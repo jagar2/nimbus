@@ -1279,12 +1279,23 @@ class JEOLControl:
     _EDS_MAP_DWELL_PER_SECOND = 1e3   # the same unit; kept for the map's messages
 
     #: Wall clock to place and settle the beam at one map pixel, on top of its
-    #: dwell. From the same probe: 0.846 s/pixel measured at a 0.5 s dwell.
+    #: dwell. **A bound, and revised down 2026-08-25.**
     #:
-    #: This dominates a map. 256 pixels cost ~90s of positioning however short
-    #: the dwell, which is why a map's cost is points x (overhead + dwell) and
-    #: not one overhead per sweep.
-    _EDS_MAP_SECONDS_PER_POINT = 0.35
+    #: First taken as 0.35 s, from a probe that reached "13 of 64 pixels" in
+    #: 11 s. That probe counted pixels *carrying counts*, not pixels visited,
+    #: and a completed map shows 63 of 256 pixels legitimately collecting
+    #: nothing — so it undercounted the visited pixels and the per-pixel cost
+    #: came out several times too high.
+    #:
+    #: A whole 16x16 map at a 0.09 s dwell then finished in 37.6 s including
+    #: its survey and archive, which puts the real figure near 0.03 s. Kept at
+    #: 0.05 because this sizes a stall limit: too generous only means waiting
+    #: longer on a run that has genuinely hung, while too tight kills a good
+    #: one.
+    #:
+    #: A map still pays this at every point rather than once per sweep, which
+    #: is the part that was right.
+    _EDS_MAP_SECONDS_PER_POINT = 0.05
 
     #: UNRESOLVED: point EDS contradicts the millisecond reading.
     #:
