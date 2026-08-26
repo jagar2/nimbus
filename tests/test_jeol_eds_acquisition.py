@@ -453,7 +453,7 @@ def test_the_result_is_fetched_by_the_acquisition_id(monkeypatch):
     assert eds.result_id == "acq-uuid"
 
 
-def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
+def test_a_requested_time_is_sent_as_a_duration(monkeypatch):
     """Measured on the F200, by parameter scan:
 
         dwell 5000, 10 sweeps  ->  66 counts in  4.4 s of acquisition
@@ -477,7 +477,10 @@ def test_a_requested_time_is_a_wall_clock_budget_in_sweeps(monkeypatch):
 
     conditions = femtus.started["Conditions"]
     assert conditions["DwellTime"] == 90, "the ceiling, not the old 5000"
-    assert conditions["CollectionMode"]["Count"] == 83, "45 s at 0.54 s each"
+    # A duration is now sent AS a duration: Count is seconds and the
+    # instrument keeps the time, so no estimate of sweep cost is involved.
+    assert conditions["CollectionMode"]["Mode"] == "Time"
+    assert conditions["CollectionMode"]["Count"] == 45, "45 s, verbatim"
 
 
 def test_a_map_budget_counts_the_dwell_at_every_point(monkeypatch):
@@ -547,13 +550,18 @@ def test_an_explicit_sweep_count_is_a_floor_not_a_cap(monkeypatch):
     assert femtus.started["Conditions"]["CollectionMode"]["Count"] == 250
 
 
-def test_sweep_not_endless(monkeypatch):
+def test_not_endless(monkeypatch):
     """The vendor's own stop() says an Endless acquisition does not complete
-    until stopped, which for an unattended run means never."""
+    until stopped, which for an unattended run means never.
+
+    A duration now goes as Mode="Time", which self-terminates — established on
+    the instrument: requests of 2, 5 and 10 ran 16.38, 19.34 and 24.27 s, a
+    slope of 0.986 s per unit. Either mode is fine; Endless is not.
+    """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     _acquire(_control(eds, femtus), eds, femtus, monkeypatch=monkeypatch)
 
-    assert femtus.started["Conditions"]["CollectionMode"]["Mode"] == "Sweep"
+    assert femtus.started["Conditions"]["CollectionMode"]["Mode"] in ("Sweep", "Time")
 
 
 def test_spectrum_output_not_datacube(monkeypatch):
@@ -1081,14 +1089,12 @@ def test_a_dwell_above_the_ceiling_warns_but_does_not_refuse(monkeypatch):
     assert list(counts) == [1, 2, 3, 4], "refused instead of warning"
 
 
-def test_an_untimed_instrument_says_the_sweep_count_is_a_guess(capsys, monkeypatch):
-    """What a sweep costs is a property of the machine attached.
+def test_a_point_budget_no_longer_guesses_at_all(capsys, monkeypatch):
+    """The estimate is gone from the point path, not merely improved.
 
-    Deadtime, readout and scan generator all differ by vendor, so the seed is
-    an arbitrary starting point and not a fact about any instrument — it was
-    fitted to the F200 three times in one session, each time silently deciding
-    how much a budget collected. The first budgeted acquisition on a fresh
-    server now says it is guessing and names the deterministic alternative.
+    It was seeded at 2.0 s, then 0.65, then 0.15, against a measured 0.027 s —
+    wrong by up to two orders of magnitude, and a 30 s request collected for
+    3.4 s. Asking the instrument to keep the time removes the question.
     """
     eds, femtus = _FakeEDS(), _FakeFemtus()
     control = _control(eds, femtus)
@@ -1097,9 +1103,9 @@ def test_an_untimed_instrument_says_the_sweep_count_is_a_guess(capsys, monkeypat
     _acquire(control, eds, femtus, dwell=45.0, monkeypatch=monkeypatch)
 
     out = capsys.readouterr().out
-    assert "has not been timed yet" in out
-    assert "GUESS" in out
-    assert "explicit sweep count" in out
+    assert "Mode='Time'" in out
+    assert "nothing here estimates what a sweep costs" in out
+    assert "GUESS" not in out, "a point budget must not guess"
 
 
 def test_a_timed_instrument_does_not_warn(capsys, monkeypatch):

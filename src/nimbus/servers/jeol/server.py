@@ -1849,53 +1849,69 @@ class JEOLControl:
             # dividing the request by the dwell asked for a thousand sweeps and
             # six minutes when five seconds was meant.
             dwell_time = int(self._EDS_DWELL_PER_POINT_RAW)
-            # THIS INSTRUMENT HAS NOT NECESSARILY BEEN TIMED YET.
-            #
-            # The sweep count comes from what a sweep costs, and that is a
-            # property of the machine attached — deadtime, readout and scan
-            # generator all differ by vendor. It is MEASURED here as soon as
-            # one acquisition has run (_note_sweep_cost), and until then the
-            # seed is an arbitrary starting point rather than a fact about any
-            # instrument. Fitting it to the F200 three times in one session is
-            # what this comment exists to prevent.
-            #
-            # So the first budgeted acquisition on a fresh server says out
-            # loud that it is guessing, and the operator is pointed at the
-            # deterministic route instead of being left to notice.
             points = max(int(points_per_sweep), 1)
-            dwell_s_per_point = dwell_time / self._EDS_DWELL_PER_SECOND
-            cost_per_sweep = (
-                points * (self._seconds_per_point() + dwell_s_per_point)
-                if points > 1
-                else self._seconds_per_sweep() + dwell_s_per_point
-            )
-            sweeps = max(
-                int(sweep_count),
-                int(round(float(dwell_s) / cost_per_sweep)),
-                1,
-            )
-            # No count prediction. Counts per sweep depend on the specimen and
-            # the beam, not the instrument — the 6.3 this used to quote came
-            # from Au on carbon, and printing it for any other sample would be
-            # inventing an expectation.
-            if self._observed_seconds_per_point is None and points > 1 or (
-                self._observed_seconds_per_sweep is None and points <= 1
-            ):
+            if points == 1 and int(sweep_count) <= 1:
+                # A DURATION IS SENT AS A DURATION. No estimate involved.
+                #
+                # Only when no sweep count was asked for. A caller who names
+                # one is saying how the acquisition should be composed, and
+                # that has been a floor since it was added — overriding it
+                # with a duration would answer a different question.
+                #
+                # FEMTUS has a time-limited mode, established on the
+                # instrument 2026-08-26: Mode="Time" is a member, it
+                # self-terminates, and Count is SECONDS — three requests of
+                # 2, 5 and 10 ran for 16.38, 19.34 and 24.27 s, a slope of
+                # 0.986 s per unit on a fixed 14.4 s of setup.
+                #
+                # Everything below this used to divide the budget by an
+                # estimate of what one sweep costs. That estimate was wrong by
+                # up to two orders of magnitude on this instrument alone —
+                # seeded at 2.0 s and 0.65 s and 0.15 s against a measured
+                # 0.027 s — and a 30 s request collected for 3.4 s. Asking the
+                # instrument to keep time removes the estimate rather than
+                # improving it, and does so on any machine that has this mode.
+                collection_mode = "Time"
+                sweeps = max(int(round(float(dwell_s))), 1)
                 print(
-                    "[WARN] eds %s: this instrument has not been timed yet, so "
-                    "%d sweeps is a GUESS from an unmeasured starting point and "
-                    "may collect less than the %.1fs asked for. The next "
-                    "acquisition uses what this one measured. For a "
-                    "deterministic result pass an explicit sweep count instead "
-                    "of a duration."
-                    % (label, sweeps, float(dwell_s))
+                    "[INFO] eds %s: %.1fs budget -> Mode='Time' Count=%d "
+                    "(seconds, measured). The instrument keeps the time; "
+                    "nothing here estimates what a sweep costs."
+                    % (label, float(dwell_s), sweeps)
                 )
-            print(
-                "[INFO] eds %s: %.1fs budget -> %d sweeps x %d us over %d "
-                "point(s) (at up to %.2fs per sweep)"
-                % (label, float(dwell_s), sweeps, dwell_time,
-                   max(int(points_per_sweep), 1), cost_per_sweep)
-            )
+            else:
+                # A MAP still goes by sweeps. Whether Time means a total across
+                # the grid or a duration at every pixel is untested, and the
+                # difference is 256x — so the mode that is understood is used
+                # until the other one has been measured too.
+                dwell_s_per_point = dwell_time / self._EDS_DWELL_PER_SECOND
+                cost_per_sweep = points * (
+                    self._seconds_per_point() + dwell_s_per_point
+                )
+                if self._observed_seconds_per_point is None:
+                    print(
+                        "[WARN] eds %s: this instrument has not been timed in "
+                        "this geometry, so %d sweeps is a GUESS and may collect "
+                        "less than the %.1fs asked for. Pass an explicit sweep "
+                        "count for a deterministic map."
+                        % (label, max(int(round(float(dwell_s) / cost_per_sweep)), 1),
+                           float(dwell_s))
+                    )
+                sweeps = max(
+                    int(sweep_count),
+                    int(round(float(dwell_s) / cost_per_sweep)),
+                    1,
+                )
+                # No count prediction. Counts per sweep depend on the
+                # specimen and the beam, not the instrument — the 6.3 this
+                # used to quote came from Au on carbon, and printing it for
+                # any other sample would be inventing an expectation.
+                print(
+                    "[INFO] eds %s: %.1fs budget -> %d sweeps x %d over %d "
+                    "point(s) (at up to %.2fs per sweep)"
+                    % (label, float(dwell_s), sweeps, dwell_time,
+                       points, cost_per_sweep)
+                )
 
         if dwell_time > self._EDS_DWELL_CEILING:
             # WARNED HERE, REFUSED AT THE SECONDS BOUNDARY.
@@ -2144,26 +2160,28 @@ class JEOLControl:
         import time
 
         started_at = time.monotonic()
-        # A sweep costs its OVERHEAD ONCE, plus the dwell at every point it
-        # visits. Multiplying the overhead by the point count — which this did
-        # briefly — turned a 26-second map into a 6.4-hour wait, because the
-        # measured 0.45 s is what a sweep costs to *start*, not what each point
-        # costs.
-        if points > 1:
+        if str(mode) == "Time":
+            # In Time mode ``sweeps`` is a DURATION IN SECONDS, not a count,
+            # so costing it per sweep would be nonsense. The instrument keeps
+            # the time; this only has to outlast it.
+            per_sweep = 1.0
+            expected_s = float(sweeps) + self._EDS_SETUP_BOUND_S
+        elif points > 1:
             # A MAP PAYS ITS OVERHEAD AT EVERY POINT, NOT ONCE PER SWEEP.
             #
-            # Measured 2026-08-25: 0.846 s/pixel at a 0.5 s dwell, so ~0.35 s
-            # goes on placing and settling the beam at each pixel. For 256
-            # pixels that is 90 s of positioning per sweep whatever the dwell,
-            # and it swamps everything else. The one-overhead-per-sweep model
-            # came from point spectra, where there is only one point and the
+            # Measured 2026-08-25: ~0.02 s a pixel goes on placing and settling
+            # the beam, so 256 pixels cost several seconds of positioning per
+            # sweep whatever the dwell. The one-overhead-per-sweep model came
+            # from point spectra, where there is a single point and the
             # distinction cannot show up.
-            per_sweep = max(points, 1) * (
+            per_sweep = points * (
                 self._seconds_per_point(bound=True) + dwell_per_point_s
             )
+            expected_s = max(sweeps, 1) * per_sweep
         else:
+            # A single point: the overhead is paid once per sweep.
             per_sweep = self._seconds_per_sweep(bound=True) + dwell_per_point_s
-        expected_s = max(sweeps, 1) * per_sweep
+            expected_s = max(sweeps, 1) * per_sweep
         hard_limit = expected_s * self._EDS_REALTIME_FACTOR + self._EDS_POLL_GRACE_S
         if timeout_s is not None:
             # AN EXPLICIT BUDGET OVERRIDES THE MODEL.
@@ -2268,6 +2286,16 @@ class JEOLControl:
 
     #: Multiple of the expected sweep time to allow before calling it stalled.
     _EDS_REALTIME_FACTOR = 3.0
+
+    #: Allowance for FEMTUS to set an acquisition up and tear it down, on top
+    #: of the collection itself. **A stall bound only**, never a term in how
+    #: much is collected, so being far too generous costs nothing on a healthy
+    #: instrument while being tight would truncate a good acquisition.
+    #:
+    #: The F200 showed a remarkably constant 14.4 s (14.38, 14.34, 14.27 for
+    #: requests of 2, 5 and 10 s). This is deliberately several times that,
+    #: because it is a bound and another instrument's setup is its own.
+    _EDS_SETUP_BOUND_S = 60.0
 
     def _settle_after_stop(self, femtus):
         """Let the service finalise before the result is asked for.

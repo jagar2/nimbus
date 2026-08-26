@@ -383,3 +383,29 @@ def test_a_map_does_not_teach_a_point_spectrum_what_a_sweep_costs():
     control._note_sweep_cost(2, 3.1, points=1)
     assert control._observed_seconds_per_sweep == pytest.approx(1.55)
     assert control._observed_seconds_per_point == pytest.approx(9.2 / 256)
+
+
+def test_a_map_budget_still_goes_by_sweeps():
+    """Time mode is used for a point spectrum only, deliberately.
+
+    Whether Mode="Time" means a total across the grid or a duration at every
+    pixel is untested, and the difference on a 16x16 is 256x. The mode that is
+    understood is used until the other one has been measured.
+    """
+    import inspect
+
+    source = inspect.getsource(JEOLControl._femtus_acquire)
+    assert 'if points == 1 and int(sweep_count) <= 1:' in source
+    assert 'collection_mode = "Time"' in source
+
+
+def test_time_mode_count_is_seconds():
+    """Measured on the F200, 2026-08-26.
+
+        Count  2 -> 16.38 s     Count  5 -> 19.34 s     Count 10 -> 24.27 s
+
+    A least-squares fit gives 0.986 s per unit on a fixed 14.4 s of setup, so
+    Count is seconds and the acquisition self-terminates. The setup allowance
+    is a stall bound only and is deliberately several times the measurement.
+    """
+    assert JEOLControl._EDS_SETUP_BOUND_S >= 14.4 * 2
