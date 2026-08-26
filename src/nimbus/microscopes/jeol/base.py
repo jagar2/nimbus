@@ -182,6 +182,37 @@ class JEOLMicroscopeBase:
         """See :func:`nimbus.microscopes.capabilities.require_capability`."""
         require_capability(self, name, what_for)
 
+    def _refuse_unsettable(self, dispersion_index, spot_size) -> None:
+        """Refuse an EDS setting this server does not apply.
+
+        The JEOL server accepts ``dispersion_index`` and ``spot_size`` and
+        never references either — they are sent, dropped, and the acquisition
+        proceeds on whatever FEMTUS was left configured with. An operator who
+        changed one would see no error and no effect, which is the failure
+        this whole path has spent a session removing.
+
+        Refused rather than warned, because an unattended run cannot read a
+        warning and a spectrum taken at the wrong dispersion is not
+        distinguishable afterwards from one taken at the right one.
+
+        **This says nimbus does not set them, not that the instrument cannot.**
+        Whether PyJEM exposes a setter has not been established; until it has,
+        the honest instruction is to set them in FEMTUS.
+        """
+        for name, value, default in (
+            ("dispersion_index", dispersion_index, self.DEFAULT_DISPERSION_INDEX),
+            ("spot_size", spot_size, self.DEFAULT_STEM_SPOT_SIZE),
+        ):
+            if value is not None and int(value) != int(default):
+                raise ValueError(
+                    f"{name}={value!r} cannot be applied on this instrument: "
+                    f"the JEOL server accepts it and never sends it, so the "
+                    f"acquisition would run at whatever FEMTUS is configured "
+                    f"with ({name} {default}) while the archive claimed "
+                    f"{value}. Set it in FEMTUS instead, or pass "
+                    f"{name}={default} to accept the configured value."
+                )
+
     def acquire_eds_map(
         self,
         scan_shape: tuple[int, int],
@@ -223,6 +254,7 @@ class JEOLMicroscopeBase:
         obeyed. ``dwell_time_raw`` remains the verbatim escape hatch for
         settling what FEMTUS counts DwellTime in.
         """
+        self._refuse_unsettable(dispersion_index, spot_size)
         self.require_capability("eds", "EDS mapping")
         self.require_capability("eds_inserted", "EDS mapping")
         self.require_capability("external_scan_controller", "EDS mapping")
@@ -815,6 +847,7 @@ class JEOLMicroscopeBase:
         """
         # Asked before the beam is taken. FEMTUS refuses a start with "EDS
         # detector is not ready" only after a survey has been rastered.
+        self._refuse_unsettable(dispersion_index, spot_size)
         self.require_capability("eds", "point EDS")
         self.require_capability("eds_inserted", "point EDS")
         self.require_capability("external_scan_controller", "point EDS")

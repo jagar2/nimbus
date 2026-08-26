@@ -604,3 +604,30 @@ def test_where_the_vendors_differ_it_refuses_rather_than_substitutes(tmp_path):
     run_eds_map(jeol, eds_settings_mode="RealTime", **common)   # FEMTUS only
     with pytest.raises(TypeError):
         run_eds_map(tfs, eds_settings_mode="RealTime", **common)
+
+
+def test_jeol_refuses_an_eds_setting_it_would_silently_drop():
+    """The JEOL server accepts dispersion_index and never sends it.
+
+    An operator changing it would see no error and no effect, and the archive
+    would record a value the acquisition never used. Refused rather than
+    warned: an unattended run cannot read a warning, and a spectrum taken at
+    the wrong dispersion is indistinguishable afterwards from a right one.
+    """
+    from nimbus.microscopes.jeol import F200Microscope
+
+    class Cap(InProcessTransport):
+        def send(self, msg):
+            return {"reply_message": "ok", "reply_data": None}
+
+    client = F200Microscope(Cap({}), verify_gun=False)
+
+    with pytest.raises(ValueError, match="cannot be applied"):
+        client.acquire_eds_map(
+            scan_shape=(2, 2), eds_dwell=1.0, haadf_dwell=1e-5,
+            haadf_shape=(16, 16), dispersion_index=13,
+        )
+    with pytest.raises(ValueError, match="cannot be applied"):
+        client.acquire_eds_with_survey(
+            (0.0, 0.0), dwell=1.0, spot_size=7,
+        )
