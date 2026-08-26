@@ -314,3 +314,181 @@ def test_preview_markers_land_where_they_are_asked_to():
         assert abs((ys.min() + ys.max()) / 2 - 64) <= 1
         assert abs((xs.min() + xs.max()) / 2 - 64) <= 1
         assert not ((ys == 64) & (xs == 64)).any(), "marker covers its target"
+
+
+# --- catalog deposition ----------------------------------------------------
+
+
+def _deposit_fixture(tmp_path):
+    """A completed run on disk, ready to deposit."""
+    import numpy as np
+
+    from nimbus.experiments.single_frame import run_single_frame
+    from nimbus.microscopes.mock import MockMicroscope
+
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    run_single_frame(
+        mic, sample_id="fkf-test-20260808-01", shape=(16, 16), dwell=1e-5,
+        data_root=tmp_path,
+    )
+    return next((tmp_path / "fkf-test-20260808-01").iterdir())
+
+
+def test_no_catalog_configured_means_no_deposit_and_no_error(tmp_path, monkeypatch):
+    """A lab without a catalog must not be asked about one.
+
+    Every existing test runs in this state, and so does every run at a site
+    that has not stood an instance up.
+    """
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.runs.storage import deposit_run
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    directory = _deposit_fixture(tmp_path)
+
+    assert deposit_run(directory, sample_id="fkf-test-20260808-01", run_id="r") is None
+
+
+def test_a_failing_catalog_cannot_destroy_a_run(tmp_path):
+    """The archive is already on disk when deposition runs.
+
+    A network blip, an expired token or a catalog in maintenance must not turn
+    a completed acquisition into a failed one — so the failure is reported and
+    recorded, and the files stay exactly where they are.
+    """
+    import warnings
+
+    from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME, deposit_run
+
+    class _Broken:
+        def upsert(self, record):
+            raise RuntimeError("catalog unreachable")
+
+    directory = _deposit_fixture(tmp_path)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        outcome = deposit_run(
+            directory, sample_id="fkf-test-20260808-01", run_id="r",
+            backend=_Broken(),
+        )
+
+    assert outcome["identifier"] is None
+    assert "catalog unreachable" in outcome["error"]
+    assert any("nimbus deposit" in str(w.message) for w in caught), (
+        "the warning must name the retry command"
+    )
+    # The acquisition survived intact.
+    assert (directory / ARCHIVE_NAME).exists()
+    assert (directory / MANIFEST_NAME).exists()
+
+
+def test_a_successful_deposit_is_recorded_in_the_manifest(tmp_path):
+    """So a sweep can find the runs that never made it in."""
+    import json
+
+    from nimbus.catalog import MemoryCatalog
+    from nimbus.runs.storage import MANIFEST_NAME, deposit_run
+
+    directory = _deposit_fixture(tmp_path)
+    catalog = MemoryCatalog()
+    outcome = deposit_run(
+        directory, sample_id="fkf-test-20260808-01", run_id="r",
+        backend=catalog,
+    )
+
+    assert outcome["error"] is None
+    assert outcome["identifier"].startswith("fkf-test-20260808-01")
+    # The archive went with it, not only the metadata.
+    assert catalog.attachments and catalog.attachments[0]["path"].endswith(".nxs")
+    manifest = json.loads((directory / MANIFEST_NAME).read_text())
+    assert "deposit" not in manifest, "this ran outside the run, so no manifest yet"
+
+
+def test_a_run_deposits_end_to_end_when_a_catalog_is_configured(tmp_path, monkeypatch):
+    """The loop, closed: acquire, archive, deposit, with nothing retyped.
+
+    This is the claim the paper cannot be submitted without — everything else
+    produces a very good archive writer. Asserted against the backend seam
+    rather than a live instance, which is what the contract suite is for.
+    """
+    import json
+
+    import numpy as np
+
+    from nimbus.catalog import MemoryCatalog
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.experiments.single_frame import run_single_frame
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.runs import storage
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    catalog = MemoryCatalog()
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+
+    real_deposit = storage.deposit_run
+    monkeypatch.setattr(
+        storage, "deposit_run",
+        lambda directory, **kw: real_deposit(directory, backend=catalog, **kw),
+    )
+
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    run_single_frame(
+        mic, sample_id="fkf-test-20260808-01", shape=(16, 16), dwell=1e-5,
+        data_root=tmp_path,
+    )
+
+    assert len(catalog.records) == 1, "the run did not deposit"
+    identifier = next(iter(catalog.records))
+    assert identifier.startswith("fkf-test-20260808-01")
+
+    # The metadata came from the tree that was actually written, so it carries
+    # the concept bindings that make it readable elsewhere.
+    record = catalog.records[identifier]
+    assert any("term_iri" in v for v in record.extras.values() if isinstance(v, dict))
+
+    directory = next((tmp_path / "fkf-test-20260808-01").iterdir())
+    manifest = json.loads((directory / MANIFEST_NAME).read_text())
+    assert manifest["deposit"] == {"identifier": identifier, "error": None}
+
+
+def test_deposit_command_refuses_an_incomplete_run(tmp_path, monkeypatch, capsys):
+    """A partial acquisition deposited as complete misrepresents what happened,
+    and nothing downstream could tell. Refused, not warned."""
+    import json
+
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.runs.storage import MANIFEST_NAME
+    from nimbus.tools.deposit import main
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    directory = _deposit_fixture(tmp_path)
+
+    manifest_path = directory / MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text())
+    manifest["complete"] = False
+    manifest_path.write_text(json.dumps(manifest))
+
+    assert main([str(directory)]) == 1
+    assert "did not complete" in capsys.readouterr().out
+
+
+def test_deposit_command_refuses_a_directory_that_is_not_a_run(tmp_path, capsys):
+    """Pointing it at the data root instead of one run is the obvious slip."""
+    from nimbus.tools.deposit import main
+
+    assert main([str(tmp_path)]) == 2
+    assert "does not look like a run directory" in capsys.readouterr().out
+
+
+def test_deposit_command_says_so_when_no_catalog_is_configured(
+    tmp_path, monkeypatch, capsys
+):
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.tools.deposit import main
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    directory = _deposit_fixture(tmp_path)
+
+    assert main([str(directory)]) == 2
+    assert "No catalog is configured" in capsys.readouterr().out
