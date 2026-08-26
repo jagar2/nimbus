@@ -20,7 +20,7 @@ from nimbus.catalog import (
     record_from_tree,
     term_iri_for,
 )
-from nimbus.metadata.conventions import KADI_IDENTIFIER_MAX_LEN
+from nimbus.metadata.conventions import CATALOG_IDENTIFIER_MAX_LEN
 from nimbus.metadata.sample import StaticSampleSource
 from nimbus.metadata.snapshot import acquisition_snapshot
 from nimbus.microscopes.mock import MockMicroscope
@@ -121,7 +121,7 @@ def test_runs_in_the_same_minute_do_not_collide():
 def test_identifiers_fit_the_backend_limit():
     long_sample = "fkf-steel-20261231-99-g2-l1"
     identifier = make_identifier(long_sample, "run-20260810T142550-9f2c1a")
-    assert len(identifier) <= KADI_IDENTIFIER_MAX_LEN
+    assert len(identifier) <= CATALOG_IDENTIFIER_MAX_LEN
 
 
 def test_the_sample_id_is_never_mangled():

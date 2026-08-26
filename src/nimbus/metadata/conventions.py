@@ -77,7 +77,7 @@ from typing import Final
 
 #: Short, stable code for the institute or facility operating this instance.
 #: Institute-level rather than group or project: those get renamed and
-#: reorganised, institutes do not. Must satisfy Kadi's identifier rule.
+#: reorganised, institutes do not. Must satisfy the identifier policy below.
 INSTITUTE_CODE: Final[str] = "fkf"  # Max Planck Institute for Solid State Research
 
 #: Controlled vocabulary for the material token, validated at acquisition time
@@ -124,19 +124,19 @@ UNVERIFIED: Final[str] = "UNVERIFIED"
 # ``preparation_date`` regardless.
 #
 # Two hard external constraints, both verified 2026-08-08:
-#   * Kadi4Mat identifiers match ``^[a-z0-9-_]+$`` and are capped at 50 chars.
-#     Phase 5 derives the Kadi record identifier from this string, so it must
-#     satisfy that regex directly — no lossy normalisation, no collision risk.
+#   * The catalog identifier policy below: ``^[a-z0-9-_]+$``, capped at 50.
+#     The record identifier is derived from this string, so it must satisfy
+#     that rule directly — no lossy normalisation, no collision risk.
 #   * NXem ``identifier_sample`` is NX_CHAR with a free-form ``@type``; we set
 #     ``@type="local"``. It is *not* a human-readable alias — that is ``name``.
 
 # (INSTITUTE_CODE and MATERIAL_VOCABULARY are defined in the SITE
 # CONFIGURATION block at the top of this module.)
 
-#: Budget, not Kadi's limit. Kadi allows 50; Phase 5 appends a run suffix to
-#: build the record identifier, so the sample part must leave room:
+#: Budget, not the cap itself. The policy allows 50; a run suffix is appended
+#: to build the record identifier, so the sample part must leave room:
 #:
-#:     50 (Kadi cap) - 18 (run suffix, e.g. "-r20260810t143022") = 32
+#:     50 (identifier cap) - 18 (run suffix, e.g. "-r20260810t143022") = 32
 #:
 #: Set to 24 initially, which was wrong: it rejected legitimate nested
 #: sub-samples such as ``fkf-tio2-20260808-01-g2-l1`` (a lamella cut from a
@@ -144,16 +144,29 @@ UNVERIFIED: Final[str] = "UNVERIFIED"
 #: the conventions test rather than by an archive a year from now.
 SAMPLE_ID_MAX_LEN: Final[int] = 32
 
-#: Characters Phase 5 must leave itself for the run part of a record
-#: identifier. Kept explicit so the two numbers cannot drift apart.
+#: Characters reserved for the run part of a record identifier. Kept explicit
+#: so the two numbers cannot drift apart.
 RUN_SUFFIX_BUDGET: Final[int] = 18
 
-#: Kadi4Mat's own rule, reproduced exactly (verified against
-#: ``kadi.lib.validation.validate_identifier``, 2026-08-08).
-_KADI_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-_]+$")
+#: THE IDENTIFIER POLICY. Deliberately conservative, and deliberately not
+#: named after any one catalog.
+#:
+#: A sample id is the most permanent thing this package mints: it is the join
+#: key, it names directories under ``NIMBUS_DATA_ROOT``, and it is written into
+#: ``identifier_sample`` in every archive. Ids already minted cannot be
+#: retrofitted, so the rule is set at roughly the intersection of what
+#: electronic lab notebooks accept rather than at what any single one allows.
+#:
+#: The values come from Kadi4Mat — ``^[a-z0-9-_]+$``, capped at 50, verified
+#: against ``kadi.lib.validation.validate_identifier`` on 2026-08-08 — because
+#: it is the catalog in front of us and its rule is tighter than most. **That
+#: is the provenance of the numbers, not their owner.** An id valid here is
+#: very likely valid in whatever the lab migrates to; the reverse would not
+#: hold if this had been loosened to suit one system.
+_CATALOG_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-_]+$")
 
-#: Kadi4Mat's hard cap on an identifier. Ours, plus RUN_SUFFIX_BUDGET, must fit.
-KADI_IDENTIFIER_MAX_LEN: Final[int] = 50
+#: Cap on a full record identifier. Ours, plus RUN_SUFFIX_BUDGET, must fit.
+CATALOG_IDENTIFIER_MAX_LEN: Final[int] = 50
 
 #: Structural rule: institute-material-yyyymmdd-nn, plus optional suffixes.
 _SAMPLE_ID_RE: Final[re.Pattern[str]] = re.compile(
@@ -176,23 +189,24 @@ NO_PARENT: Final[str] = "None"
 def validate_sample_id(sample_id: str) -> None:
     """Raise ``ValueError`` unless *sample_id* satisfies every constraint.
 
-    Checked in this order so the error names the most specific problem:
-    Kadi's character rule, the length budget, the structural format, then the
-    material vocabulary.
+    Checked in this order so the error names the most specific problem: the
+    catalog identifier policy, the length budget, the structural format, then
+    the material vocabulary.
     """
     if not isinstance(sample_id, str) or not sample_id:
         raise ValueError("sample_id must be a non-empty string")
 
-    if not _KADI_IDENTIFIER_RE.match(sample_id):
+    if not _CATALOG_IDENTIFIER_RE.match(sample_id):
         raise ValueError(
-            f"sample_id {sample_id!r} is not a valid Kadi identifier: valid are "
-            "lower case alphanumeric characters, hyphens and underscores"
+            f"sample_id {sample_id!r} is not a valid catalog identifier: valid "
+            "are lower case alphanumeric characters, hyphens and underscores"
         )
 
     if len(sample_id) > SAMPLE_ID_MAX_LEN:
         raise ValueError(
             f"sample_id {sample_id!r} is {len(sample_id)} characters; the budget "
-            f"is {SAMPLE_ID_MAX_LEN} so a run suffix still fits Kadi's 50-char cap"
+            f"is {SAMPLE_ID_MAX_LEN} so a run suffix still fits the "
+            f"{CATALOG_IDENTIFIER_MAX_LEN}-char identifier cap"
         )
 
     match = _SAMPLE_ID_RE.match(sample_id)
@@ -477,11 +491,12 @@ def _check_site_configuration() -> None:
 
     Runs at import rather than at first acquisition on purpose: someone
     deploying at a new institute finds out immediately, not after a run has
-    produced identifiers Kadi will later refuse.
+    produced identifiers the catalog will later refuse.
     """
-    if not _KADI_IDENTIFIER_RE.match(INSTITUTE_CODE):
+    if not _CATALOG_IDENTIFIER_RE.match(INSTITUTE_CODE):
         raise ValueError(
-            f"INSTITUTE_CODE {INSTITUTE_CODE!r} is not a valid Kadi identifier: "
+            f"INSTITUTE_CODE {INSTITUTE_CODE!r} is not a valid catalog "
+            "identifier: "
             "valid are lower case alphanumeric characters, hyphens and "
             "underscores. See the SITE CONFIGURATION block in "
             f"{__name__}."
@@ -498,7 +513,7 @@ def _check_site_configuration() -> None:
             f"SITE CONFIGURATION block in {__name__}."
         )
     for material in MATERIAL_VOCABULARY:
-        if not _KADI_IDENTIFIER_RE.match(material) or "-" in material:
+        if not _CATALOG_IDENTIFIER_RE.match(material) or "-" in material:
             raise ValueError(
                 f"material {material!r} in MATERIAL_VOCABULARY must be lower "
                 "case alphanumeric with no hyphen."
