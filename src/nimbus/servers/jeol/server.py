@@ -2198,24 +2198,38 @@ class JEOLControl:
                 % (float(timeout_s), hard_limit)
             )
             hard_limit = float(timeout_s)
-        print(
-            "[INFO] EDS: %d sweeps over %d point(s), up to %.2fs each; "
-            "abandoning as stalled after %.0fs. Completion is the instrument "
-            "saying so, not this clock."
-            % (sweeps, points, per_sweep, hard_limit)
-        )
+        if str(mode) == "Time":
+            print(
+                "[INFO] EDS: %ds of collection over %d point(s), kept by the "
+                "instrument; abandoning as stalled after %.0fs. Completion is "
+                "the instrument saying so, not this clock."
+                % (sweeps, points, hard_limit)
+            )
+        else:
+            print(
+                "[INFO] EDS: %d sweeps over %d point(s), up to %.2fs each; "
+                "abandoning as stalled after %.0fs. Completion is the "
+                "instrument saying so, not this clock."
+                % (sweeps, points, per_sweep, hard_limit)
+            )
 
         last = {}
         while time.monotonic() - started_at < hard_limit:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
             if not status.get("AcquisitionRunning"):
-                self._note_sweep_cost(
-                    sweeps,
-                    time.monotonic() - started_at
-                    - sweeps * max(points, 1) * dwell_per_point_s,
-                    points=points,
-                )
+                # NOT IN TIME MODE. ``sweeps`` is a duration in seconds
+                # there, and dividing the wall clock by it recorded "2.362s
+                # per sweep" from a ten-second acquisition — a number with no
+                # sweep behind it, which then bounded every later sweep-mode
+                # run on that server.
+                if str(mode) != "Time":
+                    self._note_sweep_cost(
+                        sweeps,
+                        time.monotonic() - started_at
+                        - sweeps * max(points, 1) * dwell_per_point_s,
+                        points=points,
+                    )
                 elapsed = time.monotonic() - started_at
                 # A BUDGET THAT WAS NOT SPENT IS A RESULT, NOT A SUCCESS.
                 #

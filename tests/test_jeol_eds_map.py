@@ -409,3 +409,28 @@ def test_time_mode_count_is_seconds():
     is a stall bound only and is deliberately several times the measurement.
     """
     assert JEOLControl._EDS_SETUP_BOUND_S >= 14.4 * 2
+
+
+def test_time_mode_never_teaches_a_sweep_cost():
+    """In Time mode ``sweeps`` is a duration, not a count.
+
+    A ten-second acquisition recorded "2.362s per sweep" — 23.6 s divided by
+    10 seconds misread as 10 sweeps — and that figure then bounded every later
+    sweep-mode run on the same server.
+    """
+    import inspect
+
+    source = inspect.getsource(JEOLControl._wait_for_eds)
+    guard = source.index('if str(mode) != "Time":')
+    record = source.index("self._note_sweep_cost(")
+    assert guard < record, "a duration can still be recorded as a sweep count"
+    # ...and the guard must be the thing immediately protecting it.
+    assert record - guard < 400
+
+
+def test_time_mode_reports_seconds_not_sweeps():
+    """The log said "10 sweeps" for a ten-second acquisition."""
+    import inspect
+
+    source = inspect.getsource(JEOLControl._wait_for_eds)
+    assert "s of collection over" in source
