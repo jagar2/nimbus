@@ -311,3 +311,68 @@ def test_a_deposit_survives_a_parent_that_is_not_there_yet(backend):
     stored = backend.get(record.identifier)
     assert stored is not None, "the deposit was lost over a missing link"
     assert stored.identifier == record.identifier
+
+
+# --- the first-contact check ------------------------------------------------
+
+
+def test_check_catalog_reports_a_backend_that_duplicates(monkeypatch, capsys):
+    """The script's own logic, against a manager that misbehaves.
+
+    Its purpose is to test the real service, so it cannot be proven here — but
+    a checker that stays silent when an assumption fails is worse than none,
+    and that much IS testable. This models the worst case: get-or-create that
+    quietly returns a fresh record each time, which would duplicate every
+    repackaged run while looking entirely successful.
+    """
+    from nimbus.catalog.config import HOST_ENV_VAR, PAT_ENV_VAR
+    from nimbus.tools import check_catalog
+
+    from .fake_kadi import FakeRecord
+
+    class _Duplicating(FakeKadiManager):
+        """Never returns the same record twice."""
+
+        def __init__(self):
+            super().__init__()
+            self._served = 0
+
+        def record(self, identifier=None, create=False, **kwargs):
+            if identifier is None or (not create and identifier not in self.records):
+                return None
+            self._served += 1
+            fresh = FakeRecord(identifier)
+            fresh.id = self._served
+            self.records[identifier] = fresh
+            return fresh
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(PAT_ENV_VAR, "not-a-real-token")
+    manager = _Duplicating()
+    monkeypatch.setattr(
+        "nimbus.catalog.backends.kadi.KadiCatalog.manager",
+        property(lambda self: manager),
+    )
+
+    assert check_catalog.main(["--write", "--keep"]) == 1
+    out = capsys.readouterr().out
+    assert "DIFFERENT record" in out, "a duplicating backend was not reported"
+    assert "did NOT hold" in out
+
+
+def test_check_catalog_passes_against_a_conforming_manager(monkeypatch, capsys):
+    """And stays quiet when every assumption holds, or it is noise."""
+    from nimbus.catalog.config import HOST_ENV_VAR, PAT_ENV_VAR
+    from nimbus.tools import check_catalog
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(PAT_ENV_VAR, "not-a-real-token")
+
+    manager = FakeKadiManager()
+    monkeypatch.setattr(
+        "nimbus.catalog.backends.kadi.KadiCatalog.manager",
+        property(lambda self: manager),
+    )
+
+    assert check_catalog.main(["--write", "--keep"]) == 0
+    assert "Every assumption held" in capsys.readouterr().out
