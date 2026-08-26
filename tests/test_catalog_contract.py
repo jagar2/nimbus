@@ -18,15 +18,20 @@ tends to describe whatever the second implementation happened to need.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
 from nimbus.catalog import (
     CatalogBackend,
+    CatalogConfig,
     CatalogRecord,
+    KadiCatalog,
     MemoryCatalog,
     record_from_tree,
 )
+from .fake_kadi import FakeKadiManager
 from nimbus.metadata.sample import StaticSampleSource
 from nimbus.metadata.snapshot import acquisition_snapshot
 from nimbus.microscopes.mock import MockMicroscope
@@ -34,15 +39,22 @@ from nimbus.nxem import build_nxem_tree
 
 SAMPLE = "fkf-tio2-20260808-01"
 
-#: Every backend that claims to satisfy the protocol. A new ELN goes here and
-#: gets the whole suite; if it cannot be constructed without a live instance,
-#: give it a fixture that skips rather than dropping it from the list.
-BACKENDS = [MemoryCatalog]
+#: Every backend that claims to satisfy the protocol, as **factories** — a
+#: real one needs configuration and a client, which a bare class cannot carry.
+#: A new ELN goes here and gets the whole suite; if it cannot be constructed
+#: without a live instance, give it a factory that skips rather than dropping
+#: it from the list.
+BACKENDS = {
+    "MemoryCatalog": MemoryCatalog,
+    "KadiCatalog": lambda: KadiCatalog(
+        CatalogConfig(host="https://kadi.invalid"), manager=FakeKadiManager()
+    ),
+}
 
 
-@pytest.fixture(params=BACKENDS, ids=lambda b: b.__name__)
+@pytest.fixture(params=list(BACKENDS), ids=list(BACKENDS))
 def backend(request):
-    return request.param()
+    return BACKENDS[request.param]()
 
 
 def _tree():
@@ -162,15 +174,31 @@ def test_a_round_trip_preserves_units_and_concept_iris(backend):
     assert with_unit and with_iri
 
     for key, value in record.extras.items():
+        # Every key survives, always. That is what distinguishes "recorded and
+        # absent" from "never considered", and the honest-nulls discipline
+        # depends on the difference.
+        assert key in stored.extras, f"{key} vanished in the round trip"
+
+        if value.get("value") is None:
+            # Kadi drops nulls: {"value": None} comes back as {}. The key is
+            # still there, so nothing is misrepresented — a field recorded with
+            # no value reads as a field with no value. Pinned because it is a
+            # real property of the conversion rather than an accident, and a
+            # future backend that dropped the KEY would be lossy.
+            continue
         assert stored.extras[key] == value, f"{key} did not survive the round trip"
 
 
 def test_a_round_trip_preserves_links_and_tags(backend):
-    record = _record(parent_id="fkf-tio2-20260808-01")
+    # The parent is deposited first. A provenance edge needs both ends to
+    # exist — Kadi's link_record takes a record object, not a name — and a
+    # sample record is registered before the runs that reference it.
+    backend.upsert(_record(run_id=None))
+    record = _record(parent_id=SAMPLE)
     backend.upsert(record)
     stored = backend.get(record.identifier)
 
-    assert ("parent", "fkf-tio2-20260808-01") in stored.links
+    assert ("parent", SAMPLE) in stored.links
     assert set(record.tags) <= set(stored.tags)
 
 
@@ -200,11 +228,13 @@ def test_a_written_edge_can_be_read_back(backend):
     protocol for exactly this reason: without a read path, ``link`` could be
     ``pass`` and nothing outside could tell.
     """
-    record = _record()
+    record = _record(run_id="run-child")
+    other = _record(run_id="run-other")
     backend.upsert(record)
-    backend.link(record.identifier, "fkf-tio2-20260808-02", "derived-from")
+    backend.upsert(other)
+    backend.link(record.identifier, other.identifier, "derived-from")
 
-    assert ("derived-from", "fkf-tio2-20260808-02") in backend.relations(
+    assert ("derived-from", other.identifier) in backend.relations(
         record.identifier
     )
     assert backend.relations("no-such-record-20260101-99") == []
@@ -216,13 +246,14 @@ def test_link_is_idempotent(backend):
     Provenance is read by following relations; a duplicated edge turns one
     parent into two and silently changes what the graph says.
     """
-    record = _record(parent_id="fkf-tio2-20260808-01")
+    backend.upsert(_record(run_id=None))
+    record = _record(parent_id=SAMPLE)
     backend.upsert(record)
-    backend.link(record.identifier, "fkf-tio2-20260808-01", "parent")
-    backend.link(record.identifier, "fkf-tio2-20260808-01", "parent")
+    backend.link(record.identifier, SAMPLE, "parent")
+    backend.link(record.identifier, SAMPLE, "parent")
 
     edges = backend.relations(record.identifier)
-    assert edges.count(("parent", "fkf-tio2-20260808-01")) == 1
+    assert edges.count(("parent", SAMPLE)) == 1
 
 
 # --- attach ---------------------------------------------------------------
@@ -261,3 +292,22 @@ def test_attaching_to_an_unknown_record_is_not_silent(backend, tmp_path):
     # Accepted — then the record it names must not have quietly come into
     # existence, because an attachment does not create a record.
     assert backend.get("no-such-record-20260101-99") is None
+
+
+def test_a_deposit_survives_a_parent_that_is_not_there_yet(backend):
+    """A missing link target must not cost the acquisition.
+
+    The parent of a run is its sample record, which a human registers in the
+    ELN and which may simply not be there. Losing an edge is bad; losing a
+    completed acquisition because an edge could not be drawn is worse — and
+    the edge can be added by re-depositing, because upsert is idempotent.
+    """
+    record = _record(parent_id="fkf-tio2-20990101-99")
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        backend.upsert(record)
+
+    stored = backend.get(record.identifier)
+    assert stored is not None, "the deposit was lost over a missing link"
+    assert stored.identifier == record.identifier

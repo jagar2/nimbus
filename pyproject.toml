@@ -51,6 +51,11 @@ analysis = [
     "opencv-python>=4.8",
 ]
 companion = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+
+# Catalog deposition. Optional for the same reason as the others: a
+# microscope PC writes archives and never deposits, and may not be a
+# machine you can pip-install onto freely.
+catalog = ["kadi-apy>=0.51"]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
 # NeXus/NXem writing and validation.
