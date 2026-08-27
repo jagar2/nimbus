@@ -28,7 +28,10 @@ from ...microscopes.capabilities import (
     EDSSpectrometer,
     STEMImager,
 )
-from ...microscopes.geometry import pixel_to_beam_position_m
+from ...microscopes.geometry import (
+    pixel_to_beam_position_m,
+    pixel_to_normalised,
+)
 from ...microscopes.types import (
     DiffractionFrame,
     EDSSpectrum,
@@ -280,6 +283,20 @@ def run_particle_loop(
 
     if run_eds and not isinstance(microscope, EDSSpectrometer):
         raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
+
+    # Whether this instrument's EDS runs on its own scan controller. The same
+    # probe run_point_eds uses: an instrument offering acquire_eds_with_survey
+    # positions EDS in a normalised field rather than in metres.
+    #
+    # **This relies on the two rasters covering the same field of view**, which
+    # is confirmed on the F200 — the TEM raster and the MDP show the same area
+    # at the same magnification. pixel_to_normalised is purely positional and
+    # uses no pixel size, so a particle 25% across the survey is 25% across the
+    # MDP's field whatever either calibration says. If a future instrument
+    # rasters a different area with each controller, this breaks and the
+    # survey has to come from the controller that positions the beam, the way
+    # verify-targeting does it.
+    external_scan = run_eds and hasattr(microscope, "acquire_eds_with_survey")
     if run_eds and eds_dwell is None:
         raise TypeError(
             "particle_loop needs eds_dwell — seconds of EDS at each particle. "
@@ -367,8 +384,23 @@ def run_particle_loop(
 
                 eds: Optional[EDSSpectrum] = None
                 if run_eds:
+                    # SAME SIGNATURE, DIFFERENT UNITS. ``acquire_eds`` takes
+                    # metres on TFS and a **fraction of the scan field** on
+                    # JEOL, whose EDS is driven by a separate controller with
+                    # no pixel calibration of its own.
+                    #
+                    # This loop sent metres to both. A particle at 1.6e-7 m
+                    # read as a fraction of [-1, 1] is indistinguishable from
+                    # zero, so every spectrum came from the centre of the
+                    # field — ten particles, ten identical positions, and
+                    # nothing to report a problem. run_point_eds already
+                    # refuses that mistake; this had no such guard.
                     eds = microscope.acquire_eds(  # type: ignore[union-attr]
-                        beam_position=(beam_x_m, beam_y_m),
+                        beam_position=(
+                            pixel_to_normalised((y, x), shape, rot90_k)
+                            if external_scan
+                            else (beam_x_m, beam_y_m)
+                        ),
                         dwell=eds_dwell,
                         dispersion_index=dispersion_index,
                         spot_size=spot_size,
@@ -404,6 +436,16 @@ def run_particle_loop(
                     parameters={
                         "particle_index": i,
                         "beam_position_m": (beam_x_m, beam_y_m),
+                        # What the EDS was actually given, when that is not
+                        # metres. Recorded rather than left implicit: the same
+                        # physical point has two representations here, and a
+                        # reader should not have to know which vendor this was
+                        # to work out what was sent.
+                        "beam_fraction": (
+                            pixel_to_normalised((y, x), shape, rot90_k)
+                            if external_scan
+                            else None
+                        ),
                         "pixel_position": (int(y), int(x)),
                         "survey_dwell_s": survey_dwell,
                         "haadf_dwell_s": per_particle_haadf_dwell,

@@ -795,11 +795,16 @@ class JEOLMicroscopeBase:
         the image matters, which is anywhere the spectrum's position has to be
         defensible later.
 
-        ``dispersion_ev`` and ``offset_ev`` come back ``None``: PyJEM exposes no
-        eV-per-channel or offset anywhere, so it has to come from the EDS vendor
-        software or a measured calibration against known lines. Emitting a
-        fabricated dispersion would put a plausible, wrong energy axis on every
-        spectrum, which no downstream consumer could detect.
+        ``dispersion_ev`` and ``offset_ev`` are **real** as of 2026-08-26. This
+        said PyJEM exposed no eV-per-channel anywhere, which was an absence of
+        evidence written down as evidence of absence — the search had stopped at
+        the acquisition API. The calibration is on the worksheet, at
+        ``Clump.Information.MeasurementInformation.CalibrationCoefficients``:
+        10 eV per channel on the F200, read per acquisition rather than assumed.
+        Where an instrument genuinely reports none, these stay ``None`` and the
+        writer falls back to channel numbers, because a fabricated dispersion
+        would put a plausible, wrong energy axis on every spectrum that no
+        downstream consumer could detect.
         """
         spectrum, _survey = self.acquire_eds_with_survey(
             beam_position, dwell, dispersion_index, spot_size
