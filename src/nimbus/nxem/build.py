@@ -156,6 +156,15 @@ def _user_group(entry: Group, snapshot: dict[str, Any]) -> None:
     user = entry.group(USER_GROUP_NAME, "NXuser")
     user.field("name", operator["name"])
 
+    # NXem defines ``email`` on NXuser natively, so this needs no invention
+    # and reaches the catalog through extras_from_tree like everything else.
+    #
+    # It is also personal data, and every archive carrying it goes into the
+    # catalog. That is a decision for the lab rather than a default to slip
+    # in — it is written only when the operator supplied one.
+    if operator.get("email"):
+        user.field("email", operator["email"])
+
     orcid = operator.get("orcid")
     if orcid:
         scheme = "ORCID"

@@ -28,8 +28,13 @@ parameter.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import warnings
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 #: The person's name, as they would write it.
 OPERATOR_ENV_VAR = "NIMBUS_OPERATOR"
@@ -52,6 +57,152 @@ ORCID_ENV_VAR = "NIMBUS_OPERATOR_ORCID"
 #: installs are untouched.
 OPERATOR_ID_ENV_VAR = "NIMBUS_OPERATOR_ID"
 
+#: The lab's user registry. Defaults to ``users.json`` beside the material
+#: list, so a site that has set ``NIMBUS_MATERIALS_FILE`` needs no further
+#: configuration — but it is its own variable, so the two are not welded
+#: together and a site can put them in different places.
+USERS_FILE_ENV_VAR = "NIMBUS_USERS_FILE"
+
+#: Where the current session lives. Per machine, which on a shared account is
+#: exactly right: it describes who is at *this* control PC now, not who exists.
+#: Follows the ``~/.nimbus/`` convention the companion already uses.
+SESSION_PATH = Path.home() / ".nimbus" / "session.json"
+
+#: Fields a registry entry carries. ``email`` is required because it is the
+#: genuinely unique one — two people share a name, and initials collide.
+USER_FIELDS = ("name", "email", "orcid")
+
+_WALLTIME_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?$", re.I)
+
+
+def parse_walltime(text: str) -> timedelta:
+    """``4h``, ``90m``, ``2h30m`` -> a duration.
+
+    Required rather than defaulted, at the operator's request and for the
+    reason HPC schedulers require it: a booking nobody stated is one nobody
+    thought about, and the default would quietly become "forever".
+    """
+    cleaned = (text or "").strip().lower()
+    match = _WALLTIME_RE.match(cleaned)
+    if not cleaned or not match or not any(match.groups()):
+        raise ValueError(
+            f"walltime {text!r} is not a duration. Use hours, minutes or "
+            "both: walltime=4h, walltime=90m, walltime=2h30m"
+        )
+    hours, minutes = (int(g) if g else 0 for g in match.groups())
+    total = timedelta(hours=hours, minutes=minutes)
+    if total <= timedelta(0):
+        raise ValueError("walltime must be greater than zero")
+    return total
+
+
+def normalise_username(name: str) -> str:
+    """Lower-cased and validated, because it becomes a directory name.
+
+    Case-insensitive so ``TPM`` and ``tpm`` are one person rather than two
+    folders. Checked against the identifier rule the sample id and institute
+    code use, so a username that could not be a path fails here with a message
+    about the username.
+    """
+    from .conventions import _CATALOG_IDENTIFIER_RE
+
+    token = (name or "").strip().lower()
+    if not token:
+        raise ValueError("username must not be empty")
+    if not _CATALOG_IDENTIFIER_RE.match(token):
+        raise ValueError(
+            f"username {name!r} is not usable: valid are lower case "
+            "alphanumeric characters, hyphens and underscores. It names the "
+            "folder every run of yours lands in."
+        )
+    return token
+
+
+def users_path() -> Path | None:
+    """Where the registry lives, or ``None`` if no site is configured."""
+    explicit = (os.environ.get(USERS_FILE_ENV_VAR) or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+
+    from .conventions import MATERIALS_FILE_ENV_VAR
+
+    materials = (os.environ.get(MATERIALS_FILE_ENV_VAR) or "").strip()
+    if materials:
+        return Path(materials).expanduser().parent / "users.json"
+    return None
+
+
+def read_users() -> dict[str, dict[str, Any]]:
+    """The registry, or empty when there is no file yet.
+
+    A missing file is not an error here, unlike the material list: the first
+    ``nimbus login`` at a new site legitimately finds nothing and creates it.
+    """
+    path = users_path()
+    if path is None or not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_user(username: str, entry: dict[str, str]) -> Path:
+    """Add or replace one registry entry, returning where it was written."""
+    path = users_path()
+    if path is None:
+        raise RuntimeError(
+            f"No user registry configured. Set {USERS_FILE_ENV_VAR}, or "
+            "set the material file so it can sit beside that."
+        )
+    users = read_users()
+    users[username] = entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(users, indent=2, sort_keys=True), encoding="utf-8")
+    return path
+
+
+# --- the session ---------------------------------------------------------
+
+
+def start_session(username: str, walltime: timedelta) -> dict[str, Any]:
+    """Record who is at this machine, and for how long."""
+    session = {
+        "username": username,
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "walltime_s": int(walltime.total_seconds()),
+    }
+    SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SESSION_PATH.write_text(json.dumps(session, indent=2), encoding="utf-8")
+    return session
+
+
+def end_session() -> bool:
+    """Forget the current session. ``True`` if there was one."""
+    if SESSION_PATH.exists():
+        SESSION_PATH.unlink()
+        return True
+    return False
+
+
+def read_session() -> dict[str, Any] | None:
+    """The raw session, with ``expired`` and ``remaining_s`` filled in.
+
+    ``None`` when nobody has logged in. A corrupt file is treated the same
+    way rather than raising: a session is bookkeeping, and a malformed one
+    must not stop an acquisition.
+    """
+    if not SESSION_PATH.exists():
+        return None
+    try:
+        session = json.loads(SESSION_PATH.read_text(encoding="utf-8"))
+        started = datetime.fromisoformat(session["started_utc"])
+        walltime = int(session["walltime_s"])
+    except Exception:  # noqa: BLE001 - unreadable state is no state
+        return None
+
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    session["remaining_s"] = walltime - elapsed
+    session["expired"] = session["remaining_s"] <= 0
+    return session
+
 
 def operator_directory() -> str | None:
     """The operator's directory token, or ``None`` for the flat layout.
@@ -61,6 +212,15 @@ def operator_directory() -> str | None:
     about the token rather than later with one about a directory.
     """
     from .conventions import _CATALOG_IDENTIFIER_RE
+
+    # The session names the folder when there is one, so `nimbus login
+    # username=tpm` puts the data in tpm/ without a second variable to set.
+    # An expired session still names it: the run is happening on that booking
+    # even if attribution has lapsed, and moving the data somewhere else
+    # halfway through a session would be worse than a stale folder name.
+    session = read_session()
+    if session and session.get("username"):
+        return session["username"]
 
     token = (os.environ.get(OPERATOR_ID_ENV_VAR) or "").strip()
     if not token:
@@ -86,6 +246,47 @@ def reset_warning_state() -> None:
     """Forget that the warning was issued. For tests exercising both paths."""
     global _WARNED
     _WARNED = False
+
+
+def current_operator() -> dict[str, str] | None:
+    """Who is acquiring: the session if there is a live one, else the
+    environment, else nobody.
+
+    **An expired session is treated as logged out, not as a killed job.** That
+    is a deliberate departure from the HPC semantics this borrows from:
+    ``acquisition_metadata`` is called *per particle* in ``particle_loop`` and
+    per frame in a tilt series, so refusing on expiry would abort a six-hour
+    acquisition over a bookkeeping value. Losing attribution is bad; losing
+    the run is worse.
+
+    What walltime still buys is the thing it exists for — **the next person's
+    data is never attributed to the previous one.**
+    """
+    global _WARNED
+
+    session = read_session()
+    if session is not None and session.get("expired"):
+        if not _WARNED:
+            _WARNED = True
+            over = int(-session["remaining_s"] // 60)
+            warnings.warn(
+                f"the session for {session['username']!r} ended {over} minutes "
+                "ago, so this archive will not record who acquired it. Log in "
+                "again:\n\n    nimbus login username="
+                f"{session['username']} walltime=4h",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        session = None
+
+    if session is not None:
+        entry = read_users().get(session["username"])
+        if entry:
+            operator = {k: entry[k] for k in USER_FIELDS if entry.get(k)}
+            if operator.get("name"):
+                return operator
+
+    return operator_from_env()
 
 
 def operator_from_env() -> dict[str, str] | None:

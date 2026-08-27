@@ -282,19 +282,56 @@ def session_report() -> str:
 
     lines = ["", "session configuration"]
 
-    operator = (os.environ.get(OPERATOR_ENV_VAR) or "").strip()
+    # The session first, because that is what `nimbus login` sets and what an
+    # operator will have used. Env vars stay reported as the fallback they are.
+    from ..metadata.operator import read_session
+
+    session = read_session()
+    if session is not None:
+        from datetime import timedelta
+
+        left = int(session["remaining_s"])
+        state = (
+            f"EXPIRED {timedelta(seconds=-left)} ago — NOT recorded"
+            if left <= 0
+            else f"{timedelta(seconds=left)} left"
+        )
+        lines.append(f"  session    {session['username']}  ({state})")
+        if left <= 0:
+            lines.append(
+                f"             nimbus login username={session['username']} "
+                "walltime=4h"
+            )
+
+    # RESOLVED, not raw environment. The report has to say what will
+    # actually happen — an earlier version read the env var directly and
+    # announced "operator NOT SET" while a live session was supplying one,
+    # which is the sort of wrong reassurance a bring-up check exists to avoid.
+    from ..metadata.operator import current_operator, operator_directory
+
+    import warnings as _warnings
+
+    with _warnings.catch_warnings():
+        # Reporting must not consume the once-per-process warning that a real
+        # acquisition needs to emit.
+        _warnings.simplefilter("ignore")
+        operator = current_operator()
+        token = operator_directory()
+
     if operator:
-        orcid = (os.environ.get(ORCID_ENV_VAR) or "").strip()
-        suffix = f" ({orcid})" if orcid else f"  [no {ORCID_ENV_VAR}]"
-        lines.append(f"  operator   {operator}{suffix}")
+        detail = operator["name"]
+        if operator.get("email"):
+            detail += f"  {operator['email']}"
+        if operator.get("orcid"):
+            detail += f"  ORCID {operator['orcid']}"
+        lines.append(f"  operator   {detail}")
     else:
         lines.append(
-            f"  operator   NOT SET — archives will not say who acquired them\n"
-            f'             export {OPERATOR_ENV_VAR}="Your Name"'
+            "  operator   NOT SET — archives will not say who acquired them\n"
+            "             nimbus login username=<you> walltime=4h"
         )
 
     root = (os.environ.get(DATA_ROOT_ENV_VAR) or "").strip()
-    token = (os.environ.get(OPERATOR_ID_ENV_VAR) or "").strip()
     if root:
         where = f"{root}/{token}/..." if token else f"{root}/...  [shared]"
         lines.append(f"  data       {where}")

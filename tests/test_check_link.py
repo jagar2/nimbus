@@ -314,8 +314,12 @@ def test_session_report_names_everything_that_fails_silently(monkeypatch):
     assert "operator   NOT SET" in report
     assert "data       NOT SET" in report
     assert "the lab's list is NOT loaded" in report
-    # And each says how to fix itself.
-    for var in (OPERATOR_ENV_VAR, MATERIALS_FILE_ENV_VAR, DATA_ROOT_ENV_VAR):
+
+    # Each says how to fix itself. The operator's fix is `nimbus login`, not
+    # the environment variable: login is the path on a shared machine account,
+    # and the variable is the fallback it falls back to.
+    assert "nimbus login" in report
+    for var in (MATERIALS_FILE_ENV_VAR, DATA_ROOT_ENV_VAR):
         assert var in report
 
 
