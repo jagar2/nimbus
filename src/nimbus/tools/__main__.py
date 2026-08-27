@@ -55,6 +55,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.deposit",
         "deposit an archived run into the catalog",
     ),
+    "materials": (
+        "nimbus.tools.materials",
+        "list or extend the lab's material vocabulary",
+    ),
     "import-capture": (
         "nimbus.tools.import_capture",
         "replay an on-scope capture into an archive",

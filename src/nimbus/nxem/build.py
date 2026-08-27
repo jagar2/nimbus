@@ -23,6 +23,21 @@ import numpy as np
 
 from .tree import Group, collection, nxdata
 
+#: Name for the NXuser group. NXem declares ``name="userID"`` with
+#: ``nameType="partial"``, so the name is a pattern rather than a literal.
+#:
+#: **Checked against the validator, which turned out not to police it.**
+#: ``user1``, ``user_1``, ``userOperator`` and ``user`` all validate with no
+#: finding, so this is a choice rather than a requirement — ``user1`` because
+#: ``maxOccurs="unbounded"`` means a second operator would be ``user2``, and a
+#: numbered name says that where ``userOperator`` would not.
+#:
+#: Recorded because the expectation going in was that only one name would
+#: validate, on the ``AXISNAME_indices`` precedent. It was worth checking and
+#: the answer was the opposite; leaving the guess in the comment would have
+#: made a free choice look like a constraint.
+USER_GROUP_NAME = "user1"
+
 #: NXem requires these and nothing else can supply them. Named here so a
 #: missing one is a recognisable condition rather than a validator surprise.
 ELN_REQUIRED = ("atom_types", "preparation_date")
@@ -119,6 +134,37 @@ def _stage_group(parent: Group, snapshot: dict[str, Any]) -> None:
     stage.field("tilt1", position.get("alpha"), units="rad")
     stage.field("tilt2", position.get("beta"), units="rad")
     stage.field("rotation", 0.0, units="rad")
+
+
+def _user_group(entry: Group, snapshot: dict[str, Any]) -> None:
+    """Who acquired this, when anybody said.
+
+    **Created only when there is an operator.** NXem declares ``userID`` with
+    ``minOccurs="0"``, so an archive without one is valid, and an empty
+    ``NXuser`` would be a claim that somebody was recorded rather than a
+    silence. Same rule ``_instrument_group`` follows for ``optics``.
+
+    ``identifier_orcid`` needs no ``type_custom``: ORCID is in NeXus's own
+    registered enumeration, unlike the deliberately local sample scheme. The
+    conditional is shared with ``_sample_group`` rather than written twice, so
+    a change to that list cannot leave the two disagreeing.
+    """
+    operator = snapshot.get("operator")
+    if not operator or not operator.get("name"):
+        return
+
+    user = entry.group(USER_GROUP_NAME, "NXuser")
+    user.field("name", operator["name"])
+
+    orcid = operator.get("orcid")
+    if orcid:
+        scheme = "ORCID"
+        custom = (
+            {"type_custom": True}
+            if scheme not in _REGISTERED_IDENTIFIER_SCHEMES
+            else {}
+        )
+        user.field("identifier_orcid", orcid, type=scheme, **custom)
 
 
 def _sample_group(root: Group, snapshot: dict[str, Any]) -> Group:
@@ -227,6 +273,7 @@ def build_nxem_tree(
     if snapshot.get("note"):
         entry.field("experiment_description", snapshot["note"])
 
+    _user_group(entry, snapshot)
     _sample_group(entry, snapshot)
 
     measurement = entry.group("measurement", "NXem_measurement")

@@ -47,8 +47,11 @@ The only site-scoped values here are ``INSTITUTE_CODE`` and
 
 from __future__ import annotations
 
+import difflib
+import os
 import re
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Final
 
 # =========================================================================
@@ -80,12 +83,29 @@ from typing import Final
 #: reorganised, institutes do not. Must satisfy the identifier policy below.
 INSTITUTE_CODE: Final[str] = "fkf"  # Max Planck Institute for Solid State Research
 
-#: Controlled vocabulary for the material token, validated at acquisition time
-#: so a typo fails fast instead of silently minting a new material. Adding a
-#: material is a deliberate edit, which is the point — a free-form token drifts
-#: (tio2 / TiO2 / titania / tio2-anatase) and makes the archive un-greppable
-#: within a year. Grows with the lab's work; unrelated to which microscopes are
-#: installed.
+#: Environment variable naming the lab's material list.
+#:
+#: **The list lives in a file the lab owns, not in this module.** It used to
+#: live here, and this file is git-tracked: on an editable install adding a
+#: material left a dirty working tree that conflicted on every ``git pull``, or
+#: got committed and became everyone's, and two control PCs drifted apart
+#: silently. For a lab whose material list is effectively unbounded that is not
+#: a mechanism at all.
+#:
+#: Deliberately **not** derived from ``NIMBUS_DATA_ROOT``: that may be
+#: per-user, and the material list is an institute-level thing that must not
+#: fragment per person.
+#:
+#: One token per line; ``#`` comments and blank lines ignored. Managed with
+#: ``nimbus materials add``, which applies the same validation as this module.
+MATERIALS_FILE_ENV_VAR: Final[str] = "NIMBUS_MATERIALS_FILE"
+
+#: Seed list, used when no file is configured.
+#:
+#: What the vocabulary is *for* has not changed: a free-form token drifts
+#: (tio2 / titania / tio2anatase) and makes the archive un-greppable within a
+#: year, so an unregistered material is refused at acquisition time while a
+#: typo can still be fixed. Only where the list is stored has changed.
 MATERIAL_VOCABULARY: Final[frozenset[str]] = frozenset(
     {
         "tio2",
@@ -103,6 +123,75 @@ MATERIAL_VOCABULARY: Final[frozenset[str]] = frozenset(
         "test",  # for mock runs and test fixtures; never real data
     }
 )
+
+#: Cache for the loaded list. ``None`` means "not read yet" rather than
+#: "empty", so a genuinely empty file is distinguishable from an unread one.
+_MATERIALS_CACHE: frozenset[str] | None = None
+
+
+def reload_materials() -> None:
+    """Forget the cached list, so the next lookup re-reads the file.
+
+    For the CLI, which appends to the file in the same process it then reads
+    back, and for tests.
+    """
+    global _MATERIALS_CACHE
+    _MATERIALS_CACHE = None
+
+
+def materials() -> frozenset[str]:
+    """The material vocabulary in force.
+
+    Read through this rather than touching ``MATERIAL_VOCABULARY``, which is
+    only the seed. Cached because ``validate_sample_id`` is called on every
+    acquisition and a file read per call would be silly, and because a list of
+    a few thousand tokens is a set lookup either way.
+    """
+    global _MATERIALS_CACHE
+    if _MATERIALS_CACHE is not None:
+        return _MATERIALS_CACHE
+
+    path = os.environ.get(MATERIALS_FILE_ENV_VAR)
+    if not path:
+        _MATERIALS_CACHE = MATERIAL_VOCABULARY
+        return _MATERIALS_CACHE
+
+    _MATERIALS_CACHE = frozenset(read_materials_file(path))
+    return _MATERIALS_CACHE
+
+
+def read_materials_file(path: str | Path) -> list[str]:
+    """Tokens from a material list file, in file order.
+
+    A missing file is an error rather than an empty list: the variable was set
+    deliberately, so a typo in the path would otherwise look like a lab with no
+    materials and refuse every sample id with a confusing message.
+    """
+    target = Path(path).expanduser()
+    if not target.exists():
+        raise FileNotFoundError(
+            f"{MATERIALS_FILE_ENV_VAR} points at {target}, which does not "
+            "exist. Create it (one material per line) or unset the variable "
+            "to fall back to the built-in list."
+        )
+
+    tokens: list[str] = []
+    for number, raw in enumerate(
+        target.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw.split("#")[0].strip()
+        if not line:
+            continue
+        if not _CATALOG_IDENTIFIER_RE.match(line) or "-" in line:
+            raise ValueError(
+                f"{target}:{number}: material {line!r} must be lower case "
+                "alphanumeric with no hyphen. A hyphen would be ambiguous "
+                "with the field separator in "
+                "<institute>-<material>-<yyyymmdd>-<nn>."
+            )
+        tokens.append(line)
+    return tokens
+
 
 # ================== end of site configuration ============================
 
@@ -186,6 +275,36 @@ SAMPLE_ID_TYPE: Final[str] = "local"
 NO_PARENT: Final[str] = "None"
 
 
+def _near_materials(typed: str, known: frozenset[str]) -> list[str]:
+    """Registered materials a typo or an elaboration might have meant.
+
+    Two mechanisms, because they catch different mistakes and fuzzy matching
+    alone catches the less important one:
+
+    * **Affix** — ``tio2anatase`` starts with ``tio2``. This is the drift the
+      vocabulary exists to prevent, and its similarity ratio is 0.53, under
+      any cutoff loose enough to be useful elsewhere.
+    * **Fuzzy** — ``ti02`` with a zero for an o. A transcription slip rather
+      than an elaboration.
+
+    Neither fires for ``titania`` against ``tio2``, and that is correct: they
+    share almost no characters, and inventing a suggestion there would train
+    an operator to ignore the ones that are right.
+    """
+    ordered = sorted(known)
+    affix = [
+        name for name in ordered
+        if len(name) > 1 and (typed.startswith(name) or name.startswith(typed))
+    ]
+    fuzzy = difflib.get_close_matches(typed, ordered, n=3, cutoff=0.6)
+
+    seen: list[str] = []
+    for name in affix + fuzzy:
+        if name not in seen:
+            seen.append(name)
+    return seen[:3]
+
+
 def validate_sample_id(sample_id: str) -> None:
     """Raise ``ValueError`` unless *sample_id* satisfies every constraint.
 
@@ -218,11 +337,25 @@ def validate_sample_id(sample_id: str) -> None:
         )
 
     material = match.group("material")
-    if material not in MATERIAL_VOCABULARY:
+    known = materials()
+    if material not in known:
+        # NEAR MATCHES, NOT THE WHOLE LIST. This used to end with
+        # ``known materials: {sorted(...)}``, which is fine with eight entries
+        # and unusable with several thousand — and it is the message an
+        # operator reads mid-session.
+        #
+        # The suggestion is also where the anti-drift value actually lives at
+        # that scale: being told ``tio2`` exists at the moment you typed
+        # ``tio2anatase`` is the whole point of having a controlled list, and a
+        # dump of three thousand tokens conveys none of it.
+        close = _near_materials(material, known)
+        hint = f" Did you mean {', '.join(close)}?" if close else ""
         raise ValueError(
-            f"material {material!r} is not in MATERIAL_VOCABULARY. Add it to "
-            f"{__name__} deliberately rather than passing a free-form token; "
-            f"known materials: {sorted(MATERIAL_VOCABULARY)}"
+            f"material {material!r} is not registered.{hint} If it is new, "
+            f"add it deliberately rather than passing a free-form token:\n\n"
+            f"    nimbus materials add {material}\n\n"
+            f"({len(known)} materials registered; "
+            f"nimbus materials list <pattern> to search.)"
         )
 
     raw_date = match.group("date")
@@ -507,6 +640,9 @@ def _check_site_configuration() -> None:
             "would be ambiguous with the field separator in "
             "<institute>-<material>-<yyyymmdd>-<nn>."
         )
+    # The SEED is checked here, at import. The file is checked when it is
+    # read, by ``read_materials_file`` — it can change between runs, so
+    # validating it once at import would prove nothing about the next call.
     if not MATERIAL_VOCABULARY:
         raise ValueError(
             "MATERIAL_VOCABULARY is empty; no sample id can be minted. See the "

@@ -12,7 +12,7 @@ the wrong instrument, in that it looks like success until someone goes looking.
 
 **The layout is sample first**::
 
-    <root>/<sample_id>/<run_id>/
+    <root>/[<operator>/]<sample_id>/<run_id>/
                        ├── store.zarr/        working store, resumable
                        ├── acquisition.nxs    the archive
                        └── run.json           enumerable without opening HDF5
@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..metadata.conventions import validate_sample_id
+from ..metadata.operator import operator_directory
 
 #: Environment variable holding the root directory for acquired data.
 DATA_ROOT_ENV_VAR = "NIMBUS_DATA_ROOT"
@@ -101,7 +102,20 @@ def run_directory(
             "here means one was constructed by hand."
         )
 
-    directory = resolve_data_root(root) / sample_id / run_id
+    # Per-user when a token is configured, flat when it is not. Separate
+    # directories are what make filesystem permissions possible — chmod 700 on
+    # your own is enforcement that holds when the catalog is down or somebody
+    # bypasses nimbus entirely — and they turn "delete my data" into removing
+    # one folder rather than picking runs out of shared sample directories.
+    #
+    # Mixed layouts are expected and fine: runs from before this stay where
+    # they are, nothing enumerates the root, and both `nimbus deposit` and
+    # resume take explicit paths.
+    base = resolve_data_root(root)
+    user = operator_directory()
+    if user:
+        base = base / user
+    directory = base / sample_id / run_id
     if create:
         directory.mkdir(parents=True, exist_ok=True)
     return directory
