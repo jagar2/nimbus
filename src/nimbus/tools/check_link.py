@@ -258,6 +258,73 @@ def format_report(checks: list[Check], host: str, port: int) -> str:
     return "\n".join(lines)
 
 
+def session_report() -> str:
+    """What this session is configured to record, and where it will land.
+
+    Reported by ``check-link`` because that is what gets run before a session.
+    Every one of these fails **silently and late** when unset: an archive with
+    no operator cannot be attributed afterwards, and a material list nobody
+    loaded refuses a colleague's registered material with a message about the
+    wrong thing. Somebody noticing at bring-up is worth far more than any of
+    them noticing at run forty.
+
+    **Not a check.** None of these makes an acquisition invalid, and none may
+    fail the exit code — a lab with no catalog, no material file and one user
+    is a perfectly good lab.
+    """
+    from ..metadata.conventions import MATERIALS_FILE_ENV_VAR, materials
+    from ..metadata.operator import (
+        OPERATOR_ENV_VAR,
+        OPERATOR_ID_ENV_VAR,
+        ORCID_ENV_VAR,
+    )
+    from ..runs.storage import DATA_ROOT_ENV_VAR
+
+    lines = ["", "session configuration"]
+
+    operator = (os.environ.get(OPERATOR_ENV_VAR) or "").strip()
+    if operator:
+        orcid = (os.environ.get(ORCID_ENV_VAR) or "").strip()
+        suffix = f" ({orcid})" if orcid else f"  [no {ORCID_ENV_VAR}]"
+        lines.append(f"  operator   {operator}{suffix}")
+    else:
+        lines.append(
+            f"  operator   NOT SET — archives will not say who acquired them\n"
+            f'             export {OPERATOR_ENV_VAR}="Your Name"'
+        )
+
+    root = (os.environ.get(DATA_ROOT_ENV_VAR) or "").strip()
+    token = (os.environ.get(OPERATOR_ID_ENV_VAR) or "").strip()
+    if root:
+        where = f"{root}/{token}/..." if token else f"{root}/...  [shared]"
+        lines.append(f"  data       {where}")
+    else:
+        lines.append(
+            f"  data       NOT SET — a run will refuse to start\n"
+            f"             export {DATA_ROOT_ENV_VAR}=/path/to/data"
+        )
+
+    # The one that is genuinely confusing when missed: an unset file falls
+    # back to the built-in list, so a material a colleague registered is
+    # refused as "not registered" — true of the list in force, and
+    # bewildering to somebody who watched them add it.
+    configured = (os.environ.get(MATERIALS_FILE_ENV_VAR) or "").strip()
+    try:
+        count = len(materials())
+    except Exception as exc:  # noqa: BLE001 - report, never fail bring-up
+        lines.append(f"  materials  UNREADABLE — {exc}")
+    else:
+        if configured:
+            lines.append(f"  materials  {count} from {configured}")
+        else:
+            lines.append(
+                f"  materials  {count} built in — the lab's list is NOT loaded\n"
+                f"             export {MATERIALS_FILE_ENV_VAR}=/path/to/materials.txt"
+            )
+
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check the link from this machine to a microscope server."
@@ -284,28 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     checks = run_checks(host, args.port, args.timeout_ms)
     print(format_report(checks, host, args.port))
 
-    # Session configuration, reported here because this is what gets run
-    # before a session. An operator noticing at bring-up is worth far more
-    # than a warning buried in the output of the fortieth acquisition, by
-    # which point the archives already have no attribution and cannot be
-    # given any retrospectively.
-    #
-    # Not a check: an unattributed run is valid NXem and must not fail here.
-    from ..metadata.operator import OPERATOR_ENV_VAR, ORCID_ENV_VAR
-
-    operator = (os.environ.get(OPERATOR_ENV_VAR) or "").strip()
-    if operator:
-        orcid = (os.environ.get(ORCID_ENV_VAR) or "").strip()
-        print(f"\noperator: {operator}" + (f" ({orcid})" if orcid else
-              f"  — no {ORCID_ENV_VAR} set; a name alone is ambiguous"))
-    else:
-        print(
-            f"\noperator: NOT SET. Archives from this session will not record "
-            f"who acquired them.\n"
-            f'  export {OPERATOR_ENV_VAR}="Your Name"\n'
-            f'  export {ORCID_ENV_VAR}="0000-0000-0000-0000"   # optional'
-        )
-
+    print(session_report())
     return 0 if all(c.ok for c in checks) else 1
 
 
