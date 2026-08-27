@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..microscopes.capabilities import InstrumentState, ScreenReadable, Tiltable
-from .operator import operator_from_env
+from .operator import current_operator
 from .conventions import (
     CONVENTIONS_VERSION,
     NO_PARENT,
@@ -356,7 +356,7 @@ def acquisition_metadata(
     # Set here rather than in ``acquisition_snapshot`` so the warning fires on
     # the path that actually archives, not on every internal snapshot a
     # workflow happens to take.
-    operator = operator_from_env()
+    operator = current_operator()
     if operator:
         snapshot["operator"] = operator
 

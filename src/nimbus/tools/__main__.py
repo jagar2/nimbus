@@ -47,6 +47,14 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.stage_server",
         "build the bundle to copy onto a microscope PC",
     ),
+    "login": (
+        "nimbus.tools.login",
+        "say who is at the microscope for this session",
+    ),
+    "logout": (
+        "nimbus.tools.logout",
+        "end the current session",
+    ),
     "materials": (
         "nimbus.tools.materials",
         "list or extend the lab's material vocabulary",
