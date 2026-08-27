@@ -314,3 +314,72 @@ def test_preview_markers_land_where_they_are_asked_to():
         assert abs((ys.min() + ys.max()) / 2 - 64) <= 1
         assert abs((xs.min() + xs.max()) / 2 - 64) <= 1
         assert not ((ys == 64) & (xs == 64)).any(), "marker covers its target"
+
+
+# --- per-user data folders --------------------------------------------------
+
+
+def test_runs_land_under_the_operator_when_one_is_configured(tmp_path, monkeypatch):
+    """Separate directories are what make filesystem permissions possible:
+    chmod 700 on your own is enforcement that holds when the catalog is down
+    or somebody bypasses nimbus entirely."""
+    from nimbus.metadata.operator import OPERATOR_ID_ENV_VAR
+    from nimbus.runs.storage import run_directory
+
+    monkeypatch.setenv(OPERATOR_ID_ENV_VAR, "tara")
+    directory = run_directory("fkf-au-20260828-01", "r1", root=tmp_path)
+    assert directory == tmp_path / "tara" / "fkf-au-20260828-01" / "r1"
+
+
+def test_without_a_token_the_layout_is_unchanged(tmp_path, monkeypatch):
+    """Existing installs and every other test must be untouched."""
+    from nimbus.metadata.operator import OPERATOR_ID_ENV_VAR
+    from nimbus.runs.storage import run_directory
+
+    monkeypatch.delenv(OPERATOR_ID_ENV_VAR, raising=False)
+    directory = run_directory("fkf-au-20260828-01", "r1", root=tmp_path)
+    assert directory == tmp_path / "fkf-au-20260828-01" / "r1"
+
+
+def test_an_unstable_token_is_refused(tmp_path, monkeypatch):
+    """A display name as a directory would silently start a second folder the
+    day somebody wrote their own name differently, which is exactly what
+    per-user folders are meant to prevent."""
+    import pytest
+
+    from nimbus.metadata.operator import OPERATOR_ID_ENV_VAR
+    from nimbus.runs.storage import run_directory
+
+    monkeypatch.setenv(OPERATOR_ID_ENV_VAR, "Tara Matsci")
+    with pytest.raises(ValueError, match="not usable as a directory name"):
+        run_directory("fkf-au-20260828-01", "r1", root=tmp_path)
+
+
+def test_a_per_user_run_is_still_enumerable_from_its_manifest(tmp_path, monkeypatch):
+    """Which is what makes the layout free to change.
+
+    Identity lives in the manifest, not the path, so anything downstream —
+    ``nimbus deposit`` on the catalog branch, or a future sweep — works the
+    same whether a run sits in a per-user folder or a flat one.
+    """
+    import json
+
+    import numpy as np
+
+    from nimbus.experiments.single_frame import run_single_frame
+    from nimbus.metadata.operator import OPERATOR_ID_ENV_VAR
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    monkeypatch.setenv(OPERATOR_ID_ENV_VAR, "tara")
+    run_single_frame(
+        MockMicroscope(rng=np.random.default_rng(0)),
+        sample_id="fkf-test-20260808-01", shape=(16, 16), dwell=1e-5,
+        data_root=tmp_path,
+    )
+
+    directory = next((tmp_path / "tara" / "fkf-test-20260808-01").iterdir())
+    manifest = json.loads((directory / MANIFEST_NAME).read_text())
+    assert manifest["sample_id"] == "fkf-test-20260808-01"
+    assert manifest["run_id"]
+    assert manifest["complete"] is True
