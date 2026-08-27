@@ -40,6 +40,41 @@ OPERATOR_ENV_VAR = "NIMBUS_OPERATOR"
 #: affiliation.
 ORCID_ENV_VAR = "NIMBUS_OPERATOR_ORCID"
 
+#: Short, stable token naming this operator's directory under the data root.
+#:
+#: **Separate from NIMBUS_OPERATOR, and that is the point.** The display name
+#: is free text — "Tara Matsci" today, "T. Matsci" next month — and deriving a
+#: directory from it would silently create a second folder the day somebody
+#: typed their own name differently. A run landing somewhere new, with nothing
+#: to notice, is precisely what per-user folders are supposed to prevent.
+#:
+#: Unset keeps the flat ``<root>/<sample_id>/<run_id>`` layout, so existing
+#: installs are untouched.
+OPERATOR_ID_ENV_VAR = "NIMBUS_OPERATOR_ID"
+
+
+def operator_directory() -> str | None:
+    """The operator's directory token, or ``None`` for the flat layout.
+
+    Validated against the identifier rule the rest of the package uses, so a
+    token that would be refused as a path component fails here with a message
+    about the token rather than later with one about a directory.
+    """
+    from .conventions import _CATALOG_IDENTIFIER_RE
+
+    token = (os.environ.get(OPERATOR_ID_ENV_VAR) or "").strip()
+    if not token:
+        return None
+    if not _CATALOG_IDENTIFIER_RE.match(token):
+        raise ValueError(
+            f"{OPERATOR_ID_ENV_VAR}={token!r} is not usable as a directory "
+            "name: valid are lower case alphanumeric characters, hyphens and "
+            "underscores. Keep it short and stable — it names the folder every "
+            "run of yours lands in, and changing it starts a second one."
+        )
+    return token
+
+
 #: Whether the "no operator configured" warning has already been issued.
 #: **Once per process, not once per run.** A tilt series is fifty
 #: acquisitions; fifty identical warnings is noise nobody reads, and the

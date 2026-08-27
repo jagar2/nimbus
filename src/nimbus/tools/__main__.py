@@ -47,6 +47,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.stage_server",
         "build the bundle to copy onto a microscope PC",
     ),
+    "materials": (
+        "nimbus.tools.materials",
+        "list or extend the lab's material vocabulary",
+    ),
     "import-capture": (
         "nimbus.tools.import_capture",
         "replay an on-scope capture into an archive",
