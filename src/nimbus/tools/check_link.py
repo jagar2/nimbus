@@ -283,6 +283,29 @@ def main(argv: list[str] | None = None) -> int:
 
     checks = run_checks(host, args.port, args.timeout_ms)
     print(format_report(checks, host, args.port))
+
+    # Session configuration, reported here because this is what gets run
+    # before a session. An operator noticing at bring-up is worth far more
+    # than a warning buried in the output of the fortieth acquisition, by
+    # which point the archives already have no attribution and cannot be
+    # given any retrospectively.
+    #
+    # Not a check: an unattributed run is valid NXem and must not fail here.
+    from ..metadata.operator import OPERATOR_ENV_VAR, ORCID_ENV_VAR
+
+    operator = (os.environ.get(OPERATOR_ENV_VAR) or "").strip()
+    if operator:
+        orcid = (os.environ.get(ORCID_ENV_VAR) or "").strip()
+        print(f"\noperator: {operator}" + (f" ({orcid})" if orcid else
+              f"  — no {ORCID_ENV_VAR} set; a name alone is ambiguous"))
+    else:
+        print(
+            f"\noperator: NOT SET. Archives from this session will not record "
+            f"who acquired them.\n"
+            f'  export {OPERATOR_ENV_VAR}="Your Name"\n'
+            f'  export {ORCID_ENV_VAR}="0000-0000-0000-0000"   # optional'
+        )
+
     return 0 if all(c.ok for c in checks) else 1
 
 
