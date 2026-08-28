@@ -168,11 +168,26 @@ def record_from_tree(
         # rest are added by whoever creates those records.
         links.append(("parent", parent_id))
 
+    tags = ["nimbus", "electron-microscopy"]
+
+    # An interrupted run is deposited rather than withheld, so the catalog has
+    # to say so somewhere findable. `entry.nimbus.complete` is already in the
+    # extras, but extras are per-record detail: nobody browsing a Kadi
+    # collection sees them, and "show me the runs that did not finish" is a
+    # search, not an inspection. A tag is the thing Kadi filters on.
+    #
+    # Only tagged when the tree actually says false. A tree that does not
+    # record completeness is not evidence the run finished, and tagging it
+    # either way would be a claim rather than a report.
+    completeness = extras.get("entry.nimbus.complete")
+    if isinstance(completeness, dict) and not completeness.get("value", 1):
+        tags.append("incomplete")
+
     return CatalogRecord(
         identifier=make_identifier(sample_id, run_id),
         title=title or f"{sample_id} acquisition",
         record_type=record_type,
         extras=extras,
         links=links,
-        tags=["nimbus", "electron-microscopy"],
+        tags=tags,
     )

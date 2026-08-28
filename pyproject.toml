@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nimbus"
-version = "0.1.0"
+version = "2.0.0"
 description = "Multi-modal acquisition and analysis for TFS and JEOL electron microscopes."
 requires-python = ">=3.10"
 # Core is what ACQUISITION needs, and nothing else: client, transport,

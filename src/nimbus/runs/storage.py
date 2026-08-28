@@ -208,8 +208,18 @@ def archived_run(
         # archived_run has packaged the .nxs and written run.json by here
 
     Packaging deliberately happens **after** the sink closes, so it reads a
-    consolidated store — and so a run that raised leaves no ``.nxs`` implying
-    it succeeded.
+    consolidated store. ``run_context`` closes and consolidates on the failure
+    path too, so this holds for a run that raised.
+
+    **A run that raised is still archived, and says so.** This reverses an
+    earlier decision — that a failed run should leave no ``.nxs`` "implying it
+    succeeded" — which was right only because completeness did not survive
+    packaging: ``read_store`` dropped the store's ``complete`` attribute, so
+    every archive looked finished. Now that it travels into ``entry/nimbus``,
+    refusing to package costs the data and buys nothing. An interrupted run
+    previously left only the working store, which is not deposited, not
+    NXem-validatable and unreadable by every NeXus tool — so a crash at
+    particle 28 of 30 discarded all 28.
 
     Passing ``sink`` hands archiving to the caller entirely: nothing is written
     to the data root and ``directory`` comes back ``None``.
@@ -249,40 +259,103 @@ def archived_run(
             run_id=resolved_run_id,
             directory=directory,
         )
-    yield archive
+    try:
+        yield archive
+    finally:
+        _finish_run(
+            archive,
+            directory=directory,
+            experiment=experiment,
+            sample_id=sample_id,
+            preview=preview,
+            resume_from=resume_from,
+        )
 
+
+@contextlib.contextmanager
+def _teardown_step(what: str) -> "Iterator[None]":
+    """Run one teardown step; warn instead of raising if it fails.
+
+    **Nothing here may raise.** The teardown runs in a ``finally``, so an
+    exception from it would *replace* the acquisition's — the operator would be
+    told the preview failed when what actually happened is that the detector
+    dropped out an hour in. ``BaseException`` rather than ``Exception`` so a
+    second Ctrl-C during teardown cannot do it either.
+
+    Steps are guarded one at a time so they stay independent: a preview that
+    fails must not cost the manifest, which is what records the run happened
+    at all.
+    """
+    try:
+        yield
+    except BaseException as exc:  # noqa: BLE001 - teardown must not mask the run
+        # Neutral about how the run ended: this fires on the failure path too,
+        # where "the run finished" would be a second false statement on top of
+        # whatever actually went wrong.
+        warnings.warn(
+            f"the run ended and {what} failed: {type(exc).__name__}: {exc}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _finish_run(
+    archive: RunArchive,
+    *,
+    directory: Path,
+    experiment: str,
+    sample_id: str,
+    preview: str | None,
+    resume_from: str | Path | None,
+) -> None:
+    """Package, preview, deposit and describe a run — finished or not."""
     from ..nxem.package import package
 
     store_path = directory / STORE_NAME
     if not store_path.exists() and resume_from is not None:
         store_path = Path(resume_from)
-    package(store_path, directory / ARCHIVE_NAME)
-    archive.archive = directory / ARCHIVE_NAME
+
+    with _teardown_step("packaging the .nxs"):
+        package(store_path, directory / ARCHIVE_NAME)
+        archive.archive = directory / ARCHIVE_NAME
 
     if preview and archive._preview_source is not None:
-        from ..nxem.preview import write_preview
+        with _teardown_step("writing the preview"):
+            from ..nxem.preview import write_preview
 
-        image, pixel_size_m, region_px, point_px, points_px = archive._preview_source
-        archive.preview = write_preview(
-            image,
-            directory / f"{PREVIEW_STEM}.{preview}",
-            pixel_size_m=pixel_size_m,
-            fmt=preview,
-            region_px=region_px,
-            points_px=points_px,
-            point_px=point_px,
+            image, pixel_size_m, region_px, point_px, points_px = (
+                archive._preview_source
+            )
+            archive.preview = write_preview(
+                image,
+                directory / f"{PREVIEW_STEM}.{preview}",
+                pixel_size_m=pixel_size_m,
+                fmt=preview,
+                region_px=region_px,
+                points_px=points_px,
+                point_px=point_px,
+            )
+
+    # Deposited even when the run failed, and marked incomplete rather than
+    # withheld. Data that exists but which the catalog has never heard of is
+    # worse than a record that says plainly it is partial; ``upsert`` is
+    # idempotent on run id, so resuming and re-depositing replaces this record
+    # rather than adding a second one for the same acquisition.
+    with _teardown_step("depositing into the catalog"):
+        archive.deposit = deposit_run(
+            directory, sample_id=sample_id, run_id=archive.run_id
         )
 
-    archive.deposit = deposit_run(
-        directory, sample_id=sample_id, run_id=archive.run_id
-    )
-
-    write_manifest(
-        archive,
-        experiment=experiment,
-        sample_id=sample_id,
-        snapshot=archive.snapshot,
-    )
+    # Last, and separately guarded: the manifest is how a run is found without
+    # opening HDF5, so it is the one thing worth writing even if everything
+    # above went wrong.
+    with _teardown_step("writing the manifest"):
+        write_manifest(
+            archive,
+            experiment=experiment,
+            sample_id=sample_id,
+            snapshot=archive.snapshot,
+        )
 
 
 def deposit_run(
