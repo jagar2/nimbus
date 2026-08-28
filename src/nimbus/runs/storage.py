@@ -138,6 +138,10 @@ class RunArchive:
     directory: Path | None = None
     archive: Path | None = None
     preview: Path | None = None
+    #: Outcome of catalog deposition: ``{"identifier": ..., "error": ...}``, or
+    #: ``None`` when no catalog is configured. Recorded rather than raised so a
+    #: failed deposit is visible without having cost the acquisition.
+    deposit: dict[str, Any] | None = None
     #: The acquisition snapshot, attached by the experiment. Supplies the
     #: manifest's vendor, model and timestamp, so those come from the same
     #: place the archive does rather than being restated.
@@ -269,12 +273,74 @@ def archived_run(
             point_px=point_px,
         )
 
+    archive.deposit = deposit_run(
+        directory, sample_id=sample_id, run_id=archive.run_id
+    )
+
     write_manifest(
         archive,
         experiment=experiment,
         sample_id=sample_id,
         snapshot=archive.snapshot,
     )
+
+
+def deposit_run(
+    directory: Path,
+    *,
+    sample_id: str,
+    run_id: str,
+    backend: Any = None,
+) -> dict[str, Any] | None:
+    """Deposit a finished run into the catalog. ``None`` when none is configured.
+
+    **Off unless configured, and that is not a flag.** A lab with no catalog
+    runs acquisitions, gets archives, and is never asked about something it
+    does not have — the same shape as ``resolve_data_root``, which raises only
+    when a path is actually needed.
+
+    **A failed deposit never costs the acquisition.** The ``.nxs`` is already
+    on disk by the time this runs; a network blip, an expired token or a
+    catalog in maintenance must not turn a completed run into a failed one. So
+    everything here is caught, reported in the return value, and written into
+    the manifest — and ``nimbus deposit`` can redo it later, safely, because
+    ``upsert`` is idempotent.
+
+    The record is rebuilt from the store rather than held in memory, which is
+    what makes that retry possible at all: the same function serves the run's
+    own teardown and a deposit weeks afterwards.
+    """
+    if backend is None:
+        from ..catalog import CatalogConfig, KadiCatalog
+
+        config = CatalogConfig.from_env()
+        if config is None:
+            return None
+        backend = KadiCatalog(config)
+
+    from ..catalog import record_from_tree
+    from ..nxem.package import read_store
+
+    store_path = directory / STORE_NAME
+    try:
+        record = record_from_tree(
+            read_store(store_path), sample_id=sample_id, run_id=run_id
+        )
+        identifier = backend.upsert(record)
+
+        archive_path = directory / ARCHIVE_NAME
+        if archive_path.exists():
+            backend.attach(identifier, str(archive_path))
+        return {"identifier": identifier, "error": None}
+    except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
+        warnings.warn(
+            f"the run completed and was archived, but depositing it into the "
+            f"catalog failed: {type(exc).__name__}: {exc}. The archive is at "
+            f"{directory}. Retry with: nimbus deposit {directory}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return {"identifier": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
@@ -301,6 +367,10 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
 
     payload = {
         "run_id": archive.run_id,
+        # Present only when a catalog is configured. A sweep looking for runs
+        # that never made it in wants the ones where this is non-null and
+        # carries an error.
+        **({"deposit": archive.deposit} if archive.deposit is not None else {}),
         "sample_id": sample_id,
         "experiment": experiment,
         "started_utc": snapshot.get("timestamp_utc"),

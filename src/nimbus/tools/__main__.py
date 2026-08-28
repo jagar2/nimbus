@@ -39,6 +39,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.acquire",
         "acquire one frame and archive it as NXem",
     ),
+    "check-catalog": (
+        "nimbus.tools.check_catalog",
+        "check a catalog instance behaves the way nimbus assumes",
+    ),
     "check-link": (
         "nimbus.tools.check_link",
         "diagnose the link to a microscope, layer by layer",
@@ -58,6 +62,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
     "preview": (
         "nimbus.tools.preview",
         "re-draw a run's preview with the measured positions marked",
+    ),
+    "deposit": (
+        "nimbus.tools.deposit",
+        "deposit an archived run into the catalog",
     ),
     "materials": (
         "nimbus.tools.materials",
