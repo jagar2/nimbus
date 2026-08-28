@@ -143,7 +143,7 @@ class RunArchive:
     #: place the archive does rather than being restated.
     snapshot: dict | None = None
     #: Set by ``offer_preview``; rendered on exit once the sink has closed.
-    _preview_source: tuple[Any, float | None, Any, Any] | None = None
+    _preview_source: tuple[Any, float | None, Any, Any, Any] | None = None
 
     def offer_preview(
         self,
@@ -152,6 +152,7 @@ class RunArchive:
         *,
         region_px: tuple[int, int, int, int] | None = None,
         point_px: tuple[int, int] | None = None,
+        points_px: Any = None,
     ) -> None:
         """Nominate a frame for the quick-look image.
 
@@ -164,9 +165,14 @@ class RunArchive:
         was taken — a box for a spectrum image, a crosshair for a point
         spectrum. A survey with no marker records the area but not the place,
         which is the thing an operator actually wants to know later.
+
+        ``points_px`` is the many-places case: one marker per measurement, for
+        a loop that visited several. They are numbered in the order given.
         """
         if self._preview_source is None:
-            self._preview_source = (image, pixel_size_m, region_px, point_px)
+            self._preview_source = (
+                image, pixel_size_m, region_px, point_px, points_px,
+            )
 
 
 @contextlib.contextmanager
@@ -252,13 +258,14 @@ def archived_run(
     if preview and archive._preview_source is not None:
         from ..nxem.preview import write_preview
 
-        image, pixel_size_m, region_px, point_px = archive._preview_source
+        image, pixel_size_m, region_px, point_px, points_px = archive._preview_source
         archive.preview = write_preview(
             image,
             directory / f"{PREVIEW_STEM}.{preview}",
             pixel_size_m=pixel_size_m,
             fmt=preview,
             region_px=region_px,
+            points_px=points_px,
             point_px=point_px,
         )
 

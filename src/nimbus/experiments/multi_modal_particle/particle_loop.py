@@ -352,7 +352,18 @@ def run_particle_loop(
         # The survey, not a particle: it is the frame showing where the run
         # went, and offer_preview keeps the first, so an interrupted loop still
         # leaves a picture of what it was working on.
-        run_files.offer_preview(survey.survey.image, survey.survey.pixel_size_m)
+        #
+        # Marked with the particles this run will actually visit -- ``blobs``
+        # is already the selected subset, so a run that took 3 of 8 shows 3
+        # markers, not 8. Numbered in loop order, which is the order the
+        # acquisitions land in the archive. The survey's own pixel frame is
+        # the preview's frame (the rotation was applied at acquire time), so
+        # these go on unrotated; ``rot90_k`` is for the beam, not the picture.
+        run_files.offer_preview(
+            survey.survey.image,
+            survey.survey.pixel_size_m,
+            points_px=[(int(y), int(x)) for y, x, _r in blobs],
+        )
 
         with run_context(
             "particle_loop",

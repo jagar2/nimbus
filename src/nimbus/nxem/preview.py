@@ -102,6 +102,7 @@ def write_preview(
     fmt: str = "png",
     region_px: tuple[int, int, int, int] | None = None,
     point_px: tuple[int, int] | None = None,
+    points_px: Any = None,
 ) -> Path | None:
     """Write a stretched 8-bit preview with a scale bar. ``None`` if skipped.
 
@@ -113,6 +114,11 @@ def write_preview(
     on the survey the measurement was taken** — the box for a spectrum image,
     the crosshair for a point spectrum.
 
+    ``points_px`` is a sequence of ``(row, col)`` for a run that measured at
+    MANY places -- a particle loop taking one spectrum per particle. They are
+    numbered in the order given, which is the order the acquisitions appear in
+    the archive, so a marker can be matched to its spectrum.
+
     Without them a survey is only a picture of the area. An operator looking
     at a run a month later cannot tell which part of it the spectrum came
     from, and that is the question they will actually have.
@@ -123,6 +129,22 @@ def write_preview(
         return None
 
     import numpy as np
+
+    def _font(px: int):
+        """A font sized to the image, falling back to whatever exists.
+
+        The default bitmap font is a fixed ~11 px whatever the image, so a
+        label legible on a 512-px survey is unreadable on a 2048-px one -- and
+        an index nobody can read cannot be matched to its spectrum, which is
+        the only reason it is drawn. ``size=`` needs Pillow 10.1; older
+        versions still get the unscaled font rather than an error.
+        """
+        from PIL import ImageFont
+
+        try:
+            return ImageFont.load_default(size=px)
+        except TypeError:
+            return ImageFont.load_default()
 
     grey = _to_8bit(image)
     canvas = Image.fromarray(grey).convert("RGB")
@@ -149,7 +171,10 @@ def write_preview(
             fill=(0, 0, 0),
         )
         draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255))
-        draw.text((x0, y0 - pad - 13), label, fill=(255, 255, 255))
+        draw.text(
+            (x0, y0 - pad - 13), label, fill=(255, 255, 255),
+            font=_font(max(11, min(width, height) // 40)),
+        )
 
     # Drawn after the scale bar so a marker near the corner is not hidden by
     # it, and in colour so it cannot be mistaken for image content.
@@ -166,6 +191,33 @@ def write_preview(
         # A 16x16 map inside a 128x128 survey is a small box; label it so the
         # picture says what it is without a caption.
         draw.text((left, max(0, top - 12)), f"{box_w}x{box_h}", fill=_MARK)
+
+    if points_px is not None:
+        marks = [(int(p[0]), int(p[1])) for p in points_px]
+        radius = max(3, min(width, height) // 60)
+        outline = max(1, min(width, height) // 250)
+        for index, (row, col) in enumerate(marks):
+            # A RING, not a crosshair. With many markers a crosshair's arms
+            # cross neighbouring particles and it stops being clear which
+            # number belongs to which; a ring encloses its own and nothing
+            # else. Unfilled, so the particle stays visible inside it.
+            draw.ellipse(
+                [col - radius, row - radius, col + radius, row + radius],
+                outline=_MARK,
+                width=outline,
+            )
+            # Numbered in acquisition order, so the picture indexes the
+            # spectra: marker 2 is the third acquisition in the archive.
+            label = _font(max(12, min(width, height) // 32))
+            # Placed outside the ring, and on a dark plate for the same reason
+            # the scale bar has one: a red digit on a bright particle is
+            # unreadable exactly where the particles are brightest.
+            tx, ty = col + radius + 3, row - radius
+            box = draw.textbbox((tx, ty), str(index), font=label)
+            draw.rectangle(
+                [box[0] - 2, box[1] - 1, box[2] + 2, box[3] + 1], fill=(0, 0, 0)
+            )
+            draw.text((tx, ty), str(index), fill=_MARK, font=label)
 
     if point_px is not None:
         row, col = int(point_px[0]), int(point_px[1])
