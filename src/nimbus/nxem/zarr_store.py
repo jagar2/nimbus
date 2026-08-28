@@ -129,8 +129,20 @@ def _chunks_for(shape: tuple[int, ...]) -> tuple[int, ...]:
     would produce chunks nothing can read incrementally.
     """
     if len(shape) >= 4:
-        return (1, 1) + tuple(shape[2:])
-    return shape
+        chunks = (1, 1) + tuple(shape[2:])
+    else:
+        chunks = tuple(shape)
+
+    # **An empty axis must still get a positive chunk.** zarr >= 3.3 rejects a
+    # chunk size of 0, and the shape is used directly as the chunking — so a
+    # zero-length field raised ValueError from inside ``sink.open``.
+    #
+    # It is reachable: ``unavailable_fields`` and ``unverified_conventions``
+    # are empty lists exactly when nothing is missing and nothing is
+    # unverified, so the acquisition would have started failing on the day the
+    # instrument reported everything nimbus asks for. Nothing in the test suite
+    # covered it because every real snapshot so far has had entries in both.
+    return tuple(max(1, int(c)) for c in chunks)
 
 
 def write_zarr(tree: Group, path: str | Path) -> Path:

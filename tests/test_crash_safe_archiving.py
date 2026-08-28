@@ -238,3 +238,40 @@ def test_a_tree_that_says_nothing_is_not_tagged_either_way(tmp_path):
         Group(nx_class="NXroot"), sample_id=SAMPLE, run_id="run-x"
     )
     assert "incomplete" not in record.tags
+
+
+def test_an_empty_field_does_not_break_the_store(tmp_path):
+    """A zero-length field must still be writable.
+
+    ``_chunks_for`` used the shape directly as the chunking, and zarr >= 3.3
+    rejects a chunk size of 0 — so ``sink.open`` raised ValueError on a
+    zero-length field. Reachable in normal operation:
+    ``unavailable_fields`` and ``unverified_conventions`` are empty lists
+    exactly when nothing is missing and nothing is unverified, so acquisition
+    would have started failing on the day the instrument reported everything
+    nimbus asks for. Every real snapshot so far has had entries in both, which
+    is the only reason nothing noticed.
+    """
+    import numpy as np
+
+    from nimbus.nxem.package import read_store
+    from nimbus.nxem.sink import ZarrSink
+
+    store = tmp_path / "s.zarr"
+    sink = ZarrSink(store)
+    sink.open("run-x", {"sample": {"identifier_sample": SAMPLE}})
+    sink.append(0, {"haadf": _frame()})
+    sink.close()
+
+    nimbus_group = read_store(store).children["entry"].children["nimbus"]
+    for name in ("unavailable_fields", "unverified_conventions"):
+        node = nimbus_group.children.get(name)
+        assert node is not None, f"{name} was dropped"
+        assert np.asarray(node.value).shape == (0,)
+
+
+def test_chunks_are_never_zero():
+    from nimbus.nxem.zarr_store import _chunks_for
+
+    for shape in [(0,), (0, 4), (4, 0), (2, 3), (5, 0, 2, 2), (1, 1, 64, 64)]:
+        assert all(c > 0 for c in _chunks_for(shape)), shape
