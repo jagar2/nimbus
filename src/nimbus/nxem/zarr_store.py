@@ -50,7 +50,21 @@ def _write_group(zgroup: Any, group: Group) -> None:
 
     for name, node in group.children.items():
         if isinstance(node, Group):
-            _write_group(zgroup.create_group(name), node)
+            # ``require_group``, not ``create_group``: writing a subtree over
+            # one that already exists must merge, not raise.
+            #
+            # It raised. ``ZarrSink.close`` re-writes the static half with
+            # ``force=True``, and a run whose snapshot never arrived reaches
+            # close with ``entry/measurement`` already created by its event
+            # writes — so ``create_group`` raised ContainsGroupError from
+            # inside close(). The run context catches teardown errors rather
+            # than raising them, so the store was left unconsolidated and
+            # without its ``complete`` attribute, and nothing said so.
+            #
+            # No check is lost: ``group.children`` is a dict, so names within
+            # one tree are unique already, and the duplicate-step-index guard
+            # lives on the caller's own ``create_group`` in ``sink.append``.
+            _write_group(zgroup.require_group(name), node)
         elif isinstance(node, Field):
             _write_field(zgroup, name, node)
 

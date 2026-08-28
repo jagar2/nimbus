@@ -13,6 +13,7 @@ instrument wrote it, under which conventions, and what it could not measure.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -240,7 +241,23 @@ class ZarrSink:
         # A run that appended nothing still gets its entry, so an aborted or
         # empty run produces a well-formed store rather than a rootless one.
         # Forced, because there may be no snapshot to build it from.
-        self._write_static_half(self.snapshot or self.first_snapshot, force=True)
+        #
+        # Guarded so that failing to describe the instrument cannot also cost
+        # the run state below. The static half is metadata about the
+        # acquisition; ``complete`` and consolidation are what make the store
+        # readable and honest about whether it finished, and losing those to a
+        # metadata error would turn a recoverable run into an unreadable one.
+        try:
+            self._write_static_half(self.snapshot or self.first_snapshot, force=True)
+        except Exception as exc:  # noqa: BLE001 - must not cost the run state
+            warnings.warn(
+                f"the static half of the store could not be written "
+                f"({type(exc).__name__}: {exc}), so this archive may lack "
+                "sample identity and start time. The acquired data and the "
+                "run state are intact.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         self._root.attrs["steps"] = self.steps_written
         self._root.attrs["complete"] = not self._failed

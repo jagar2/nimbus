@@ -67,6 +67,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.deposit",
         "deposit an archived run into the catalog",
     ),
+    "package": (
+        "nimbus.tools.package",
+        "package a stranded working store into a .nxs archive",
+    ),
     "materials": (
         "nimbus.tools.materials",
         "list or extend the lab's material vocabulary",
