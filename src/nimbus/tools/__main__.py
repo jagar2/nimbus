@@ -55,6 +55,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.logout",
         "end the current session",
     ),
+    "preview": (
+        "nimbus.tools.preview",
+        "re-draw a run's preview with the measured positions marked",
+    ),
     "materials": (
         "nimbus.tools.materials",
         "list or extend the lab's material vocabulary",
