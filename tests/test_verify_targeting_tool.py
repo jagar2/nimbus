@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from nimbus.microscopes.geometry import pixel_to_normalised
-from nimbus.onscope.targeting import (
+from nimbus.targeting import (
     Probe,
     TargetingRefusal,
     candidate_transforms,

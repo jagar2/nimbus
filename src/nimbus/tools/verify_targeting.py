@@ -87,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     from ..experiments.single_frame import run_single_frame
     from ..microscopes.geometry import pixel_to_normalised
     from ..microscopes.jeol import ARM200FMicroscope, F200Microscope
-    from ..onscope.targeting import (
+    from ..targeting import (
         Probe,
         TargetingRefusal,
         candidate_transforms,

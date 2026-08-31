@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from nimbus.onscope.targeting import (
+from nimbus.targeting import (
     MIN_CONTRAST,
     Probe,
     TargetingRefusal,
