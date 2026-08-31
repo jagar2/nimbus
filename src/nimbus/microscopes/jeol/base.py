@@ -40,6 +40,7 @@ from ..capabilities import (
 from ..geometry import normalised_to_pixel, rotate_region_px
 from ..transport import Transport
 from ..types import (
+    DiffractionFrame,
     EDSMap,
     EDSSpectrum,
     HAADFFrame,
@@ -129,6 +130,10 @@ class JEOLMicroscopeBase:
 
     DEFAULT_DISPERSION_INDEX: int = 0
     DEFAULT_STEM_SPOT_SIZE: int = 3
+    #: Declared so ``spot_size`` can be refused rather than silently dropped —
+    #: same reason as ``DEFAULT_STEM_SPOT_SIZE``. The JEOL server does not set
+    #: a spot size for diffraction any more than it does for EDS.
+    DEFAULT_ED_SPOT_SIZE: int = 3
 
     #: CCW 90-degree rotations applied to a raw frame at acquire time.
     #:
@@ -925,6 +930,92 @@ class JEOLMicroscopeBase:
         if index is None:
             return ScreenPosition.UNKNOWN
         return self.SCREEN_POSITIONS.get(int(index), ScreenPosition.UNKNOWN)
+
+    # --- diffraction ----------------------------------------------------
+
+    def acquire_ed(
+        self,
+        exposure: float,
+        image_size: int | None = None,
+        binning: int | None = None,
+        spot_size: int | None = None,
+        camera_name: str | None = None,
+    ) -> DiffractionFrame:
+        """One diffraction pattern. Satisfies ``Diffractor``.
+
+        **The reciprocal calibration comes back ``None`` on this instrument,
+        and that is deliberate.** TFS reads one from TIA; JEOL exposes no
+        equivalent accessor. The arithmetic that would fill the gap —
+        ``sensor_pitch / (camera_length * wavelength)`` — rests on a *nominal*
+        camera length, and an axis derived from it would be present, correctly
+        typed, plausible and wrong. The inputs are archived instead, so a
+        calibration measured against a standard later applies to patterns taken
+        today. See ``microscopes.types.DiffractionFrame``.
+
+        **The HAADF must be out of the beam, and this does not move it.**
+        Refused rather than retracted: a physical motion buried inside an
+        acquire call stops being visible, and on a bottom-mounted camera the
+        consequence of getting the sequence wrong is hardware. Same rule the
+        detector-mechanics pass-throughs below state.
+        """
+        self._refuse_unsettable_ed(spot_size)
+
+        # Checked, not corrected. ``get_detector_inserted`` reads the HAADF; a
+        # camera cannot see past it, so a pattern taken now would be a picture
+        # of a detector. The operator retracts it, from the workflow or the
+        # console.
+        if has_capability(self, "detector_mechanics"):
+            try:
+                inserted = self.get_detector_inserted()
+            except CapabilityUnavailableError:
+                inserted = None
+            if inserted:
+                raise RuntimeError(
+                    "the HAADF is inserted and the camera cannot see past it. "
+                    "Retract it before acquiring diffraction — "
+                    "`microscope.retract_detector()` — rather than having this "
+                    "call move it, which would hide a physical motion inside "
+                    "an acquisition."
+                )
+
+        data = self._call(
+            "acquire_ed",
+            exposure_s=float(exposure),
+            image_size=None if image_size is None else int(image_size),
+            binning=None if binning is None else int(binning),
+            camera_name=camera_name,
+        )
+        return DiffractionFrame(
+            image=data["image"],
+            # Absent on JEOL today; the server never invents one.
+            pixel_to_inv_nm=data.get("pixel_to_inv_nm"),
+            unit=None if data.get("pixel_to_inv_nm") is None else "1/nm",
+            sensor_pitch_m=data.get("sensor_pitch_m"),
+            camera_length_m=data.get("camera_length_m"),
+            high_tension_v=data.get("high_tension_v"),
+            # The read-back, never the request: this camera quantises exposure
+            # to ~17.221 ms rungs, so asking for 200 ms yields 206.656 ms.
+            exposure_s=data.get("exposure_s"),
+            calibration_source=data.get("calibration_source"),
+        )
+
+    def _refuse_unsettable_ed(self, spot_size) -> None:
+        """Refuse an ED setting this server does not apply.
+
+        The diffraction twin of ``_refuse_unsettable``, and refused for the
+        same reason: accepted-and-dropped means the archive claims a spot size
+        the acquisition did not use, and nothing downstream can tell.
+        """
+        if spot_size is not None and int(spot_size) != int(self.DEFAULT_ED_SPOT_SIZE):
+            raise ValueError(
+                f"spot_size={spot_size!r} cannot be applied on this instrument: "
+                f"the JEOL server does not set a spot size for diffraction, so "
+                f"the pattern would be taken at whatever the column is "
+                f"configured with while the archive claimed {spot_size}. Set it "
+                f"on the instrument, or pass "
+                f"spot_size={self.DEFAULT_ED_SPOT_SIZE} to accept the "
+                f"configured value."
+            )
 
     # --- detector mechanics ---------------------------------------------
     #

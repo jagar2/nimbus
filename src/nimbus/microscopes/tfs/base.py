@@ -468,7 +468,13 @@ class TFSMicroscopeBase:
         )
         image, pixel_to_inv_nm, unit = data
         return DiffractionFrame(
-            image=image, pixel_to_inv_nm=float(pixel_to_inv_nm), unit=str(unit)
+            image=image,
+            pixel_to_inv_nm=float(pixel_to_inv_nm),
+            unit=str(unit),
+            # TIA's own display calibration, read off the acquired image. A
+            # measured axis, which is why TFS can fill this and JEOL cannot.
+            calibration_source="vendor",
+            exposure_s=float(exposure),
         )
 
     def get_rotation_center(self) -> dict[str, float]:

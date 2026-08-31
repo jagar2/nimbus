@@ -97,11 +97,51 @@ class EDSMap:
 
 @dataclass(slots=True)
 class DiffractionFrame:
-    """Single electron-diffraction pattern."""
+    """Single electron-diffraction pattern.
+
+    ``pixel_to_inv_nm`` is **optional**, and that is the point. TFS reads a
+    reciprocal calibration from TIA; JEOL exposes no equivalent accessor, and
+    the arithmetic that would fill the gap —
+    ``sensor_pitch / (camera_length * wavelength)`` — rests on a *nominal*
+    camera length that differs from the true one by 10-20% until somebody
+    calibrates against a standard. A reciprocal axis derived from it would be
+    present, correctly typed, plausible and wrong, which is worse than absent:
+    nothing downstream could tell. ``None`` here means "not measured", and
+    ``nxem.build._image_2d`` writes bare index axes for it, exactly as it
+    already does for an MDP survey with no pixel calibration.
+
+    The inputs are recorded whether or not the calibration was resolved, so a
+    calibration measured later applies to archives taken today.
+    """
 
     image: np.ndarray
-    pixel_to_inv_nm: float
-    unit: str
+    pixel_to_inv_nm: float | None = None
+    unit: str | None = None
+
+    #: Physical pixel pitch on the sensor, metres. Measured on the F200 from
+    #: ``OutputImageInformation.PixelsPerMeter`` (216663 -> 4.6155 um).
+    #: Real space on the detector, **not** a reciprocal quantity.
+    sensor_pitch_m: float | None = None
+
+    #: Metres. **Nominal**, as the instrument reports it. Recorded as an input
+    #: to a calibration rather than as a calibration.
+    camera_length_m: float | None = None
+
+    #: Volts. With the camera length this determines the wavelength, so the two
+    #: together are what a later calibration needs.
+    high_tension_v: float | None = None
+
+    #: Seconds, **read back after setting**, never the requested value. The
+    #: F200 camera quantises exposure to a ladder of 1740 rungs
+    #: (~17.221 ms each): asking for 200 ms yields 206.656 ms, and the setter's
+    #: reply reports the *index* under a key named ``ExposureTimeValue``.
+    exposure_s: float | None = None
+
+    #: Where ``pixel_to_inv_nm`` came from, or why it is absent. One of
+    #: ``"femtus_worksheet"``, ``"calibration_file"``, ``"vendor"`` (TFS/TIA),
+    #: or ``None``. A reader must be able to tell a measured axis from a
+    #: derived one without knowing which vendor wrote the file.
+    calibration_source: str | None = None
 
 
 class ScreenPosition(str, Enum):
