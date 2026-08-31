@@ -25,9 +25,11 @@ import {
   setBookmarks,
   setBookmarksSupported,
   setCapabilities,
+  setDisk,
   setDose,
   setKernelAttached,
   setLive,
+  setSampleId,
   store,
   type BookmarkProvenance,
   type Pen,
@@ -38,7 +40,7 @@ import {
 // function declarations, called only from event handlers. The alternative,
 // a second copy of the movement gate, is the thing actually worth avoiding.
 import { canMoveNow } from './drive';
-import { toBookmarks, toPen } from './ws';
+import { toBookmarks, toDisk, toPen, toSampleId } from './ws';
 
 /** Single-operator app: identity is fixed and the server does not authenticate. */
 export const HOLDER = 'Cedric';
@@ -58,7 +60,7 @@ export const SESSION_TOKEN: string = randomId();
 /** Enough to notice a wedged companion, short enough not to hide a click. */
 const TIMEOUT_MS = 4000;
 
-interface PostOutcome {
+export interface PostOutcome {
   ok: boolean;
   /** Present when ok is false: a sentence fit to show the operator. */
   reason?: string;
@@ -113,9 +115,10 @@ async function request(
   method: string,
   path: string,
   payload?: Record<string, unknown>,
+  timeoutMs: number = TIMEOUT_MS,
 ): Promise<PostOutcome> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(path, {
       method,
@@ -141,7 +144,12 @@ async function request(
     }
 
     if (!res.ok) {
-      return { ok: false, status: res.status, reason: reasonFrom(body, text, res.status) };
+      return {
+        ok: false,
+        status: res.status,
+        reason: reasonFrom(body, text, res.status),
+        ...(body ? { body } : {}),
+      };
     }
     return { ok: true, status: res.status, body: body ?? {} };
   } catch {
@@ -157,8 +165,12 @@ async function request(
   }
 }
 
-function post(path: string, payload: Record<string, unknown>): Promise<PostOutcome> {
-  return request('POST', path, payload);
+export function post(
+  path: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number = TIMEOUT_MS,
+): Promise<PostOutcome> {
+  return request('POST', path, payload, timeoutMs);
 }
 
 /* ------------------------------------------------------------- commands --- */
@@ -488,6 +500,11 @@ export async function resyncState(): Promise<void> {
 
     const kernel = body.kernel as Record<string, unknown> | undefined;
     if (kernel && typeof kernel === 'object') setKernelAttached(kernel.attached === true);
+
+    if ('sample_id' in body || 'sampleId' in body) {
+      setSampleId(toSampleId(body.sample_id ?? body.sampleId));
+    }
+    if ('disk' in body) setDisk(toDisk(body.disk));
   } catch {
     // A failed resync leaves `penSyncPending` set, which is the correct state:
     // still unknown, still not commandable. The socket will settle it.

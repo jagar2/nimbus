@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { HOLDER, SESSION_TOKEN } from './api';
 import { levelForAge, type StalenessLevel } from './viewport/staleness';
 
@@ -167,6 +167,14 @@ export interface RestoreTicket {
 /** Newest last. The companion keeps the same number and replays it on connect. */
 export const COMMAND_RING_CAP = 200;
 
+export type ConsoleTab = 'live' | 'workflows' | 'review';
+
+export interface DiskStatus {
+  path: string;
+  freeBytes: number;
+  totalBytes: number;
+}
+
 export interface AppState {
   /** browser <-> companion WebSocket */
   connection: 'connecting' | 'open' | 'closed';
@@ -252,6 +260,10 @@ export interface AppState {
    * blocker in its own right and not a benign initial condition.
    */
   canMove: boolean;
+
+  tab: ConsoleTab;
+  sampleId: string | null;
+  disk: DiskStatus | null;
 }
 
 const INITIAL: AppState = {
@@ -277,6 +289,9 @@ const INITIAL: AppState = {
   penSyncPending: false,
   canAcquire: false,
   canMove: false,
+  tab: 'live',
+  sampleId: null,
+  disk: null,
 };
 
 let state: AppState = INITIAL;
@@ -337,6 +352,38 @@ export const store = {
 
 export function useAppState(): AppState {
   return useSyncExternalStore(store.subscribe, store.get, store.get);
+}
+
+/**
+ * Subscribe to a slice instead of the whole store, so frame ticks only
+ * re-render components that read frames.
+ *
+ * The contract is load-bearing and invisible from the signature: a selector
+ * must return a primitive or a store-stable reference, never a freshly built
+ * object or array — `Object.is` is the only equality used, so a new `{}` per
+ * call re-renders on every store write and quietly undoes the optimisation.
+ * The cache also keys on state identity, so a selector whose behaviour
+ * changes between renders would read a stale value; keep selectors pure.
+ */
+export function useAppSelector<T>(selector: (state: AppState) => T): T {
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const cache = useRef<{ state: AppState; value: T } | null>(null);
+
+  const getSnapshot = useCallback((): T => {
+    const current = store.get();
+    const cached = cache.current;
+    if (cached !== null && cached.state === current) return cached.value;
+    const next = selectorRef.current(current);
+    if (cached !== null && Object.is(cached.value, next)) {
+      cache.current = { state: current, value: cached.value };
+      return cached.value;
+    }
+    cache.current = { state: current, value: next };
+    return next;
+  }, []);
+
+  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
 }
 
 /* --------------------------------------------------------------- writers --- */
@@ -429,7 +476,13 @@ let penWsSeen = false;
 
 function applyPen(pen: Pen | null, rev: number | undefined): void {
   if (rev !== undefined) penRev = rev;
-  set({ pen, penSyncPending: false });
+  // The rev can arrive on the envelope while the pen dict itself omits it
+  // (older companions, and some release paths). The break-glass dialog pins
+  // `pen.rev` as its consent premise, so the stored pen must carry whichever
+  // rev was actually applied — otherwise a release/reclaim by the same holder
+  // would leave a stale premise open.
+  const stamped = pen !== null && rev !== undefined && pen.rev !== rev ? { ...pen, rev } : pen;
+  set({ pen: stamped, penSyncPending: false });
 }
 
 /** A broadcast. Authoritative unless a newer rev has already been applied. */
@@ -481,6 +534,9 @@ export function resetForDisconnect(): void {
     // empty library at the operator on every blip. `bookmarksSupported` is
     // re-probed after the next sync, in case the companion came back newer.
     restoring: {},
+    // Disk space is the companion's fact; a remembered value would count down
+    // confidence we no longer have.
+    disk: null,
   });
 }
 
@@ -507,6 +563,32 @@ export function setBusy(busy: Busy | null): void {
 
 export function setKernelAttached(attached: boolean): void {
   set({ kernelAttached: attached });
+}
+
+export function setTab(tab: ConsoleTab): void {
+  if (tab === state.tab) return;
+  set({ tab });
+}
+
+export function setSampleId(sampleId: string | null): void {
+  const next = sampleId === null ? null : sampleId.trim() || null;
+  if (next === state.sampleId) return;
+  set({ sampleId: next });
+}
+
+export function setDisk(disk: DiskStatus | null): void {
+  const prev = state.disk;
+  if (
+    disk === prev ||
+    (disk !== null &&
+      prev !== null &&
+      disk.path === prev.path &&
+      disk.freeBytes === prev.freeBytes &&
+      disk.totalBytes === prev.totalBytes)
+  ) {
+    return;
+  }
+  set({ disk });
 }
 
 /**

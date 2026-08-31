@@ -5,11 +5,13 @@ import {
   setBusy,
   setCapabilities,
   setConnection,
+  setDisk,
   setDose,
   setFrame,
   setKernelAttached,
   setLive,
   setPublisher,
+  setSampleId,
   setStage,
   setSynced,
   upsertCommand,
@@ -17,6 +19,7 @@ import {
   type BookmarkProvenance,
   type Busy,
   type CommandRow,
+  type DiskStatus,
   type IncomingFrame,
   type Pen,
   type PenKind,
@@ -584,6 +587,25 @@ function toBusy(value: unknown): Busy | null {
   };
 }
 
+// A non-string reads as "not set", not "leave it alone": the sample message is
+// authoritative companion truth, and null is a real state (cleared) the UI
+// must follow.
+export function toSampleId(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+// A disk object missing any field collapses to null rather than a guess: the
+// status bar's "—" is honest, a fabricated zero would read as a full disk.
+export function toDisk(value: unknown): DiskStatus | null {
+  if (!value || typeof value !== 'object') return null;
+  const d = value as Record<string, unknown>;
+  const path = d.path;
+  const free = numberOr(pick(d, 'freeBytes', 'free_bytes'), null);
+  const total = numberOr(pick(d, 'totalBytes', 'total_bytes'), null);
+  if (typeof path !== 'string' || free === null || total === null) return null;
+  return { path, freeBytes: free, totalBytes: total };
+}
+
 function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   if (tag === 'eds_spectrum') {
     const spectrum = toSpectrum(m);
@@ -696,6 +718,14 @@ function handleText(raw: string): void {
     }
     case 'busy': {
       setBusy(toBusy(msg.busy));
+      break;
+    }
+    case 'sample': {
+      setSampleId(toSampleId(pick(msg, 'sampleId', 'sample_id')));
+      break;
+    }
+    case 'disk': {
+      setDisk(toDisk(msg.disk));
       break;
     }
     case 'live':
