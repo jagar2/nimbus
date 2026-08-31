@@ -400,6 +400,7 @@ class _Hub:
         luck.
         """
         control = self.control
+        control.refresh_disk()
         messages: list[dict[str, Any]] = [
             {"type": "hello", "mode": "mirror"},
             self.publisher_message(),
@@ -409,6 +410,8 @@ class _Hub:
             control.dose_message(),
             control.live_message(),
             control.busy_message(),
+            control.sample_message(),
+            control.disk_message(),
             self.bookmarks_message(),
         ]
         # The audit ring, oldest first, one message per row exactly as live
@@ -504,6 +507,7 @@ async def _zmq_pump(
             # Kernel-relay liveness is checked on every turn of this loop, not
             # on a task of its own: the pump is already the process heartbeat.
             hub.control.expire_kernel(publisher_timeout)
+            hub.control.refresh_disk()
             if await sock.poll(timeout=poll_ms):
                 parts = await sock.recv_multipart()
                 hub.last_message_at = time.monotonic()
@@ -874,6 +878,47 @@ def create_app(
             )
         )
 
+    # -- the session: sample id, pause, end --------------------------------
+
+    @app.post("/api/session/sample_id")
+    async def set_sample_id(body: dict[str, Any] = Body(default=None)):  # noqa: ANN202,B008
+        body = body or {}
+        return _reply(
+            _control().set_sample_id(body.get("sample_id"), body.get("session"))
+        )
+
+    @app.post("/api/session/pause")
+    async def pause_session(body: dict[str, Any] = Body(default=None)):  # noqa: ANN202,B008
+        body = body or {}
+        hub: _Hub = app.state.hub
+        return _reply(
+            hub.control.pause(
+                latest_frame_id=hub.latest_frame_id(),
+                latest_frame_age=hub.latest_frame_age(),
+                frame_id=body.get("frame_id"),
+                holder=body.get("holder"),
+                holder_kind=body.get("holder_kind"),
+                session=body.get("session"),
+                client_ref=body.get("client_ref"),
+            )
+        )
+
+    @app.post("/api/session/end")
+    async def end_session(body: dict[str, Any] = Body(default=None)):  # noqa: ANN202,B008
+        body = body or {}
+        hub: _Hub = app.state.hub
+        return _reply(
+            await hub.control.end_session(
+                latest_frame_id=hub.latest_frame_id(),
+                latest_frame_age=hub.latest_frame_age(),
+                frame_id=body.get("frame_id"),
+                holder=body.get("holder"),
+                holder_kind=body.get("holder_kind"),
+                session=body.get("session"),
+                client_ref=body.get("client_ref"),
+            )
+        )
+
     # -- bookmarks (the ROI library) ---------------------------------------
 
     @app.get("/api/bookmarks")
@@ -1034,6 +1079,7 @@ def create_app(
         """Whole-world snapshot, for a browser re-syncing after a WS drop and
         for debugging with curl."""
         hub: _Hub = app.state.hub
+        hub.control.refresh_disk()
         snapshot = hub.control.snapshot()
         snapshot["mode"] = "mirror"
         snapshot["publisher"] = hub.publisher_message()

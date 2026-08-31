@@ -1010,6 +1010,24 @@ def _report(
         pass
 
 
+def _session_sample_id(
+    params: dict[str, Any], state: "_LoopState", sample_id: Optional[str]
+) -> Optional[str]:
+    # Precedence: an id carried by the command (the console's session id is
+    # injected there before relay) beats the id pinned by a running study,
+    # which beats attend()'s own default. The pin exists so a multi-command
+    # study cannot change sample mid-run.
+    carried = params.get("sample_id")
+    if isinstance(carried, str) and carried.strip():
+        return carried.strip()
+    study = state.study
+    if isinstance(study, dict):
+        carried = study.get("sample_id")
+        if isinstance(carried, str) and carried.strip():
+            return carried.strip()
+    return sample_id
+
+
 def _dispatch(
     microscope: Any,
     view: CompanionView,
@@ -1055,6 +1073,7 @@ def _dispatch(
     bad = validate_params(str(kind), params)
     if bad is not None:
         return "rejected", f"invalid parameters — {bad}"
+    sample_id = _session_sample_id(params, state, sample_id)
     if state.frame is not None:
         frame = state.frame
 
@@ -1778,6 +1797,7 @@ def _roi_study_on_request(
         "calibration": calibration,
         "fine_nulled": [False] * total,
         "beam_shift_baseline": _roi_read_beam_shift(microscope),
+        "sample_id": sample_id,
         "phase": "centering",
         "pass": "setup",
         "acq_step": "restoring",
@@ -2324,6 +2344,7 @@ def _roi_study_pump(
     study = state.study
     if study is None:
         return
+    sample_id = _session_sample_id({}, state, sample_id)
     if study["phase"] == "acquiring":
         _roi_acquire_step(
             microscope, view, caps=caps, state=state, sample_id=sample_id,
@@ -2832,6 +2853,7 @@ def _roi_study_abort(
     study = state.study
     if study is None:
         return "rejected", NO_WORKFLOW_REASON
+    sample_id = _session_sample_id({}, state, sample_id)
     total = int(study["n"])
     i = min(int(study["i"]), total - 1)
     if study["phase"] == "finalizing":

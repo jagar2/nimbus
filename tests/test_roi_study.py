@@ -2488,7 +2488,11 @@ class TestRoiStudyRelay:
             assert posted.status_code == 200, posted.json()
             ids.append(posted.json()["id"])
 
-        handed = client.get("/api/kernel/commands?wait=0.2").json()["commands"]
+        handed = [
+            r
+            for _ in ids
+            for r in client.get("/api/kernel/commands?wait=0.2").json()["commands"]
+        ]
         assert [r["id"] for r in handed] == ids
         assert [r["kind"] for r in handed] == [
             "roi_study", "roi_study_continue", "roi_study_skip"]

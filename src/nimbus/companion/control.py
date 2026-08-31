@@ -39,10 +39,16 @@ browser sent and returns a status code plus a body.
 from __future__ import annotations
 
 import asyncio
+import errno
 import math
+import shutil
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any, Callable, Optional
+
+from ..metadata.conventions import validate_sample_id
+from ..runs.storage import resolve_data_root
 
 # Same threshold the UI paints as 'stale'. A command aimed at a frame older
 # than this is aimed at the past.
@@ -74,6 +80,27 @@ COMMAND_KINDS = (
     "teach_pass",
     "abort_workflow",
 )
+# Kinds that produce a run and so inherit the session sample id when the
+# command carries none. ``roi_study_continue``/``roi_study_skip`` are
+# deliberately absent: they continue a run whose identity was pinned at start,
+# and injecting the session id here would let a mid-study change of the
+# title-bar field override that pin.
+RUN_KINDS = (
+    "acquire_frame",
+    "point_eds",
+    "eds_map",
+    "detect_blobs",
+    "point_study",
+    "roi_study",
+    "tilt_series",
+    "teach_pass",
+)
+
+PAUSE_STEPS: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("set_live", {"on": False}),
+    ("set_blank", {"on": True}),
+)
+
 CAPABILITY_FOR: dict[str, str] = {
     "set_blank": "beam_blank",
     "point_eds": "eds_point",
@@ -228,6 +255,34 @@ STALE_EXEMPT = (
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
 
+NO_PEN_REASON = "pen not held"
+
+OTHER_SESSION_REASON = "pen held from another session"
+
+ABORT_PENDING_REASON = (
+    "abort not confirmed by the kernel — the pen is still yours, try again"
+)
+
+ABORT_FAILED_REASON = "the kernel could not stop the workflow"
+
+PEN_CHANGED_REASON = "the pen changed hands while the abort was confirming"
+
+CANCELLED_BY_PAUSE_REASON = "cancelled — paused"
+
+CANCELLED_BY_END_REASON = "cancelled — session ended"
+
+ENDING_REASON = "session is ending — command refused"
+
+DISK_REFRESH_SECONDS = 30.0
+
+#: How long ``end_session`` waits for its ``abort_workflow`` to reach a
+#: terminal result before refusing to release the pen.
+END_ABORT_SECONDS = 15.0
+
+SETTLE_POLL_SECONDS = 0.02
+
+TERMINAL_STATUS = ("done", "rejected", "error")
+
 #: Seconds a busy declaration extends the kernel's leash beyond its own
 #: duration estimate — covers the survey, archive write, and report that the
 #: estimate (dwell x points) deliberately leaves out.
@@ -265,6 +320,52 @@ def _optional_text(value: Any, limit: int = MAX_TEXT) -> Optional[str]:
     unset ``session`` is never confused with the empty string."""
     text = _text(value, "", limit)
     return text or None
+
+
+def disk_status(root: str | Path | None = None) -> Optional[dict[str, Any]]:
+    try:
+        path = resolve_data_root(root)
+    except RuntimeError:
+        return None
+    # The data root may be configured before anything has created it. Walking
+    # to the nearest existing parent still measures the right filesystem, so
+    # the status bar can warn about a disk that no run has touched yet.
+    probe = path
+    while True:
+        try:
+            usage = shutil.disk_usage(probe)
+        except OSError as exc:
+            # Only "does not exist yet" walks up. A mount answering EIO,
+            # ESTALE or EACCES is a broken data disk, and ENOTDIR means a
+            # component of the configured path is a file, so the root is
+            # unusable rather than merely uncreated — reporting the parent
+            # filesystem's healthy numbers would mask exactly the condition
+            # the status bar exists to surface.
+            if exc.errno != errno.ENOENT:
+                return None
+            parent = probe.parent
+            if parent == probe:
+                return None
+            probe = parent
+            continue
+        return {
+            "path": str(path),
+            "free_bytes": int(usage.free),
+            "total_bytes": int(usage.total),
+        }
+
+
+def _step_ref(client_ref: Any, step: int) -> Optional[str]:
+    # The browser joins audit rows to its own in-flight commands by client_ref,
+    # so every composed step needs a distinct one; the suffix keeps the
+    # caller's ref recognisable while making each step unique.
+    ref = _optional_text(client_ref, MAX_CLIENT_REF - 4)
+    return None if ref is None else f"{ref}:{step}"
+
+
+def _joined(base: str, detail: Any) -> str:
+    text = _optional_text(detail, MAX_TEXT)
+    return base if text is None else f"{base} — {text}"
 
 
 def is_number(value: Any) -> bool:
@@ -331,6 +432,11 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
     any_of = ANY_OF_PARAMS.get(kind)
     if any_of and not any(field in params for field in any_of):
         return f"one of {', '.join(any_of)} is required"
+    if "sample_id" in params:
+        try:
+            validate_sample_id(params["sample_id"])
+        except ValueError as exc:
+            return str(exc)
 
     if kind in ("set_blank", "set_live"):
         # Strict bool for both: a coerced ``False`` is a beam nobody unblanked,
@@ -602,10 +708,16 @@ class ControlPlane:
         # browser that opened before the notebook did must not be told there
         # is one.
         self.live = False
+        self.sample_id: Optional[str] = None
+        self.disk: Optional[dict[str, Any]] = None
+        self.disk_checked: Optional[float] = None
+        self._disk_probe: Optional[Any] = None
         self.busy: Optional[dict[str, Any]] = None
         self.busy_until: Optional[float] = None
         self.commands: deque[dict[str, Any]] = deque(maxlen=AUDIT_RING)
         self.queue: deque[dict[str, Any]] = deque()
+        self._priority_queued = 0
+        self.ending = False
         self.kernel_attached = False
         self.kernel_last_seen: Optional[float] = None
         # Which relay loop is *the* relay loop, and which ones have been
@@ -658,6 +770,15 @@ class ControlPlane:
             "type": "kernel",
             "attached": self.kernel_attached,
             "kernel_id": self.kernel_id,
+        }
+
+    def sample_message(self) -> dict[str, Any]:
+        return {"type": "sample", "sample_id": self.sample_id}
+
+    def disk_message(self) -> dict[str, Any]:
+        return {
+            "type": "disk",
+            "disk": None if self.disk is None else dict(self.disk),
         }
 
     # -- pen ---------------------------------------------------------------
@@ -790,6 +911,274 @@ class ControlPlane:
         if bound is None:
             return True
         return session == bound
+
+    def _pen_veto(self, session: Any) -> Optional[str]:
+        if self.pen is None:
+            return NO_PEN_REASON
+        bound = self.pen.get("session")
+        if bound is not None and _optional_text(session, MAX_CLIENT_REF) != bound:
+            return OTHER_SESSION_REASON
+        return None
+
+    # -- the session: sample id, disk, pause and end -----------------------
+
+    def set_sample_id(
+        self, sample_id: Any, session: Any = None
+    ) -> tuple[int, dict[str, Any]]:
+        reason = self._pen_veto(session)
+        clean: Optional[str] = None
+        if sample_id is not None:
+            clean = _text(sample_id, "", MAX_TEXT)
+            if reason is None:
+                try:
+                    validate_sample_id(clean)
+                except ValueError as exc:
+                    reason = f"invalid sample id — {exc}"
+        if reason is not None:
+            return 409, {
+                "error": "sample id rejected",
+                "reason": reason,
+                "sample_id": self.sample_id,
+            }
+        if clean != self.sample_id:
+            self.sample_id = clean
+            self.broadcast(self.sample_message())
+        return 200, {"sample_id": self.sample_id}
+
+    def _clear_sample_id(self) -> None:
+        if self.sample_id is not None:
+            self.sample_id = None
+            self.broadcast(self.sample_message())
+
+    def refresh_disk(
+        self, now: Optional[float] = None, force: bool = False
+    ) -> Optional[dict[str, Any]]:
+        # statvfs on a hung network mount can block for minutes, and this is
+        # called from the async control plane — so the probe runs in a thread
+        # and every caller gets the cached reading immediately. An in-flight
+        # probe is never joined and never doubled: one hung mount must cost at
+        # most one thread, not one per caller.
+        now = time.monotonic() if now is None else now
+        if self._disk_probe is not None and not self._disk_probe.done():
+            return self.disk
+        if (
+            not force
+            and self.disk_checked is not None
+            and now - self.disk_checked < DISK_REFRESH_SECONDS
+        ):
+            return self.disk
+        self.disk_checked = now
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._note_disk(disk_status())
+        else:
+            self._disk_probe = loop.create_task(self._probe_disk())
+        return self.disk
+
+    async def _probe_disk(self) -> None:
+        try:
+            disk = await asyncio.to_thread(disk_status)
+        except Exception:  # noqa: BLE001 — a mount that answers with anything
+            return
+        self._note_disk(disk)
+
+    def _note_disk(self, disk: Optional[dict[str, Any]]) -> None:
+        if disk != self.disk:
+            self.disk = disk
+            self.broadcast(self.disk_message())
+
+    def pause(
+        self,
+        *,
+        latest_frame_id: Optional[int],
+        latest_frame_age: Optional[float],
+        frame_id: Any = None,
+        holder: Any = None,
+        holder_kind: Any = None,
+        session: Any = None,
+        client_ref: Any = None,
+    ) -> tuple[int, dict[str, Any]]:
+        steps: list[dict[str, Any]] = []
+        codes: list[int] = []
+        for step, (kind, params) in enumerate(PAUSE_STEPS, start=1):
+            code, body = self.submit(
+                kind,
+                dict(params),
+                frame_id,
+                latest_frame_id=latest_frame_id,
+                latest_frame_age=latest_frame_age,
+                holder=holder,
+                holder_kind=holder_kind,
+                session=session,
+                client_ref=_step_ref(client_ref, step),
+                priority=True,
+            )
+            codes.append(code)
+            steps.append({"kind": kind, "code": code, **body})
+        # Any queued step is a success: Themis has no remote blank route, and
+        # requiring every step would make Pause permanently fail there. The
+        # per-step codes let the UI say "scan stopped, beam not blanked".
+        if 200 in codes:
+            return 200, {
+                "steps": steps,
+                "cancelled": self._cancel_queued(CANCELLED_BY_PAUSE_REASON),
+            }
+        return 409, {
+            "error": "pause refused",
+            "reason": steps[0].get("reason"),
+            "steps": steps,
+        }
+
+    async def end_session(
+        self,
+        *,
+        latest_frame_id: Optional[int],
+        latest_frame_age: Optional[float],
+        frame_id: Any = None,
+        holder: Any = None,
+        holder_kind: Any = None,
+        session: Any = None,
+        client_ref: Any = None,
+        timeout: Optional[float] = None,
+    ) -> tuple[int, dict[str, Any]]:
+        reason = self._pen_veto(session)
+        if reason is not None:
+            return 409, {"error": "session not ended", "reason": reason}
+        steps: list[dict[str, Any]] = []
+        if not self.kernel_attached:
+            # With no relay polling, nothing executes through the companion,
+            # and holding the pen hostage to a dead kernel would lock the
+            # console — so the session still ends. The step is reported
+            # rather than omitted: the operator must know nothing was aborted.
+            steps.append(
+                {"kind": "abort_workflow", "code": 409, "reason": NO_KERNEL_REASON}
+            )
+            return self._release(steps, [])
+        code, body = self.submit(
+            "abort_workflow",
+            {},
+            frame_id,
+            latest_frame_id=latest_frame_id,
+            latest_frame_age=latest_frame_age,
+            holder=holder,
+            holder_kind=holder_kind,
+            session=session,
+            client_ref=_step_ref(client_ref, 1),
+            priority=True,
+        )
+        steps.append({"kind": "abort_workflow", "code": code, **body})
+        if code != 200:
+            return self._release(steps, [])
+        # Intake closes for the duration: flushing the queue cannot recall a
+        # row the kernel has already taken, so nothing new may enter it while
+        # the abort confirms. Cleared on every exit, including a raised one.
+        self.ending = True
+        try:
+            return await self._end_when_aborted(
+                body["id"], steps, session=session, timeout=timeout
+            )
+        finally:
+            self.ending = False
+
+    async def _end_when_aborted(
+        self,
+        cmd_id: str,
+        steps: list[dict[str, Any]],
+        *,
+        session: Any,
+        timeout: Optional[float],
+    ) -> tuple[int, dict[str, Any]]:
+        cancelled = self._cancel_queued(CANCELLED_BY_END_REASON)
+        # The pen is held until the abort is terminal: releasing first would
+        # let another holder take control while the old workflow is still
+        # driving the scope. Every 409 below leaves pen and sample id
+        # untouched — the session did not end. The rev snapshot is the
+        # identity check for the wait: if the pen expires, is stolen, or a
+        # sibling end request wins while the abort confirms, this request must
+        # not clear the next holder's pen.
+        held = self.pen_rev
+        status = await self._settled(
+            cmd_id, END_ABORT_SECONDS if timeout is None else timeout
+        )
+        row = self._row_of(cmd_id)
+        if row is not None:
+            steps[-1]["status"] = row.get("status")
+            if row.get("reason"):
+                steps[-1]["reason"] = row["reason"]
+        refusal: Optional[str] = None
+        if status is None:
+            refusal = ABORT_PENDING_REASON
+        elif status == "error":
+            refusal = _joined(ABORT_FAILED_REASON, steps[-1].get("reason"))
+        elif self._pen_veto(session) is not None or self.pen_rev != held:
+            refusal = PEN_CHANGED_REASON
+        if refusal is not None:
+            return 409, {
+                "error": "session not ended",
+                "reason": refusal,
+                "steps": steps,
+                "cancelled": cancelled,
+            }
+        return self._release(steps, cancelled)
+
+    def _release(
+        self, steps: list[dict[str, Any]], cancelled: list[str]
+    ) -> tuple[int, dict[str, Any]]:
+        # Cancelled again on purpose: a command that got in before intake
+        # closed would otherwise survive into the released-pen world.
+        cancelled = cancelled + self._cancel_queued(CANCELLED_BY_END_REASON)
+        released = dict(self.pen) if self.pen is not None else None
+        self._clear_sample_id()
+        self._clear_pen()
+        self.broadcast(self.pen_message())
+        return 200, {
+            "pen": self.pen,
+            "rev": self.pen_rev,
+            "released": released,
+            "steps": steps,
+            "cancelled": cancelled,
+        }
+
+    def _cancel_queued(self, reason: str) -> list[str]:
+        # The priority head (the composite's own steps) is kept; everything
+        # behind it is rejected and broadcast like any other decision. The
+        # verdict is stamped on the row this queue holds rather than looked up
+        # by id: the queue is unbounded and the audit ring is not, so a row
+        # queued long enough ago may no longer be in the ring to find.
+        keep: deque[dict[str, Any]] = deque()
+        cancelled: list[dict[str, Any]] = []
+        for index, row in enumerate(self.queue):
+            if index < self._priority_queued:
+                keep.append(row)
+            else:
+                cancelled.append(row)
+        self.queue = keep
+        if not self.queue:
+            self.queued.clear()
+        for row in cancelled:
+            row["status"] = "rejected"
+            row["reason"] = reason
+            self.command_taker.pop(row["id"], None)
+            self.broadcast({"type": "command", "row": row})
+        return [row["id"] for row in cancelled]
+
+    async def _settled(self, cmd_id: str, timeout: float) -> Optional[str]:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            row = self._row_of(cmd_id)
+            status = None if row is None else row.get("status")
+            if status in TERMINAL_STATUS:
+                return status
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(SETTLE_POLL_SECONDS)
+
+    def _row_of(self, cmd_id: str) -> Optional[dict[str, Any]]:
+        for row in reversed(self.commands):
+            if row["id"] == cmd_id:
+                return row
+        return None
 
     # -- capabilities / dose ----------------------------------------------
 
@@ -1052,6 +1441,7 @@ class ControlPlane:
         session: Any = None,
         client_ref: Any = None,
         veto: Any = None,
+        priority: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Validate and queue one command.
 
@@ -1075,9 +1465,10 @@ class ControlPlane:
         kind = _text(kind)
         actor = self._actor_for(holder, holder_kind)
         client_ref = _optional_text(client_ref, MAX_CLIENT_REF)
+        params = self._with_sample_id(kind, params)
         reason = self._veto(
             kind, params, frame_id, latest_frame_id, latest_frame_age, session,
-            _optional_text(veto),
+            _optional_text(veto), priority,
         )
         if reason is not None:
             row = self._row(
@@ -1102,10 +1493,28 @@ class ControlPlane:
             client_ref=client_ref,
         )
         self.commands.append(row)
-        self.queue.append(row)
+        # Safety composites (pause, end-session) jump the queue: a stop must
+        # not wait behind queued acquisitions. Priority rows keep their own
+        # FIFO order at the head — `_priority_queued` marks where the next one
+        # lands, and resets when `take_queued` drains everything.
+        if priority:
+            self.queue.insert(self._priority_queued, row)
+            self._priority_queued += 1
+        else:
+            self.queue.append(row)
         self.queued.set()
         self.broadcast({"type": "command", "row": row})
         return 200, {"id": row["id"], "status": "queued"}
+
+    def _with_sample_id(self, kind: str, params: Any) -> Any:
+        if (
+            kind not in RUN_KINDS
+            or self.sample_id is None
+            or not isinstance(params, dict)
+            or _optional_text(params.get("sample_id"), MAX_TEXT) is not None
+        ):
+            return params
+        return {**params, "sample_id": self.sample_id}
 
     def _actor_for(self, holder: Any, holder_kind: Any) -> dict[str, Any]:
         """Who to attribute this command to. With single-operator auth the pen
@@ -1127,12 +1536,14 @@ class ControlPlane:
         latest_frame_age: Optional[float],
         session: Any = None,
         extra: Optional[str] = None,
+        priority: bool = False,
     ) -> Optional[str]:
         """Why this command must not run, or ``None``.
 
         Ordered so the operator hears the most actionable problem first: an
         unknown kind is a bug, no pen is one click away, the wrong session is
-        another tab, no kernel needs the notebook, and staleness needs a fresh
+        another tab, a session already ending takes nothing new, no kernel
+        needs the notebook, and staleness needs a fresh
         frame (except for the kinds in :data:`STALE_EXEMPT`, which are how you
         get one). Parameter parsing comes last of the cheap checks so the
         operator is not told about a malformed field on a command they were
@@ -1140,12 +1551,11 @@ class ControlPlane:
         """
         if kind not in COMMAND_KINDS:
             return f"unknown command kind {kind!r}"
-        if self.pen is None:
-            return "pen not held"
-        bound = self.pen.get("session")
-        if bound is not None:
-            if _optional_text(session, MAX_CLIENT_REF) != bound:
-                return "pen held from another session"
+        denied = self._pen_veto(session)
+        if denied is not None:
+            return denied
+        if self.ending and not priority:
+            return ENDING_REASON
         if not self.kernel_attached:
             return NO_KERNEL_REASON
         if kind not in STALE_EXEMPT:
@@ -1177,7 +1587,12 @@ class ControlPlane:
         return None
 
     def take_queued(self, kernel_id: Any = None) -> list[dict[str, Any]]:
-        """Hand the queued commands to the kernel and mark them executing.
+        """Hand the next queued command to the kernel and mark it executing.
+
+        One row per poll, deliberately: rows the kernel has not taken yet can
+        still be overtaken by a priority composite or cancelled by it, so the
+        queue stays the ordering and cancellation authority until the moment
+        a command actually executes.
 
         ``kernel_id`` is remembered per command so its result is still accepted
         after that relay has been displaced: whoever took the command is the
@@ -1185,9 +1600,11 @@ class ControlPlane:
         """
         kernel_id = _optional_text(kernel_id, MAX_CLIENT_REF)
         rows: list[dict[str, Any]] = []
-        while self.queue:
+        if self.queue:
             row = self.queue.popleft()
             row["status"] = "executing"
+            if self._priority_queued:
+                self._priority_queued -= 1
             if kernel_id is not None:
                 if len(self.command_taker) > 2 * AUDIT_RING:
                     # Bounded like the ring it shadows: rows older than the
@@ -1196,7 +1613,8 @@ class ControlPlane:
                 self.command_taker[row["id"]] = kernel_id
             rows.append(row)
             self.broadcast({"type": "command", "row": row})
-        self.queued.clear()
+        if not self.queue:
+            self.queued.clear()
         return rows
 
     def complete(
@@ -1260,6 +1678,8 @@ class ControlPlane:
             "dose": dict(self.dose),
             "busy": None if self.busy is None else dict(self.busy),
             "live": self.live,
+            "sample_id": self.sample_id,
+            "disk": None if self.disk is None else dict(self.disk),
             "kernel": {"attached": self.kernel_attached, "kernel_id": self.kernel_id},
             "commands": list(self.commands)[-limit:],
         }
@@ -1281,6 +1701,8 @@ class ControlPlane:
             self.capabilities_message(),
             self.live_message(),
             self.busy_message(),
+            self.sample_message(),
+            self.disk_message(),
         ]
         rows = list(self.commands)[-max(0, int(commands)):] if commands else []
         messages.extend({"type": "command", "row": row} for row in rows)

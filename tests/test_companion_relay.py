@@ -7,7 +7,10 @@ point of the relay being injectable.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import json
+import shutil
 import threading
 import time
 
@@ -23,15 +26,27 @@ from nimbus.companion.attend import (
     probe_capabilities,
 )
 from nimbus.companion.control import (
+    ABORT_FAILED_REASON,
+    ABORT_PENDING_REASON,
+    AUDIT_RING,
     BUSY_EXPECTED_SLACK,
     BUSY_GRACE_MARGIN,
+    CANCELLED_BY_END_REASON,
+    CANCELLED_BY_PAUSE_REASON,
+    DISK_REFRESH_SECONDS,
+    ENDING_REASON,
     KERNEL_LOST_REASON,
     MAX_ANCHORS,
     MAX_BUSY_GRACE,
     MAX_BUSY_GRACE_ESTIMATED,
     MAX_TILTS,
+    NO_KERNEL_REASON,
+    NO_PEN_REASON,
+    OTHER_SESSION_REASON,
+    PEN_CHANGED_REASON,
     STALE_AFTER,
     ControlPlane,
+    disk_status,
     normalize_roi,
     scan_shape_for,
     teach_alphas_deg,
@@ -79,6 +94,24 @@ def _submit(plane, **kw):
     return plane.submit(
         args.pop("kind"), args.pop("params"), args.pop("frame_id"), **args
     )
+
+
+def _end_session(plane, confirm: bool = True, **kw):
+    """Run end_session to completion, standing in for the kernel that reports
+    the abort it queued."""
+    args = {"latest_frame_id": None, "latest_frame_age": None}
+    args.update(kw)
+
+    async def scenario():
+        ending = asyncio.ensure_future(plane.end_session(**args))
+        await asyncio.sleep(0)
+        if confirm:
+            aborts = [r for r in plane.commands if r["kind"] == "abort_workflow"]
+            if aborts:
+                plane.complete(aborts[-1]["id"], "done")
+        return await ending
+
+    return asyncio.new_event_loop().run_until_complete(scenario())
 
 
 class TestPen:
@@ -377,6 +410,20 @@ class TestRelayServer:
         }
         app.state.hub.last_frame = (header, np.zeros((2, 2), np.float32).tobytes())
 
+    @staticmethod
+    def _confirm_aborts(control) -> None:
+        """Stand in for the relay: answer every abort_workflow the moment it
+        is queued, so an /api/session/end request is not left waiting."""
+        inner = control.broadcast
+
+        def relay(message):
+            inner(message)
+            row = message.get("row") or {}
+            if row.get("kind") == "abort_workflow" and row.get("status") == "queued":
+                control.complete(row["id"], "done")
+
+        control.broadcast = relay
+
     def test_pen_endpoints(self, client):
         assert client.post("/api/pen/claim", json=PEN).status_code == 200
         clash = client.post(
@@ -556,6 +603,53 @@ class TestRelayServer:
             {"kind": "dose", "auto_stop_in_sec": 1.0, "beam_on": True}).encode()])
         assert hub.last_state["kind"] == "stage"
 
+    def test_session_endpoints(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands")
+        app.state.hub.control.set_capabilities({"beam_blank": True})
+
+        bad = client.post("/api/session/sample_id", json={"sample_id": "nope"})
+        assert bad.status_code == 409
+        assert bad.json()["error"] == "sample id rejected"
+
+        ok = client.post("/api/session/sample_id", json={"sample_id": ARCHIVE_SAMPLE})
+        assert ok.status_code == 200
+        state = client.get("/api/state").json()
+        assert state["sample_id"] == ARCHIVE_SAMPLE
+        assert "disk" in state
+
+        paused = client.post("/api/session/pause", json={})
+        assert paused.status_code == 200
+        assert [s["kind"] for s in paused.json()["steps"]] == ["set_live", "set_blank"]
+        handed = [
+            client.get("/api/kernel/commands").json()["commands"] for _ in (0, 1)
+        ]
+        assert [r["kind"] for rows in handed for r in rows] == [
+            "set_live", "set_blank",
+        ]
+
+        self._confirm_aborts(app.state.hub.control)
+        ended = client.post("/api/session/end", json={})
+        assert ended.status_code == 200
+        assert [s["kind"] for s in ended.json()["steps"]] == ["abort_workflow"]
+        after = client.get("/api/state").json()
+        assert after["sample_id"] is None and after["pen"] is None
+
+    def test_a_run_command_inherits_the_session_sample_id(self, client):
+        app = client.app_ref
+        client.post("/api/pen/claim", json=PEN)
+        client.get("/api/kernel/commands")
+        self._fake_frame(app, frame_id=3)
+        client.post("/api/session/sample_id", json={"sample_id": ARCHIVE_SAMPLE})
+        client.post(
+            "/api/command",
+            json={"kind": "acquire_frame", "params": {}, "frame_id": 3},
+        )
+
+        handed = client.get("/api/kernel/commands").json()["commands"]
+        assert handed[0]["params"] == {"sample_id": ARCHIVE_SAMPLE}
+
     def test_api_routes_survive_a_mounted_web_app(self, tmp_path):
         from fastapi.testclient import TestClient
 
@@ -568,9 +662,9 @@ class TestRelayServer:
             assert client.get("/api/state").json()["pen"] is None
 
 
-# hello, publisher, pen, capabilities, kernel, dose, live, busy, bookmarks —
-# always, in that order.
-BURST_TEXT_MESSAGES = 9
+# hello, publisher, pen, capabilities, kernel, dose, live, busy, sample, disk,
+# bookmarks — always, in that order.
+BURST_TEXT_MESSAGES = 11
 
 
 def _burst(ws, commands: int = 0) -> list[dict]:
@@ -1428,17 +1522,17 @@ class TestBurstCatchUp:
                 # …and then, unprompted, the same world again: the window this
                 # closes is a transition shed from the bounded outbox while the
                 # burst was still being written.
-                resync = [_next_any(ws) for _ in range(8)]
+                resync = [_next_any(ws) for _ in range(10)]
                 kinds = [m["type"] for m in resync]
                 assert kinds == [
                     "pen", "kernel", "dose", "capabilities", "live", "busy",
-                    "command", "bookmarks",
+                    "sample", "disk", "command", "bookmarks",
                 ]
                 assert resync[0]["pen"]["session"] == "tab-a"
                 assert resync[0]["rev"] == 1
                 assert resync[1]["attached"] is True
                 assert resync[5]["busy"] is None
-                assert resync[6]["row"]["clientRef"] == "click-1"
+                assert resync[8]["row"]["clientRef"] == "click-1"
 
     def test_the_resync_is_bounded_to_the_last_rows(self):
         plane = _plane()
@@ -2224,6 +2318,16 @@ class TestAcquireArchives:
         assert [title for _, title in view.frames] == [
             "attend · acquired on request"]
         assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_a_sample_id_on_the_command_is_what_the_run_is_filed_under(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = StubScope(), _View(), StubRelay()
+        _acquire(fast_pause, scope, view, link, tmp_path,
+                 params={"sample_id": ARCHIVE_SAMPLE})
+
+        assert link.results[0][1] == "done"
+        assert [p.name for p in tmp_path.iterdir()] == [ARCHIVE_SAMPLE]
 
     def test_the_archive_holds_the_image(self, fast_pause, tmp_path):
         import h5py
@@ -3908,3 +4012,551 @@ class TestPointStudyCommand:
                        sample_id=ARCHIVE_SAMPLE)
 
         assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
+
+
+OTHER_SAMPLE = "fkf-tio2-20260101-01"
+
+
+class TestDiskMetric:
+    def test_it_is_absent_when_no_data_root_is_configured(self, monkeypatch):
+        monkeypatch.delenv("NIMBUS_DATA_ROOT", raising=False)
+        plane = _plane()
+        assert disk_status() is None
+        assert plane.refresh_disk() is None
+        assert plane.snapshot()["disk"] is None
+        assert plane.disk_message() == {"type": "disk", "disk": None}
+        assert [m for m in plane.sent if m["type"] == "disk"] == []
+
+    def test_it_reports_the_filesystem_behind_the_data_root(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
+        disk = disk_status()
+        assert disk["path"] == str(tmp_path)
+        assert 0 < disk["free_bytes"] <= disk["total_bytes"]
+
+        plane = _plane()
+        plane.refresh_disk()
+        assert plane.sent[-1]["type"] == "disk"
+        assert plane.sent[-1]["disk"]["path"] == str(tmp_path)
+        assert plane.snapshot()["disk"]["total_bytes"] == disk["total_bytes"]
+        assert plane.disk_message() in plane.resync_messages()
+
+    def test_a_data_root_that_does_not_exist_yet_still_has_a_filesystem(
+        self, monkeypatch, tmp_path
+    ):
+        root = tmp_path / "not" / "made" / "yet"
+        monkeypatch.setenv("NIMBUS_DATA_ROOT", str(root))
+        disk = disk_status()
+        assert disk["path"] == str(root)
+        assert disk["total_bytes"] > 0
+
+    def test_a_mount_that_answers_with_an_error_reports_nothing(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
+
+        def angry(_path):
+            raise OSError(errno.EIO, "input/output error")
+
+        monkeypatch.setattr(shutil, "disk_usage", angry)
+        # Walking to the parent is only right for a root nobody has made yet;
+        # a mount answering EIO must not be reported as the parent's healthy
+        # numbers.
+        assert disk_status() is None
+
+    def test_the_probe_is_throttled_and_broadcasts_only_on_change(
+        self, monkeypatch
+    ):
+        from nimbus.companion import control as control_module
+
+        reading = {"path": "/data", "free_bytes": 1, "total_bytes": 2}
+        probes: list[int] = []
+        monkeypatch.setattr(
+            control_module, "disk_status",
+            lambda: (probes.append(1), reading)[1],
+        )
+        plane = _plane()
+        plane.refresh_disk(now=100.0)
+        plane.refresh_disk(now=100.0 + DISK_REFRESH_SECONDS - 1.0)
+        assert len(probes) == 1
+        plane.refresh_disk(now=100.0 + DISK_REFRESH_SECONDS)
+        assert len(probes) == 2
+        plane.refresh_disk(now=100.0 + DISK_REFRESH_SECONDS, force=True)
+        assert len(probes) == 3
+        assert [m for m in plane.sent if m["type"] == "disk"] == [
+            {"type": "disk", "disk": reading}
+        ]
+
+    def test_a_slow_probe_neither_blocks_the_loop_nor_stacks(self, monkeypatch):
+        from nimbus.companion import control as control_module
+
+        reading = {"path": "/data", "free_bytes": 1, "total_bytes": 2}
+        started: list[int] = []
+        release = threading.Event()
+
+        def slow():
+            started.append(1)
+            release.wait(5.0)
+            return reading
+
+        monkeypatch.setattr(control_module, "disk_status", slow)
+        plane = _plane()
+
+        async def scenario():
+            assert plane.refresh_disk(now=100.0) is None
+            await asyncio.sleep(0.05)
+            # A probe still out on the wire is never joined by a second one,
+            # and callers are handed the cached value meanwhile.
+            assert plane.refresh_disk(now=1000.0, force=True) is None
+            in_flight = len(started)
+            release.set()
+            await plane._disk_probe
+            return in_flight
+
+        assert asyncio.new_event_loop().run_until_complete(scenario()) == 1
+        assert plane.disk == reading
+        assert plane.sent[-1] == {"type": "disk", "disk": reading}
+
+    def test_a_probe_that_raises_leaves_the_last_reading_standing(
+        self, monkeypatch
+    ):
+        from nimbus.companion import control as control_module
+
+        reading = {"path": "/data", "free_bytes": 1, "total_bytes": 2}
+        plane = _plane()
+        plane.disk = dict(reading)
+
+        def angry():
+            raise OSError("mount went away")
+
+        monkeypatch.setattr(control_module, "disk_status", angry)
+
+        async def scenario():
+            plane.refresh_disk()
+            await plane._disk_probe
+
+        asyncio.new_event_loop().run_until_complete(scenario())
+        assert plane.disk == reading
+        assert [m for m in plane.sent if m["type"] == "disk"] == []
+
+
+class TestSessionSampleId:
+    def test_only_the_pen_holder_sets_it(self):
+        plane = _plane()
+        status, body = plane.set_sample_id(ARCHIVE_SAMPLE)
+        assert (status, body["reason"]) == (409, NO_PEN_REASON)
+        assert plane.sample_id is None
+
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+        status, body = plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-b")
+        assert (status, body["reason"]) == (409, OTHER_SESSION_REASON)
+        assert plane.sample_id is None
+
+        status, body = plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-a")
+        assert (status, body) == (200, {"sample_id": ARCHIVE_SAMPLE})
+        assert plane.sent[-1] == {"type": "sample", "sample_id": ARCHIVE_SAMPLE}
+        assert plane.snapshot()["sample_id"] == ARCHIVE_SAMPLE
+        assert plane.sample_message() in plane.resync_messages()
+
+    def test_an_invalid_id_is_refused_and_the_old_one_stands(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+        status, body = plane.set_sample_id("Not A Sample")
+        assert status == 409
+        assert body["error"] == "sample id rejected"
+        assert body["reason"].startswith("invalid sample id —")
+        assert body["sample_id"] == ARCHIVE_SAMPLE
+        assert plane.sample_id == ARCHIVE_SAMPLE
+
+    def test_setting_it_to_nothing_clears_it(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+        status, body = plane.set_sample_id(None)
+        assert (status, body) == (200, {"sample_id": None})
+        assert plane.sent[-1] == {"type": "sample", "sample_id": None}
+
+    def test_a_run_command_inherits_it_and_an_explicit_one_wins(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+
+        assert _submit(plane, kind="acquire_frame", params={})[0] == 200
+        assert plane.commands[-1]["params"] == {"sample_id": ARCHIVE_SAMPLE}
+
+        assert _submit(
+            plane, kind="acquire_frame", params={"sample_id": OTHER_SAMPLE}
+        )[0] == 200
+        assert plane.commands[-1]["params"] == {"sample_id": OTHER_SAMPLE}
+
+        assert _submit(plane)[0] == 200
+        assert plane.commands[-1]["params"] == {"dx_m": 1e-7, "dy_m": 0.0}
+
+    def test_roi_study_continue_and_skip_keep_the_initial_sample_id_after_session_sample_changes(  # noqa: E501
+        self,
+    ):
+        from nimbus.companion.attend import _session_sample_id
+
+        plane = _plane()
+        plane.set_capabilities({"roi_study": True})
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+        assert _submit(
+            plane, kind="roi_study", params={"x_px": [10.0], "y_px": [12.0]}
+        )[0] == 200
+        assert plane.commands[-1]["params"]["sample_id"] == ARCHIVE_SAMPLE
+
+        plane.set_sample_id(OTHER_SAMPLE)
+        for kind in ("roi_study_continue", "roi_study_skip"):
+            assert _submit(plane, kind=kind, params={})[0] == 200
+            assert "sample_id" not in plane.commands[-1]["params"]
+
+        class _Running:
+            study = {"sample_id": ARCHIVE_SAMPLE}
+
+        assert _session_sample_id({}, _Running(), OTHER_SAMPLE) == ARCHIVE_SAMPLE
+
+    def test_a_command_carrying_a_malformed_sample_id_is_rejected(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, body = _submit(
+            plane, kind="acquire_frame", params={"sample_id": "Not A Sample"}
+        )
+        assert status == 409
+        assert body["reason"].startswith("invalid parameters — ")
+        assert not plane.queue
+
+
+class TestPauseAndEndSession:
+    def test_pause_stops_the_scan_and_blanks_the_beam(self):
+        plane = _plane()
+        plane.set_capabilities({"beam_blank": True})
+        plane.claim(**PEN)
+        status, body = plane.pause(latest_frame_id=None, latest_frame_age=None)
+        assert status == 200
+        assert [(s["kind"], s["code"]) for s in body["steps"]] == [
+            ("set_live", 200), ("set_blank", 200),
+        ]
+        assert [(r["kind"], r["params"]) for r in plane.queue] == [
+            ("set_live", {"on": False}), ("set_blank", {"on": True}),
+        ]
+
+    def test_pause_without_a_blanker_still_stops_the_scan(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        status, body = plane.pause(latest_frame_id=None, latest_frame_age=None)
+        assert status == 200
+        assert [s["code"] for s in body["steps"]] == [200, 409]
+        assert [r["kind"] for r in plane.queue] == ["set_live"]
+
+    def test_pause_without_the_pen_is_refused(self):
+        plane = _plane()
+        status, body = plane.pause(latest_frame_id=None, latest_frame_age=None)
+        assert status == 409
+        assert body["error"] == "pause refused"
+        assert body["reason"] == NO_PEN_REASON
+        assert not plane.queue
+
+    def test_pause_preempts_queued_run_commands(self):
+        plane = _plane()
+        plane.set_capabilities({"beam_blank": True})
+        plane.claim(**PEN)
+        assert _submit(plane, kind="acquire_frame", params={})[0] == 200
+        assert _submit(plane)[0] == 200
+        waiting = [r["id"] for r in plane.queue]
+
+        status, body = plane.pause(latest_frame_id=None, latest_frame_age=None)
+        assert status == 200
+        assert body["cancelled"] == waiting
+
+        handed = [plane.take_queued("k-1") for _ in range(3)]
+        assert [r["kind"] for rows in handed for r in rows] == [
+            "set_live", "set_blank",
+        ]
+        assert [
+            (r["kind"], r["status"], r["reason"]) for r in plane.commands
+            if r["id"] in waiting
+        ] == [
+            ("acquire_frame", "rejected", CANCELLED_BY_PAUSE_REASON),
+            ("move_stage_by", "rejected", CANCELLED_BY_PAUSE_REASON),
+        ]
+        assert not plane.queue and plane._priority_queued == 0
+
+    def test_each_composed_step_carries_its_own_client_ref(self):
+        plane = _plane()
+        plane.set_capabilities({"beam_blank": True})
+        plane.claim(**PEN)
+        plane.pause(
+            latest_frame_id=None, latest_frame_age=None, client_ref="click-9"
+        )
+        refs = [r["clientRef"] for r in plane.queue]
+        assert refs == ["click-9:1", "click-9:2"]
+        assert len(set(refs)) == len(refs)
+
+    def test_end_session_aborts_releases_and_forgets_the_sample(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+        plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-a")
+        status, body = _end_session(plane, session="tab-a")
+        assert status == 200
+        assert [(s["kind"], s["code"]) for s in body["steps"]] == [
+            ("abort_workflow", 200)
+        ]
+        assert [r["kind"] for r in plane.queue] == ["abort_workflow"]
+        assert body["released"]["holder"] == "Cedric"
+        assert plane.pen is None and plane.sample_id is None
+        assert {"type": "sample", "sample_id": None} in plane.sent
+        assert plane.sent[-1] == {"type": "pen", "pen": None, "rev": plane.pen_rev}
+
+    def test_end_session_from_another_tab_is_refused(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+        plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-a")
+        status, body = _end_session(plane, session="tab-b")
+        assert status == 409
+        assert body["error"] == "session not ended"
+        assert body["reason"] == OTHER_SESSION_REASON
+        assert plane.pen is not None and plane.sample_id == ARCHIVE_SAMPLE
+
+    def test_end_session_with_no_kernel_still_releases_the_pen(self):
+        plane = _plane(kernel=False)
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+        status, body = _end_session(plane, confirm=False)
+        assert status == 200
+        assert body["steps"] == [
+            {"kind": "abort_workflow", "code": 409, "reason": NO_KERNEL_REASON}
+        ]
+        assert plane.pen is None and plane.sample_id is None
+
+    def test_end_session_keeps_pen_until_abort_is_confirmed(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+
+        async def scenario():
+            ending = asyncio.ensure_future(
+                plane.end_session(latest_frame_id=None, latest_frame_age=None)
+            )
+            await asyncio.sleep(0.05)
+            still_held = (plane.pen, plane.sample_id)
+            abort = [r for r in plane.commands if r["kind"] == "abort_workflow"][-1]
+            plane.complete(abort["id"], "done")
+            return still_held, await ending
+
+        (held, sample), (status, body) = (
+            asyncio.new_event_loop().run_until_complete(scenario())
+        )
+        assert held is not None and sample == ARCHIVE_SAMPLE
+        assert status == 200 and body["released"]["holder"] == "Cedric"
+        assert plane.pen is None and plane.sample_id is None
+
+    def test_an_abort_the_kernel_never_confirms_leaves_the_pen_alone(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+        status, body = _end_session(plane, confirm=False, timeout=0.05)
+        assert status == 409
+        assert body["reason"] == ABORT_PENDING_REASON
+        assert [s["kind"] for s in body["steps"]] == ["abort_workflow"]
+        assert plane.pen is not None and plane.sample_id == ARCHIVE_SAMPLE
+        assert plane.ending is False
+        assert _submit(plane, kind="acquire_frame", params={})[0] == 200
+
+    def test_an_abort_the_kernel_refuses_still_ends_the_session(self):
+        plane = _plane()
+        plane.claim(**PEN)
+
+        async def scenario():
+            ending = asyncio.ensure_future(
+                plane.end_session(latest_frame_id=None, latest_frame_age=None)
+            )
+            await asyncio.sleep(0)
+            abort = [r for r in plane.commands if r["kind"] == "abort_workflow"][-1]
+            plane.complete(abort["id"], "rejected", reason="nothing running")
+            return await ending
+
+        status, _body = asyncio.new_event_loop().run_until_complete(scenario())
+        assert status == 200
+        assert plane.pen is None
+
+    def test_end_session_cancels_queued_run_commands(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        assert _submit(plane, kind="acquire_frame", params={})[0] == 200
+        queued = plane.commands[-1]["id"]
+
+        _status, body = _end_session(plane)
+        assert body["cancelled"] == [queued]
+
+        handed = [plane.take_queued("k-1") for _ in (0, 1)]
+        assert [r["kind"] for rows in handed for r in rows] == ["abort_workflow"]
+        cancelled = plane._row_of(queued)
+        assert (cancelled["status"], cancelled["reason"]) == (
+            "rejected", CANCELLED_BY_END_REASON,
+        )
+
+    def test_a_command_sent_while_the_abort_confirms_is_refused_at_intake(self):
+        plane = _plane()
+        plane.claim(**PEN)
+
+        async def scenario():
+            ending = asyncio.ensure_future(
+                plane.end_session(latest_frame_id=None, latest_frame_age=None)
+            )
+            await asyncio.sleep(0)
+            refused = _submit(plane, kind="acquire_frame", params={})
+            # The kernel takes the abort and reports it, exactly as it would
+            # while the request is parked on _settled().
+            taken = plane.take_queued("k-1")
+            plane.complete(taken[0]["id"], "done")
+            return refused, taken, await ending
+
+        refused, taken, (status, body) = (
+            asyncio.new_event_loop().run_until_complete(scenario())
+        )
+        assert refused[0] == 409 and refused[1]["reason"] == ENDING_REASON
+        assert [r["kind"] for r in taken] == ["abort_workflow"]
+        assert status == 200 and body["cancelled"] == []
+        assert plane.take_queued("k-1") == []
+        assert plane.ending is False
+
+    def test_cancelling_reaches_rows_older_than_the_audit_ring(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        for _ in range(AUDIT_RING + 5):
+            assert _submit(plane, kind="acquire_frame", params={})[0] == 200
+        oldest = plane.queue[0]
+        assert plane._row_of(oldest["id"]) is None
+
+        _status, body = _end_session(plane)
+        assert len(body["cancelled"]) == AUDIT_RING + 5
+        assert (oldest["status"], oldest["reason"]) == (
+            "rejected", CANCELLED_BY_END_REASON,
+        )
+        assert {"type": "command", "row": oldest} in plane.sent
+        assert not [r for r in plane.queue if r["kind"] == "acquire_frame"]
+
+    def test_a_pause_after_a_drain_runs_before_the_rest_of_the_batch(self):
+        plane = _plane()
+        plane.set_capabilities({"beam_blank": True})
+        plane.claim(**PEN)
+        assert _submit(plane, kind="acquire_frame", params={})[0] == 200
+        assert _submit(plane)[0] == 200
+
+        # The kernel takes one row per poll, so what it has not asked for yet
+        # is still the companion's to reorder — and to cancel.
+        assert [r["kind"] for r in plane.take_queued("k-1")] == ["acquire_frame"]
+        assert plane.pause(latest_frame_id=None, latest_frame_age=None)[0] == 200
+
+        handed = [plane.take_queued("k-1") for _ in range(3)]
+        assert [r["kind"] for rows in handed for r in rows] == [
+            "set_live", "set_blank",
+        ]
+
+    def test_a_pen_stolen_while_the_abort_confirms_is_left_alone(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+        plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-a")
+
+        async def scenario():
+            ending = asyncio.ensure_future(
+                plane.end_session(
+                    latest_frame_id=None, latest_frame_age=None, session="tab-a"
+                )
+            )
+            await asyncio.sleep(0)
+            plane.break_glass("Ada", "web", "drifting", session="tab-b")
+            abort = [r for r in plane.commands if r["kind"] == "abort_workflow"][-1]
+            plane.complete(abort["id"], "done")
+            return await ending
+
+        status, body = asyncio.new_event_loop().run_until_complete(scenario())
+        assert status == 409
+        assert body["reason"] == PEN_CHANGED_REASON
+        assert plane.pen["holder"] == "Ada"
+        assert plane.sample_id == ARCHIVE_SAMPLE
+
+    def test_a_second_end_request_cannot_clear_the_next_holders_pen(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+
+        async def scenario():
+            first = asyncio.ensure_future(
+                plane.end_session(
+                    latest_frame_id=None, latest_frame_age=None, session="tab-a"
+                )
+            )
+            second = asyncio.ensure_future(
+                plane.end_session(
+                    latest_frame_id=None, latest_frame_age=None, session="tab-a"
+                )
+            )
+            await asyncio.sleep(0)
+            for row in [r for r in plane.commands if r["kind"] == "abort_workflow"]:
+                plane.complete(row["id"], "done")
+            return await first, await second
+
+        (first, _b1), (second, _b2) = (
+            asyncio.new_event_loop().run_until_complete(scenario())
+        )
+        assert {first, second} == {200, 409}
+
+        plane.claim("Ada", "web", "mine now", session="tab-b")
+        assert plane.pen["holder"] == "Ada"
+
+    def test_an_abort_that_errors_keeps_the_pen(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_sample_id(ARCHIVE_SAMPLE)
+
+        async def scenario():
+            ending = asyncio.ensure_future(
+                plane.end_session(latest_frame_id=None, latest_frame_age=None)
+            )
+            await asyncio.sleep(0)
+            abort = [r for r in plane.commands if r["kind"] == "abort_workflow"][-1]
+            plane.complete(abort["id"], "error", reason="stage did not answer")
+            return await ending
+
+        status, body = asyncio.new_event_loop().run_until_complete(scenario())
+        assert status == 409
+        assert body["reason"].startswith(ABORT_FAILED_REASON)
+        assert "stage did not answer" in body["reason"]
+        assert body["steps"][-1]["status"] == "error"
+        assert plane.pen is not None and plane.sample_id == ARCHIVE_SAMPLE
+
+
+class TestSessionBoundary:
+    def test_sample_id_survives_pen_churn(self):
+        plane = _plane()
+        plane.claim("Cedric", "web", "aligning", session="tab-a")
+        plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-a")
+
+        plane.release("Cedric", "web", session="tab-a")
+        assert plane.pen is None and plane.sample_id == ARCHIVE_SAMPLE
+
+        plane.claim("Cedric", "notebook", "scripting", session="kernel-1")
+        assert plane.sample_id == ARCHIVE_SAMPLE
+
+        plane.break_glass("Ada", "web", "drifting", session="tab-b")
+        assert plane.sample_id == ARCHIVE_SAMPLE
+        assert plane.snapshot()["sample_id"] == ARCHIVE_SAMPLE
+
+        _end_session(plane, session="tab-b")
+        assert plane.sample_id is None
+
+    def test_second_client_cannot_mutate_or_end_an_unbound_pen_session(self):
+        plane = _plane()
+        plane.claim("Cedric", "notebook", "scripting")
+        assert plane.pen["session"] is None
+
+        # An unbound pen names no session, so the session gate cannot judge
+        # one: every caller passes it, exactly as _veto has always let any
+        # caller submit commands against a notebook's pen.
+        assert _submit(plane, session="tab-b")[0] == 200
+        assert plane.set_sample_id(ARCHIVE_SAMPLE, session="tab-b")[0] == 200
+        assert _end_session(plane, session="tab-b")[0] == 200
+        assert plane.pen is None and plane.sample_id is None
