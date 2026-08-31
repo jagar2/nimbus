@@ -1,3 +1,4 @@
+import AcquirePanel from '../live/AcquirePanel';
 import Viewport from '../viewport/Viewport';
 import { tabId, tabPanelId } from './TitleBar';
 import type { ConsoleTab } from '../store';
@@ -17,6 +18,7 @@ export function LiveTab() {
         <div className="task-panel__head">
           <span className="section-label">ACQUIRE</span>
         </div>
+        <AcquirePanel />
       </aside>
     </div>
   );

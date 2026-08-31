@@ -36,6 +36,7 @@ import {
 import { renderFrame } from './render';
 import { scaleBar } from './scalebar';
 import { formatAge, useFrameAge } from './staleness';
+import SpectrumSurface from './SpectrumSurface';
 import './Viewport.css';
 
 const ZOOM_MIN = 0.25;
@@ -63,6 +64,24 @@ const PLATE_INK = '#f4f2fb';
 // Alias, not a copy: canvas cannot parse oklch(), so the accent token lives
 // here once as sRGB — if the token moves, both uses move together.
 const EDS_ACCENT = POSITIVE_POINT;
+const MARKER = '#efcc36'; // --marker
+const MARKER_INK = '#fbdd67'; // --marker-text
+const CHIP_PLATE = 'rgba(10, 14, 18, 0.84)'; // --scrim-strong
+
+type Surface = 'haadf' | 'eds';
+
+const SURFACES: { id: Surface; label: string }[] = [
+  { id: 'haadf', label: 'A · HAADF' },
+  { id: 'eds', label: 'B · EDS live' },
+];
+
+function surfaceTabId(surface: Surface): string {
+  return `viewport-tab-${surface}`;
+}
+
+function surfacePanelId(surface: Surface): string {
+  return `viewport-panel-${surface}`;
+}
 
 interface View {
   zoom: number;
@@ -313,11 +332,65 @@ function drawRoiMarkers(
   });
 }
 
+function drawMapArea(
+  ctx: CanvasRenderingContext2D,
+  roi: EdsRoi,
+  label: string,
+  srcW: number,
+  srcH: number,
+  unit: number,
+): void {
+  const x = Math.min(roi.x0, roi.x1);
+  const y = Math.min(roi.y0, roi.y1);
+  const w = Math.abs(roi.x1 - roi.x0);
+  const h = Math.abs(roi.y1 - roi.y0);
+
+  ctx.save();
+  ctx.lineWidth = 1.5 * unit;
+  ctx.strokeStyle = MARKER;
+  ctx.strokeRect(x, y, w, h);
+
+  const handle = 7 * unit;
+  ctx.fillStyle = MARKER;
+  const corners: [number, number][] = [
+    [x, y],
+    [x + w, y],
+    [x, y + h],
+    [x + w, y + h],
+  ];
+  for (const [hx, hy] of corners) {
+    ctx.fillRect(hx - handle / 2, hy - handle / 2, handle, handle);
+  }
+
+  const fontPx = 12 * unit;
+  ctx.font = `500 ${fontPx}px ui-monospace, monospace`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  const padX = 9 * unit;
+  const chipW = ctx.measureText(label).width + padX * 2;
+  const chipH = 23 * unit;
+  const chipX = Math.min(Math.max(x, 0), Math.max(0, srcW - chipW));
+  // Above the rectangle unless that would leave the frame, then below it —
+  // and clamped so a rect drawn against the bottom edge still shows its label.
+  const chipY = y - chipH - 5 * unit >= 0 ? y - chipH - 5 * unit : Math.min(y + h + 5 * unit, Math.max(0, srcH - chipH));
+
+  roundedPath(ctx, chipX, chipY, chipW, chipH, 4 * unit);
+  ctx.fillStyle = CHIP_PLATE;
+  ctx.fill();
+  ctx.lineWidth = 1 * unit;
+  ctx.strokeStyle = MARKER;
+  ctx.stroke();
+  ctx.fillStyle = MARKER_INK;
+  ctx.fillText(label, chipX + padX, chipY + chipH / 2);
+  ctx.restore();
+}
+
 function drawEdsOverlay(
   canvas: HTMLCanvasElement,
   srcW: number,
   srcH: number,
   roi: EdsRoi | null,
+  areaLabel: string,
   point: PendingPoint | null,
   blobs: BlobPoint[],
   markers: RoiMarker[],
@@ -333,28 +406,7 @@ function drawEdsOverlay(
   drawBlobs(ctx, blobs, unit);
   drawRoiMarkers(ctx, markers, unit, activeIndex);
 
-  if (roi) {
-    const x = Math.min(roi.x0, roi.x1);
-    const y = Math.min(roi.y0, roi.y1);
-    const w = Math.abs(roi.x1 - roi.x0);
-    const h = Math.abs(roi.y1 - roi.y0);
-    ctx.save();
-    ctx.setLineDash([5 * unit, 4 * unit]);
-    ctx.lineWidth = 1.5 * unit;
-    ctx.strokeStyle = EDS_ACCENT;
-    roundedPath(ctx, x, y, w, h, 2 * unit);
-    ctx.stroke();
-    ctx.restore();
-
-    const fontPx = 9.5 * unit;
-    ctx.font = `600 ${fontPx}px ui-monospace, monospace`;
-    ctx.textBaseline = 'alphabetic';
-    ctx.fillStyle = EDS_ACCENT;
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-    ctx.shadowBlur = 4 * unit;
-    ctx.fillText('EDS ROI', x, Math.max(fontPx, y - 4 * unit));
-    ctx.shadowBlur = 0;
-  }
+  if (roi) drawMapArea(ctx, roi, areaLabel, srcW, srcH, unit);
 
   if (point) {
     const r = 6 * unit;
@@ -374,6 +426,18 @@ function drawEdsOverlay(
     ctx.lineTo(point.x + 0.5, point.y + 0.5 + r * 2);
     ctx.stroke();
   }
+}
+
+// e.g. "192 × 128 px · 240 × 160 nm"; just the px half when the frame has no
+// calibrated pixel size.
+function areaLabelFor(roi: EdsRoi, pixelSizeM: number | null): string {
+  const w = Math.round(Math.abs(roi.x1 - roi.x0));
+  const h = Math.round(Math.abs(roi.y1 - roi.y0));
+  const px = `${w} × ${h} px`;
+  if (pixelSizeM === null || !Number.isFinite(pixelSizeM) || pixelSizeM <= 0) return px;
+  const nmW = Math.round(w * pixelSizeM * 1e9);
+  const nmH = Math.round(h * pixelSizeM * 1e9);
+  return `${px} · ${nmW} × ${nmH} nm`;
 }
 
 /**
@@ -396,7 +460,7 @@ function LiveChip({ state }: { state: AppState }) {
 
   // Only claim the beam is blanked where the scope can actually blank it.
   // Elsewhere "PAUSED" is the whole of what we know.
-  const label = live ? 'LIVE' : blankCapable ? 'PAUSED — beam blanked' : 'PAUSED';
+  const label = live ? 'live' : blankCapable ? 'beam blanked' : 'not scanning';
 
   const action = live
     ? 'pauses scanning — takes the beam off the sample'
@@ -406,7 +470,7 @@ function LiveChip({ state }: { state: AppState }) {
   return (
     <button
       type="button"
-      className="vp-livechip"
+      className={`pill ${live ? 'pill--green' : 'pill--amber'} vp-livechip`}
       data-state={live ? 'live' : 'paused'}
       data-pending={pending ? 'true' : 'false'}
       disabled={disabled}
@@ -415,9 +479,165 @@ function LiveChip({ state }: { state: AppState }) {
       title={title}
       onClick={() => requestLive(!live)}
     >
-      <span className="vp-dot" />
+      <span className={`pill__dot${live ? ' pill__dot--live' : ''}`} />
       {label}
     </button>
+  );
+}
+
+function SegmentControls({ frame }: { frame: Frame }) {
+  const seg = useSegment();
+
+  // The segmentation tool only exists when its sidecar answered. There is
+  // no disabled-and-explained state here: unlike a missing microscope
+  // capability, a missing local helper is not something the operator can
+  // act on from this screen, and it commands nothing.
+  if (seg.available !== true) return null;
+
+  return (
+    <div className="vp-seg" role="group" aria-label="Segmentation">
+      {seg.error && <span className="vp-seg-note">{seg.error}</span>}
+      {seg.enabled && (
+        <>
+          <span className="vp-seg-count mono">
+            {seg.points.length}/{MAX_POINTS} pts
+          </span>
+          <button
+            type="button"
+            className="vp-seg-btn"
+            disabled={seg.points.length === 0 || seg.running}
+            title="Remove the last prompt point"
+            onClick={undoPoint}
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            className="vp-seg-btn"
+            disabled={seg.running}
+            title="Clear prompt points and masks"
+            onClick={clearSegment}
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="vp-seg-btn vp-seg-run"
+            disabled={seg.points.length === 0 || seg.running}
+            data-running={seg.running ? 'true' : 'false'}
+            title="Segment this frame from the prompt points"
+            onClick={() => void runSegment(frame)}
+          >
+            {seg.running ? 'Segmenting…' : 'Run'}
+          </button>
+        </>
+      )}
+      <button
+        type="button"
+        className="vp-seg-btn"
+        aria-pressed={seg.enabled}
+        title={
+          seg.enabled
+            ? 'Leave segment mode — panning comes back'
+            : 'Click points on the image to segment. Shift-click marks background. Panning is off while this is on.'
+        }
+        onClick={toggleSegment}
+      >
+        Segment
+      </button>
+    </div>
+  );
+}
+
+interface TabStripProps {
+  surface: Surface;
+  onSurface: (surface: Surface) => void;
+  state: AppState;
+  frame: Frame | null;
+  paused: boolean;
+  ageSec: number | null;
+  level: 'fresh' | 'aging' | 'stale' | null;
+}
+
+function TabStrip({ surface, onSurface, state, frame, paused, ageSec, level }: TabStripProps) {
+  const list = useRef<HTMLDivElement | null>(null);
+
+  function focusSurface(next: Surface): void {
+    onSurface(next);
+    list.current?.querySelector<HTMLElement>(`#${surfaceTabId(next)}`)?.focus();
+  }
+
+  function onKeyDown(ev: React.KeyboardEvent): void {
+    if (ev.key === 'Home' || ev.key === 'End') {
+      ev.preventDefault();
+      focusSurface(ev.key === 'Home' ? SURFACES[0].id : SURFACES[SURFACES.length - 1].id);
+      return;
+    }
+    const step = ev.key === 'ArrowRight' ? 1 : ev.key === 'ArrowLeft' ? -1 : 0;
+    if (step === 0) return;
+    ev.preventDefault();
+    const at = SURFACES.findIndex((s) => s.id === surface);
+    focusSurface(SURFACES[(at + step + SURFACES.length) % SURFACES.length].id);
+  }
+
+  return (
+    <div className="vp-tabs">
+      <div
+        className="vp-tabs__group"
+        role="tablist"
+        aria-label="Viewport surface"
+        ref={list}
+        onKeyDown={onKeyDown}
+      >
+        {SURFACES.map((s) => (
+          <button
+            key={s.id}
+            id={surfaceTabId(s.id)}
+            type="button"
+            role="tab"
+            className="vp-tab"
+            aria-selected={surface === s.id}
+            aria-controls={surfacePanelId(s.id)}
+            tabIndex={surface === s.id ? 0 : -1}
+            onClick={() => onSurface(s.id)}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      <span className="vp-spacer" />
+
+      {frame && surface === 'haadf' && <SegmentControls frame={frame} />}
+
+      <LiveChip state={state} />
+
+      {/* While paused the chip states the fact instead of counting up at the
+          operator: the age of a frame nobody is replacing is not news, and a
+          creeping amber number would train them to ignore the one that is. */}
+      {frame &&
+        (paused ? (
+          <span className="vp-agechip mono" data-level="paused">
+            <span className="vp-dot" />
+            paused
+          </span>
+        ) : (
+          ageSec != null &&
+          level != null && (
+            <span className="vp-agechip mono" data-level={level}>
+              <span className="vp-dot" />
+              {formatAge(ageSec)}
+            </span>
+          )
+        ))}
+
+      <span
+        className="vp-frameid mono"
+        title={frame ? `acquired at ${wallClock(frame.meta.ts)} on the kernel's clock` : undefined}
+      >
+        {frame ? `frame #${frame.meta.frameId.toLocaleString('en-US')}` : 'no frames yet'}
+      </span>
+    </div>
   );
 }
 
@@ -431,11 +651,14 @@ export default function Viewport() {
    * a red banner, is what keeps a paused view from being driven against.
    */
   const paused = state.live === false;
+  const blanked = state.live === false && state.capabilities.beam_blank === true;
   const windowing = useWindowing();
   const { ageSec, level } = useFrameAge();
 
   const seg = useSegment();
   const eds = useEds();
+
+  const [surface, setSurface] = useState<Surface>('haadf');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
@@ -461,8 +684,10 @@ export default function Viewport() {
   // (auto-window landing on the same values) does not repaint.
   const paintedRef = useRef<{ frame: Frame; win: Windowing } | null>(null);
 
+  const showImage = surface === 'haadf';
+
   useEffect(() => {
-    if (!frame) {
+    if (!frame || !showImage) {
       paintedRef.current = null;
       return;
     }
@@ -475,7 +700,7 @@ export default function Viewport() {
     const [h, w] = frame.meta.shape;
     renderFrame(canvas, frame.data, w, h, win);
     paintedRef.current = { frame, win };
-  }, [frame, windowing]);
+  }, [frame, windowing, showImage]);
 
   // Is there a SAM2 sidecar on this machine at all? Asked once per page.
   useEffect(() => {
@@ -499,18 +724,20 @@ export default function Viewport() {
       unit,
       seg.frameId === null || seg.frameId === frame.meta.frameId,
     );
-  }, [frame, seg.masks, seg.points, seg.frameId, boxWidth, view.zoom]);
+  }, [frame, seg.masks, seg.points, seg.frameId, boxWidth, view.zoom, showImage]);
 
   useEffect(() => {
     const canvas = edsRef.current;
     if (!canvas || !frame) return;
     const [h, w] = frame.meta.shape;
     const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
+    const area = eds.drawing ?? eds.roi;
     drawEdsOverlay(
       canvas,
       w,
       h,
-      eds.drawing ?? eds.roi,
+      area,
+      area ? areaLabelFor(area, frame.meta.pixelSizeM) : '',
       eds.pending,
       eds.blobs,
       roiMarkersOf(edsState()),
@@ -528,6 +755,7 @@ export default function Viewport() {
     eds.mode,
     boxWidth,
     view.zoom,
+    showImage,
   ]);
 
   // Track the on-screen size of the image box so the scale bar is honest.
@@ -542,7 +770,7 @@ export default function Viewport() {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [frame != null]);
+  }, [frame != null, showImage]);
 
   // Wheel zoom needs a non-passive listener to suppress page scroll.
   useEffect(() => {
@@ -568,7 +796,7 @@ export default function Viewport() {
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [frame != null]);
+  }, [frame != null, showImage]);
 
   /**
    * Screen -> source pixels.
@@ -728,16 +956,40 @@ export default function Viewport() {
     return result.lengthPx > 0 ? result : null;
   }, [frame, boxWidth, view.zoom]);
 
+  const strip = (
+    <TabStrip
+      surface={surface}
+      onSurface={setSurface}
+      state={state}
+      frame={frame}
+      paused={paused}
+      ageSec={ageSec}
+      level={level}
+    />
+  );
+
+  if (surface === 'eds') {
+    return (
+      <section className="vp">
+        {strip}
+        <SpectrumSurface
+          panelId={surfacePanelId('eds')}
+          labelledBy={surfaceTabId('eds')}
+        />
+      </section>
+    );
+  }
+
   if (!frame) {
     return (
       <section className="vp">
-        <header className="vp-head">
-          <span className="vp-detector">HAADF</span>
-          <span className="vp-context">no frames yet</span>
-          <span className="vp-spacer" />
-          <LiveChip state={state} />
-        </header>
-        <div className="vp-stage">
+        {strip}
+        <div
+          className="vp-stage"
+          role="tabpanel"
+          id={surfacePanelId('haadf')}
+          aria-labelledby={surfaceTabId('haadf')}
+        >
           <p className="vp-empty">
             waiting for the first frame — start a publisher in the kernel
           </p>
@@ -763,98 +1015,18 @@ export default function Viewport() {
       ? '1.0× · scroll to zoom'
       : `${view.zoom.toFixed(1)}× · ${width === height ? `${width}²` : `${width}×${height}`} source`;
 
+  const alphaText = stage ? `${signed((stage.alpha * 180) / Math.PI, 1)}°` : 'unknown';
+
   return (
     <section className="vp">
-      <header className="vp-head">
-        <span className="vp-detector">HAADF</span>
-        <span className="vp-context">{acquisitionContext(frame)}</span>
-        <span className="vp-spacer" />
-
-        {/* The segmentation tool only exists when its sidecar answered. There is
-            no disabled-and-explained state here: unlike a missing microscope
-            capability, a missing local helper is not something the operator can
-            act on from this screen, and it commands nothing. */}
-        {seg.available === true && (
-          <div className="vp-seg" role="group" aria-label="Segmentation">
-            {seg.error && <span className="vp-seg-note">{seg.error}</span>}
-            {seg.enabled && (
-              <>
-                <span className="vp-seg-count">
-                  {seg.points.length}/{MAX_POINTS} pts
-                </span>
-                <button
-                  type="button"
-                  className="vp-seg-btn"
-                  disabled={seg.points.length === 0 || seg.running}
-                  title="Remove the last prompt point"
-                  onClick={undoPoint}
-                >
-                  Undo
-                </button>
-                <button
-                  type="button"
-                  className="vp-seg-btn"
-                  disabled={seg.running}
-                  title="Clear prompt points and masks"
-                  onClick={clearSegment}
-                >
-                  Clear
-                </button>
-                <button
-                  type="button"
-                  className="vp-seg-btn vp-seg-run"
-                  disabled={seg.points.length === 0 || seg.running}
-                  data-running={seg.running ? 'true' : 'false'}
-                  title="Segment this frame from the prompt points"
-                  onClick={() => void runSegment(frame)}
-                >
-                  {seg.running ? 'Segmenting…' : 'Run'}
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="vp-seg-btn"
-              aria-pressed={seg.enabled}
-              title={
-                seg.enabled
-                  ? 'Leave segment mode — panning comes back'
-                  : 'Click points on the image to segment. Shift-click marks background. Panning is off while this is on.'
-              }
-              onClick={toggleSegment}
-            >
-              Segment
-            </button>
-          </div>
-        )}
-
-        <LiveChip state={state} />
-
-        {/* While paused the chip states the fact instead of counting up at the
-            operator: the age of a frame nobody is replacing is not news, and a
-            creeping amber number would train them to ignore the one that is. */}
-        {paused ? (
-          <span className="vp-agechip" data-level="paused">
-            <span className="vp-dot" />
-            paused · frame #{meta.frameId.toLocaleString('en-US')}
-          </span>
-        ) : (
-          ageSec != null &&
-          level != null && (
-            <span className="vp-agechip" data-level={level}>
-              <span className="vp-dot" />
-              {formatAge(ageSec)}
-            </span>
-          )
-        )}
-        <span className="vp-frameid">
-          #{meta.frameId} · {wallClock(meta.ts)}
-        </span>
-      </header>
+      {strip}
 
       <div
         ref={stageRef}
         className="vp-stage vp-grab"
+        role="tabpanel"
+        id={surfacePanelId('haadf')}
+        aria-labelledby={surfaceTabId('haadf')}
         data-dragging={dragging ? 'true' : 'false'}
         data-segment={seg.enabled ? 'true' : 'false'}
         data-eds={eds.mode}
@@ -887,24 +1059,15 @@ export default function Viewport() {
           <div className="vp-ring" data-level={viewLevel} />
 
           <div className="vp-overlay vp-tl">
-            <div className="vp-magline">
-              {meta.magKx != null ? (
-                <>
-                  <span className="vp-mag">{`${meta.magKx.toFixed(0)} kx`}</span>
-                  <span className="vp-unconf">unconfirmed</span>
-                </>
-              ) : (
-                <span className="vp-nomag">mag unknown</span>
-              )}
-            </div>
+            <div className="vp-watermark">HAADF</div>
+            <div className="vp-sub">{acquisitionContext(frame)}</div>
             <div className="vp-sub">
               {width} × {height}
-              {meta.dwellUs != null ? ` · dwell ${meta.dwellUs} µs` : ''}
             </div>
             {stage && (
-              <div className="vp-stageline">
+              <div className="vp-stageline mono">
                 {`x ${fixed(stage.x * 1e6, 3)}  y ${fixed(stage.y * 1e6, 3)}  ` +
-                  `z ${fixed(stage.z * 1e6, 3)}  α ${signed((stage.alpha * 180) / Math.PI, 1)}°`}
+                  `z ${fixed(stage.z * 1e6, 3)}`}
               </div>
             )}
           </div>
@@ -912,17 +1075,48 @@ export default function Viewport() {
           {bar && (
             <div className="vp-overlay vp-bl">
               <div className="vp-bar" style={{ width: `${Math.round(bar.lengthPx)}px` }} />
-              <div className="vp-barlabel">{bar.label}</div>
+              <div className="vp-barlabel mono">{bar.label}</div>
             </div>
           )}
 
-          <div className="vp-overlay vp-br">{zoomText}</div>
+          <div className="vp-overlay vp-br">
+            <div className="vp-zoom">{zoomText}</div>
+            <div className="vp-readout">
+              <div className="vp-readout__cell">
+                <div className="vp-readout__label">MAG</div>
+                <div className="vp-readout__value mono">
+                  {meta.magKx != null ? `${meta.magKx.toFixed(0)} kx` : 'unknown'}
+                </div>
+                {meta.magKx != null && <div className="vp-unconf">unconfirmed</div>}
+              </div>
+              <div className="vp-readout__cell">
+                <div className="vp-readout__label">DWELL</div>
+                <div className="vp-readout__value mono">
+                  {meta.dwellUs != null ? `${meta.dwellUs} µs` : 'unknown'}
+                </div>
+              </div>
+              <div className="vp-readout__cell">
+                <div className="vp-readout__label">STAGE α</div>
+                <div className="vp-readout__value mono">{alphaText}</div>
+              </div>
+            </div>
+          </div>
 
           {!paused && level === 'aging' && (
             <div className="vp-aging-badge">AGING — LOOK BEFORE YOU CLICK</div>
           )}
 
         </div>
+
+        {eds.mode === 'map' && !eds.roi && !eds.drawing && (
+          <div className="pill pill--overlay vp-hint">Drag on the image to set the EDS map area</div>
+        )}
+
+        {blanked && (
+          <div className="vp-blank">
+            <div className="vp-blank__card">Beam blanked</div>
+          </div>
+        )}
 
         {!paused && level === 'stale' && ageSec != null && (
           <div className="vp-stale-banner">
@@ -931,7 +1125,7 @@ export default function Viewport() {
               no frame for <code>{Number.isFinite(ageSec) ? `${Math.round(ageSec)} s` : 'an unknown time'}</code> —
               this is not what the microscope is looking at now
             </span>
-            <span className="vp-stale-id">frame #{meta.frameId.toLocaleString('en-US')}</span>
+            <span className="vp-stale-id mono">frame #{meta.frameId.toLocaleString('en-US')}</span>
           </div>
         )}
       </div>

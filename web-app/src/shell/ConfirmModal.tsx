@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
 import { setModalOpen } from '../keyboard';
+import { trapTab } from './focusTrap';
 
 export interface ConfirmModalProps {
   title: string;
@@ -53,24 +54,7 @@ export default function ConfirmModal({
     }
     // Tab is trapped inside the dialog: if focus escaped the scrim, the
     // operator could drive the scope through a decision they haven't made.
-    if (ev.key !== 'Tab') return;
-    const root = dialog.current;
-    if (!root) return;
-    const items = Array.from(
-      root.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
-    );
-    if (items.length === 0) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = !root.contains(active);
-    if (ev.shiftKey && (active === first || outside)) {
-      ev.preventDefault();
-      last.focus();
-    } else if (!ev.shiftKey && (active === last || outside)) {
-      ev.preventDefault();
-      first.focus();
-    }
+    trapTab(dialog.current, ev);
   }
 
   return (

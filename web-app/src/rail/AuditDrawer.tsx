@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { useAppState, type CommandRow } from '../store';
-import { ChevronDownIcon, ChevronRightIcon } from '../icons';
-import './audit.css';
+import { CloseIcon } from '../icons';
+import { trapTab } from '../shell/focusTrap';
+import './rail.css';
 
 /**
  * The trust surface: every command, executed or refused, with who issued it and
@@ -110,12 +111,12 @@ function Row({ row, index, currentFrameId }: RowProps) {
 
   return (
     <div className={index % 2 === 0 ? 'audit-row' : 'audit-row is-alt'}>
-      <span className="audit-time">{clock(row.t)}</span>
+      <span className="audit-time mono">{clock(row.t)}</span>
       <span className="audit-actor">
         <span className={`audit-dot audit-dot--${row.actor.kind}`} />
         <span className="audit-name">{row.actor.holder}</span>
       </span>
-      <span className="audit-cmd">{signature(row)}</span>
+      <span className="audit-cmd mono">{signature(row)}</span>
       <span className={`audit-outcome ${tone(row.status)}`}>{outcomeText(row)}</span>
 
       {refused && (
@@ -138,19 +139,45 @@ function Row({ row, index, currentFrameId }: RowProps) {
   );
 }
 
-export default function AuditLog() {
+export interface AuditDrawerProps {
+  onClose: () => void;
+}
+
+export default function AuditDrawer({ onClose }: AuditDrawerProps) {
   const { commands, frame } = useAppState();
-  const [open, setOpen] = useState(true);
   const scroller = useRef<HTMLDivElement | null>(null);
+  const panel = useRef<HTMLElement | null>(null);
+  const close = useRef<HTMLButtonElement | null>(null);
   // Pinned to the bottom until the operator scrolls up to read something; then
   // new rows must not yank the view out from under them.
   const pinned = useRef(true);
 
   useEffect(() => {
     const el = scroller.current;
-    if (!el || !open || !pinned.current) return;
+    if (!el || !pinned.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [commands, open]);
+  }, [commands]);
+
+  useEffect(() => {
+    function onKey(ev: KeyboardEvent): void {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClose();
+    }
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose]);
+
+  // aria-modal is true because Tab really is trapped inside — if the trap is
+  // ever removed, this must go back to false or AT will hide a reachable page.
+  useEffect(() => {
+    const restore = document.activeElement as HTMLElement | null;
+    close.current?.focus();
+    return () => {
+      if (restore?.isConnected) restore.focus?.();
+    };
+  }, []);
 
   function onScroll() {
     const el = scroller.current;
@@ -159,30 +186,33 @@ export default function AuditLog() {
   }
 
   return (
-    <section className={open ? 'audit' : 'audit is-collapsed'}>
-      <button
-        type="button"
-        className="audit-head"
-        onClick={() =>
-          setOpen((v) => {
-            // Collapsing hides the scroll position; rows keep arriving behind
-            // it. Reopening should land where the log lives — at the newest
-            // row — rather than restoring a pin state from before the gap.
-            if (v) pinned.current = true;
-            return !v;
-          })
-        }
-        aria-expanded={open}
+    <div className="audit-scrim" onMouseDown={onClose} onKeyDown={(ev) => trapTab(panel.current, ev)}>
+      <section
+        className="audit"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command log"
+        ref={panel}
+        onMouseDown={(ev) => ev.stopPropagation()}
       >
-        {open ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
-        <span className="panel-eyebrow">Command log</span>
-        <span className="audit-count">{commands.length}</span>
-        <span className="audit-head-note">
-          every command, executed or refused — newest at the bottom
-        </span>
-      </button>
+        <header className="audit-head">
+          <span className="section-label">COMMAND LOG</span>
+          <span className="audit-count mono">{commands.length}</span>
+          <span className="audit-head-note">
+            every command, executed or refused — newest at the bottom
+          </span>
+          <button
+            type="button"
+            className="btn btn--quiet btn--xs audit-close"
+            ref={close}
+            onClick={onClose}
+            aria-label="Close the command log"
+            title="Close (Esc)"
+          >
+            <CloseIcon size={13} />
+          </button>
+        </header>
 
-      {open && (
         <div className="audit-body" ref={scroller} onScroll={onScroll}>
           {commands.length === 0 ? (
             <p className="audit-empty">No commands yet this session.</p>
@@ -197,7 +227,7 @@ export default function AuditLog() {
             ))
           )}
         </div>
-      )}
-    </section>
+      </section>
+    </div>
   );
 }

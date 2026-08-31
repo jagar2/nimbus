@@ -9,8 +9,8 @@ import {
   saveBookmark,
 } from '../api';
 import { gateReason, gateTooltip } from '../drive';
-import './panels.css';
-import './roi.css';
+import { ArchiveIcon, ChevronDownIcon, ChevronRightIcon } from '../icons';
+import './rail.css';
 
 /**
  * The ROI library: places on the sample worth coming back to.
@@ -169,10 +169,11 @@ function Card({ bookmark, live, tooltip, restoring, onRestore, onRename, onDelet
   );
 }
 
-export default function RoiPanel() {
+export default function Library() {
   const state = useAppState();
   const { bookmarks, bookmarksSupported, restoring, synced } = state;
 
+  const [open, setOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -218,53 +219,63 @@ export default function RoiPanel() {
   const shown = unsupported ? BOOKMARKS_ABSENT : notice;
 
   return (
-    <section className="panel">
-      <header className="panel-head">
-        <span className="panel-eyebrow">ROI library · {bookmarks.length}</span>
-        <span className="roi-head-spacer" />
-        <button
-          type="button"
-          className="roi-save"
-          disabled={unsupported || saving}
-          title={
-            unsupported
-              ? BOOKMARKS_ABSENT
-              : 'Save the current stage position and the frame on screen'
-          }
-          onClick={() => void onSave()}
-        >
-          {saving ? 'Saving…' : 'Save current +'}
-        </button>
-      </header>
+    <section className={open ? 'library library--open' : 'library'}>
+      <button
+        type="button"
+        className="library__head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <ArchiveIcon size={15} />
+        <span className="library__label">Runs &amp; bookmarks</span>
+        <span className="library__count mono">{bookmarks.length}</span>
+        {open ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+      </button>
 
-      <div className="panel-body">
-        {bookmarks.length === 0 ? (
-          <p className="panel-caption">
-            {unsupported ? 'library unavailable' : 'no saved regions yet'}
-          </p>
-        ) : (
-          <div className="roi-row">
-            {bookmarks.map((bookmark) => (
-              <Card
-                key={bookmark.id}
-                bookmark={bookmark}
-                live={live}
-                tooltip={tooltip}
-                restoring={restoring[bookmark.id] !== undefined}
-                onRestore={onRestore}
-                onRename={onRename}
-                onDelete={onDelete}
-              />
-            ))}
-          </div>
-        )}
+      {open && (
+        <div className="library__body">
+          <button
+            type="button"
+            className="btn btn--quiet btn--xs btn--block"
+            disabled={unsupported || saving}
+            title={
+              unsupported
+                ? BOOKMARKS_ABSENT
+                : 'Save the current stage position and the frame on screen'
+            }
+            onClick={() => void onSave()}
+          >
+            {saving ? 'Saving…' : 'Save current +'}
+          </button>
 
-        {shown && (
-          <p className="roi-notice" role="status">
-            {shown}
-          </p>
-        )}
-      </div>
+          {bookmarks.length === 0 ? (
+            <p className="library__caption">
+              {unsupported ? 'library unavailable' : 'no saved regions yet'}
+            </p>
+          ) : (
+            <div className="roi-row">
+              {bookmarks.map((bookmark) => (
+                <Card
+                  key={bookmark.id}
+                  bookmark={bookmark}
+                  live={live}
+                  tooltip={tooltip}
+                  restoring={restoring[bookmark.id] !== undefined}
+                  onRestore={onRestore}
+                  onRename={onRename}
+                  onDelete={onDelete}
+                />
+              ))}
+            </div>
+          )}
+
+          {shown && (
+            <p className="roi-notice" role="status">
+              {shown}
+            </p>
+          )}
+        </div>
+      )}
     </section>
   );
 }

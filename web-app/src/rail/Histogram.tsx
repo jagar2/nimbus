@@ -3,7 +3,7 @@ import { useAppState } from '../store';
 import type { Windowing } from '../windowStore';
 import { histogram } from '../viewport/render';
 import type { Histogram as HistogramData } from '../viewport/render';
-import './panels.css';
+import './rail.css';
 
 const BINS = 256;
 const VIEW_H = 110;
@@ -82,19 +82,19 @@ export default function Histogram({ hist, win }: HistogramProps) {
         preserveAspectRatio="none"
         aria-hidden="true"
       >
-        <g fill="var(--ink-4)" opacity="0.55">
+        <g fill="var(--text-4)" opacity="0.55">
           {bars.map((h, i) =>
             h > 0 ? <rect key={i} x={i} y={VIEW_H - h} width={1} height={h} /> : null,
           )}
         </g>
         {/* Clipped regions are dimmed so a wrong auto-contrast is visibly wrong. */}
-        <rect x={0} y={0} width={lo} height={VIEW_H} fill="var(--bg)" opacity="0.6" />
-        <rect x={hi} y={0} width={BINS - hi} height={VIEW_H} fill="var(--bg)" opacity="0.6" />
+        <rect x={0} y={0} width={lo} height={VIEW_H} fill="var(--well)" opacity="0.6" />
+        <rect x={hi} y={0} width={BINS - hi} height={VIEW_H} fill="var(--well)" opacity="0.6" />
         <rect x={markerX(blackX)} y={0} width={lineW} height={VIEW_H} fill="var(--accent)" />
         <rect x={markerX(whiteX)} y={0} width={lineW} height={VIEW_H} fill="var(--accent)" />
       </svg>
-      <span className="hist-label is-min">{formatValue(hist.min)}</span>
-      <span className="hist-label is-max">{formatValue(hist.max)}</span>
+      <span className="hist-label is-min mono">{formatValue(hist.min)}</span>
+      <span className="hist-label is-max mono">{formatValue(hist.max)}</span>
     </div>
   );
 }

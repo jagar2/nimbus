@@ -14,7 +14,7 @@ import {
 import type { ColormapName } from '../viewport/colormaps';
 import { gradientCss } from '../viewport/colormaps';
 import Histogram, { useFrameHistogram } from './Histogram';
-import './panels.css';
+import './rail.css';
 
 const COLORMAPS: ColormapName[] = ['grayscale', 'inferno', 'viridis'];
 
@@ -25,7 +25,7 @@ function formatLevel(value: number): string {
   return value.toFixed(2);
 }
 
-export default function WindowingPanel() {
+export default function WindowPanel() {
   const { frame } = useAppState();
   const win = useWindowing();
   const hist = useFrameHistogram();
@@ -41,11 +41,13 @@ export default function WindowingPanel() {
   const hasFrame = frame != null;
 
   return (
-    <section className="panel">
-      <header className="panel-head">
-        <span className="panel-eyebrow">Windowing</span>
+    <section className="tool" aria-label="Windowing">
+      <header className="tool__head">
+        <span className="section-label">WINDOWING</span>
+        <span className="tool__note">client-side · costs no dose</span>
       </header>
-      <div className="panel-body">
+
+      <div className="tool__body">
         <Histogram hist={hist} win={win} />
 
         <div className="slider-row">
@@ -63,7 +65,7 @@ export default function WindowingPanel() {
             disabled={!hasFrame}
             onChange={(e) => setBlackWhite(Number(e.target.value), win.white)}
           />
-          <span className="slider-value">{formatLevel(win.black)}</span>
+          <span className="slider-value mono">{formatLevel(win.black)}</span>
         </div>
 
         <div className="slider-row">
@@ -81,7 +83,7 @@ export default function WindowingPanel() {
             disabled={!hasFrame}
             onChange={(e) => setBlackWhite(win.black, Number(e.target.value))}
           />
-          <span className="slider-value">{formatLevel(win.white)}</span>
+          <span className="slider-value mono">{formatLevel(win.white)}</span>
         </div>
 
         <div className="slider-row">
@@ -98,13 +100,13 @@ export default function WindowingPanel() {
             value={win.gamma}
             onChange={(e) => setGamma(Number(e.target.value))}
           />
-          <span className="slider-value">{win.gamma.toFixed(2)}</span>
+          <span className="slider-value mono">{win.gamma.toFixed(2)}</span>
         </div>
 
         <div className="btn-row">
           <button
             type="button"
-            className="btn"
+            className="btn btn--ghost btn--xs"
             disabled={!frame}
             onClick={() => {
               if (frame) autoWindow(frame.data, frameKey(frame.meta));
@@ -114,7 +116,7 @@ export default function WindowingPanel() {
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn--ghost btn--xs"
             disabled={!hist || !frame}
             onClick={() => {
               // Claim the current frame as windowed, or the unlocked auto-window
@@ -126,7 +128,7 @@ export default function WindowingPanel() {
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn--ghost btn--xs"
             aria-pressed={win.locked}
             onClick={() => setLocked(!win.locked)}
           >
@@ -148,8 +150,6 @@ export default function WindowingPanel() {
             />
           ))}
         </div>
-
-        <p className="panel-caption">Client-side · costs no dose</p>
       </div>
     </section>
   );

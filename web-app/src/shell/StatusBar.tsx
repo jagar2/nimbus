@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAppSelector, type AppState, type CommandRow, type DiskStatus } from '../store';
+import AuditDrawer from '../rail/AuditDrawer';
 
 type Tone = 'fresh' | 'aging' | 'stale';
 
@@ -90,14 +91,25 @@ export default function StatusBar() {
   const disk = useAppSelector((s) => s.disk);
   const link = linkView(connection, publisher, fps);
   const clock = useClock();
+  const [logOpen, setLogOpen] = useState(false);
+  const closeLog = useCallback(() => setLogOpen(false), []);
 
   return (
     <footer className="statusbar">
+      {logOpen && <AuditDrawer onClose={closeLog} />}
       <span className={`statusbar__dot statusbar__dot--${link.tone}`} />
       <span className="statusbar__clock mono">{clock}</span>
-      <span className="statusbar__event" role="status" aria-live="polite">
-        {link.text ?? lastEventText(lastCommand)}
-      </span>
+      <button
+        type="button"
+        className="statusbar__event"
+        title="Open the full command log"
+        aria-expanded={logOpen}
+        onClick={() => setLogOpen((v) => !v)}
+      >
+        <span role="status" aria-live="polite">
+          {link.text ?? lastEventText(lastCommand)}
+        </span>
+      </button>
       <span className="statusbar__spacer" />
       <span className="statusbar__metrics mono">
         <span title={diskTitle(disk)}>{diskText(disk)} free</span>
