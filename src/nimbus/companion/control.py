@@ -63,6 +63,9 @@ COMMAND_KINDS = (
     "eds_map",
     "detect_blobs",
     "point_study",
+    "roi_study",
+    "roi_study_continue",
+    "roi_study_skip",
     "set_blank",
     "set_live",
     "set_scan",
@@ -77,6 +80,7 @@ CAPABILITY_FOR: dict[str, str] = {
     "eds_map": "eds_map",
     "detect_blobs": "detect_blobs",
     "point_study": "point_study",
+    "roi_study": "roi_study",
     "tilt_series": "tilt_series",
     "teach_pass": "tilt_series",
 }
@@ -100,6 +104,9 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("dwell_us", "size", "min_sigma", "max_sigma", "threshold"),
     ),
     "point_study": ((), ("eds_dwell_s",)),
+    "roi_study": ((), ("eds_dwell_s", "scan_w", "scan_h")),
+    "roi_study_continue": ((), ("eds_dwell_s", "scan_w", "scan_h", "i")),
+    "roi_study_skip": ((), ("i",)),
     "set_blank": ((), ()),
     "set_live": ((), ()),
     "set_scan": ((), ("dwell_us", "size")),
@@ -144,6 +151,11 @@ SCAN_SIDE_RANGE = (4, 256)
 DEFAULT_SCAN_SIDE = 32
 
 ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
+
+# The pass echo is optional (an older browser sends neither) yet checked
+# when present: a setup-pass click arriving after the acquire pass has
+# rewound the region index must not act on the acquire pass.
+ROI_PASSES = ("setup", "acquire")
 
 BLOB_MIN_SIGMA_RANGE = (0.5, 100.0)
 BLOB_MAX_SIGMA_RANGE = (1.0, 200.0)
@@ -211,7 +223,7 @@ KERNEL_LOST_REASON = (
 # the live loop, so the view is stale precisely when aborting matters most.
 STALE_EXEMPT = (
     "acquire_frame", "detect_blobs", "set_blank", "set_live", "set_scan",
-    "abort_workflow",
+    "abort_workflow", "roi_study_continue", "roi_study_skip",
 )
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
@@ -221,6 +233,8 @@ NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
 #: estimate (dwell x points) deliberately leaves out.
 BUSY_GRACE_MARGIN = 30.0
 
+BUSY_EXPECTED_SLACK = 1.5
+
 #: Absolute ceiling on any busy hold, however long the declared estimate.
 #: A declaration is a claim, not proof of life: a kernel that dies mid-command
 #: must still be found, so the hold is bounded even when the estimate is not.
@@ -228,6 +242,8 @@ BUSY_GRACE_MARGIN = 30.0
 #: publication is fresh evidence — so only a single unhookable blocking call
 #: longer than this can be falsely declared lost.
 MAX_BUSY_GRACE = 900.0
+
+MAX_BUSY_GRACE_ESTIMATED = 4 * 3600.0
 
 
 def _text(value: Any, default: str = "", limit: int = 200) -> str:
@@ -345,7 +361,7 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 f"min_sigma must be smaller than max_sigma, got {min_sigma:g} "
                 f"and {max_sigma:g}"
             )
-    if kind == "point_study":
+    if kind in ("point_study", "roi_study"):
         for field in ("x_px", "y_px"):
             if field not in params:
                 return f"{field} is required"
@@ -356,7 +372,8 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 )
         xs, ys = list(params["x_px"]), list(params["y_px"])
         if not xs:
-            return "x_px is empty — a point study needs at least one point"
+            study = "an ROI study" if kind == "roi_study" else "a point study"
+            return f"x_px is empty — {study} needs at least one point"
         if len(xs) != len(ys):
             return (
                 f"x_px and y_px must be the same length, got {len(xs)} and "
@@ -373,9 +390,12 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     return (
                         f"{field} must hold finite numbers, got {value!r}"
                     )
-    if kind in ("point_eds", "eds_map", "point_study"):
+    if kind in ("point_eds", "eds_map", "point_study", "roi_study",
+                "roi_study_continue"):
         low, high = (
-            EDS_MAP_DWELL_RANGE if kind == "eds_map" else EDS_POINT_DWELL_RANGE
+            EDS_POINT_DWELL_RANGE
+            if kind in ("point_eds", "point_study")
+            else EDS_MAP_DWELL_RANGE
         )
         if "eds_dwell_s" in params and not (
             low <= float(params["eds_dwell_s"]) <= high
@@ -384,7 +404,21 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 f"eds_dwell_s must be between {low:g} and {high:g} s, got "
                 f"{params['eds_dwell_s']!r}"
             )
-    if kind == "eds_map":
+    if kind in ("roi_study_continue", "roi_study_skip"):
+        if "pass" in params:
+            which = params["pass"]
+            if not isinstance(which, str) or which not in ROI_PASSES:
+                return (
+                    f"pass must be one of {', '.join(ROI_PASSES)}, got "
+                    f"{which!r}"
+                )
+        if "i" in params:
+            index = params["i"]
+            if not isinstance(index, int) or isinstance(index, bool):
+                return f"i must be an integer, got {index!r}"
+            if index < 1:
+                return f"i must be 1 or greater, got {index!r}"
+    if kind in ("eds_map", "roi_study", "roi_study_continue"):
         low, high = SCAN_SIDE_RANGE
         for field in ("scan_w", "scan_h"):
             if field not in params:
@@ -394,6 +428,7 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 return f"{field} must be an integer, got {side!r}"
             if not (low <= side <= high):
                 return f"{field} must be between {low} and {high}, got {side!r}"
+    if kind == "eds_map":
         for axis in ("x", "y"):
             span = abs(
                 float(params[f"{axis}1_px"]) - float(params[f"{axis}0_px"])
@@ -819,10 +854,11 @@ class ControlPlane:
         ``{"busy": true, "command", "cmd_id", "expected_s"}`` announces that
         the attend loop is about to block on a command and will be silent for
         roughly ``expected_s``; ``{"busy": false}`` takes it back. The
-        declaration buys the kernel ``expected_s + BUSY_GRACE_MARGIN`` of
-        leash (capped at MAX_BUSY_GRACE) before ``expire_kernel`` treats its
-        silence as death. Malformed estimates degrade to the bare margin
-        rather than refusing the declaration.
+        declaration buys the kernel
+        ``expected_s * BUSY_EXPECTED_SLACK + BUSY_GRACE_MARGIN`` of leash
+        (capped at MAX_BUSY_GRACE_ESTIMATED) before ``expire_kernel`` treats
+        its silence as death; an absent estimate degrades to the bare margin
+        (capped at MAX_BUSY_GRACE).
         """
         if not isinstance(state, dict):
             return
@@ -837,7 +873,13 @@ class ControlPlane:
             expected = None
         if expected is None or not math.isfinite(expected) or expected < 0.0:
             expected = None
-        grace = min(MAX_BUSY_GRACE, (expected or 0.0) + BUSY_GRACE_MARGIN)
+        if expected is None:
+            grace = min(MAX_BUSY_GRACE, BUSY_GRACE_MARGIN)
+        else:
+            grace = min(
+                MAX_BUSY_GRACE_ESTIMATED,
+                expected * BUSY_EXPECTED_SLACK + BUSY_GRACE_MARGIN,
+            )
         busy = {
             "command": _text(state.get("command"), "command"),
             "cmd_id": _optional_text(state.get("cmd_id"), MAX_CLIENT_REF),

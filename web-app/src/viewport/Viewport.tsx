@@ -25,11 +25,13 @@ import {
   edsState,
   endRoi,
   requestPointEds,
+  roiMarkersOf,
   updateRoi,
   useEds,
   type BlobPoint,
   type EdsRoi,
   type PendingPoint,
+  type RoiMarker,
 } from '../eds';
 import { renderFrame } from './render';
 import { scaleBar } from './scalebar';
@@ -247,6 +249,70 @@ function drawBlobs(
   }
 }
 
+const ROI_MAPPED = SAM2_HUE;
+const ROI_CONFIRMED = `${SAM2_HUE}aa`;
+const ROI_SKIPPED = 'rgba(244, 242, 251, 0.4)';
+
+function roiInk(status: RoiMarker['status']): string {
+  if (status === 'mapped') return ROI_MAPPED;
+  if (status === 'confirmed') return ROI_CONFIRMED;
+  if (status === 'skipped') return ROI_SKIPPED;
+  return EDS_ACCENT;
+}
+
+function drawRoiMarkers(
+  ctx: CanvasRenderingContext2D,
+  markers: RoiMarker[],
+  unit: number,
+  activeIndex: number | null,
+): void {
+  const fontPx = 10 * unit;
+  markers.forEach((marker, index) => {
+    if (marker.x === null || marker.y === null) return;
+    const cx = marker.x + 0.5;
+    const cy = marker.y + 0.5;
+    const active = marker.status === 'active' || index + 1 === activeIndex;
+    const ink = roiInk(marker.status);
+    const r = (active ? 11 : 8) * unit;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    if (marker.status === 'skipped') ctx.setLineDash([3 * unit, 3 * unit]);
+    if (marker.status === 'confirmed') ctx.setLineDash([5 * unit, 2.5 * unit]);
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = (active ? 2.25 : 1.25) * unit;
+    ctx.stroke();
+
+    if (active) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 4 * unit, 0, Math.PI * 2);
+      ctx.strokeStyle = ink;
+      ctx.globalAlpha = 0.45;
+      ctx.lineWidth = 1 * unit;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.font = `700 ${fontPx}px ui-monospace, monospace`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = ink;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+    ctx.shadowBlur = 4 * unit;
+    ctx.fillText(String(index + 1), cx + r + 3 * unit, cy);
+    ctx.shadowBlur = 0;
+
+    if (marker.status === 'mapped') {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.45, 0, Math.PI * 2);
+      ctx.fillStyle = ink;
+      ctx.fill();
+    }
+    ctx.restore();
+  });
+}
+
 function drawEdsOverlay(
   canvas: HTMLCanvasElement,
   srcW: number,
@@ -254,6 +320,8 @@ function drawEdsOverlay(
   roi: EdsRoi | null,
   point: PendingPoint | null,
   blobs: BlobPoint[],
+  markers: RoiMarker[],
+  activeIndex: number | null,
   unit: number,
 ): void {
   if (canvas.width !== srcW) canvas.width = srcW;
@@ -263,6 +331,7 @@ function drawEdsOverlay(
   ctx.clearRect(0, 0, srcW, srcH);
 
   drawBlobs(ctx, blobs, unit);
+  drawRoiMarkers(ctx, markers, unit, activeIndex);
 
   if (roi) {
     const x = Math.min(roi.x0, roi.x1);
@@ -437,8 +506,29 @@ export default function Viewport() {
     if (!canvas || !frame) return;
     const [h, w] = frame.meta.shape;
     const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
-    drawEdsOverlay(canvas, w, h, eds.drawing ?? eds.roi, eds.pending, eds.blobs, unit);
-  }, [frame, eds.drawing, eds.roi, eds.pending, eds.blobs, boxWidth, view.zoom]);
+    drawEdsOverlay(
+      canvas,
+      w,
+      h,
+      eds.drawing ?? eds.roi,
+      eds.pending,
+      eds.blobs,
+      roiMarkersOf(edsState()),
+      eds.roiRun?.i ?? null,
+      unit,
+    );
+  }, [
+    frame,
+    eds.drawing,
+    eds.roi,
+    eds.pending,
+    eds.blobs,
+    eds.roiMarkers,
+    eds.roiRun,
+    eds.mode,
+    boxWidth,
+    view.zoom,
+  ]);
 
   // Track the on-screen size of the image box so the scale bar is honest.
   useLayoutEffect(() => {
@@ -546,7 +636,7 @@ export default function Viewport() {
       return;
     }
 
-    if (mode === 'points') {
+    if (mode === 'points' || mode === 'roi') {
       const at = toSourcePixel(e.clientX, e.clientY);
       if (at) clickPoints(at[0], at[1]);
       return;

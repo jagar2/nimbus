@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useAppState } from '../store';
 import {
   energyKeV,
+  formatMag,
   formatSeconds,
   mapCapable,
   pointCapable,
+  roiBusy,
+  roiLabel,
   selectSpectrum,
   selectedBlobs,
   studyBusy,
@@ -150,7 +153,26 @@ export default function EdsPanel() {
 
   const selectedPoints = selectedBlobs(eds).length;
 
-  const status = eds.studyRun
+  const roiRun = eds.roiRun;
+  const roiStatus = roiRun
+    ? roiRun.phase === 'centering'
+      ? `setup — centering on ${roiLabel(roiRun.i)}, ${roiRun.i} of ${roiRun.n}`
+      : roiRun.phase === 'awaiting'
+        ? `setup — ROI ${roiRun.i} of ${roiRun.n}, position & magnify, then Confirm`
+        : roiRun.phase === 'confirmed'
+          ? `setup — ${roiLabel(roiRun.i)} confirmed at ${formatMag(eds.roiMarkers[roiRun.i - 1]?.mag ?? null)}`
+          : roiRun.phase === 'restoring'
+            ? `auto-acquiring — restoring ${roiLabel(roiRun.i)}, ${roiRun.i} of ${roiRun.n}`
+            : roiRun.phase === 'mapping'
+              ? `auto-acquiring — mapping ${roiLabel(roiRun.i)}, ${roiRun.i} of ${roiRun.n}`
+              : `auto-acquiring — mapped ${roiLabel(roiRun.i)}, ${roiRun.i} of ${roiRun.n}`
+    : eds.roiPending
+      ? 'map study queued'
+      : null;
+
+  const status = roiStatus
+    ? roiStatus
+    : eds.studyRun
     ? `point study ${eds.studyRun.i}/${eds.studyRun.n}`
     : eds.studyPending
       ? 'point study queued'
@@ -175,7 +197,8 @@ export default function EdsPanel() {
     eds.mapPending ||
     eds.pending !== null ||
     eds.detectPending ||
-    studyBusy(eds);
+    studyBusy(eds) ||
+    roiBusy(eds);
 
   return (
     <section className="panel eds" data-expanded={eds.expanded ? 'true' : 'false'}>
@@ -188,7 +211,12 @@ export default function EdsPanel() {
           <button
             type="button"
             className="eds-mode"
-            title="Leave EDS mode — panning comes back"
+            disabled={roiBusy(eds)}
+            title={
+              roiBusy(eds)
+                ? 'A map study is running — abort it in Workflows to leave this mode'
+                : 'Leave EDS mode — panning comes back'
+            }
             onClick={() => setMode('off')}
           >
             Disarm
@@ -276,6 +304,41 @@ export default function EdsPanel() {
                   Live frames pause while the map scans — the ageing viewport is the map, not a
                   fault.
                 </span>
+              </div>
+            )}
+
+            {(eds.roiResult || eds.roiError !== null) && (
+              <div className="eds-study" data-status={eds.roiResult?.status ?? 'error'}>
+                <span className="panel-eyebrow">Map study</span>
+                {eds.roiResult && (
+                  <ol className="eds-study-list">
+                    {eds.roiResult.runIds.map((runId, i) => (
+                      <li key={`${roiLabel(i + 1)}-${runId ?? 'skipped'}`} className="eds-study-row">
+                        <span className="eds-study-roi">{roiLabel(i + 1)}</span>
+                        <span className="eds-study-arrow">→</span>
+                        <span className="eds-study-run" data-skipped={runId ? 'false' : 'true'}>
+                          {runId ? `run ${runId}` : 'skipped'}
+                        </span>
+                        {eds.roiMarkers[i]?.mag != null && (
+                          <span className="eds-study-mag">
+                            {formatMag(eds.roiMarkers[i]?.mag ?? null)}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                {eds.roiResult && eds.roiResult.status === 'aborted' && (
+                  <p className="drive-status" role="status">
+                    Study aborted at {roiLabel(eds.roiResult.i ?? 1)} of {eds.roiResult.n} — the
+                    stage stayed where it was.
+                  </p>
+                )}
+                {eds.roiError !== null && (
+                  <p className="drive-status" role="status">
+                    {eds.roiError}
+                  </p>
+                )}
               </div>
             )}
 

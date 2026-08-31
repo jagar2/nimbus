@@ -23,10 +23,12 @@ from nimbus.companion.attend import (
     probe_capabilities,
 )
 from nimbus.companion.control import (
+    BUSY_EXPECTED_SLACK,
     BUSY_GRACE_MARGIN,
     KERNEL_LOST_REASON,
     MAX_ANCHORS,
     MAX_BUSY_GRACE,
+    MAX_BUSY_GRACE_ESTIMATED,
     MAX_TILTS,
     STALE_AFTER,
     ControlPlane,
@@ -250,20 +252,21 @@ class TestBusyDeclaration:
         assert plane.kernel_attached
         assert plane.busy_holds(now=140.0)
 
-        plane.expire_kernel(15.0, now=100.0 + 60.0 + BUSY_GRACE_MARGIN - 1.0)
+        leash = 60.0 * BUSY_EXPECTED_SLACK + BUSY_GRACE_MARGIN
+        plane.expire_kernel(15.0, now=100.0 + leash - 1.0)
         assert plane.kernel_attached
 
-        plane.expire_kernel(15.0, now=100.0 + 60.0 + BUSY_GRACE_MARGIN + 1.0)
+        plane.expire_kernel(15.0, now=100.0 + leash + 1.0)
         assert not plane.kernel_attached
 
     def test_a_busy_declaration_from_a_dead_kernel_still_expires_at_the_cap(self):
         plane = _plane()
-        self._busy(plane, now=100.0, expected=10_000.0)
+        self._busy(plane, now=100.0, expected=100_000.0)
 
-        plane.expire_kernel(15.0, now=100.0 + MAX_BUSY_GRACE - 1.0)
+        plane.expire_kernel(15.0, now=100.0 + MAX_BUSY_GRACE_ESTIMATED - 1.0)
         assert plane.kernel_attached
 
-        plane.expire_kernel(15.0, now=100.0 + MAX_BUSY_GRACE + 1.0)
+        plane.expire_kernel(15.0, now=100.0 + MAX_BUSY_GRACE_ESTIMATED + 1.0)
         assert not plane.kernel_attached
         assert plane.busy is None
         assert plane.sent[-1] == {
@@ -314,7 +317,10 @@ class TestBusyDeclaration:
         assert row["status"] == "executing"
         assert row.get("reason") != KERNEL_LOST_REASON
 
-        plane.expire_kernel(15.0, now=100.0 + 120.0 + BUSY_GRACE_MARGIN + 1.0)
+        plane.expire_kernel(
+            15.0,
+            now=100.0 + 120.0 * BUSY_EXPECTED_SLACK + BUSY_GRACE_MARGIN + 1.0,
+        )
         assert row["status"] == "error"
         assert row["reason"] == KERNEL_LOST_REASON
 
@@ -692,6 +698,10 @@ class StubScope:
         self._record("get_stem_magnification")
         return 160000.0
 
+    def set_stem_magnification(self, mag):
+        self._record("set_stem_magnification", mag=mag)
+        return float(mag)
+
 
 # isinstance against a runtime-checkable Protocol consults the CLASS, so
 # StubScope's instance-shadowing idiom (self.acquire_eds = None) cannot
@@ -727,13 +737,15 @@ class TestAttend:
         assert probe_capabilities(StubScope()) == {
             "beam_blank": True, "mag_read": True,
             "eds_point": True, "eds_map": True, "tilt_series": True,
-            "detect_blobs": analysis_available(), "point_study": True}
+            "detect_blobs": analysis_available(), "point_study": True,
+            "roi_study": True}
         assert probe_capabilities(
             NoEDSScope(blank=False, mag=False)
         ) == {
             "beam_blank": False, "mag_read": False,
             "eds_point": False, "eds_map": False, "tilt_series": True,
-            "detect_blobs": analysis_available(), "point_study": False}
+            "detect_blobs": analysis_available(), "point_study": False,
+            "roi_study": False}
 
     def test_commands_execute_in_order_and_are_reported(self):
         scope = StubScope()
@@ -1471,21 +1483,12 @@ class TestDoseDeadline:
         assert relay.waits[-1] < 1.0  # each wait shrinks with the budget
 
     def test_commands_past_the_deadline_are_answered_not_executed(self):
-        # A batch handed over just before the deadline must not keep driving
-        # the scope afterwards — but every row still gets a verdict, so the
-        # browser is not left with commands spinning forever.
-        class SlowScope(StubScope):
-            def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0,
-                              speed=None):
-                super().move_stage_by(dx=dx, dy=dy, dz=dz)
-                time.sleep(0.3)
-
-        scope = SlowScope(delay=0.01)
-        relay = StubRelay([[
-            _cmd(1, "move_stage_by", dx_m=1e-7),
-            _cmd(2, "move_stage_by", dx_m=1e-7),
-            _cmd(3, "move_stage_by", dx_m=1e-7),
-        ]])
+        scope = StubScope(delay=0.2)
+        relay = StubRelay([
+            [_cmd(1, "move_stage_by", dx_m=1e-7)],
+            [_cmd(2, "move_stage_by", dx_m=1e-7),
+             _cmd(3, "move_stage_by", dx_m=1e-7)],
+        ])
         attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
                max_seconds=0.35, poll_wait=0.0, publish_stage=False)
 
@@ -1495,6 +1498,26 @@ class TestDoseDeadline:
         rejected = [r for r in relay.results if r[1] == "rejected"]
         assert all(r[2] == "dose budget exhausted" for r in rejected)
         assert len([c for c, _ in scope.calls if c == "move_stage_by"]) < 3
+
+    def test_a_commanded_wait_is_refunded_to_the_budget(self):
+        class SlowScope(StubScope):
+            def move_stage_by(self, dx=0.0, dy=0.0, dz=0.0, da=0.0, db=0.0,
+                              speed=None):
+                super().move_stage_by(dx=dx, dy=dy, dz=dz)
+                time.sleep(0.4)
+
+        scope = SlowScope(delay=0.01)
+        relay = StubRelay([
+            [_cmd(1, "move_stage_by", dx_m=1e-7)],
+            [_cmd(2, "move_stage_by", dx_m=1e-7)],
+        ])
+        started = time.monotonic()
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=0.35, poll_wait=0.0, publish_stage=False)
+        elapsed = time.monotonic() - started
+
+        assert [r[1] for r in relay.results] == ["done", "done"]
+        assert elapsed > 0.8
 
     def test_the_beam_is_always_reported_off_at_the_end(self, monkeypatch):
         states: list[dict] = []
@@ -2643,7 +2666,7 @@ class TestStayingAudible:
         self._relay(fast_pause, view, link)
 
         busy = [s for s in view.states if s["kind"] == "busy"][0]
-        assert (busy["command"], busy["expected_s"]) == ("eds_map", 60.0)
+        assert (busy["command"], busy["expected_s"]) == ("eds_map", 121.0)
 
     def test_a_map_publishes_progress_at_least_once_per_row(
         self, fast_pause, tmp_path
@@ -2678,7 +2701,8 @@ class TestStayingAudible:
         elapsed = time.monotonic() - started
         assert all(600.0 - elapsed <= s["auto_stop_in_sec"] <= 600.0
                    for s in dose)
-        assert dose == sorted(dose, key=lambda s: -s["auto_stop_in_sec"])
+        remaining = [s["auto_stop_in_sec"] for s in dose]
+        assert max(remaining) - min(remaining) < 0.05
 
 
 SERIES = {

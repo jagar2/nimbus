@@ -23,6 +23,7 @@ import {
   type TypedArray,
 } from './store';
 import {
+  applyRoiStudy,
   markPointDone,
   pushSpectrum,
   setBlobs,
@@ -33,6 +34,7 @@ import {
   setStudyRunning,
   type EdsRoi,
   type EdsSpectrum,
+  type RoiPass,
 } from './eds';
 import {
   setTeachModel,
@@ -383,6 +385,107 @@ function handlePointStudy(m: Record<string, unknown>): void {
   });
 }
 
+function toRunIds(value: unknown): (string | null)[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((raw) => (typeof raw === 'string' && raw ? raw : null));
+}
+
+/* A roi_study message without a valid pass is a protocol violation, not a
+   legacy backend — the backend always sends it; drop, as for a missing
+   study id. */
+function toRoiPass(value: unknown): RoiPass | null {
+  return value === 'setup' || value === 'acquire' ? value : null;
+}
+
+function handleRoiStudy(m: Record<string, unknown>): void {
+  const status = m.status;
+  const studyRaw = m.study;
+  const study = typeof studyRaw === 'string' && studyRaw ? studyRaw : null;
+  if (study === null) return;
+  const pass = toRoiPass(m.pass);
+  if (pass === null) return;
+  const n = numberOr(m.n, null);
+  if (n === null || n <= 0) return;
+  const total = Math.round(n);
+  const runIdRaw = pick(m, 'runId', 'run_id');
+  const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
+
+  if (status === 'done') {
+    const skipped = numberOr(m.skipped, 0) ?? 0;
+    applyRoiStudy({
+      kind: 'done',
+      study,
+      pass,
+      n: total,
+      runIds: toRunIds(pick(m, 'runIds', 'run_ids')),
+      skipped: Math.round(skipped),
+    });
+    return;
+  }
+
+  const i = numberOr(m.i, null);
+  if (i === null || i < 1) return;
+  const index = Math.round(i);
+
+  if (status === 'centering') {
+    applyRoiStudy({ kind: 'centering', study, pass, i: index, n: total });
+    return;
+  }
+  if (status === 'awaiting') {
+    applyRoiStudy({
+      kind: 'awaiting',
+      study,
+      pass,
+      i: index,
+      n: total,
+      scanW: numberOr(pick(m, 'scanW', 'scan_w'), null),
+      scanH: numberOr(pick(m, 'scanH', 'scan_h'), null),
+      dwellS: numberOr(pick(m, 'edsDwellS', 'eds_dwell_s'), null),
+      x: numberOr(pick(m, 'xPx', 'x_px'), null),
+      y: numberOr(pick(m, 'yPx', 'y_px'), null),
+    });
+    return;
+  }
+  if (status === 'confirmed') {
+    applyRoiStudy({
+      kind: 'confirmed',
+      study,
+      pass,
+      i: index,
+      n: total,
+      mag: numberOr(m.mag, null),
+    });
+    return;
+  }
+  if (status === 'restoring') {
+    applyRoiStudy({ kind: 'restoring', study, pass, i: index, n: total });
+    return;
+  }
+  if (status === 'mapping') {
+    applyRoiStudy({ kind: 'mapping', study, pass, i: index, n: total, runId });
+    return;
+  }
+  if (status === 'mapped') {
+    applyRoiStudy({ kind: 'mapped', study, pass, i: index, n: total, runId });
+    return;
+  }
+  if (status === 'aborted') {
+    applyRoiStudy({ kind: 'aborted', study, pass, i: index, n: total });
+    return;
+  }
+  if (status === 'error') {
+    const reason = m.reason;
+    applyRoiStudy({
+      kind: 'error',
+      study,
+      pass,
+      i: index,
+      n: total,
+      reason: typeof reason === 'string' && reason ? reason : 'the companion reported an error',
+    });
+  }
+}
+
 const TILT_TERMINALS: TiltStatus[] = ['done', 'aborted', 'error'];
 
 function handleTiltSeries(m: Record<string, unknown>): void {
@@ -497,6 +600,10 @@ function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   }
   if (tag === 'point_study') {
     handlePointStudy(m);
+    return true;
+  }
+  if (tag === 'roi_study') {
+    handleRoiStudy(m);
     return true;
   }
   if (tag === 'tilt_series') {

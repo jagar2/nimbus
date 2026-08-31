@@ -3,7 +3,7 @@ import { dispatchCommand, nextClientRef } from './api';
 import { acquireGateReason, canAcquireNow, canMoveNow, gateReason } from './drive';
 import { store, type AppState } from './store';
 
-export type EdsMode = 'off' | 'point' | 'map' | 'points';
+export type EdsMode = 'off' | 'point' | 'map' | 'points' | 'roi';
 
 export interface EdsRoi {
   x0: number;
@@ -71,6 +71,48 @@ export interface PointStudyResult {
   at: number;
 }
 
+export type RoiPhase =
+  | 'centering'
+  | 'awaiting'
+  | 'confirmed'
+  | 'restoring'
+  | 'mapping'
+  | 'mapped';
+
+export type RoiPass = 'setup' | 'acquire';
+
+export type RoiTerminal = 'done' | 'aborted';
+
+export type RoiMarkerStatus = 'pending' | 'active' | 'confirmed' | 'mapped' | 'skipped';
+
+export interface RoiMarker {
+  x: number | null;
+  y: number | null;
+  status: RoiMarkerStatus;
+  runId: string | null;
+  mag: number | null;
+  scanW: number | null;
+  scanH: number | null;
+  dwellS: number | null;
+}
+
+export interface RoiStudyRun {
+  phase: RoiPhase;
+  i: number;
+  n: number;
+  runId: string | null;
+  startedAt: number;
+}
+
+export interface RoiStudyResult {
+  status: RoiTerminal;
+  i: number | null;
+  n: number;
+  runIds: (string | null)[];
+  skipped: number;
+  at: number;
+}
+
 export const POINT_DWELL_MIN_S = 0.1;
 export const POINT_DWELL_MAX_S = 300;
 export const POINT_DWELL_DEFAULT_S = 50;
@@ -78,6 +120,9 @@ export const POINT_DWELL_DEFAULT_S = 50;
 export const MAP_DWELL_MIN_S = 0.01;
 export const MAP_DWELL_MAX_S = 60;
 export const MAP_DWELL_DEFAULT_S = 1;
+
+export const MAP_SETUP_S = 60;
+export const MAP_OVERHEAD_S_PER_PX = 0.05;
 
 export const SCAN_MIN = 4;
 export const SCAN_MAX = 256;
@@ -105,6 +150,10 @@ export const BLOB_HIT_SLOP_PX = 5;
 
 const DETECT_GRACE_S = 90;
 const STUDY_GRACE_S = 300;
+
+const ROI_START_GRACE_S = 180;
+const ROI_ACT_GRACE_S = 180;
+const ROI_ABORT_GRACE_S = 60;
 
 // Added on top of the commanded dwell/eta, not absolute: a 300 s point
 // spectrum legitimately answers nothing for five minutes, and the pending
@@ -143,6 +192,21 @@ interface EdsState extends EdsSettings {
   studyPending: boolean;
   studyRun: PointStudyRun | null;
   study: PointStudyResult | null;
+  roiPending: boolean;
+  roiActing: boolean;
+  roiAborting: boolean;
+  roiStartRef: string | null;
+  roiActRef: string | null;
+  roiAbortRef: string | null;
+  roiSkipping: number | null;
+  roiStudyId: string | null;
+  roiRun: RoiStudyRun | null;
+  roiResult: RoiStudyResult | null;
+  roiError: string | null;
+  roiMarkers: RoiMarker[];
+  roiScanW: number;
+  roiScanH: number;
+  roiDwellS: number;
 }
 
 const STORAGE_KEY = 'nimbus.eds';
@@ -235,8 +299,10 @@ function save(value: EdsState): void {
   }
 }
 
+const initialSettings: EdsSettings = load();
+
 let state: EdsState = {
-  ...load(),
+  ...initialSettings,
   mode: 'off',
   note: '',
   expanded: false,
@@ -256,6 +322,21 @@ let state: EdsState = {
   studyPending: false,
   studyRun: null,
   study: null,
+  roiPending: false,
+  roiActing: false,
+  roiAborting: false,
+  roiStartRef: null,
+  roiActRef: null,
+  roiAbortRef: null,
+  roiSkipping: null,
+  roiStudyId: null,
+  roiRun: null,
+  roiResult: null,
+  roiError: null,
+  roiMarkers: [],
+  roiScanW: initialSettings.scanW,
+  roiScanH: initialSettings.scanH,
+  roiDwellS: initialSettings.mapDwellS,
 };
 
 let blobSeq = 0;
@@ -323,6 +404,8 @@ export function studyCapable(s: AppState): boolean {
 
 export const BLOBS_ABSENT =
   'this companion reports no blob-detection capability — the kernel needs the optional analysis extra (pip install \'nimbus[analysis]\') and an imaging microscope';
+export const ROI_ABSENT =
+  'this companion reports no multi-ROI map capability — it needs an EDS-capable microscope whose stage this companion can drive';
 export const STUDY_ABSENT =
   'this companion reports no point-study capability — check the detector is inserted and the notebook attended with an EDS-capable microscope';
 
@@ -390,14 +473,41 @@ export function canMapNow(): boolean {
   return allowMap();
 }
 
+export function roiCapable(s: AppState): boolean {
+  return s.capabilities.roi_study === true;
+}
+
+export function roiGateReason(s: AppState): string | null {
+  if (!roiCapable(s)) return ROI_ABSENT;
+  return gateReason(s);
+}
+
+export function roiStepGateReason(s: AppState): string | null {
+  return acquireGateReason(s);
+}
+
+function allowRoi(): boolean {
+  return canMoveNow() && roiCapable(store.get());
+}
+
+function allowRoiStep(): boolean {
+  return canAcquireNow() && roiCapable(store.get());
+}
+
+export function canRoiNow(): boolean {
+  return allowRoi();
+}
+
 /* ----------------------------------------------------------- mode & prefs --- */
 
 export function setMode(mode: EdsMode): void {
-  if (mode === state.mode) {
+  const next: EdsMode = mode === state.mode ? 'off' : mode;
+  if (next !== 'roi' && roiBusy()) return;
+  if (next === 'off') {
     set({ mode: 'off', drawing: null });
     return;
   }
-  set({ mode, expanded: mode === 'off' ? state.expanded : true, drawing: null });
+  set({ mode: next, expanded: true, drawing: null });
 }
 
 export function setExpanded(expanded: boolean): void {
@@ -448,6 +558,24 @@ export function setThreshold(value: number): void {
 
 export function setRunImmediately(runImmediately: boolean): void {
   set({ runImmediately });
+}
+
+export function setRoiScanW(value: number): void {
+  const clean = cleanScan(value);
+  if (clean === null) return;
+  set({ roiScanW: clean });
+}
+
+export function setRoiScanH(value: number): void {
+  const clean = cleanScan(value);
+  if (clean === null) return;
+  set({ roiScanH: clean });
+}
+
+export function setRoiDwellS(value: number): void {
+  const clean = cleanDwell(value, MAP_DWELL_MIN_S, MAP_DWELL_MAX_S);
+  if (clean === null) return;
+  set({ roiDwellS: clean });
 }
 
 export function setAddPoints(addPoints: boolean): void {
@@ -512,7 +640,7 @@ export function clearRoi(): void {
 /* --------------------------------------------------------------- derived --- */
 
 export function mapSeconds(scanW: number, scanH: number, dwellS: number): number {
-  return scanW * scanH * dwellS;
+  return MAP_SETUP_S + scanW * scanH * (dwellS + MAP_OVERHEAD_S_PER_PX);
 }
 
 export function formatSeconds(seconds: number): string {
@@ -526,6 +654,12 @@ export function formatSeconds(seconds: number): string {
   return `${m} m ${String(s).padStart(2, '0')} s`;
 }
 
+export function formatMag(mag: number | null): string {
+  if (mag === null || !Number.isFinite(mag)) return 'mag unknown';
+  if (mag >= 1000) return `${Math.round(mag / 100) / 10} k×`;
+  return `${Math.round(mag)}×`;
+}
+
 export function energyKeV(spectrum: EdsSpectrum, channel: number): number | null {
   const { energyStartEv, energyPerChannelEv } = spectrum;
   if (energyStartEv === null || energyPerChannelEv === null) return null;
@@ -537,7 +671,11 @@ export function energyKeV(spectrum: EdsSpectrum, channel: number): number | null
 // Mirrors useLivePending in drive.ts: the pending marker clears on a
 // terminal audit row under our own clientRef, and the grace timeout is the
 // backstop so a marker never spins forever when no outcome ever arrives.
-function watchOutcome(clientRef: string, graceS: number, onSettled: (rejected: boolean) => void): void {
+function watchOutcome(
+  clientRef: string,
+  graceS: number,
+  onSettled: (rejected: boolean) => void,
+): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const unsub = store.subscribe(() => {
     const row = store.get().commands.find((r) => r.clientRef === clientRef);
@@ -551,11 +689,16 @@ function watchOutcome(clientRef: string, graceS: number, onSettled: (rejected: b
     unsub();
     onSettled(false);
   }, graceS * 1000);
+  return () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    unsub();
+  };
 }
 
 export function requestPointEds(x: number, y: number): void {
   if (!allowPoint()) return;
-  if (state.pending) return;
+  if (state.pending || roiBusy() || studyBusy()) return;
   const clientRef = nextClientRef();
   const note = state.note.trim();
   set({
@@ -581,6 +724,7 @@ export function startMap(): void {
   if (!allowMap()) return;
   const roi = state.roi;
   if (!roi || state.mapPending || state.mapRun) return;
+  if (roiBusy() || studyBusy()) return;
   const clientRef = nextClientRef();
   const note = state.note.trim();
   const { scanW, scanH, mapDwellS } = state;
@@ -615,24 +759,24 @@ export function studyBusy(s: EdsState = state): boolean {
 }
 
 export function toggleBlob(id: number): void {
-  if (studyBusy()) return;
+  if (studyBusy() || roiBusy()) return;
   set({
     blobs: state.blobs.map((b) => (b.id === id ? { ...b, selected: !b.selected } : b)),
   });
 }
 
 export function selectAllBlobs(selected: boolean): void {
-  if (studyBusy()) return;
+  if (studyBusy() || roiBusy()) return;
   set({ blobs: state.blobs.map((b) => ({ ...b, selected })) });
 }
 
 export function clearBlobs(): void {
-  if (studyBusy()) return;
-  set({ blobs: [], study: null });
+  if (studyBusy() || roiBusy()) return;
+  set({ blobs: [], study: null, roiMarkers: [], roiResult: null, roiError: null });
 }
 
 export function addManualPoint(x: number, y: number): void {
-  if (studyBusy()) return;
+  if (studyBusy() || roiBusy()) return;
   if (state.blobs.length >= MAX_STUDY_POINTS) return;
   blobSeq += 1;
   set({
@@ -671,7 +815,7 @@ export function clickPoints(x: number, y: number): void {
 
 export function requestDetectBlobs(): void {
   if (!allowDetect()) return;
-  if (state.detectPending || studyBusy()) return;
+  if (state.detectPending || studyBusy() || roiBusy()) return;
   const clientRef = nextClientRef();
   const { minSigma, maxSigma, threshold } = state;
   set({ detectPending: true, expanded: true, mode: 'points' });
@@ -687,7 +831,7 @@ export function requestDetectBlobs(): void {
 
 export function startPointStudy(): void {
   if (!allowStudy()) return;
-  if (studyBusy()) return;
+  if (studyBusy() || roiBusy()) return;
   const points = selectedBlobs();
   if (points.length === 0 || points.length > MAX_STUDY_POINTS) return;
   const clientRef = nextClientRef();
@@ -714,8 +858,580 @@ export function startPointStudy(): void {
   );
 }
 
+export function roiLabel(index: number): string {
+  return `roi_${String(index).padStart(2, '0')}`;
+}
+
 export function studySeconds(points: number, dwellS: number): number {
   return points * dwellS;
+}
+
+/* ------------------------------------------------------------ roi study --- */
+
+export type RoiEvent =
+  | { kind: 'centering'; study: string; pass: RoiPass; i: number; n: number }
+  | {
+      kind: 'awaiting';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      scanW: number | null;
+      scanH: number | null;
+      dwellS: number | null;
+      x: number | null;
+      y: number | null;
+    }
+  | { kind: 'confirmed'; study: string; pass: RoiPass; i: number; n: number; mag: number | null }
+  | { kind: 'restoring'; study: string; pass: RoiPass; i: number; n: number }
+  | { kind: 'mapping'; study: string; pass: RoiPass; i: number; n: number; runId: string | null }
+  | { kind: 'mapped'; study: string; pass: RoiPass; i: number; n: number; runId: string | null }
+  | {
+      kind: 'done';
+      study: string;
+      pass: RoiPass;
+      n: number;
+      runIds: (string | null)[];
+      skipped: number;
+    }
+  | { kind: 'aborted'; study: string; pass: RoiPass; i: number; n: number }
+  | { kind: 'error'; study: string; pass: RoiPass; i: number; n: number; reason: string };
+
+const PHASE_RANK: Record<RoiPhase, number> = {
+  centering: 0,
+  awaiting: 1,
+  confirmed: 2,
+  restoring: 3,
+  mapping: 4,
+  mapped: 5,
+};
+
+const PHASE_PASS: Record<RoiPhase, RoiPass> = {
+  centering: 'setup',
+  awaiting: 'setup',
+  confirmed: 'setup',
+  restoring: 'acquire',
+  mapping: 'acquire',
+  mapped: 'acquire',
+};
+
+const PASS_RANK: Record<RoiPass, number> = { setup: 0, acquire: 1 };
+
+interface RoiStep {
+  phase: RoiPhase;
+  i: number;
+}
+
+function stepDelta(a: RoiStep, b: RoiStep): number {
+  const pa = PASS_RANK[PHASE_PASS[a.phase]];
+  const pb = PASS_RANK[PHASE_PASS[b.phase]];
+  if (pa !== pb) return pa - pb;
+  if (a.i !== b.i) return a.i - b.i;
+  return PHASE_RANK[a.phase] - PHASE_RANK[b.phase];
+}
+
+const supersededStudies = new Set<string>();
+
+let roiStartWatch: (() => void) | null = null;
+let roiActWatch: (() => void) | null = null;
+let roiAbortWatch: (() => void) | null = null;
+
+function cancelRoiStartWatch(): void {
+  if (roiStartWatch === null) return;
+  roiStartWatch();
+  roiStartWatch = null;
+}
+
+function cancelRoiActWatch(): void {
+  if (roiActWatch === null) return;
+  roiActWatch();
+  roiActWatch = null;
+}
+
+function cancelRoiAbortWatch(): void {
+  if (roiAbortWatch === null) return;
+  roiAbortWatch();
+  roiAbortWatch = null;
+}
+
+export function roiBusy(s: EdsState = state): boolean {
+  return s.roiPending || s.roiRun !== null;
+}
+
+export function roiAwaiting(s: EdsState = state): boolean {
+  return s.roiRun !== null && s.roiRun.phase === 'awaiting';
+}
+
+export function roiPass(s: EdsState = state): RoiPass | null {
+  return s.roiRun === null ? null : PHASE_PASS[s.roiRun.phase];
+}
+
+export function roiStalledAcquire(s: EdsState = state): boolean {
+  return s.roiError !== null && roiPass(s) === 'acquire';
+}
+
+export function roiSkippable(s: EdsState = state): boolean {
+  return roiAwaiting(s) || roiStalledAcquire(s);
+}
+
+/* Deliberately permissive during mapping: the backend consumes a queued
+   abort between pump steps, right after the blocking map returns. */
+export function roiAbortable(s: EdsState = state): boolean {
+  return s.roiRun !== null;
+}
+
+export function roiAbortQueues(s: EdsState = state): boolean {
+  return s.roiRun !== null && s.roiRun.phase === 'mapping' && !roiStalledAcquire(s);
+}
+
+export function roiConfirmedCount(s: EdsState = state): number {
+  return s.roiMarkers.filter((m) => m.status === 'confirmed').length;
+}
+
+export function roiRemainingSeconds(s: EdsState = state): number {
+  const run = s.roiRun;
+  const from = run !== null && PHASE_PASS[run.phase] === 'acquire' ? run.i - 1 : 0;
+  let total = 0;
+  s.roiMarkers.forEach((m, idx) => {
+    if (idx < from || m.status !== 'confirmed') return;
+    total += mapSeconds(m.scanW ?? s.roiScanW, m.scanH ?? s.roiScanH, m.dwellS ?? s.roiDwellS);
+  });
+  return total;
+}
+
+export function roiMarkersOf(s: EdsState = state): RoiMarker[] {
+  if (s.roiMarkers.length > 0) return s.roiMarkers;
+  if (s.mode !== 'roi') return [];
+  return selectedBlobs(s).map((b) => ({
+    x: b.x,
+    y: b.y,
+    status: 'pending' as RoiMarkerStatus,
+    runId: null,
+    mag: null,
+    scanW: null,
+    scanH: null,
+    dwellS: null,
+  }));
+}
+
+function blankMarker(): RoiMarker {
+  return {
+    x: null,
+    y: null,
+    status: 'pending',
+    runId: null,
+    mag: null,
+    scanW: null,
+    scanH: null,
+    dwellS: null,
+  };
+}
+
+function planMarkers(n: number): RoiMarker[] {
+  if (state.roiMarkers.length === n) return state.roiMarkers;
+  return Array.from({ length: n }, blankMarker);
+}
+
+function focusMarkers(
+  markers: RoiMarker[],
+  i: number,
+  x: number | null,
+  y: number | null,
+): RoiMarker[] {
+  return markers.map((m, idx) => {
+    if (idx !== i - 1) {
+      return m.status === 'active' ? { ...m, status: 'pending' as RoiMarkerStatus } : m;
+    }
+    const at = x !== null && y !== null ? { x, y } : {};
+    if (m.status === 'mapped' || m.status === 'skipped' || m.status === 'confirmed') {
+      return { ...m, ...at };
+    }
+    return { ...m, ...at, status: 'active' as RoiMarkerStatus };
+  });
+}
+
+function markRoi(markers: RoiMarker[], index: number, patch: Partial<RoiMarker>): RoiMarker[] {
+  return markers.map((m, i) => (i === index ? { ...m, ...patch } : m));
+}
+
+export function startRoiStudy(): void {
+  if (!allowRoi()) return;
+  if (roiBusy() || studyBusy()) return;
+  const points = selectedBlobs();
+  if (points.length === 0 || points.length > MAX_STUDY_POINTS) return;
+  const clientRef = nextClientRef();
+  const note = state.note.trim();
+  const { scanW, scanH, mapDwellS } = state;
+  cancelRoiStartWatch();
+  cancelRoiActWatch();
+  cancelRoiAbortWatch();
+  if (state.roiStudyId !== null) supersededStudies.add(state.roiStudyId);
+  set({
+    roiPending: true,
+    roiActing: false,
+    roiAborting: false,
+    roiStartRef: clientRef,
+    roiActRef: null,
+    roiAbortRef: null,
+    roiSkipping: null,
+    roiStudyId: null,
+    roiRun: null,
+    roiResult: null,
+    roiError: null,
+    roiScanW: scanW,
+    roiScanH: scanH,
+    roiDwellS: mapDwellS,
+    roiMarkers: points.map((b) => ({
+      x: b.x,
+      y: b.y,
+      status: 'pending' as RoiMarkerStatus,
+      runId: null,
+      mag: null,
+      scanW: null,
+      scanH: null,
+      dwellS: null,
+    })),
+    mode: 'roi',
+    expanded: true,
+  });
+  roiStartWatch = watchOutcome(clientRef, ROI_START_GRACE_S, () => {
+    roiStartWatch = null;
+    if (state.roiStartRef !== clientRef) return;
+    set({ roiPending: false, roiStartRef: null, roiMarkers: [] });
+  });
+  void dispatchCommand(
+    'roi_study',
+    {
+      x_px: points.map((b) => b.x),
+      y_px: points.map((b) => b.y),
+      scan_w: scanW,
+      scan_h: scanH,
+      eds_dwell_s: mapDwellS,
+      ...(note ? { note } : {}),
+    },
+    clientRef,
+  );
+}
+
+export function confirmRoiStudy(): void {
+  if (!allowRoiStep()) return;
+  if (!roiAwaiting() || state.roiActing || state.roiAborting) return;
+  const run = state.roiRun;
+  if (!run) return;
+  const clientRef = nextClientRef();
+  const { roiScanW, roiScanH, roiDwellS } = state;
+  cancelRoiActWatch();
+  set({
+    roiActing: true,
+    roiActRef: clientRef,
+    roiError: null,
+    roiMarkers: markRoi(planMarkers(run.n), run.i - 1, {
+      scanW: roiScanW,
+      scanH: roiScanH,
+      dwellS: roiDwellS,
+    }),
+  });
+  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, () => {
+    roiActWatch = null;
+    if (state.roiActRef !== clientRef) return;
+    set({ roiActing: false, roiActRef: null });
+  });
+  void dispatchCommand(
+    'roi_study_continue',
+    { i: run.i, pass: 'setup', scan_w: roiScanW, scan_h: roiScanH, eds_dwell_s: roiDwellS },
+    clientRef,
+  );
+}
+
+export function skipRoiStudy(): void {
+  if (!allowRoiStep()) return;
+  if (!roiSkippable() || state.roiActing || state.roiAborting) return;
+  const run = state.roiRun;
+  if (!run) return;
+  const clientRef = nextClientRef();
+  const pass = PHASE_PASS[run.phase];
+  const stalled = roiStalledAcquire();
+  cancelRoiActWatch();
+  set({
+    roiActing: true,
+    roiActRef: clientRef,
+    roiError: stalled ? state.roiError : null,
+    roiSkipping: run.i,
+  });
+  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, () => {
+    roiActWatch = null;
+    if (state.roiActRef !== clientRef) return;
+    set({ roiActing: false, roiActRef: null, roiSkipping: null });
+  });
+  void dispatchCommand('roi_study_skip', { i: run.i, pass }, clientRef);
+}
+
+export function abortRoiStudy(): void {
+  if (!allowRoiStep()) return;
+  if (!roiAbortable() || state.roiAborting) return;
+  const clientRef = nextClientRef();
+  const run = state.roiRun;
+  const marker = run === null ? undefined : state.roiMarkers[run.i - 1];
+  /* A queued abort is only consumed after the running map returns, so its
+     grace must span that map — a flat constant would clear roiAborting
+     mid-map and re-offer the button while the command is still pending. */
+  const grace = roiAbortQueues()
+    ? mapSeconds(
+        marker?.scanW ?? state.roiScanW,
+        marker?.scanH ?? state.roiScanH,
+        marker?.dwellS ?? state.roiDwellS,
+      ) + ROI_ABORT_GRACE_S
+    : ROI_ABORT_GRACE_S;
+  cancelRoiAbortWatch();
+  set({ roiAborting: true, roiAbortRef: clientRef });
+  roiAbortWatch = watchOutcome(clientRef, grace, () => {
+    roiAbortWatch = null;
+    if (state.roiAbortRef !== clientRef) return;
+    set({ roiAborting: false, roiAbortRef: null });
+  });
+  void dispatchCommand('abort_workflow', {}, clientRef);
+}
+
+function adoptStudy(study: string): boolean {
+  if (state.roiStudyId === study) return true;
+  if (supersededStudies.has(study)) return false;
+  if (state.roiStudyId === null) {
+    set({ roiStudyId: study });
+    return true;
+  }
+  supersededStudies.add(state.roiStudyId);
+  cancelRoiStartWatch();
+  cancelRoiActWatch();
+  cancelRoiAbortWatch();
+  set({
+    roiStudyId: study,
+    roiPending: false,
+    roiActing: false,
+    roiAborting: false,
+    roiStartRef: null,
+    roiActRef: null,
+    roiAbortRef: null,
+    roiSkipping: null,
+    roiRun: null,
+    roiResult: null,
+    roiError: null,
+    roiMarkers: [],
+  });
+  return true;
+}
+
+function roiSettled(): boolean {
+  return state.roiRun === null && state.roiResult !== null;
+}
+
+function phaseOf(ev: RoiEvent): RoiPhase | null {
+  if (ev.kind === 'done' || ev.kind === 'aborted') return null;
+  if (ev.kind !== 'error') return ev.kind;
+  /* An error parks by ITS OWN pass, never the run's: an acquire error
+     always lands at restoring (a within-step regression the stall
+     carve-out permits), a setup error back at awaiting. */
+  return ev.pass === 'acquire' ? 'restoring' : 'awaiting';
+}
+
+function finishRoiStudy(ev: Extract<RoiEvent, { kind: 'done' }>): void {
+  cancelRoiStartWatch();
+  cancelRoiActWatch();
+  cancelRoiAbortWatch();
+  const markers = planMarkers(ev.n).map((m, idx) => {
+    const runId = idx < ev.runIds.length ? ev.runIds[idx] : null;
+    return runId
+      ? { ...m, status: 'mapped' as RoiMarkerStatus, runId }
+      : { ...m, status: 'skipped' as RoiMarkerStatus, runId: null };
+  });
+  set({
+    roiPending: false,
+    roiActing: false,
+    roiAborting: false,
+    roiStartRef: null,
+    roiActRef: null,
+    roiAbortRef: null,
+    roiSkipping: null,
+    roiRun: null,
+    roiError: null,
+    roiResult: {
+      status: 'done',
+      i: null,
+      n: ev.n,
+      runIds: ev.runIds,
+      skipped: ev.skipped,
+      at: Date.now() / 1000,
+    },
+    roiMarkers: markers,
+    expanded: true,
+  });
+}
+
+function endRoiStudy(ev: Extract<RoiEvent, { kind: 'aborted' }>): void {
+  cancelRoiStartWatch();
+  cancelRoiActWatch();
+  cancelRoiAbortWatch();
+  const markers = planMarkers(ev.n).map((m) =>
+    m.status === 'active' ? { ...m, status: 'pending' as RoiMarkerStatus } : m,
+  );
+  set({
+    roiPending: false,
+    roiActing: false,
+    roiAborting: false,
+    roiStartRef: null,
+    roiActRef: null,
+    roiAbortRef: null,
+    roiSkipping: null,
+    roiRun: null,
+    roiError: null,
+    roiResult: {
+      status: 'aborted',
+      i: ev.i,
+      n: ev.n,
+      runIds: markers.map((m) => m.runId),
+      skipped: markers.filter((m) => m.status === 'skipped').length,
+      at: Date.now() / 1000,
+    },
+    roiMarkers: markers,
+    expanded: true,
+  });
+}
+
+export function applyRoiStudy(ev: RoiEvent): void {
+  if (!adoptStudy(ev.study)) return;
+  if (roiSettled()) return;
+  if (ev.kind === 'done') {
+    finishRoiStudy(ev);
+    return;
+  }
+  if (ev.kind === 'aborted') {
+    endRoiStudy(ev);
+    return;
+  }
+
+  const run = state.roiRun;
+  const phase = phaseOf(ev);
+  if (phase === null) return;
+  const step: RoiStep = { phase, i: ev.i };
+  const delta = run === null ? 1 : stepDelta(step, run);
+  /* The only permitted phase regression: an error at the CURRENT (pass, i)
+     is the legitimate stall. Any lower (pass, i) — errors included — is a
+     stale replay and is dropped. */
+  const stall =
+    ev.kind === 'error' && run !== null && ev.pass === PHASE_PASS[run.phase] && ev.i === run.i;
+  if (delta < 0 && !stall) return;
+
+  /* An accepted stall has delta <= 0 but must still count as advancement:
+     it has to release roiActing (and its watcher) or Skip stays disabled
+     on the very stall it exists for. */
+  const advanced = run === null || delta > 0 || ev.kind === 'error';
+
+  cancelRoiStartWatch();
+  if (advanced) cancelRoiActWatch();
+
+  const skipping = state.roiSkipping;
+  const skipDone = skipping !== null && ev.i !== skipping;
+  const skipLost = skipping !== null && ev.kind === 'error' && ev.i === skipping;
+
+  let markers = planMarkers(ev.n);
+  if (skipDone) markers = markRoi(markers, skipping - 1, { status: 'skipped', runId: null });
+
+  const patch: Partial<EdsState> = {
+    mode: 'roi',
+    roiPending: false,
+    roiStartRef: null,
+    expanded: true,
+  };
+  if (advanced) {
+    patch.roiActing = false;
+    patch.roiActRef = null;
+  }
+  if (skipDone || skipLost) patch.roiSkipping = null;
+
+  if (ev.kind === 'centering') {
+    patch.roiRun = {
+      phase: 'centering',
+      i: ev.i,
+      n: ev.n,
+      runId: run?.runId ?? null,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = null;
+    patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
+  } else if (ev.kind === 'awaiting') {
+    patch.roiRun = {
+      phase: 'awaiting',
+      i: ev.i,
+      n: ev.n,
+      runId: null,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = run !== null && run.i === ev.i ? state.roiError : null;
+    patch.roiMarkers = focusMarkers(markers, ev.i, ev.x, ev.y);
+    if (ev.scanW !== null) patch.roiScanW = ev.scanW;
+    if (ev.scanH !== null) patch.roiScanH = ev.scanH;
+    if (ev.dwellS !== null) patch.roiDwellS = ev.dwellS;
+  } else if (ev.kind === 'confirmed') {
+    patch.roiRun = {
+      phase: 'confirmed',
+      i: ev.i,
+      n: ev.n,
+      runId: null,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = null;
+    patch.roiMarkers = markRoi(markers, ev.i - 1, {
+      status: 'confirmed',
+      mag: ev.mag,
+      scanW: markers[ev.i - 1]?.scanW ?? state.roiScanW,
+      scanH: markers[ev.i - 1]?.scanH ?? state.roiScanH,
+      dwellS: markers[ev.i - 1]?.dwellS ?? state.roiDwellS,
+    });
+  } else if (ev.kind === 'restoring') {
+    patch.roiRun = {
+      phase: 'restoring',
+      i: ev.i,
+      n: ev.n,
+      runId: null,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = null;
+    patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
+  } else if (ev.kind === 'mapping') {
+    patch.roiRun = {
+      phase: 'mapping',
+      i: ev.i,
+      n: ev.n,
+      runId: ev.runId,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = null;
+    patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
+  } else if (ev.kind === 'mapped') {
+    patch.roiRun = {
+      phase: 'mapped',
+      i: ev.i,
+      n: ev.n,
+      runId: ev.runId,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = null;
+    patch.roiMarkers = markRoi(focusMarkers(markers, ev.i, null, null), ev.i - 1, {
+      status: 'mapped',
+      runId: ev.runId,
+    });
+  } else {
+    patch.roiRun = {
+      phase,
+      i: ev.i,
+      n: ev.n,
+      runId: run?.runId ?? null,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = ev.reason;
+    patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
+  }
+
+  set(patch);
 }
 
 /* --------------------------------------------------------------- writers --- */

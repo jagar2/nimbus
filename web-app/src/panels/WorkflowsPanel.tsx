@@ -9,6 +9,11 @@ import {
   pointCapable,
   pointGateReason,
   pointsGateReason,
+  roiBusy,
+  roiCapable,
+  roiGateReason,
+  roiLabel,
+  roiStepGateReason,
   selectedBlobs,
   setMode,
   studyCapable,
@@ -28,7 +33,7 @@ import {
   useTomo,
 } from '../tomo';
 import { ChevronDownIcon, ChevronRightIcon } from '../icons';
-import { MapControls, PointControls, PointsControls } from './EdsControls';
+import { MapControls, PointControls, PointsControls, RoiStudyControls } from './EdsControls';
 import TomoControls from './TomoControls';
 import './panels.css';
 import './workflows.css';
@@ -288,6 +293,42 @@ export default function WorkflowsPanel() {
     />
   );
 
+  const roiRun = eds.roiRun;
+  const roiRunning = roiRun
+    ? {
+        label:
+          roiRun.phase === 'awaiting'
+            ? `${roiLabel(roiRun.i)} — waiting on you`
+            : `${roiLabel(roiRun.i)} ${roiRun.phase}`,
+        eta: null,
+      }
+    : eds.roiPending
+      ? { label: 'queued', eta: null }
+      : null;
+
+  const roiPoints = selectedPoints;
+
+  const roiStudy = (
+    <LiveRow
+      key="roi_study"
+      mode="roi"
+      name="Multi-ROI EDS map study"
+      sub={
+        roiPoints > 0
+          ? `${roiPoints} region${roiPoints === 1 ? '' : 's'} · ${formatSeconds(
+              eds.scanW * eds.scanH * eds.mapDwellS * roiPoints,
+            )} of mapping`
+          : 'place points · centre, magnify, map — one archived run per ROI'
+      }
+      capable={roiCapable(state)}
+      gate={roiGateReason(state)}
+      running={roiRunning}
+      controls={
+        <RoiStudyControls gate={roiGateReason(state)} stepGate={roiStepGateReason(state)} />
+      }
+    />
+  );
+
   const tilt = (
     <TiltRow
       key="tilt_series"
@@ -299,20 +340,27 @@ export default function WorkflowsPanel() {
 
   const tiltRunning =
     tomo.run !== null || tomo.pending || tomo.teachRun !== null || tomo.teachPending;
-  const rows = tiltRunning
-    ? [tilt, points, point, map]
-    : studyRunning
-      ? [points, point, map, tilt]
-      : running
-        ? [map, points, point, tilt]
-        : [points, point, map, tilt];
+  const roiActive = roiBusy(eds);
+  const rows = roiActive
+    ? [roiStudy, points, point, map, tilt]
+    : tiltRunning
+      ? [tilt, roiStudy, points, point, map]
+      : studyRunning
+        ? [points, roiStudy, point, map, tilt]
+        : running
+          ? [map, roiStudy, points, point, tilt]
+          : [points, roiStudy, point, map, tilt];
 
   return (
     <section className="panel wf">
       <header className="panel-head">
         <span className="panel-eyebrow">Workflows</span>
         <span className="wf-head-note">
-          {tiltRunning
+          {roiActive
+            ? roiRun && roiRun.phase === 'awaiting'
+              ? 'the map study is waiting on you'
+              : 'a map study is running'
+            : tiltRunning
             ? tomo.teachRun !== null || tomo.teachPending
               ? 'a teach pass is running'
               : 'a tilt series is running'

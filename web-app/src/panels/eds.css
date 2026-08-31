@@ -407,3 +407,141 @@
   background: var(--border);
   margin: 2px 0;
 }
+
+.eds-roi[data-status="aborted"] {
+  border-color: var(--stale);
+}
+
+.eds-step {
+  border-color: var(--accent-soft);
+}
+
+.eds-step-word {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+}
+
+.eds-step-word[data-phase="awaiting"] {
+  color: var(--aging);
+}
+
+.eds-step-word[data-phase="mapped"] {
+  color: var(--fresh);
+}
+
+.eds-step-word[data-phase="confirmed"],
+.eds-step-word[data-phase="restoring"] {
+  color: var(--fresh);
+}
+
+.eds-step[data-pass="acquire"] {
+  border-color: var(--fresh);
+}
+
+.eds-step[data-pass="acquire"][data-stalled="true"] {
+  border-color: var(--stale);
+}
+
+.eds-auto-bar {
+  position: relative;
+  height: 3px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--border);
+}
+
+.eds-auto-bar span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 34%;
+  border-radius: 2px;
+  background: var(--fresh);
+  animation: eds-auto-sweep 1.9s ease-in-out infinite;
+}
+
+.eds-auto-bar[data-stalled="true"] span {
+  width: 100%;
+  background: var(--stale);
+  animation: none;
+}
+
+@keyframes eds-auto-sweep {
+  0% {
+    transform: translateX(-40%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eds-auto-bar span {
+    animation: none;
+    width: 100%;
+  }
+}
+
+.eds-study-mag {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-4);
+}
+
+.eds-study {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.eds-study[data-status="aborted"],
+.eds-study[data-status="error"] {
+  border-color: var(--stale);
+}
+
+.eds-study-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.eds-study-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.eds-study-roi {
+  font-weight: 700;
+  color: var(--ink-2);
+}
+
+.eds-study-arrow {
+  color: var(--ink-4);
+}
+
+.eds-study-run {
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eds-study-run[data-skipped="true"] {
+  color: var(--ink-4);
+}

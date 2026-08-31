@@ -103,8 +103,8 @@ ITEMSIZE = {"uint8": 1, "uint16": 2, "int32": 4, "float32": 4, "float64": 8}
 # Broadcast but never cached: writing these into last_state would evict
 # the stage pose that stage_pose() and bookmark saves read back.
 UNCACHED_STATE_KINDS = (
-    "eds_spectrum", "eds_map", "blobs", "point_study", "teach", "teach_model",
-    "scan",
+    "eds_spectrum", "eds_map", "blobs", "point_study", "roi_study", "teach",
+    "teach_model", "scan",
 )
 
 log = logging.getLogger("nimbus.companion")
@@ -285,6 +285,7 @@ class _Hub:
         # this cache, and a pose the kernel published five minutes ago is not
         # where the microscope is.
         self.last_state_mono: Optional[float] = None
+        self.last_study: Optional[dict[str, Any]] = None
         self.bookmarks = BookmarkStore(bookmarks_file)
         self.publisher_status = "disconnected"
         self.publisher_source: Optional[str] = None
@@ -413,6 +414,8 @@ class _Hub:
         # The audit ring, oldest first, one message per row exactly as live
         # transitions arrive — so the browser has a single code path.
         messages.extend({"type": "command", "row": row} for row in control.commands)
+        if self.last_study is not None:
+            messages.append(self.last_study)
         if self.last_state is not None:
             messages.append(self.last_state)
         for message in messages:
@@ -583,6 +586,8 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
                 hub.control.set_capabilities(state.get("capabilities"))
             return
         state["type"] = "state"
+        if kind == "roi_study":
+            hub.last_study = state
         if kind not in UNCACHED_STATE_KINDS:
             hub.last_state = state
             hub.last_state_mono = time.monotonic()
