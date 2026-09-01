@@ -81,6 +81,8 @@ export type RoiPhase =
 
 export type RoiPass = 'setup' | 'acquire';
 
+export type RoiMagMode = 'ask_every' | 'ask_once';
+
 export type RoiTerminal = 'done' | 'aborted';
 
 export type RoiMarkerStatus = 'pending' | 'active' | 'confirmed' | 'mapped' | 'skipped';
@@ -145,6 +147,10 @@ export const THRESHOLD_MAX = 1;
 export const THRESHOLD_DEFAULT = 0.2;
 
 export const MAX_STUDY_POINTS = 200;
+
+export const ROI_MAG_MODE_DEFAULT: RoiMagMode = 'ask_every';
+export const ROI_MAG_MIN = 1;
+export const ROI_MAG_MAX = 1e7;
 
 export const BLOB_HIT_SLOP_PX = 5;
 
@@ -408,6 +414,8 @@ export const BLOBS_ABSENT =
   'this companion reports no blob-detection capability — the kernel needs the optional analysis extra (pip install \'nimbus[analysis]\') and an imaging microscope';
 export const ROI_ABSENT =
   'this companion reports no multi-ROI map capability — it needs an EDS-capable microscope whose stage this companion can drive';
+export const ROI_MAG_AUTO_ABSENT =
+  'mag_mode target_auto is not implemented — no target magnification reaches the loop, and nothing has checked that an unattended magnify-in lands on the region, so every reference image would be framed blind; use ask_every or ask_once';
 export const STUDY_ABSENT =
   'this companion reports no point-study capability — check the detector is inserted and the notebook attended with an EDS-capable microscope';
 
@@ -777,9 +785,32 @@ export function clearBlobs(): void {
   set({ blobs: [], study: null, roiMarkers: [], roiResult: null, roiError: null });
 }
 
+export function removeBlob(id: number): void {
+  if (studyBusy() || roiBusy()) return;
+  set({ blobs: state.blobs.filter((b) => b.id !== id) });
+}
+
+/**
+ * Is this pixel inside the frame the companion is showing?
+ *
+ * A point is dispatched as a pixel index into the study's frame, so one pixel
+ * past the edge is not a rounding detail — the kernel indexes an array with it.
+ * The check lives here, next to the dispatch, rather than only in whichever
+ * surface took the click: every caller reaches the wire through this function.
+ */
+function insideFrame(x: number, y: number): boolean {
+  const shape = store.get().frame?.meta.shape;
+  if (!shape) return false;
+  const [rows, cols] = shape;
+  return (
+    Number.isInteger(x) && Number.isInteger(y) && x >= 0 && x < cols && y >= 0 && y < rows
+  );
+}
+
 export function addManualPoint(x: number, y: number): void {
   if (studyBusy() || roiBusy()) return;
   if (state.blobs.length >= MAX_STUDY_POINTS) return;
+  if (!insideFrame(x, y)) return;
   blobSeq += 1;
   set({
     blobs: [
@@ -815,18 +846,38 @@ export function clickPoints(x: number, y: number): void {
 
 /* -------------------------------------------------------------- studies --- */
 
-export function requestDetectBlobs(): void {
+export interface DetectBlobsOptions {
+  /**
+   * Detect on the frame the kernel already holds instead of acquiring one.
+   *
+   * The kernel's held frame is the last one it published, so this is literally
+   * the image on screen: the candidates it returns describe that frame, no dose
+   * is spent, and a σ/threshold tweak costs nothing. The kernel refuses it when
+   * it holds no frame. The panel leaves it off — its Detect is also how an
+   * operator gets a first frame — and the ROI wizard turns it on, because there
+   * the frame is already the survey and re-acquiring would replace it.
+   */
+  reuseFrame?: boolean;
+}
+
+export function requestDetectBlobs(options?: DetectBlobsOptions): void {
   if (!allowDetect()) return;
   if (state.detectPending || studyBusy() || roiBusy()) return;
   const clientRef = nextClientRef();
   const { minSigma, maxSigma, threshold } = state;
+  const reuseFrame = options?.reuseFrame === true;
   set({ detectPending: true, expanded: true, mode: 'points' });
   watchOutcome(clientRef, DETECT_GRACE_S, () => {
     if (state.detectPending) set({ detectPending: false });
   });
   void dispatchCommand(
     'detect_blobs',
-    { min_sigma: minSigma, max_sigma: maxSigma, threshold },
+    {
+      min_sigma: minSigma,
+      max_sigma: maxSigma,
+      threshold,
+      ...(reuseFrame ? { reuse_frame: true } : {}),
+    },
     clientRef,
   );
 }
@@ -1056,11 +1107,34 @@ function markRoi(markers: RoiMarker[], index: number, patch: Partial<RoiMarker>)
   return markers.map((m, i) => (i === index ? { ...m, ...patch } : m));
 }
 
-export function startRoiStudy(): void {
+export interface RoiStudyOptions {
+  magMode?: RoiMagMode;
+  pointMag?: (number | null)[];
+}
+
+/**
+ * The one rule for what counts as a remembered magnification.
+ *
+ * Exported because the wizard has to apply it when it *loads* a saved set, not
+ * only when it dispatches: a value this rejects is not remembered, and a screen
+ * that counted it as remembered would tell the operator the loop will not stop
+ * where it is about to.
+ */
+export function cleanRoiMag(value: number | null): number | null {
+  if (value === null || !Number.isFinite(value)) return null;
+  if (value < ROI_MAG_MIN || value > ROI_MAG_MAX) return null;
+  return value;
+}
+
+export function startRoiStudy(options?: RoiStudyOptions): void {
   if (!allowRoi()) return;
   if (roiBusy() || studyBusy()) return;
   const points = selectedBlobs();
   if (points.length === 0 || points.length > MAX_STUDY_POINTS) return;
+  const magMode = options?.magMode ?? null;
+  const asked = options?.pointMag ?? null;
+  const pointMag =
+    asked !== null && asked.length === points.length ? asked.map(cleanRoiMag) : null;
   const clientRef = nextClientRef();
   const note = state.note.trim();
   const { scanW, scanH, mapDwellS } = state;
@@ -1109,6 +1183,8 @@ export function startRoiStudy(): void {
       scan_w: scanW,
       scan_h: scanH,
       eds_dwell_s: mapDwellS,
+      ...(magMode !== null ? { mag_mode: magMode } : {}),
+      ...(pointMag !== null ? { point_mag: pointMag } : {}),
       ...(note ? { note } : {}),
     },
     clientRef,

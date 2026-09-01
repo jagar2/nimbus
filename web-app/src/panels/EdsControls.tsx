@@ -268,7 +268,7 @@ export function PointsControls({
           className="btn"
           disabled={detectGate !== null || eds.detectPending || busy}
           title={detectGate ?? 'Acquire a frame and find particles in it'}
-          onClick={requestDetectBlobs}
+          onClick={() => requestDetectBlobs()}
         >
           {eds.detectPending ? 'Detecting…' : 'Detect particles'}
         </button>
@@ -841,7 +841,7 @@ export function RoiStudyControls({
                   startReason ??
                   'Setup pass first — centre, you magnify and Confirm each ROI; the maps then run unattended'
                 }
-                onClick={startRoiStudy}
+                onClick={() => startRoiStudy()}
               >
                 {`Start map study, ${points} ROI${points === 1 ? '' : 's'}`}
               </button>

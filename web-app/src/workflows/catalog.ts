@@ -45,7 +45,7 @@ export const WORKFLOWS: WorkflowDef[] = [
       'Centres on each point, has you zoom in for a reference image, then maps ' +
       'every point unattended.',
     Icon: GridIcon,
-    milestone: 'M3',
+    milestone: null,
   },
 ];
 

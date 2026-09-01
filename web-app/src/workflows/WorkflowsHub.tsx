@@ -6,6 +6,7 @@ import { formatRunTime, lastRunFor, useSessionRuns, watchSessionRuns } from './r
 import type { SessionRun } from './runs';
 import { useRunningWorkflow, type RunningWorkflow } from './running';
 import RunningView from './run/RunningView';
+import RoiWizard from './roi/RoiWizard';
 import TiltWizard from './tilt/TiltWizard';
 import './workflows.css';
 
@@ -13,7 +14,7 @@ watchSessionRuns();
 
 export default function WorkflowsHub() {
   const wf = useAppSelector((s) => s.wf);
-  if (wf === 'tilt') return <WizardMount wf={wf} />;
+  if (wf === 'tilt' || wf === 'roi') return <WizardMount wf={wf} />;
   return <Hub selected={wf} />;
 }
 
@@ -34,7 +35,10 @@ function WizardMount({ wf }: { wf: WorkflowKey }) {
     }
   }, [isRunning]);
 
-  if (running === null) return <TiltWizard onExit={() => setWorkflow(null)} />;
+  if (running === null) {
+    if (wf === 'roi') return <RoiWizard onExit={() => setWorkflow(null)} />;
+    return <TiltWizard onExit={() => setWorkflow(null)} />;
+  }
 
   return (
     <div className="hub hub--wizard">
