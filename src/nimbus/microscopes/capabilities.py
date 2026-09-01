@@ -96,6 +96,16 @@ class EDSMapper(Protocol):
         offset: tuple[float, float] = (0.0, 0.0),
         dispersion_index: int = ...,
         spot_size: int = ...,
+        #: Seconds at each pixel, once per pass, and the number of passes over
+        #: the grid. These are the two numbers that determine a map on any
+        #: instrument, so they belong here; ``eds_dwell`` is then the resulting
+        #: total, recorded rather than divided up into a sweep count.
+        #:
+        #: FEMTUS's ``collection_mode`` is deliberately **absent** — it is one
+        #: vendor's notion of how to terminate, and an instrument that has only
+        #: one way to collect should not have to accept an argument naming it.
+        dwell_per_pixel: float = ...,
+        sweep_count: int = ...,
     ) -> EDSMap: ...
 
 

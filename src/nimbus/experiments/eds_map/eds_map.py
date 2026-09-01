@@ -47,7 +47,72 @@ def run_eds_map(
     sample_source: SampleSource | None = None,
     method: str = "rastered",
     scan_shape: tuple[int, int] = (32, 32),
-    eds_dwell: float = 1.0,
+    #: ``"rastered"`` only: seconds of EDS at each point of the client-side
+    #: loop. **Rejected for ``"native"``** — see ``eds_dwell_per_pixel``.
+    eds_dwell: Optional[float] = None,
+    #: ``"native"`` only: seconds the beam rests on each pixel of the grid,
+    #: once per sweep. This is the knob that sets count rate and beam damage,
+    #: and it is the one every EDS mapping package asks the operator for.
+    #:
+    #: **MEASURED on the F200, 2026-08-25.** A map pixel costs its dwell plus
+    #: about 0.35 s of beam placement, and FEMTUS counts a map's DwellTime in
+    #: milliseconds — so 0.5 s here is what reached 13 of 64 pixels in 11 s,
+    #: while 5 s reached none at all.
+    #:
+    #: **No default.** The useful range is a property of the spectrometer,
+    #: and a value measured on one instrument is not a sensible default for
+    #: another — this briefly defaulted to an F200 number, which the shared
+    #: layer would have handed to a Thermo instrument as an override of TIA's
+    #: own dwell.
+    #:
+    #: **No limit is imposed here.** Whether there is a ceiling, and where, is
+    #: the instrument's own business and is enforced by its server — the
+    #: JEM-F200 refuses above 0.09 s because FEMTUS accepts over-range values
+    #: and then collects nothing, while TIA has no such restriction. Putting
+    #: one vendor's limit in this shared layer would cap the other's hardware
+    #: at a number that has nothing to do with it.
+    #:
+    #: For a native map this and ``eds_dwell`` mean the same thing, so either
+    #: may be passed.
+    eds_dwell_per_pixel: Optional[float] = None,
+    #: ``"native"`` only: passes over the whole grid. Total collection is
+    #: ``sweeps x pixels x eds_dwell_per_pixel``. More sweeps of a short dwell
+    #: beat one long dwell — they spread drift across passes so a moving
+    #: specimen blurs rather than smears, and the dwell has a hardware ceiling
+    #: that a single long dwell runs into.
+    #:
+    #: **Defaults to one pass** because that is the only value every mapper
+    #: supports: TIA's ``AcquireSet`` makes a single pass over its position
+    #: collection and refuses more. A JEOL map usually wants tens — a 16x16 at
+    #: 5 ms is 1.3 s of collection in one pass, which is not a spectrum.
+    sweeps: int = 1,
+    #: ``"native"`` only. ``"Sweep"`` repeats the grid ``sweeps`` times;
+    #: ``"LiveTime"`` collects to a live-time target instead, in which case
+    #: ``sweeps`` is that target and not a pass count.
+    eds_collection_mode: str = "Sweep",
+    #: JEOL ``"native"`` only. The EDS subsystem's own collection mode, which
+    #: is a **different setting** from ``eds_collection_mode`` above. The
+    #: vendor documents two members, both per scan point:
+    #:
+    #:   ``"LiveTime"`` — effective measurement time per scan point, corrected
+    #:     for dead time. How long it takes to reach is set by the specimen
+    #:     and the count rate, so a map's duration cannot be predicted.
+    #:   ``"RealTime"`` — a fixed duration per point, and therefore the only
+    #:     one whose cost is knowable in advance.
+    #:
+    #: ``None`` leaves the server's default (``"LiveTime"``, the only value
+    #: yet observed to work). Untested on the F200 — a map that dwells far
+    #: longer per pixel than requested is the reason this is exposed.
+    eds_settings_mode: Optional[str] = None,
+    #: JEOL ``"native"`` only. Seconds to wait before calling the acquisition
+    #: stalled, **overriding the estimate derived from sweeps and dwell**.
+    #:
+    #: Exists because that estimate is a hypothesis about what a map costs,
+    #: and a run bounded by it cannot be used to check it: two probe maps were
+    #: cut off after ~12 s by the very per-point model they were meant to
+    #: measure, and both returned an empty cube. Set this when the point of
+    #: the run is to find out how long something takes.
+    eds_timeout_s: Optional[float] = None,
     haadf_dwell: float = 3e-5,
     haadf_shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -75,7 +140,14 @@ def run_eds_map(
         (mechanism B, one server-side ``AcquireSet``).
     scan_shape
         ``(rows, cols)`` of the spectrum image.
-    eds_dwell, haadf_dwell, haadf_shape, offset, dispersion_index, spot_size
+    eds_dwell
+        ``"rastered"`` only. Seconds of EDS per point of the client-side loop.
+    eds_dwell_per_pixel, sweeps, eds_collection_mode
+        ``"native"`` only. The two numbers that determine a map, given
+        explicitly rather than derived from a time budget. Predicted duration
+        is ``sweeps x (sweep overhead + rows x cols x eds_dwell_per_pixel)``,
+        which the server prints before it blocks.
+    haadf_dwell, haadf_shape, offset, dispersion_index, spot_size
         Acquisition parameters forwarded to the chosen mechanism.
     save_dir
         If given, the map is written as a quantem Zarr archive at
@@ -103,11 +175,84 @@ def run_eds_map(
     -------
     EDSMap with ``cube`` shaped ``(rows, cols, channels)`` and a companion
     HAADF.
+
+    Notes
+    -----
+    **A time budget is the wrong abstraction for a map.** It was the only knob
+    here, and the package chose both numbers that actually matter — a hardcoded
+    5 ms per pixel and a sweep count obtained by dividing the budget by an
+    estimated sweep cost. Neither was the operator's, and the estimate was
+    wrong in a way that stopped maps part-way through. A point spectrum is
+    genuinely a duration, so ``run_point_eds`` keeps ``eds_dwell``; a map is a
+    dwell and a number of passes.
     """
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
     validate_sample_id(sample_id)
 
+    # Resolved FROM THE INSTRUMENT, not from a constant here. Passing None
+    # down would let each client apply its own default, but then the archive
+    # would record None where a number was used — and what was actually
+    # applied is the thing a reader needs. Asking the microscope keeps the
+    # vendor as the source and the record honest.
+    if dispersion_index is None:
+        dispersion_index = getattr(microscope, "DEFAULT_DISPERSION_INDEX", None)
+    if spot_size is None:
+        spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
+
+    # The mechanism is checked FIRST. Otherwise a bad method reports a missing
+    # dwell, which sends the caller to fix the wrong argument.
+    if method not in ("rastered", "native"):
+        raise ValueError(
+            f"method must be 'rastered' or 'native', got {method!r}"
+        )
+
+    # NO DEFAULT DWELL EXISTS ACROSS VENDORS, so there is not one here.
+    #
+    # This briefly defaulted to 0.05 s, which is an F200 number — the ceiling
+    # on that spectrometer is 90 ms — and the shared experiment layer handed
+    # it to every instrument. On TFS it would have overridden TIA's own dwell,
+    # so a Thermo map would have acquired at a JEOL constant without saying
+    # so. A dwell is a property of the spectrometer in front of you.
+    #
+    # ``eds_dwell`` is accepted for a native map because on TIA it already
+    # means seconds per position: refusing it there would reject the vendor's
+    # own correct usage. It is only on JEOL that the name used to mean a
+    # budget, and that meaning is gone rather than reinterpreted.
+    if method == "native":
+        if eds_dwell_per_pixel is None:
+            eds_dwell_per_pixel = eds_dwell
+        elif eds_dwell is not None and eds_dwell != eds_dwell_per_pixel:
+            raise TypeError(
+                f"eds_dwell={eds_dwell!r} and eds_dwell_per_pixel="
+                f"{eds_dwell_per_pixel!r} disagree, and for a native map they "
+                "mean the same thing: seconds at each pixel. Pass one."
+            )
+        if eds_dwell_per_pixel is None:
+            raise TypeError(
+                "method='native' needs eds_dwell_per_pixel — seconds the beam "
+                "rests on each pixel. There is no default: the useful range "
+                "is set by the spectrometer, and a value measured on one "
+                "instrument is not a sensible default for another. Any limit "
+                "is the instrument's own and is enforced by its server, not "
+                "here (for reference, the JEM-F200 refuses above 0.09 s)."
+            )
+        if eds_dwell_per_pixel <= 0:
+            raise ValueError(
+                f"eds_dwell_per_pixel must be positive, got {eds_dwell_per_pixel!r}"
+            )
+    elif eds_dwell is None:
+        raise TypeError(
+            "method='rastered' needs eds_dwell — seconds of EDS at each point "
+            "of the loop. This silently defaulted to 1.0 s, which is a number "
+            "with no instrument behind it."
+        )
+    if sweeps < 1:
+        raise ValueError(f"sweeps must be at least 1, got {sweeps!r}")
+
+    # Checked after the mechanism and the dwell, so a caller who asked for
+    # drift correction on the wrong mechanism is told about the mechanism
+    # rather than about an argument they did get right.
     if drift_correct:
         if method != "native":
             raise ValueError(DRIFT_NEEDS_BANDS_REASON)
@@ -160,11 +305,40 @@ def run_eds_map(
                     eds_kwargs["dispersion_index"] = dispersion_index
                 if spot_size is not None:
                     eds_kwargs["spot_size"] = spot_size
+                # ``collection_mode`` is FEMTUS's own vocabulary and is not in
+                # the EDSMapper protocol, so it is forwarded only when the
+                # caller asked for something other than the default. An
+                # instrument that has never heard of it then raises TypeError
+                # on an argument it does not take, which is the right outcome:
+                # loud, at the point of asking, and naming the parameter.
+                if eds_collection_mode != "Sweep":
+                    eds_kwargs["collection_mode"] = eds_collection_mode
+                # Also JEOL-only, and also absent from the protocol: it names
+                # an enum in FEMTUS's EDS library. Forwarded only when asked
+                # for, so a non-JEOL mapper raises on an argument it does not
+                # take rather than being handed a vendor's vocabulary.
+                if eds_settings_mode is not None:
+                    eds_kwargs["settings_mode"] = eds_settings_mode
+                if eds_timeout_s is not None:
+                    eds_kwargs["timeout_s"] = eds_timeout_s
+                # Seconds go down the wire and the server converts, because
+                # what FEMTUS counts DwellTime in is contested (vendor says
+                # microseconds, operator says milliseconds) and the constant
+                # that decides it lives there. Converting here would put the
+                # open question in two places.
+                #
+                # ``eds_dwell`` carries the resulting total so the archive
+                # records a duration; it sizes nothing — the dwell and the
+                # sweep count do.
                 if drift_correct:
+                    # Band by band, and the per-pixel dwell is what sizes a
+                    # band: ``band_bounds`` costs a row at ``cols x dwell``.
+                    # Sweeps are not forwarded — a band is one pass over its
+                    # own rows, and the mapper is asked for it directly.
                     eds_map, failure = _banded_map(
                         microscope,
                         scan_shape=scan_shape,
-                        eds_dwell=eds_dwell,
+                        eds_dwell=eds_dwell_per_pixel,
                         haadf_dwell=haadf_dwell,
                         haadf_shape=haadf_shape,
                         offset=offset,
@@ -178,10 +352,17 @@ def run_eds_map(
                 else:
                     eds_map = microscope.acquire_eds_map(
                         scan_shape=scan_shape,
-                        eds_dwell=eds_dwell,
+                        eds_dwell=(
+                            sweeps
+                            * scan_shape[0]
+                            * scan_shape[1]
+                            * eds_dwell_per_pixel
+                        ),
                         haadf_dwell=haadf_dwell,
                         haadf_shape=haadf_shape,
                         offset=offset,
+                        sweep_count=sweeps,
+                        dwell_per_pixel=eds_dwell_per_pixel,
                         **eds_kwargs,
                     )
             else:
@@ -189,11 +370,27 @@ def run_eds_map(
                     f"method must be 'rastered' or 'native', got {method!r}"
                 )
 
+            # A MAP GETS A PREVIEW, WITH ITS REGION DRAWN ON IT.
+            #
+            # This experiment wrote no preview at all while every other one
+            # did, so the only quick-look for a spectrum image was nothing —
+            # and the question an operator has a month later is not what the
+            # cube contains but which part of the specimen it came from. The
+            # map preview puts the elemental picture beside the survey; the
+            # plain survey, with the box on it, is offered as the fallback for
+            # when a figure of the cube cannot be drawn.
             run_files.offer_map_preview(
                 eds_map.haadf.image if eds_map.haadf is not None else None,
                 eds_map.cube,
                 eds_map.haadf.pixel_size_m if eds_map.haadf is not None else None,
             )
+            survey = getattr(eds_map, "haadf", None)
+            if survey is not None and getattr(survey, "image", None) is not None:
+                run_files.offer_preview(
+                    survey.image,
+                    getattr(survey, "pixel_size_m", None),
+                    region_px=getattr(eds_map, "region_px", None),
+                )
 
             map_metadata = acquisition_metadata(
                 microscope,

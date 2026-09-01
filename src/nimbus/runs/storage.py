@@ -12,7 +12,7 @@ the wrong instrument, in that it looks like success until someone goes looking.
 
 **The layout is sample first**::
 
-    <root>/<sample_id>/<run_id>/
+    <root>/[<operator>/]<sample_id>/<run_id>/
                        ├── store.zarr/        working store, resumable
                        ├── acquisition.nxs    the archive
                        └── run.json           enumerable without opening HDF5
@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..metadata.conventions import validate_sample_id
+from ..metadata.operator import operator_directory
 from .logging import get_logger
 
 #: Environment variable holding the root directory for acquired data.
@@ -102,7 +103,20 @@ def run_directory(
             "here means one was constructed by hand."
         )
 
-    directory = resolve_data_root(root) / sample_id / run_id
+    # Per-user when a token is configured, flat when it is not. Separate
+    # directories are what make filesystem permissions possible — chmod 700 on
+    # your own is enforcement that holds when the catalog is down or somebody
+    # bypasses nimbus entirely — and they turn "delete my data" into removing
+    # one folder rather than picking runs out of shared sample directories.
+    #
+    # Mixed layouts are expected and fine: runs from before this stay where
+    # they are, nothing enumerates the root, and both `nimbus deposit` and
+    # resume take explicit paths.
+    base = resolve_data_root(root)
+    user = operator_directory()
+    if user:
+        base = base / user
+    directory = base / sample_id / run_id
     if create:
         directory.mkdir(parents=True, exist_ok=True)
     return directory
@@ -125,25 +139,47 @@ class RunArchive:
     directory: Path | None = None
     archive: Path | None = None
     preview: Path | None = None
+    #: Outcome of catalog deposition: ``{"identifier": ..., "error": ...}``, or
+    #: ``None`` when no catalog is configured. Recorded rather than raised so a
+    #: failed deposit is visible without having cost the acquisition.
+    deposit: dict[str, Any] | None = None
     #: The acquisition snapshot, attached by the experiment. Supplies the
     #: manifest's vendor, model and timestamp, so those come from the same
     #: place the archive does rather than being restated.
     snapshot: dict | None = None
     #: Set by ``offer_preview``; rendered on exit once the sink has closed.
-    _preview_source: tuple[Any, float | None] | None = None
+    _preview_source: tuple[Any, float | None, Any, Any, Any] | None = None
     _map_preview_source: tuple[Any, Any, float | None] | None = None
     _incomplete: bool = False
 
-    def offer_preview(self, image: Any, pixel_size_m: float | None = None) -> None:
+    def offer_preview(
+        self,
+        image: Any,
+        pixel_size_m: float | None = None,
+        *,
+        region_px: tuple[int, int, int, int] | None = None,
+        point_px: tuple[int, int] | None = None,
+        points_px: Any = None,
+    ) -> None:
         """Nominate a frame for the quick-look image.
 
         Optional, and only the first offer is taken. A tilt series has fifty
         frames and one preview; taking the first means the file is written even
         if the run is interrupted, and means the same frame every time rather
         than whichever happened to be last.
+
+        ``region_px`` and ``point_px`` mark where on this frame the measurement
+        was taken — a box for a spectrum image, a crosshair for a point
+        spectrum. A survey with no marker records the area but not the place,
+        which is the thing an operator actually wants to know later.
+
+        ``points_px`` is the many-places case: one marker per measurement, for
+        a loop that visited several. They are numbered in the order given.
         """
         if self._preview_source is None:
-            self._preview_source = (image, pixel_size_m)
+            self._preview_source = (
+                image, pixel_size_m, region_px, point_px, points_px,
+            )
 
     def offer_map_preview(
         self, image: Any, cube: Any, pixel_size_m: float | None = None
@@ -195,15 +231,21 @@ def archived_run(
         # archived_run has packaged the .nxs and written run.json by here
 
     Packaging deliberately happens **after** the sink closes, so it reads a
-    consolidated store.
+    consolidated store. ``run_context`` closes and consolidates on the failure
+    path too, so this holds for a run that raised.
 
-    A run that raises — ``KeyboardInterrupt`` included — is still packaged and
-    still described, but as ``complete: false`` in both the manifest and the
-    store's own attributes. An interrupted acquisition that leaves no
-    ``run.json`` is invisible to every sweep and gallery there is, which is a
-    worse outcome than a record that says plainly it did not finish. Everything
-    on that path is best-effort and the original exception is re-raised
-    untouched.
+    **A run that raised is still archived, and still described.** This reverses
+    an earlier decision — that a failed run should leave no ``.nxs`` "implying
+    it succeeded" — which was right only because completeness did not survive
+    packaging: ``read_store`` dropped the store's ``complete`` attribute, so
+    every archive looked finished. Now that it travels into ``entry/nimbus``,
+    refusing to package costs the data and buys nothing. An interrupted run
+    previously left only the working store, which is not deposited, not
+    NXem-validatable and unreadable by every NeXus tool — so a crash at
+    particle 28 of 30 discarded all 28. The same goes for ``run.json``: an
+    interrupted acquisition that leaves no manifest is invisible to every sweep
+    and gallery there is. Both say ``complete: false``, everything on that path
+    is best-effort, and the original exception is re-raised untouched.
 
     Passing ``sink`` hands archiving to the caller entirely: nothing is written
     to the data root and ``directory`` comes back ``None``.
@@ -245,31 +287,142 @@ def archived_run(
         )
     try:
         yield archive
-    except BaseException:
-        _describe_interrupted_run(
+    finally:
+        _finish_run(
+            archive,
+            directory=directory,
+            experiment=experiment,
+            sample_id=sample_id,
+            preview=preview,
+            resume_from=resume_from,
+        )
+
+
+@contextlib.contextmanager
+def _teardown_step(what: str) -> "Iterator[None]":
+    """Run one teardown step; warn instead of raising if it fails.
+
+    **Nothing here may raise.** The teardown runs in a ``finally``, so an
+    exception from it would *replace* the acquisition's — the operator would be
+    told the preview failed when what actually happened is that the detector
+    dropped out an hour in. ``BaseException`` rather than ``Exception`` so a
+    second Ctrl-C during teardown cannot do it either.
+
+    Steps are guarded one at a time so they stay independent: a preview that
+    fails must not cost the manifest, which is what records the run happened
+    at all.
+    """
+    try:
+        yield
+    except BaseException as exc:  # noqa: BLE001 - teardown must not mask the run
+        # Neutral about how the run ended: this fires on the failure path too,
+        # where "the run finished" would be a second false statement on top of
+        # whatever actually went wrong.
+        warnings.warn(
+            f"the run ended and {what} failed: {type(exc).__name__}: {exc}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _finish_run(
+    archive: RunArchive,
+    *,
+    directory: Path,
+    experiment: str,
+    sample_id: str,
+    preview: str | None,
+    resume_from: str | Path | None,
+) -> None:
+    """Package, preview, deposit and describe a run — finished or not."""
+    from ..nxem.package import package
+
+    with _teardown_step("packaging the .nxs"):
+        package(_store_path(directory, resume_from), directory / ARCHIVE_NAME)
+        archive.archive = directory / ARCHIVE_NAME
+
+    with _teardown_step("writing the preview"):
+        _render_preview(archive, directory, preview)
+
+    # Deposited even when the run failed, and marked incomplete rather than
+    # withheld. Data that exists but which the catalog has never heard of is
+    # worse than a record that says plainly it is partial; ``upsert`` is
+    # idempotent on run id, so resuming and re-depositing replaces this record
+    # rather than adding a second one for the same acquisition.
+    with _teardown_step("depositing into the catalog"):
+        archive.deposit = deposit_run(
+            directory, sample_id=sample_id, run_id=archive.run_id
+        )
+
+    # Last, and separately guarded: the manifest is how a run is found without
+    # opening HDF5, so it is the one thing worth writing even if everything
+    # above went wrong.
+    with _teardown_step("writing the manifest"):
+        write_manifest(
             archive,
             experiment=experiment,
             sample_id=sample_id,
-            directory=directory,
-            resume_from=resume_from,
-            preview=preview,
+            snapshot=archive.snapshot,
+            complete=False if archive._incomplete else None,
         )
-        raise
 
-    from ..nxem.package import package
 
-    package(_store_path(directory, resume_from), directory / ARCHIVE_NAME)
-    archive.archive = directory / ARCHIVE_NAME
+def deposit_run(
+    directory: Path,
+    *,
+    sample_id: str,
+    run_id: str,
+    backend: Any = None,
+) -> dict[str, Any] | None:
+    """Deposit a finished run into the catalog. ``None`` when none is configured.
 
-    _render_preview(archive, directory, preview)
+    **Off unless configured, and that is not a flag.** A lab with no catalog
+    runs acquisitions, gets archives, and is never asked about something it
+    does not have — the same shape as ``resolve_data_root``, which raises only
+    when a path is actually needed.
 
-    write_manifest(
-        archive,
-        experiment=experiment,
-        sample_id=sample_id,
-        snapshot=archive.snapshot,
-        complete=False if archive._incomplete else None,
-    )
+    **A failed deposit never costs the acquisition.** The ``.nxs`` is already
+    on disk by the time this runs; a network blip, an expired token or a
+    catalog in maintenance must not turn a completed run into a failed one. So
+    everything here is caught, reported in the return value, and written into
+    the manifest — and ``nimbus deposit`` can redo it later, safely, because
+    ``upsert`` is idempotent.
+
+    The record is rebuilt from the store rather than held in memory, which is
+    what makes that retry possible at all: the same function serves the run's
+    own teardown and a deposit weeks afterwards.
+    """
+    if backend is None:
+        from ..catalog import CatalogConfig, KadiCatalog
+
+        config = CatalogConfig.from_env()
+        if config is None:
+            return None
+        backend = KadiCatalog(config)
+
+    from ..catalog import record_from_tree
+    from ..nxem.package import read_store
+
+    store_path = directory / STORE_NAME
+    try:
+        record = record_from_tree(
+            read_store(store_path), sample_id=sample_id, run_id=run_id
+        )
+        identifier = backend.upsert(record)
+
+        archive_path = directory / ARCHIVE_NAME
+        if archive_path.exists():
+            backend.attach(identifier, str(archive_path))
+        return {"identifier": identifier, "error": None}
+    except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
+        warnings.warn(
+            f"the run completed and was archived, but depositing it into the "
+            f"catalog failed: {type(exc).__name__}: {exc}. The archive is at "
+            f"{directory}. Retry with: nimbus deposit {directory}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return {"identifier": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _store_path(directory: Path, resume_from: str | Path | None) -> Path:
@@ -300,68 +453,22 @@ def _render_preview(
         elif archive._preview_source is not None:
             from ..nxem.preview import write_preview
 
-            image, pixel_size_m = archive._preview_source
+            image, pixel_size_m, region_px, point_px, points_px = (
+                archive._preview_source
+            )
             archive.preview = write_preview(
                 image,
                 directory / f"{PREVIEW_STEM}.{preview}",
                 pixel_size_m=pixel_size_m,
                 fmt=preview,
+                region_px=region_px,
+                points_px=points_px,
+                point_px=point_px,
             )
     except Exception as exc:  # noqa: BLE001
         archive.preview = None
         get_logger().warning(
             "preview not written for %s: %s: %s",
-            directory,
-            type(exc).__name__,
-            exc,
-        )
-
-
-def _describe_interrupted_run(
-    archive: RunArchive,
-    *,
-    experiment: str,
-    sample_id: str,
-    directory: Path,
-    resume_from: str | Path | None,
-    preview: str | None,
-) -> None:
-    log = get_logger()
-    archive._incomplete = True
-
-    marker = getattr(archive.sink, "mark_incomplete", None)
-    if marker is not None:
-        with contextlib.suppress(Exception):
-            marker()
-    with contextlib.suppress(Exception):
-        archive.sink.close()
-
-    try:
-        from ..nxem.package import package
-
-        package(_store_path(directory, resume_from), directory / ARCHIVE_NAME)
-        archive.archive = directory / ARCHIVE_NAME
-    except Exception as exc:  # noqa: BLE001
-        log.warning(
-            "interrupted run at %s could not be packaged: %s: %s",
-            directory,
-            type(exc).__name__,
-            exc,
-        )
-
-    _render_preview(archive, directory, preview)
-
-    try:
-        write_manifest(
-            archive,
-            experiment=experiment,
-            sample_id=sample_id,
-            snapshot=archive.snapshot,
-            complete=False,
-        )
-    except Exception as exc:  # noqa: BLE001
-        log.warning(
-            "interrupted run at %s left no manifest: %s: %s",
             directory,
             type(exc).__name__,
             exc,
@@ -400,6 +507,10 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
 
     payload = {
         "run_id": archive.run_id,
+        # Present only when a catalog is configured. A sweep looking for runs
+        # that never made it in wants the ones where this is non-null and
+        # carries an error.
+        **({"deposit": archive.deposit} if archive.deposit is not None else {}),
         "sample_id": sample_id,
         "experiment": experiment,
         "started_utc": snapshot.get("timestamp_utc"),

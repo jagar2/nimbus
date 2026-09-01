@@ -36,6 +36,14 @@ class MockMicroscope:
     #: NXem fabrication/model.
     MODEL_NAME: str = "mock"
 
+    #: Declared the way every real client declares them, so an experiment can
+    #: ask the instrument what it defaults to instead of carrying a constant
+    #: of its own. These match this class's own method signatures; they were
+    #: only in those signatures before, which meant the mock could not answer
+    #: a question both real vendors can.
+    DEFAULT_DISPERSION_INDEX: int = 14
+    DEFAULT_STEM_SPOT_SIZE: int = 3
+
     FOCUS_OPTIMUM: float = 0.0
     FOCUS_SIGMA: float = 2e-7
     NOISE_LEVEL: float = 0.01
@@ -228,6 +236,9 @@ class MockMicroscope:
         offset: tuple[float, float] = (0.0, 0.0),
         dispersion_index: int = 14,
         spot_size: int = 3,
+        dwell_per_pixel: float | None = None,
+        sweep_count: int = 1,
+        collection_mode: str = "Sweep",
     ) -> EDSMap:
         self._record(
             "acquire_eds_map",
@@ -238,6 +249,9 @@ class MockMicroscope:
             offset=offset,
             dispersion_index=dispersion_index,
             spot_size=spot_size,
+            dwell_per_pixel=dwell_per_pixel,
+            sweep_count=sweep_count,
+            collection_mode=collection_mode,
         )
         rows, cols = int(scan_shape[0]), int(scan_shape[1])
         haadf = self.acquire_haadf(haadf_dwell, haadf_shape, offset)

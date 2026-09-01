@@ -45,14 +45,11 @@ EXPERIMENTS = {
         mic, sample_id=SAMPLE, shape=(32, 32), **kw
     ),
     "point_eds": lambda mic, **kw: run_point_eds(
-        mic, sample_id=SAMPLE, beam_position_m=(0.0, 0.0), shape=(32, 32), **kw
-    ),
+        mic, sample_id=SAMPLE, beam_position_m=(0.0, 0.0), shape=(32, 32), **kw, eds_dwell=1.0),
     "eds_map": lambda mic, **kw: run_eds_map(
-        mic, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32), **kw
-    ),
+        mic, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32), **kw, eds_dwell=1.0),
     "particle_loop": lambda mic, **kw: run_particle_loop(
-        mic, sample_id=SAMPLE, shape=(32, 32), **kw
-    ),
+        mic, sample_id=SAMPLE, shape=(32, 32), **kw, eds_dwell=1.0),
     "tilt_series": lambda mic, **kw: run_tilt_series(
         mic,
         sample_id=SAMPLE,
@@ -340,7 +337,7 @@ def test_an_exception_mid_map_still_archives_as_incomplete(tmp_path):
     with pytest.raises(RuntimeError, match="stopped part-way"):
         run_eds_map(
             mic, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32),
-            data_root=tmp_path,
+            eds_dwell=1.0, data_root=tmp_path,
         )
 
     run = _only_run(tmp_path)
@@ -357,7 +354,7 @@ def test_a_keyboard_interrupt_mid_map_archives_and_still_propagates(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         run_eds_map(
             mic, sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32),
-            data_root=tmp_path,
+            eds_dwell=1.0, data_root=tmp_path,
         )
 
     run = _only_run(tmp_path)
@@ -417,7 +414,7 @@ def test_the_eds_map_writes_a_preview_like_every_other_experiment(tmp_path):
 
     run_eds_map(
         _mock(), sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32),
-        data_root=tmp_path,
+        eds_dwell=1.0, data_root=tmp_path,
     )
 
     run = _only_run(tmp_path)
@@ -443,7 +440,7 @@ def test_a_preview_that_cannot_be_written_does_not_fail_the_map(monkeypatch, tmp
 
     run_eds_map(
         _mock(), sample_id=SAMPLE, scan_shape=(2, 2), haadf_shape=(32, 32),
-        data_root=tmp_path,
+        eds_dwell=1.0, data_root=tmp_path,
     )
 
     run = _only_run(tmp_path)

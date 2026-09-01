@@ -561,7 +561,9 @@ class DriftingMapScope(ShiftingScope):
 
     def acquire_eds_map(self, scan_shape, eds_dwell, haadf_dwell,
                         haadf_shape=(512, 512), offset=(0.0, 0.0),
-                        dispersion_index=14, spot_size=3):
+                        dispersion_index=14, spot_size=3,
+                        dwell_per_pixel=None, sweep_count=1,
+                        collection_mode="Sweep"):
         rows, cols = (int(n) for n in scan_shape)
         self._record("acquire_eds_map", scan_shape=scan_shape)
         from nimbus.microscopes.types import EDSMap as _EDSMap

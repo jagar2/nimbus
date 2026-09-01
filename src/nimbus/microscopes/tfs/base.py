@@ -382,6 +382,8 @@ class TFSMicroscopeBase:
         offset: tuple[float, float] = (0.0, 0.0),
         dispersion_index: int | None = None,
         spot_size: int | None = None,
+        dwell_per_pixel: float | None = None,
+        sweep_count: int = 1,
     ) -> EDSMap:
         """Native (server-driven) EDS map — one TIA ``AcquireSet`` over a full
         grid of beam positions, plus a companion HAADF survey.
@@ -389,7 +391,30 @@ class TFSMicroscopeBase:
         This is mechanism B: the entire raster runs server-side in a single
         round-trip, in contrast to the client-side ``eds_map_scan`` workflow.
         Both return the same :class:`EDSMap`.
+
+        ``AcquireSet`` already takes a dwell **per position**, so
+        ``dwell_per_pixel`` and ``eds_dwell`` mean the same thing here and the
+        former simply wins. On the JEOL side they differ: FEMTUS is given a
+        region and a number of sweeps, and a total had to be divided into
+        them.
+
+        ``sweep_count`` above 1 is **refused rather than ignored**. Whether
+        repeated passes over a ``PositionCollection`` accumulate into one
+        result has not been tested on this hardware, and a map that silently
+        collected a single pass when several were asked for would be wrong in
+        exactly the way that is hardest to notice — a plausible cube with the
+        wrong statistics.
         """
+        if sweep_count != 1:
+            raise NotImplementedError(
+                f"sweep_count={sweep_count} is not supported on TFS: TIA "
+                "AcquireSet performs one pass over the position collection, "
+                "and multi-pass accumulation has not been verified on this "
+                "hardware. Increase dwell_per_pixel instead, or use "
+                "method='rastered'."
+            )
+        if dwell_per_pixel is not None:
+            eds_dwell = float(dwell_per_pixel)
         if dispersion_index is None:
             dispersion_index = self.DEFAULT_DISPERSION_INDEX
         if spot_size is None:
