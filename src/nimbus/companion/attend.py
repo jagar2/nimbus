@@ -72,9 +72,13 @@ from .control import (
     DRIFT_NEEDS_BANDS_REASON,
     DRIFT_NEEDS_CALIBRATION_REASON,
     DRIFT_UNVALIDATED_NOTE,
+    EDS_MAP_DWELL_RANGE,
     MAX_STUDY_POINTS,
     ROI_MAG_MODES_IMPLEMENTED,
     ROI_MAG_RANGE,
+    SURVEY_NEEDS_DWELL_REASON,
+    SURVEY_NEEDS_PASSES_REASON,
+    SURVEY_VERDICTS,
     TEACH_REVIEW_DRIVE_KINDS,
     TEACH_VERDICTS,
     is_number,
@@ -82,6 +86,7 @@ from .control import (
     roi_mag_mode_error,
     roi_point_mag_error,
     scan_shape_for,
+    survey_max_passes,
     teach_alphas_deg,
     tilt_alphas_deg,
     validate_params,
@@ -229,6 +234,39 @@ ROI_STUDY_AUTO_REASON = (
 )
 
 ROI_ASK_MAGNIFY_IN = "magnify_in"
+
+ROI_ASK_SURVEY_VERDICT = "survey_verdict"
+
+ROI_SURVEY_NEEDS_VERDICT_REASON = (
+    "the dwell survey is awaiting a verdict — pass takes another pass at the "
+    "survey dwell, accept locks the accumulated dwell on the whole batch, "
+    "roi_study_skip leaves the dwell as the wizard set it"
+)
+
+ROI_SURVEY_RUNNING_REASON = (
+    "the dwell survey is taking its pass — the verdict is asked for when the "
+    "map lands, and abort_workflow stops the study before the next one"
+)
+
+ROI_SURVEY_NOT_AWAITING_REASON = (
+    "no dwell survey is awaiting — a survey_verdict has nothing to answer"
+)
+
+ROI_SURVEY_NEEDS_A_PASS_REASON = (
+    "no survey pass has finished — accepting now would lock a dwell of zero; "
+    "take a pass first, or skip the survey"
+)
+
+ROI_SURVEY_DWELL_CAP_REASON = (
+    "accepting {passes} passes would lock a map dwell of {locked:g} s/px, past "
+    "the {high:g} s/px a map may be asked for — at {survey:g} s/px the survey "
+    "can lock at most {max_passes} passes"
+)
+
+ROI_SURVEY_LOCKED_REASON = (
+    "the dwell survey locked eds_dwell_s for this batch — a per-region dwell "
+    "would map a region at a dwell the survey never measured"
+)
 
 ROI_MAG_MODE_DEFAULT = "ask_every"
 
@@ -2135,6 +2173,11 @@ def _roi_study_on_request(
             return "rejected", DRIFT_NEEDS_CALIBRATION_REASON
     band_rows = params.get("band_rows")
     band_rows = None if band_rows is None else int(band_rows)
+    dwell_survey = bool(params.get("dwell_survey"))
+    survey_dwell = params.get("survey_dwell_s")
+    if dwell_survey and survey_dwell is None:
+        return "rejected", SURVEY_NEEDS_DWELL_REASON
+    survey_dwell = None if survey_dwell is None else float(survey_dwell)
     total = len(xs)
     refusal = roi_mag_mode_error(params.get("mag_mode"))
     if refusal is None:
@@ -2167,6 +2210,11 @@ def _roi_study_on_request(
         "note": note,
         "drift_correct": drift_correct,
         "band_rows": band_rows,
+        "dwell_survey": dwell_survey,
+        "survey_dwell_s": survey_dwell,
+        "survey_runs": [],
+        "survey_over": False,
+        "locked_dwell_s": None,
         "reference_mag": reference_mag,
         "run_ids": [None] * total,
         "skipped": [False] * total,
@@ -2637,6 +2685,12 @@ def _roi_step_refusal(
         return ROI_STUDY_STEP_BUSY_REASON
     elif not study["centred"]:
         return ROI_STUDY_STALLED_REASON
+    return _roi_echo_refusal(study, params)
+
+
+def _roi_echo_refusal(
+    study: dict[str, Any], params: dict[str, Any]
+) -> Optional[str]:
     asked_pass = params.get("pass")
     if asked_pass is not None and asked_pass != study["pass"]:
         return (
@@ -2689,6 +2743,17 @@ def _roi_study_continue_on_request(
     if sample_id is None:
         return "rejected", EDS_NEEDS_SAMPLE_ID_REASON
     if not auto:
+        if study["phase"] == "dwell_survey":
+            return _roi_survey_verdict(view, state, params)
+        if study["phase"] == "surveying":
+            return "rejected", ROI_SURVEY_RUNNING_REASON
+        if params.get("survey_verdict") is not None:
+            return "rejected", ROI_SURVEY_NOT_AWAITING_REASON
+        if (
+            study["locked_dwell_s"] is not None
+            and params.get("eds_dwell_s") is not None
+        ):
+            return "rejected", ROI_SURVEY_LOCKED_REASON
         refusal = _roi_step_refusal(study, params)
         if refusal is not None:
             return "rejected", refusal
@@ -2760,10 +2825,266 @@ def _roi_study_continue_on_request(
         mag=float(pose["mag"]), mag_mode=study["mag_mode"],
         asked=bool(study["mag_asked"][i]),
     )
-    study["phase"] = "advancing"
-    return "done", (
+    confirmed = (
         f"roi {i + 1}/{total} confirmed at {float(pose['mag']) / 1000.0:g} kx"
     )
+    if _roi_survey_begins(study, i):
+        study["phase"] = "surveying"
+        return "done", (
+            f"{confirmed} — surveying the dwell at "
+            f"{float(study['survey_dwell_s']):g} s/px"
+        )
+    study["phase"] = "advancing"
+    return "done", confirmed
+
+
+def _roi_survey_begins(study: dict[str, Any], i: int) -> bool:
+    # Only after the first region, and only once: the survey measures the
+    # signal on a real particle so the batch can be given one dwell, and a
+    # second one would be re-deciding a number the operator has already locked.
+    return bool(study["dwell_survey"]) and i == 0 and not study["survey_over"]
+
+
+def _roi_survey_effective_dwell(study: dict[str, Any], passes: int) -> float:
+    return float(passes) * float(study["survey_dwell_s"])
+
+
+def _publish_roi_survey(view: CompanionView, state: "_LoopState") -> None:
+    study = state.study
+    if study is None:
+        return
+    passes = len(study["survey_runs"])
+    _publish_roi(
+        view,
+        state,
+        status="dwell_survey",
+        i=int(study["i"]) + 1,
+        n=int(study["n"]),
+        survey_dwell_s=float(study["survey_dwell_s"]),
+        passes=passes,
+        # What the accumulated maps are worth now, and what one more pass
+        # would make them worth: the operator is choosing between the two.
+        effective_dwell_s=_roi_survey_effective_dwell(study, passes),
+        next_dwell_s=_roi_survey_effective_dwell(study, passes + 1),
+        # The last count that can still be locked: the accumulated dwell
+        # becomes every map's dwell and is held to the map ceiling, so the
+        # operator is told where accepting stops being possible.
+        max_passes=survey_max_passes(float(study["survey_dwell_s"])),
+        run_ids=list(study["survey_runs"]),
+        ask=ROI_ASK_SURVEY_VERDICT,
+        verdicts=list(SURVEY_VERDICTS),
+    )
+
+
+def _roi_survey_step_refusal(
+    study: dict[str, Any], params: dict[str, Any]
+) -> Optional[str]:
+    """Why this survey command must not act, or ``None``.
+
+    The same look-then-act rule the region steps are held to, counted in
+    passes: a verdict queued behind a pass that was still mapping was formed
+    on a count that no longer exists, and accepting it would lock a dwell the
+    operator never saw. The centring check is the region gate itself — a park
+    whose region was displaced has to be recentred before another pass maps
+    wherever the stage now stands.
+    """
+    if not study["centred"]:
+        return ROI_STUDY_STALLED_REASON
+    refusal = _roi_echo_refusal(study, params)
+    if refusal is not None:
+        return refusal
+    asked = params.get("passes")
+    if asked is None:
+        return SURVEY_NEEDS_PASSES_REASON
+    here = len(study["survey_runs"])
+    if int(asked) != here:
+        return (
+            f"the survey is at pass {here}, not pass {int(asked)} — "
+            "look, then act"
+        )
+    return None
+
+
+def _roi_survey_park(
+    view: CompanionView,
+    state: "_LoopState",
+    *,
+    reason: Optional[str] = None,
+) -> None:
+    study = state.study
+    if study is None:
+        return
+    study["phase"] = "dwell_survey"
+    if reason:
+        _publish_roi_error(view, state, reason)
+    _publish_roi_survey(view, state)
+
+
+def _roi_survey_verdict(
+    view: CompanionView, state: "_LoopState", params: dict[str, Any]
+) -> tuple[str, Optional[str]]:
+    """Answer a parked dwell survey: another pass, or lock the batch's dwell.
+
+    ``accept`` locks ``passes x survey_dwell_s`` as every region's map dwell,
+    region 1 included — its map is taken fresh in the acquire pass like every
+    other, so each region's map is one clean pass and the survey's own passes
+    stay what they are: separately archived runs at the survey dwell.
+    """
+    study = state.study
+    if study is None:
+        return "rejected", NO_ROI_STUDY_REASON
+    verdict = params.get("survey_verdict")
+    if verdict not in SURVEY_VERDICTS:
+        return "rejected", ROI_SURVEY_NEEDS_VERDICT_REASON
+    refusal = _roi_survey_step_refusal(study, params)
+    if refusal is not None:
+        return "rejected", refusal
+    passes = len(study["survey_runs"])
+    if verdict == "pass":
+        study["phase"] = "surveying"
+        return "done", (
+            f"survey pass {passes + 1} at "
+            f"{float(study['survey_dwell_s']):g} s/px"
+        )
+    if not passes:
+        return "rejected", ROI_SURVEY_NEEDS_A_PASS_REASON
+    locked = _roi_survey_effective_dwell(study, passes)
+    _low, high = EDS_MAP_DWELL_RANGE
+    if locked > float(high):
+        return "rejected", ROI_SURVEY_DWELL_CAP_REASON.format(
+            passes=passes, locked=locked, high=float(high),
+            survey=float(study["survey_dwell_s"]),
+            max_passes=survey_max_passes(float(study["survey_dwell_s"])),
+        )
+    study["locked_dwell_s"] = locked
+    study["eds_dwell_s"] = locked
+    for effective in study["effective"]:
+        if effective is not None:
+            effective["eds_dwell_s"] = locked
+    _roi_survey_end(view, state, locked=locked)
+    return "done", (
+        f"the batch maps at {locked:g} s/px — {passes} survey "
+        f"{'pass' if passes == 1 else 'passes'} of "
+        f"{float(study['survey_dwell_s']):g} s/px"
+    )
+
+
+def _roi_survey_end(
+    view: CompanionView, state: "_LoopState", *, locked: Optional[float]
+) -> None:
+    study = state.study
+    if study is None:
+        return
+    study["survey_over"] = True
+    _publish_roi(
+        view,
+        state,
+        status="surveyed",
+        i=int(study["i"]) + 1,
+        n=int(study["n"]),
+        survey_dwell_s=float(study["survey_dwell_s"]),
+        passes=len(study["survey_runs"]),
+        run_ids=list(study["survey_runs"]),
+        eds_dwell_s=float(study["eds_dwell_s"]),
+        locked=locked is not None,
+    )
+    study["phase"] = "advancing"
+
+
+def _roi_survey_skip(
+    view: CompanionView, state: "_LoopState", params: dict[str, Any]
+) -> tuple[str, Optional[str]]:
+    """Leave the survey without locking anything and get on with the batch.
+
+    What is skipped here is the survey, not the region: region 1 is confirmed
+    and keeps its pose, and every map — its own included — is taken at the
+    dwell the wizard was fired with. Whatever passes were taken stay archived.
+    """
+    study = state.study
+    if study is None:
+        return "rejected", NO_ROI_STUDY_REASON
+    refusal = _roi_echo_refusal(study, params)
+    if refusal is not None:
+        return "rejected", refusal
+    passes = len(study["survey_runs"])
+    # Region 1 was confirmed before the survey and may carry a dwell of its
+    # own from that confirm. Nothing locked it, so it goes back to the wizard's
+    # dwell like every other region — otherwise the batch would map region 1
+    # differently from the value the surveyed message publishes.
+    effective = study["effective"][int(study["i"])]
+    if effective is not None:
+        effective["eds_dwell_s"] = float(study["eds_dwell_s"])
+    _roi_survey_end(view, state, locked=None)
+    return "done", (
+        f"the dwell survey ended after {passes} "
+        f"{'pass' if passes == 1 else 'passes'} — the batch maps at "
+        f"{float(study['eds_dwell_s']):g} s/px"
+    )
+
+
+def _roi_survey_pass(
+    microscope: Any,
+    view: CompanionView,
+    *,
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str] = None,
+    data_root: Optional[str | Path] = None,
+    budget: Optional[float] = None,
+    t0: Optional[float] = None,
+) -> None:
+    """One cheap map of the first region, archived as a run of its own.
+
+    Taken where the operator left the stage — this is the pose they just
+    confirmed — so nothing is restored and nothing is aligned. A pass that
+    fails parks the survey rather than the study: the operator can take
+    another, accept what has already accumulated, or skip the survey.
+    """
+    study = state.study
+    if study is None:
+        return
+    if sample_id is None:
+        _roi_survey_park(view, state, reason=EDS_NEEDS_SAMPLE_ID_REASON)
+        return
+    i, total = int(study["i"]), int(study["n"])
+    number = len(study["survey_runs"]) + 1
+    label = f"roi_{i + 1:02d}/{total:02d} survey pass {number:02d}"
+    note = label if study["note"] is None else f"{study['note']} {label}"
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    _publish_roi(
+        view, state, status="surveying", i=i + 1, n=total, run_id=run_id,
+        passes=number, survey_dwell_s=float(study["survey_dwell_s"]),
+    )
+    reason: Optional[str] = None
+    try:
+        _roi_map_region(
+            microscope, view, caps=caps, state=state, i=i,
+            eds_dwell=float(study["survey_dwell_s"]), note=note,
+            run_id=run_id, sample_id=sample_id, data_root=data_root,
+            budget=budget, t0=t0,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 — the survey is retryable
+        reason = _exc_reason(exc)
+    else:
+        study["survey_runs"].append(run_id)
+    # The live view comes back the way the setup pass leaves it, on both
+    # paths: a failed pass parks the operator in front of the same decision as
+    # a good one, and deciding it with a dead screen is deciding it blind.
+    try:
+        _set_live(microscope, {"on": True}, caps=caps, state=state)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 — the verdict still stands
+        log.warning(
+            "companion could not resume the live view after a survey pass "
+            "(%s)", _exc_reason(exc),
+        )
+    _roi_survey_park(view, state, reason=reason)
 
 
 def _roi_read_defocus(microscope: Any) -> Optional[float]:
@@ -2817,6 +3138,10 @@ def _roi_study_skip_on_request(
     study = state.study
     if study is None:
         return "rejected", NO_ROI_STUDY_REASON
+    if study["phase"] == "dwell_survey":
+        return _roi_survey_skip(view, state, params)
+    if study["phase"] == "surveying":
+        return "rejected", ROI_SURVEY_RUNNING_REASON
     refusal = _roi_step_refusal(study, params, allow_stalled=True)
     if refusal is not None:
         return "rejected", refusal
@@ -2858,6 +3183,12 @@ def _roi_study_pump(
     sample_id = _session_sample_id({}, state, sample_id)
     if study["phase"] == "acquiring":
         _roi_acquire_step(
+            microscope, view, caps=caps, state=state, sample_id=sample_id,
+            data_root=data_root, budget=budget, t0=t0,
+        )
+        return
+    if study["phase"] == "surveying":
+        _roi_survey_pass(
             microscope, view, caps=caps, state=state, sample_id=sample_id,
             data_root=data_root, budget=budget, t0=t0,
         )
@@ -3306,29 +3637,75 @@ def _roi_acquire_map(
         _publish_roi_error(view, state, EDS_NEEDS_SAMPLE_ID_REASON)
         return
     i, total = int(study["i"]), int(study["n"])
+    label = f"roi_{i + 1:02d}/{total:02d}"
+    note = label if study["note"] is None else f"{study['note']} {label}"
+    effective = study["effective"][i] or {}
+
+    from ..runs.sink import new_run_id
+
+    run_id = new_run_id()
+    _publish_roi(view, state, status="mapping", i=i + 1, n=total, run_id=run_id)
+    try:
+        _roi_map_region(
+            microscope, view, caps=caps, state=state, i=i,
+            eds_dwell=float(effective.get("eds_dwell_s", study["eds_dwell_s"])),
+            note=note, run_id=run_id, sample_id=sample_id,
+            data_root=data_root, budget=budget, t0=t0,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 — the study is retryable
+        study["phase"] = "stalled_acquire"
+        _publish_roi_error(view, state, _exc_reason(exc))
+        return
+    study["run_ids"][i] = run_id
+    _roi_drop_reference(study, i)
+    _publish_roi(view, state, status="mapped", i=i + 1, n=total, run_id=run_id)
+    study["i"] = i + 1
+    study["acq_step"] = "restoring"
+
+
+def _roi_map_region(
+    microscope: Any,
+    view: CompanionView,
+    *,
+    caps: dict[str, bool],
+    state: "_LoopState",
+    i: int,
+    eds_dwell: float,
+    note: str,
+    run_id: str,
+    sample_id: str,
+    data_root: Optional[str | Path] = None,
+    budget: Optional[float] = None,
+    t0: Optional[float] = None,
+) -> None:
+    """Map region ``i`` where the stage already stands, at ``eds_dwell``.
+
+    The one place the study turns a confirmed region into a map run — the
+    acquire pass's unattended map and the dwell survey's cheap passes are the
+    same acquisition at different dwells, and a survey pass that measured
+    something the batch maps cannot reproduce would be a survey of nothing.
+    Raises what the acquisition raises; the caller decides where that parks.
+    """
+    study = state.study
+    if study is None:
+        return
     effective = study["effective"][i] or {}
     rows = int(effective.get("scan_h", study["scan_h"]))
     cols = int(effective.get("scan_w", study["scan_w"]))
-    eds_dwell = float(effective.get("eds_dwell_s", study["eds_dwell_s"]))
     frame_rows = int(effective.get("frame_rows", 0)) or int(
         study["survey"].image.shape[0]
     )
     frame_cols = int(effective.get("frame_cols", 0)) or int(
         study["survey"].image.shape[1]
     )
-    label = f"roi_{i + 1:02d}/{total:02d}"
-    note = label if study["note"] is None else f"{study['note']} {label}"
     pose = study["poses"][i]
     # The reference the region was aligned onto minutes ago, reused as the
     # map's own: it is the view the operator confirmed, and it is still alive
     # here because _roi_drop_reference runs after the map, not before it.
     reference = None if pose is None else pose.get("reference")
     drift_correct = bool(study.get("drift_correct")) and reference is not None
-
-    from ..runs.sink import new_run_id
-
-    run_id = new_run_id()
-    _publish_roi(view, state, status="mapping", i=i + 1, n=total, run_id=run_id)
     state.live = False
     state.busy = None
     _declare_busy(
@@ -3358,19 +3735,8 @@ def _roi_acquire_map(
                 int(n) for n in pose["shape"]
             ),
         )
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except BaseException as exc:  # noqa: BLE001 — the study is retryable
-        study["phase"] = "stalled_acquire"
-        _publish_roi_error(view, state, _exc_reason(exc))
-        return
     finally:
         _clear_busy(view)
-    study["run_ids"][i] = run_id
-    _roi_drop_reference(study, i)
-    _publish_roi(view, state, status="mapped", i=i + 1, n=total, run_id=run_id)
-    study["i"] = i + 1
-    study["acq_step"] = "restoring"
 
 
 def _roi_drop_reference(study: dict[str, Any], i: int) -> None:
@@ -3550,6 +3916,12 @@ def _roi_study_finish(
                 beam_calibration=_roi_calibration_record(
                     study.get("calibration")
                 ),
+                survey_dwell_s=(
+                    None if not study["dwell_survey"]
+                    else _optional_float(study["survey_dwell_s"])
+                ),
+                survey_run_ids=list(study["survey_runs"]),
+                locked_dwell_s=_optional_float(study["locked_dwell_s"]),
                 aborted=aborted,
                 data_root=data_root,
                 run_id=new_run_id(),
@@ -3569,6 +3941,14 @@ def _roi_study_finish(
     index = min(int(study["i"]), total - 1)
     skipped = sum(1 for flag in study["skipped"] if flag)
     run_ids = list(study["run_ids"])
+    # Absent unless a survey was asked for, so a study without one publishes
+    # exactly the message it always did.
+    survey_fields: dict[str, Any] = {} if not study["dwell_survey"] else {
+        "survey_run_ids": list(study["survey_runs"]),
+        "survey_dwell_s": _optional_float(study["survey_dwell_s"]),
+        "eds_dwell_s": float(study["eds_dwell_s"]),
+        "locked_dwell_s": _optional_float(study["locked_dwell_s"]),
+    }
     state.study = None
     if aborted:
         view.publish_state(
@@ -3584,6 +3964,7 @@ def _roi_study_finish(
             run_ids=run_ids,
             skipped=skipped,
             **{"pass": study_pass},
+            **survey_fields,
         )
     if manifest_run_id is None:
         return "done", reason

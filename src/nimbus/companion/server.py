@@ -308,12 +308,17 @@ class _Hub:
         # where the microscope is.
         self.last_state_mono: Optional[float] = None
         self.last_study: Optional[dict[str, Any]] = None
+        # Which relay loop published it. A study belongs to the kernel that is
+        # running it, and a different kernel attaching does not inherit it:
+        # replaying its handoff card there would offer the operator a button
+        # for a workflow that does not exist.
+        self.last_study_kernel: Optional[str] = None
         self.bookmarks = BookmarkStore(bookmarks_file)
         self.publisher_status = "disconnected"
         self.publisher_source: Optional[str] = None
         self.last_message_at = time.monotonic()
         self.bad_frames = 0  # consecutive rejects, so we log per burst
-        self.control = ControlPlane(self.broadcast_text)
+        self.control = ControlPlane(self.broadcast_text, self.note_kernel_change)
 
     # -- what a command may aim at ----------------------------------------
 
@@ -387,6 +392,26 @@ class _Hub:
                 return None
             pose[key] = value
         return pose
+
+    def note_kernel_change(self, reattached: bool) -> None:
+        """Re-state or discard the cached ROI study, as the kernel decides.
+
+        ``expire_kernel`` detaches on relay *silence*, which a live loop can
+        produce, and the browser drops an awaiting that arrives while the badge
+        says detached. Nothing else re-sends it — the cache is replayed on
+        connect and resync only — so the operator would sit without a handoff
+        card until the tab was reloaded. That is only true for the loop that
+        published it: a *different* kernel is not running that study, so its
+        card is dropped rather than offered to a loop that cannot answer it.
+        """
+        if self.last_study is None:
+            return
+        if self.control.kernel_id != self.last_study_kernel:
+            self.last_study = None
+            self.last_study_kernel = None
+            return
+        if reattached:
+            self.broadcast_text(self.last_study)
 
     def bookmarks_message(self) -> dict[str, Any]:
         return {"type": "bookmarks", "bookmarks": self.bookmarks.list()}
@@ -614,6 +639,7 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
         state["type"] = "state"
         if kind == "roi_study":
             hub.last_study = state
+            hub.last_study_kernel = hub.control.kernel_id
         if kind == "teach":
             hub.control.set_teach(state)
         if kind not in UNCACHED_STATE_KINDS:

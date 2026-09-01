@@ -133,8 +133,13 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("dwell_us", "size", "min_sigma", "max_sigma", "threshold"),
     ),
     "point_study": ((), ("eds_dwell_s",)),
-    "roi_study": ((), ("eds_dwell_s", "scan_w", "scan_h", "band_rows")),
-    "roi_study_continue": ((), ("eds_dwell_s", "scan_w", "scan_h", "i")),
+    "roi_study": (
+        (),
+        ("eds_dwell_s", "survey_dwell_s", "scan_w", "scan_h", "band_rows"),
+    ),
+    "roi_study_continue": (
+        (), ("eds_dwell_s", "scan_w", "scan_h", "i", "passes")
+    ),
     "roi_study_skip": ((), ("i",)),
     "set_blank": ((), ()),
     "set_live": ((), ()),
@@ -242,6 +247,37 @@ ROI_MAG_MODE_UNIMPLEMENTED_REASON = (
 )
 
 ROI_MAG_RANGE = (1.0, 1e7)
+
+# The operator's answer to a parked dwell survey: ``pass`` maps the first
+# region again at the survey dwell and the counts accumulate, ``accept`` locks
+# passes x survey dwell as the batch's map dwell. Skip and abort are the
+# ordinary study commands and are not verdicts.
+SURVEY_VERDICTS = ("pass", "accept")
+
+SURVEY_NEEDS_DWELL_REASON = (
+    "survey_dwell_s is required when dwell_survey is on — the survey's whole "
+    "point is a dwell cheaper than the one nobody has chosen yet"
+)
+
+# The pass count the operator was looking at when they formed the verdict.
+# Required, unlike the ``i`` echo, because a verdict queued behind a pass that
+# is still mapping would otherwise accept a count nobody has seen.
+SURVEY_NEEDS_PASSES_REASON = (
+    "passes is required with a survey_verdict — a verdict answers the pass "
+    "count it was formed on, not whatever the survey has reached since"
+)
+
+
+def survey_max_passes(survey_dwell_s: float) -> int:
+    """How many passes can still be locked as one map dwell.
+
+    The accumulated dwell is handed to every map in the batch, so it is held
+    to the same ceiling a map dwell was always held to — an operator adding
+    passes must be told where the batch stops being runnable, not discover it
+    when the first region maps for an hour.
+    """
+    _low, high = EDS_MAP_DWELL_RANGE
+    return int(math.floor(float(high) / float(survey_dwell_s)))
 
 BLOB_MIN_SIGMA_RANGE = (0.5, 100.0)
 BLOB_MAX_SIGMA_RANGE = (1.0, 200.0)
@@ -582,6 +618,42 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 f"eds_dwell_s must be between {low:g} and {high:g} s, got "
                 f"{params['eds_dwell_s']!r}"
             )
+    if kind == "roi_study":
+        # Strict bool, same rule as ``on``: a coerced truthy string would park
+        # the run in an interactive phase nobody asked for.
+        if "dwell_survey" in params and not isinstance(
+            params["dwell_survey"], bool
+        ):
+            return (
+                f"dwell_survey must be true or false, got "
+                f"{params['dwell_survey']!r}"
+            )
+        low, high = EDS_MAP_DWELL_RANGE
+        if "survey_dwell_s" in params and not (
+            low <= float(params["survey_dwell_s"]) <= high
+        ):
+            return (
+                f"survey_dwell_s must be between {low:g} and {high:g} s, got "
+                f"{params['survey_dwell_s']!r}"
+            )
+        if params.get("dwell_survey") and "survey_dwell_s" not in params:
+            return SURVEY_NEEDS_DWELL_REASON
+    if kind == "roi_study_continue":
+        if "passes" in params:
+            passes = params["passes"]
+            if not isinstance(passes, int) or isinstance(passes, bool):
+                return f"passes must be an integer, got {passes!r}"
+            if passes < 0:
+                return f"passes must be 0 or greater, got {passes!r}"
+        if "survey_verdict" in params:
+            verdict = params["survey_verdict"]
+            if not isinstance(verdict, str) or verdict not in SURVEY_VERDICTS:
+                return (
+                    f"survey_verdict must be one of "
+                    f"{', '.join(SURVEY_VERDICTS)}, got {verdict!r}"
+                )
+            if "passes" not in params:
+                return SURVEY_NEEDS_PASSES_REASON
     if kind in DRIFT_CORRECT_KINDS:
         # Strict bool, same rule as ``on``: a coerced truthy string would put
         # the beam shift into the middle of a map nobody asked to correct.
@@ -869,10 +941,24 @@ class ControlPlane:
     ``broadcast`` is called with a JSON-able dict for every state change; the
     server passes its fan-out function. It is called synchronously and must not
     block (the server's does not — it only enqueues).
+
+    ``on_kernel_change`` is called after the kernel badge has been broadcast,
+    told whether the badge went back to *attached*. The browser drops a
+    workflow's handoff card while the badge says detached, so what the server
+    caches for those cards has to be re-stated behind the badge that makes it
+    believable again — and dropped outright when the kernel that produced it
+    has been replaced, because its workflows do not exist in the new one.
     """
 
-    def __init__(self, broadcast: Optional[Callable[[dict[str, Any]], None]] = None):
+    def __init__(
+        self,
+        broadcast: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_kernel_change: Optional[Callable[[bool], None]] = None,
+    ):
         self.broadcast: Callable[[dict[str, Any]], None] = broadcast or (lambda _m: None)
+        self.on_kernel_change: Callable[[bool], None] = (
+            on_kernel_change or (lambda _reattached: None)
+        )
         self.pen: Optional[dict[str, Any]] = None
         self.capabilities: dict[str, bool] = {}
         self.dose: dict[str, Any] = {"auto_stop_in_sec": None, "beam_on": False}
@@ -1518,6 +1604,7 @@ class ControlPlane:
 
         self.kernel_last_seen = time.monotonic() if now is None else now
         changed = False
+        reattached = False
         if kernel_id is not None and kernel_id != self.kernel_id:
             if self.kernel_id is not None:
                 # A second relay loop: retire the first, and stop pretending
@@ -1529,8 +1616,10 @@ class ControlPlane:
         if not self.kernel_attached:
             self.kernel_attached = True
             changed = True
+            reattached = True
         if changed:
             self.broadcast(self.kernel_message())
+            self.on_kernel_change(reattached)
         return False
 
     def mark_kernel_lost(self, exclude: Optional[str] = None) -> list[dict[str, Any]]:

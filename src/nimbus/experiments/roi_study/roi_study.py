@@ -60,6 +60,9 @@ def archive_roi_study(
     mag_mode: str = "ask_every",
     beam_calibrated: bool = False,
     beam_calibration: Optional[dict[str, float]] = None,
+    survey_dwell_s: Optional[float] = None,
+    survey_run_ids: Optional[list[str]] = None,
+    locked_dwell_s: Optional[float] = None,
     aborted: bool = False,
     data_root: Optional[str] = None,
     save_basename: str = "roi_study",
@@ -116,6 +119,22 @@ def archive_roi_study(
                     "roi_run_ids": [roi.run_id for roi in rois],
                     "roi_skipped": [bool(roi.skipped) for roi in rois],
                     "mag_mode": str(mag_mode),
+                    # What the batch dwell above actually is: a locked dwell is
+                    # the survey's passes multiplied out, and the pass runs are
+                    # named so the accumulated signal it was read off can be
+                    # opened again.
+                    "dwell_survey": survey_dwell_s is not None,
+                    **(
+                        {}
+                        if survey_dwell_s is None
+                        else {"survey_dwell_s": float(survey_dwell_s)}
+                    ),
+                    "survey_run_ids": list(survey_run_ids or ()),
+                    **(
+                        {}
+                        if locked_dwell_s is None
+                        else {"locked_eds_dwell_s": float(locked_dwell_s)}
+                    ),
                     # The value Run-this-again feeds straight back as
                     # ``point_mag``: what the operator confirmed where a
                     # region was confirmed, else the value this run was
@@ -146,6 +165,15 @@ def archive_roi_study(
                 ),
                 "mag_mode": str(mag_mode),
                 "beam_calibrated": int(bool(beam_calibrated)),
+                "dwell_survey": int(survey_dwell_s is not None),
+                "survey_dwell_s": float(survey_dwell_s or 0.0),
+                "survey_passes": int(len(survey_run_ids or ())),
+                # Space-joined, because the store takes scalars and a run id
+                # never holds a space: the passes the locked dwell was read off
+                # have to be openable from the study's own record.
+                "survey_run_ids": " ".join(survey_run_ids or ()),
+                "dwell_locked": int(locked_dwell_s is not None),
+                "locked_eds_dwell_s": float(locked_dwell_s or 0.0),
                 **{
                     str(key): float(value)
                     for key, value in (beam_calibration or {}).items()

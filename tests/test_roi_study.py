@@ -224,7 +224,7 @@ class _Session:
         for _ in range(limit):
             study = self.state.study
             if study is None or study["phase"] not in (
-                "advancing", "acquiring", "confirming"
+                "advancing", "acquiring", "confirming", "surveying"
             ):
                 return
             self.pump()
@@ -2529,6 +2529,106 @@ class TestRoiStudyRelay:
         assert (replayed["study"], replayed["status"], replayed["i"]) == (
             "abc123", "awaiting", 2)
 
+    def test_a_re_attached_kernel_re_states_the_awaiting_region(self, client):
+        import time
+
+        from nimbus.companion.server import _handle
+
+        app = client.app_ref
+        hub = app.state.hub
+        self._park_frame(app, frame_id=7)
+        client.get("/api/kernel/commands?kernel_id=k1")
+        _handle(hub, [b"state", json.dumps({
+            "kind": "roi_study", "study": "abc123", "status": "awaiting",
+            "i": 2, "n": 3, "scan_w": 32, "scan_h": 32, "eds_dwell_s": 1.0,
+            "x_px": 4.0, "y_px": 20.0,
+        }).encode("utf-8")])
+
+        with client.websocket_connect("/ws") as ws:
+            self._drain(ws)
+            hub.control.expire_kernel(15.0, now=time.monotonic() + 1e6)
+            assert hub.control.kernel_attached is False
+            client.get("/api/kernel/commands?kernel_id=k1")
+
+            attached, replayed = None, None
+            for _ in range(40):
+                message = ws.receive()
+                if message.get("bytes"):
+                    continue
+                payload = json.loads(message["text"])
+                if payload.get("type") == "kernel":
+                    attached = payload["attached"]
+                if payload.get("kind") == "roi_study":
+                    replayed = payload
+                    break
+
+        assert attached is True, "the kernel badge never came back attached"
+        assert replayed is not None, "the awaiting was never re-stated"
+        assert (replayed["study"], replayed["status"], replayed["i"]) == (
+            "abc123", "awaiting", 2)
+
+    def test_another_kernel_is_never_handed_this_ones_study(self, client):
+        import time
+
+        from nimbus.companion.server import _handle
+
+        app = client.app_ref
+        hub = app.state.hub
+        self._park_frame(app, frame_id=7)
+        client.get("/api/kernel/commands?kernel_id=k1")
+        _handle(hub, [b"state", json.dumps({
+            "kind": "roi_study", "study": "abc123", "status": "awaiting",
+            "i": 2, "n": 3, "scan_w": 32, "scan_h": 32, "eds_dwell_s": 1.0,
+            "x_px": 4.0, "y_px": 20.0,
+        }).encode("utf-8")])
+        assert hub.last_study_kernel == "k1"
+
+        hub.control.expire_kernel(15.0, now=time.monotonic() + 1e6)
+        sent: list[dict] = []
+        hub.broadcast_text = sent.append  # type: ignore[method-assign]
+        hub.control.broadcast = sent.append
+        client.get("/api/kernel/commands?kernel_id=k2")
+
+        assert [m["type"] for m in sent] == ["kernel"]
+        assert hub.last_study is None
+        # And a browser connecting afterwards is not offered it either.
+        assert hub.last_study_kernel is None
+
+    def test_a_displacing_kernel_drops_the_cached_study(self, client):
+        from nimbus.companion.server import _handle
+
+        app = client.app_ref
+        hub = app.state.hub
+        client.get("/api/kernel/commands?kernel_id=k1")
+        _handle(hub, [b"state", json.dumps({
+            "kind": "roi_study", "study": "abc123", "status": "awaiting",
+            "i": 1, "n": 2, "scan_w": 32, "scan_h": 32, "eds_dwell_s": 1.0,
+            "x_px": 4.0, "y_px": 20.0,
+        }).encode("utf-8")])
+
+        # A second notebook takes the relay without the first ever detaching.
+        client.get("/api/kernel/commands?kernel_id=k2")
+        assert hub.last_study is None
+
+    def test_a_re_attach_with_nothing_cached_says_nothing(self, client):
+        app = client.app_ref
+        hub = app.state.hub
+        sent: list[dict] = []
+        hub.broadcast_text = sent.append  # type: ignore[method-assign]
+        hub.control.broadcast = sent.append
+
+        hub.control.note_kernel("k1")
+        assert [m["type"] for m in sent] == ["kernel"]
+
+    @staticmethod
+    def _drain(ws) -> None:
+        # The initial burst, which replays the cache on its own; the re-attach
+        # has to be visible *after* it to prove it is not that replay.
+        while True:
+            message = ws.receive()
+            if message.get("bytes"):
+                return
+
     def test_a_study_state_reaches_the_browser_uncached(self, client):
         from nimbus.companion.server import _handle
 
@@ -2995,3 +3095,592 @@ class TestRoiStudyRemembersWhatItWasHanded:
         records = self._records(self._study_store(tmp_path))
         assert [r["_field_mag_asked"] for r in records] == [1, 0, 0]
         assert [r["_field_confirmed"] for r in records] == [0, 0, 0]
+
+
+# -- the optional dwell survey ----------------------------------------------
+
+
+TWO = {"x_px": [8.0, 16.0], "y_px": [8.0, 16.0]}
+
+SURVEY = dict(TWO, scan_w=4, scan_h=4, eds_dwell_s=0.005,
+              dwell_survey=True, survey_dwell_s=0.001)
+
+
+def _eds_dwells(session) -> list[float]:
+    """The per-pixel dwell of every map the scope was actually asked for."""
+    return sorted({
+        kw["dwell"] for name, kw in session.scope.calls if name == "acquire_eds"
+    })
+
+
+def _map_notes(tmp_path) -> dict[str, str]:
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    notes = {}
+    for name in _runs(tmp_path):
+        manifest = json.loads(
+            (tmp_path / ARCHIVE_SAMPLE / name / MANIFEST_NAME).read_text())
+        notes[name] = f"{manifest['experiment']}|{manifest['note']}"
+    return notes
+
+
+class TestDwellSurveyParameters:
+    def test_the_toggle_is_a_strict_bool(self):
+        assert validate_params("roi_study", dict(SURVEY)) is None
+        reason = validate_params(
+            "roi_study", dict(POINTS, dwell_survey="yes", survey_dwell_s=0.001))
+        assert reason is not None and "must be true or false" in reason
+
+    def test_the_pass_dwell_is_held_to_the_map_range(self):
+        from nimbus.companion.control import EDS_MAP_DWELL_RANGE
+
+        low, high = EDS_MAP_DWELL_RANGE
+        for bad in (low / 10.0, high * 2.0):
+            reason = validate_params(
+                "roi_study", dict(POINTS, dwell_survey=True,
+                                  survey_dwell_s=bad))
+            assert reason is not None and "survey_dwell_s must be between" in (
+                reason)
+        assert validate_params(
+            "roi_study", dict(POINTS, dwell_survey=True,
+                              survey_dwell_s=low)) is None
+
+    def test_a_survey_without_a_pass_dwell_is_refused(self):
+        from nimbus.companion.control import SURVEY_NEEDS_DWELL_REASON
+
+        assert validate_params(
+            "roi_study", dict(POINTS, dwell_survey=True)
+        ) == SURVEY_NEEDS_DWELL_REASON
+        # Off, and the field is simply not needed.
+        assert validate_params("roi_study", dict(POINTS)) is None
+
+    def test_a_verdict_is_one_of_two_words(self):
+        for verdict in ("pass", "accept"):
+            assert validate_params(
+                "roi_study_continue",
+                {"survey_verdict": verdict, "passes": 1}) is None
+        reason = validate_params(
+            "roi_study_continue", {"survey_verdict": "yes", "passes": 1})
+        assert reason is not None and "survey_verdict must be one of" in reason
+
+
+class TestDwellSurveyPhase:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_the_run_parks_on_the_first_region_with_what_is_on_offer(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        _cmd_id, status, reason = session.run("roi_study_continue")
+
+        assert status == "done" and "surveying the dwell" in reason
+        assert _statuses(session.view)[-3:] == [
+            "confirmed", "surveying", "dwell_survey"]
+        parked = _roi_states(session.view)[-1]
+        assert parked == {
+            "kind": "roi_study", "study": session.study_id(),
+            "pass": "setup", "status": "dwell_survey", "i": 1, "n": 2,
+            "survey_dwell_s": 0.001, "passes": 1,
+            "effective_dwell_s": 0.001, "next_dwell_s": 0.002,
+            "max_passes": 60000,
+            "run_ids": [session.state.study["survey_runs"][0]],
+            "ask": "survey_verdict", "verdicts": ["pass", "accept"],
+        }
+        assert session.state.study["phase"] == "dwell_survey"
+
+    def test_every_pass_is_an_ordinary_archived_map_run(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="pass", passes=1)
+
+        assert status == "done" and "survey pass 2" in reason
+        runs = list(session.state.study["survey_runs"])
+        assert len(runs) == 2 and runs[0] != runs[1]
+        parked = _roi_states(session.view)[-1]
+        assert (parked["passes"], parked["effective_dwell_s"]) == (2, 0.002)
+        assert parked["run_ids"] == runs
+
+        notes = _map_notes(tmp_path)
+        assert set(runs) <= set(notes)
+        assert notes[runs[0]] == "eds_map|roi_01/02 survey pass 01"
+        assert notes[runs[1]] == "eds_map|roi_01/02 survey pass 02"
+        # Nothing is mapped at the batch dwell yet; both passes were cheap.
+        assert _eds_dwells(session) == [0.001]
+
+    def test_accept_locks_the_accumulated_dwell_on_every_region(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        session.run("roi_study_continue", survey_verdict="pass", passes=1)
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="accept", passes=2)
+
+        assert status == "done" and "the batch maps at 0.002 s/px" in reason
+        surveyed = [
+            s for s in _roi_states(session.view) if s["status"] == "surveyed"]
+        assert len(surveyed) == 1
+        assert (surveyed[0]["locked"], surveyed[0]["passes"]) == (True, 2)
+        assert surveyed[0]["eds_dwell_s"] == 0.002
+        # The reference loop resumes at region 2.
+        assert _statuses(session.view)[-1] == "awaiting"
+        assert session.state.study["i"] == 1
+
+        session.run("roi_study_continue")
+        done = _roi_states(session.view)[-1]
+        assert done["status"] == "done"
+        assert done["locked_dwell_s"] == 0.002
+        assert done["survey_dwell_s"] == 0.001
+        assert done["eds_dwell_s"] == 0.002
+        assert len(done["survey_run_ids"]) == 2
+        # Two survey passes at the cheap dwell, then both regions' maps at the
+        # locked one — region 1's map is a fresh single pass like every other.
+        assert _eds_dwells(session) == [0.001, 0.002]
+        assert len(done["run_ids"]) == 2 and None not in done["run_ids"]
+        assert not set(done["run_ids"]) & set(done["survey_run_ids"])
+        assert len(_runs(tmp_path)) == 5  # 2 passes + 2 maps + the manifest
+
+    def test_the_locked_dwell_and_its_passes_reach_the_manifest(
+        self, module, tmp_path
+    ):
+        import zarr
+
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        session.run("roi_study_continue", survey_verdict="accept", passes=1)
+        session.run("roi_study_continue")
+
+        done = _roi_states(session.view)[-1]
+        name = [
+            n for n in _runs(tmp_path)
+            if json.loads(
+                (tmp_path / ARCHIVE_SAMPLE / n / MANIFEST_NAME).read_text()
+            )["experiment"] == "roi_study"
+        ][0]
+        store = zarr.open_group(
+            str(tmp_path / ARCHIVE_SAMPLE / name / "store.zarr"), mode="r")
+        events = sorted(
+            key for key in store["entry/measurement"].group_keys()
+            if key.startswith("event_")
+        )
+        study = dict(store[f"entry/measurement/{events[0]}/nimbus_point"].attrs)
+        assert study["_field_dwell_survey"] == 1
+        assert study["_field_survey_dwell_s"] == 0.001
+        assert study["_field_survey_passes"] == 1
+        assert study["_field_dwell_locked"] == 1
+        assert study["_field_locked_eds_dwell_s"] == 0.001
+        assert study["_field_survey_run_ids"] == " ".join(
+            done["survey_run_ids"])
+        assert study["_field_default_eds_dwell_s"] == 0.001
+
+        records = [
+            dict(store[f"entry/measurement/{key}/nimbus_point"].attrs)
+            for key in events[1:]
+        ]
+        assert [r["_field_eds_dwell_s"] for r in records] == [0.001, 0.001]
+
+    def test_skipping_the_survey_leaves_the_wizard_dwell_alone(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        _cmd_id, status, reason = session.run("roi_study_skip")
+
+        assert status == "done" and "maps at 0.005 s/px" in reason
+        surveyed = [
+            s for s in _roi_states(session.view) if s["status"] == "surveyed"]
+        assert len(surveyed) == 1 and surveyed[0]["locked"] is False
+        assert session.state.study["locked_dwell_s"] is None
+        # The region itself is not skipped — it was confirmed, and it keeps
+        # its pose.
+        assert session.state.study["skipped"] == [False, False]
+        assert session.state.study["i"] == 1
+
+        session.run("roi_study_continue")
+        done = _roi_states(session.view)[-1]
+        assert done["locked_dwell_s"] is None
+        assert done["eds_dwell_s"] == 0.005
+        assert len(done["survey_run_ids"]) == 1
+        assert _eds_dwells(session) == [0.001, 0.005]
+        assert None not in done["run_ids"]
+
+    def test_an_abort_during_the_survey_still_archives_the_passes(
+        self, module, tmp_path
+    ):
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        passes = list(session.state.study["survey_runs"])
+        _cmd_id, status, reason = session.run("abort_workflow")
+
+        assert status == "done" and "aborted at roi 1/2" in reason
+        assert session.state.study is None
+        runs = _runs(tmp_path)
+        assert set(passes) < set(runs) and len(runs) == 2
+        study = [n for n in runs if n not in passes][0]
+        assert json.loads(
+            (tmp_path / ARCHIVE_SAMPLE / study / MANIFEST_NAME).read_text()
+        )["experiment"] == "roi_study"
+
+    def test_a_failed_pass_hands_the_survey_back_rather_than_the_study(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path, scope=RoiScope())
+        session.run("roi_study", **SURVEY)
+        session.scope.raises_on = "acquire_eds"
+        session.run("roi_study_continue")
+
+        assert session.state.study["phase"] == "dwell_survey"
+        assert session.state.study["survey_runs"] == []
+        errors = [
+            s for s in _roi_states(session.view) if s["status"] == "error"]
+        assert errors and "themis_server rejected" in errors[-1]["reason"]
+
+        session.scope.raises_on = None
+        _cmd_id, status, _reason = session.run(
+            "roi_study_continue", survey_verdict="pass", passes=0)
+        assert status == "done"
+        assert len(session.state.study["survey_runs"]) == 1
+        assert session.state.study["phase"] == "dwell_survey"
+
+
+class TestDwellSurveyRefusals:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def _parked(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        assert session.state.study["phase"] == "dwell_survey"
+        return session
+
+    def test_a_bare_continue_is_told_the_survey_wants_a_verdict(
+        self, module, tmp_path
+    ):
+        from nimbus.companion.attend import ROI_SURVEY_NEEDS_VERDICT_REASON
+
+        session = self._parked(module, tmp_path)
+        _cmd_id, status, reason = session.run("roi_study_continue")
+        assert (status, reason) == (
+            "rejected", ROI_SURVEY_NEEDS_VERDICT_REASON)
+        assert session.state.study["phase"] == "dwell_survey"
+
+    def test_accepting_before_any_pass_would_lock_a_dwell_of_zero(
+        self, module, tmp_path
+    ):
+        from nimbus.companion.attend import ROI_SURVEY_NEEDS_A_PASS_REASON
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.scope.raises_on = "acquire_eds"
+        session.run("roi_study_continue")
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="accept", passes=0)
+
+        assert (status, reason) == ("rejected", ROI_SURVEY_NEEDS_A_PASS_REASON)
+        assert session.state.study["locked_dwell_s"] is None
+
+    def test_a_verdict_outside_the_phase_has_nothing_to_answer(
+        self, module, tmp_path
+    ):
+        from nimbus.companion.attend import ROI_SURVEY_NOT_AWAITING_REASON
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **TWO, scan_w=4, scan_h=4, eds_dwell_s=0.005)
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="accept", passes=0)
+
+        assert (status, reason) == ("rejected", ROI_SURVEY_NOT_AWAITING_REASON)
+        assert session.state.study["i"] == 0
+
+    def test_a_verdict_names_the_region_it_is_looking_at(
+        self, module, tmp_path
+    ):
+        session = self._parked(module, tmp_path)
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="pass", passes=1, i=2)
+
+        assert status == "rejected" and "look, then act" in reason
+        assert session.state.study["survey_runs"] != []
+        assert len(session.state.study["survey_runs"]) == 1
+
+    def test_a_per_region_dwell_is_refused_once_the_batch_is_locked(
+        self, module, tmp_path
+    ):
+        from nimbus.companion.attend import ROI_SURVEY_LOCKED_REASON
+
+        session = self._parked(module, tmp_path)
+        session.run("roi_study_continue", survey_verdict="accept", passes=1)
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", eds_dwell_s=0.05)
+
+        assert (status, reason) == ("rejected", ROI_SURVEY_LOCKED_REASON)
+        assert session.state.study["eds_dwell_s"] == 0.001
+
+
+class TestDwellSurveyDefaultOff:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def _walk(self, module, tmp_path, **extra):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **TWO, scan_w=4, scan_h=4, eds_dwell_s=0.005,
+                    **extra)
+        session.run("roi_study_continue")
+        session.run("roi_study_continue")
+        return session
+
+    def test_a_run_without_the_toggle_publishes_what_it_always_did(
+        self, module, tmp_path
+    ):
+        session = self._walk(module, tmp_path)
+        states = _roi_states(session.view)
+        assert "dwell_survey" not in _statuses(session.view)
+        assert not [
+            key for state in states for key in state if key.startswith("survey")
+        ]
+        assert "locked_dwell_s" not in states[-1]
+        assert _eds_dwells(session) == [0.005]
+
+    def test_the_toggle_off_is_the_same_run_as_no_toggle_at_all(
+        self, module, tmp_path
+    ):
+        plain = _roi_states(self._walk(module, tmp_path).view)
+        off = _roi_states(
+            self._walk(module, tmp_path / "off", dwell_survey=False).view)
+        for one, other in zip(plain, off):
+            assert {k: v for k, v in one.items() if k not in
+                    ("study", "run_id", "run_ids")} == {
+                k: v for k, v in other.items() if k not in
+                ("study", "run_id", "run_ids")}
+
+
+class TestDwellSurveyMidPass:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_verdict_sent_while_a_pass_is_running_waits_for_it(
+        self, module, tmp_path
+    ):
+        from nimbus.companion.attend import ROI_SURVEY_RUNNING_REASON
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue", pump=False)
+        assert session.state.study["phase"] == "surveying"
+
+        for kind in ("roi_study_continue", "roi_study_skip"):
+            _cmd_id, status, reason = session.run(kind, pump=False)
+            assert (status, reason) == ("rejected", ROI_SURVEY_RUNNING_REASON)
+        assert session.state.study["survey_runs"] == []
+
+        session.drain()
+        assert session.state.study["phase"] == "dwell_survey"
+        assert len(session.state.study["survey_runs"]) == 1
+
+
+class TestDwellSurveyLookThenAct:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_verdict_must_name_the_pass_count_it_was_formed_on(self):
+        from nimbus.companion.control import SURVEY_NEEDS_PASSES_REASON
+
+        assert validate_params(
+            "roi_study_continue", {"survey_verdict": "accept"}
+        ) == SURVEY_NEEDS_PASSES_REASON
+        reason = validate_params(
+            "roi_study_continue", {"survey_verdict": "accept", "passes": 1.5})
+        assert reason is not None and "passes must be an integer" in reason
+        reason = validate_params(
+            "roi_study_continue", {"survey_verdict": "accept", "passes": -1})
+        assert reason is not None and "passes must be 0 or greater" in reason
+
+    def test_a_verdict_formed_on_a_stale_count_is_refused(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        session.run("roi_study_continue", survey_verdict="pass", passes=1)
+        assert len(session.state.study["survey_runs"]) == 2
+
+        # The card the operator was looking at said one pass.
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="accept", passes=1)
+        assert (status, reason) == (
+            "rejected", "the survey is at pass 2, not pass 1 — look, then act")
+        assert session.state.study["locked_dwell_s"] is None
+
+        _cmd_id, status, _reason = session.run(
+            "roi_study_continue", survey_verdict="accept", passes=2)
+        assert status == "done"
+        assert session.state.study["locked_dwell_s"] == 0.002
+
+    def test_a_pass_queued_behind_a_pass_cannot_double_map(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        maps = len(session.calls("acquire_eds"))
+
+        # Both were formed on the same card; only the first is answerable.
+        first = session.run("roi_study_continue", survey_verdict="pass",
+                            passes=1)
+        second = session.run("roi_study_continue", survey_verdict="pass",
+                             passes=1)
+        assert first[1] == "done" and second[1] == "rejected"
+        assert "look, then act" in second[2]
+        assert len(session.state.study["survey_runs"]) == 2
+        assert len(session.calls("acquire_eds")) == maps + 16
+
+    def test_a_displaced_region_is_recentred_before_another_pass(
+        self, module, tmp_path
+    ):
+        from nimbus.companion.attend import ROI_STUDY_STALLED_REASON
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        session.state.study["centred"] = False
+        maps = len(session.calls("acquire_eds"))
+
+        for verdict in ("pass", "accept"):
+            _cmd_id, status, reason = session.run(
+                "roi_study_continue", survey_verdict=verdict, passes=1)
+            assert (status, reason) == ("rejected", ROI_STUDY_STALLED_REASON)
+        assert len(session.calls("acquire_eds")) == maps
+        assert session.state.study["locked_dwell_s"] is None
+
+
+class TestDwellSurveyDwellCeiling:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_the_card_says_how_many_passes_can_still_be_locked(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **dict(SURVEY, survey_dwell_s=25.0))
+        session.run("roi_study_continue")
+
+        parked = _roi_states(session.view)[-1]
+        assert parked["max_passes"] == 2
+        assert parked["next_dwell_s"] == 50.0
+
+    def test_accepting_past_the_map_ceiling_is_refused(self, module, tmp_path):
+        from nimbus.companion.control import EDS_MAP_DWELL_RANGE
+
+        _low, high = EDS_MAP_DWELL_RANGE
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **dict(SURVEY, survey_dwell_s=25.0))
+        session.run("roi_study_continue")
+        session.run("roi_study_continue", survey_verdict="pass", passes=1)
+        # Two passes still lock; the third puts 75 s/px past the ceiling.
+        session.run("roi_study_continue", survey_verdict="pass", passes=2)
+        assert len(session.state.study["survey_runs"]) == 3
+
+        _cmd_id, status, reason = session.run(
+            "roi_study_continue", survey_verdict="accept", passes=3)
+        assert status == "rejected"
+        assert f"{float(high):g} s/px a map may be asked for" in reason
+        assert "at most 2 passes" in reason
+        assert session.state.study["locked_dwell_s"] is None
+        assert session.state.study["phase"] == "dwell_survey"
+
+    def test_a_locked_dwell_is_one_a_map_would_accept(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **dict(SURVEY, survey_dwell_s=25.0))
+        session.run("roi_study_continue")
+        session.run("roi_study_continue", survey_verdict="pass", passes=1)
+        session.run("roi_study_continue", survey_verdict="accept", passes=2)
+
+        locked = session.state.study["eds_dwell_s"]
+        assert locked == 50.0
+        assert validate_params(
+            "eds_map",
+            {"x0_px": 0.0, "y0_px": 0.0, "x1_px": 8.0, "y1_px": 8.0,
+             "eds_dwell_s": locked},
+        ) is None
+
+
+class TestDwellSurveyLiveViewAndSkip:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_failed_pass_hands_back_a_live_screen(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.scope.raises_on = "acquire_eds"
+        session.run("roi_study_continue")
+
+        assert session.state.study["phase"] == "dwell_survey"
+        assert session.state.live is True
+        assert session.state.blanked is False
+
+    def test_a_good_pass_hands_back_a_live_screen(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+
+        assert session.state.live is True
+        assert session.state.blanked is False
+
+    def test_skipping_drops_region_ones_survey_era_dwell(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        # The confirm that opened the survey carried a dwell of its own.
+        session.run("roi_study_continue", eds_dwell_s=0.05)
+        assert session.state.study["effective"][0]["eds_dwell_s"] == 0.05
+
+        session.run("roi_study_skip")
+        assert session.state.study["effective"][0]["eds_dwell_s"] == 0.005
+
+        session.run("roi_study_continue")
+        done = _roi_states(session.view)[-1]
+        assert done["eds_dwell_s"] == 0.005
+        # One cheap survey pass, then both regions at the wizard dwell.
+        assert _eds_dwells(session) == [0.001, 0.005]
+
+    def test_a_per_region_dwell_after_the_skip_is_still_honoured(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **SURVEY)
+        session.run("roi_study_continue")
+        session.run("roi_study_skip")
+        session.run("roi_study_continue", eds_dwell_s=0.05)
+
+        done = _roi_states(session.view)[-1]
+        assert done["status"] == "done" and done["eds_dwell_s"] == 0.005
+        # The survey pass, region 1 at the wizard dwell, region 2 at its own.
+        assert _eds_dwells(session) == [0.001, 0.005, 0.05]
