@@ -369,6 +369,100 @@ def test_without_on_ready_the_beam_is_never_touched():
     assert [e for e in m.events if e[0] in ("blank", "unblank")] == []
 
 
+# --- taught defocus feed-forward -----------------------------------------
+
+
+def _focus_model() -> RecenterModel:
+    return RecenterModel(samples=[
+        RecenterSample(alpha_rad=np.deg2rad(a), x_m=0.0, y_m=0.0, defocus_m=df)
+        for a, df in ((-60, -100e-9), (-40, -60e-9), (-20, -20e-9))
+    ])
+
+
+def _three_tilts(m, **kwargs):
+    params = dict(sample_id=SAMPLE, tilt_steps_rad=[0.0] + [np.deg2rad(10)] * 2,
+                  dwell=1e-6, shape=(64, 64), autofocus=False,
+                  use_live_scan=False, settle_seconds=0.0,
+                  start_at_taught=False)
+    params.update(kwargs)
+    return run_tracked_tilt_series(m, **params)
+
+
+def _af_centers(m, **kwargs):
+    import nimbus.experiments.tomography.tracked_tilt_series as mod
+
+    real = mod.autofocus_variance
+    centers: list = []
+
+    def spy(microscope, **kw):
+        centers.append(kw.get("center_defocus"))
+        return real(microscope, **kw)
+
+    mod.autofocus_variance = spy
+    try:
+        res = _three_tilts(m, autofocus=True,
+                           af_kwargs=dict(coarse_half_range=40e-9,
+                                          coarse_step=20e-9, fine_step=None),
+                           **kwargs)
+    finally:
+        mod.autofocus_variance = real
+    return centers, res
+
+
+def test_a_taught_series_sets_the_interpolated_defocus_at_every_tilt():
+    """The taught anchors are sparse and the series is not: between them the
+    focus is the straight line the teach pass drew."""
+    m = _OrderScope()
+    res = _three_tilts(m, model=_focus_model())
+
+    assert [e[1] for e in m.events if e[0] == "defocus"] == pytest.approx(
+        [-100e-9, -80e-9, -60e-9])
+    assert [e[0] for e in m.events if e[0] in ("defocus", "acquire")] == [
+        "defocus", "acquire"] * 3
+    assert [a.defocus_m for a in res.acquisitions] == pytest.approx(
+        [-100e-9, -80e-9, -60e-9])
+
+
+def test_a_series_without_a_model_leaves_the_focus_alone():
+    m = _OrderScope()
+    res = _three_tilts(m, model=None)
+
+    assert [e for e in m.events if e[0] == "defocus"] == []
+    assert [a.defocus_m for a in res.acquisitions] == [None, None, None]
+
+
+def test_a_model_taught_without_focus_leaves_the_focus_alone():
+    """``record_focus`` off teaches positions only — the series must not
+    invent a focus for them."""
+    m = _OrderScope()
+    res = _three_tilts(m, model=_flat_model(0.0))
+
+    assert [e for e in m.events if e[0] == "defocus"] == []
+    assert [a.defocus_m for a in res.acquisitions] == [None, None, None]
+
+
+def test_autofocus_searches_from_the_taught_defocus():
+    """The search is centred on the taught focus, not on wherever the lens
+    drifted to — and the lens is put there before the first probe."""
+    m = _OrderScope()
+    m.df = 400e-9
+    centers, _res = _af_centers(m, model=_focus_model())
+
+    assert centers == pytest.approx([-100e-9, -80e-9, -60e-9])
+    assert m.events[0] == ("defocus", -100e-9)
+
+
+def test_autofocus_without_a_model_still_centres_on_the_running_focus():
+    """No model, no change: the first search reads the lens (``None``) and
+    every later one is centred on what the last search found."""
+    m = _OrderScope()
+    centers, res = _af_centers(m, model=None)
+
+    assert centers[0] is None
+    assert centers[1:] == pytest.approx(
+        [a.defocus_m for a in res.acquisitions[:2]])
+
+
 def test_absolute_targets_land_the_series_on_the_targets():
     m = _SynthScope()
     m.alpha = np.deg2rad(-13.7)
@@ -483,13 +577,28 @@ def test_teach_pass_correlates_at_the_alignment_dwell():
     assert set(m.dwells) == {4e-6, 5e-7}
 
 
-def test_teach_pass_without_autofocus_records_no_defocus():
+def test_teach_pass_without_autofocus_records_the_focus_it_found():
+    """Teach-time autofocus decides whether the pass *changes* the focus, not
+    whether the model learns it: what the lens actually held at the anchor is
+    what the series feeds forward."""
     m = _centered_scope(_RecordingScope)
+    m.df = -123e-9
     model, res = run_teach_pass(
         m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40),
         dwell=1e-6, shape=(64, 64), settle_seconds=0.0, autofocus=False,
     )
     assert set(m.dwells) == {1e-6}
+    assert all(s.defocus_m == -123e-9 for s in model.samples)
+    assert all(a["defocus_m"] == -123e-9 for a in res.anchors)
+
+
+def test_a_scope_without_focus_control_teaches_no_defocus():
+    m = _NoFocusScope()
+    assert not isinstance(m, FocusControl)
+    model, res = run_teach_pass(
+        m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40),
+        dwell=1e-6, shape=(64, 64), settle_seconds=0.0, autofocus=False,
+    )
     assert all(s.defocus_m is None for s in model.samples)
     assert all(a["defocus_m"] is None for a in res.anchors)
 
@@ -782,6 +891,26 @@ def test_a_nudge_moves_the_focus_and_shows_the_operator_the_new_frame():
     assert np.isclose(m.df, start_df + 12e-9)
     assert res.anchors[0]["review_attempts"] == 2
     assert np.isclose(res.anchors[0]["review_defocus_delta_m"], 12e-9)
+
+
+def test_nudges_reach_the_model_with_teach_time_autofocus_off():
+    """The operator's nudge is the taught focus. Without teach-time autofocus
+    there is no running estimate to fold it into, so the anchor is recorded
+    from the lens itself."""
+    m = _centered_scope(_BlankableScope)
+    m.df = -40e-9
+
+    def review(ar):
+        return ("accept",) if ar.attempt == 3 else ("nudge", -15e-9)
+
+    model, res = _review_teach(m, review, teach_alphas_rad=_teach_alphas(-60, -40),
+                               autofocus=False)
+
+    assert np.isclose(m.df, -40e-9 - 4 * 15e-9)
+    assert [s.defocus_m for s in model.samples] == pytest.approx(
+        [-70e-9, -100e-9])
+    assert [a["defocus_m"] for a in res.anchors] == pytest.approx(
+        [-70e-9, -100e-9])
 
 
 def test_a_nudge_on_a_scope_without_focus_control_names_what_is_missing():

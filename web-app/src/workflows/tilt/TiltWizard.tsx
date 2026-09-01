@@ -335,7 +335,9 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
                 {
                   value: 'off',
                   label: 'Off',
-                  description: 'Focus is left alone. Pair it with the taught defocus from the teach pass.',
+                  description: predict
+                    ? 'Nothing searches for focus. The taught defocus is set at every tilt on its own.'
+                    : 'Focus is left alone — with no teach pass, nothing sets it between tilts.',
                 },
               ]}
             />
@@ -399,8 +401,20 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
           {afMethod === 'off' && (
             <SettingsGroup title="Search">
               <SettingsNote>
-                Nothing refocuses between tilts. Pair this with the taught defocus so the series starts from a focus
-                that was set by hand.
+                {predict
+                  ? 'Nothing refocuses between tilts. The taught defocus is applied at every tilt instead, ' +
+                    'linearly interpolated between the anchors, so the series holds the focus the teach pass ' +
+                    'recorded.'
+                  : 'Nothing refocuses between tilts, and with no teach pass there is no taught defocus to ' +
+                    'apply either: the series runs at whatever focus it starts from.'}
+              </SettingsNote>
+            </SettingsGroup>
+          )}
+          {afMethod !== 'off' && predict && (
+            <SettingsGroup title="Taught focus">
+              <SettingsNote>
+                The interpolated taught defocus is applied first and is where the search starts, so a drifted lens
+                never becomes the centre of the sweep.
               </SettingsNote>
             </SettingsGroup>
           )}

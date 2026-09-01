@@ -3272,6 +3272,7 @@ class TeachScope(TiltScope):
         return self.df
 
     def set_defocus(self, df_m) -> float:
+        self._record("set_defocus", df_m=df_m)
         self.df = float(df_m)
         return self.df
 
@@ -3845,7 +3846,7 @@ class TestTeachReviewCommand:
         assert [(s["i"], s["attempt"]) for s in awaiting] == [
             (1, 1), (1, 2), (2, 1), (3, 1)]
         assert state.teach is not None and state.teach["n_anchors"] == 3
-        assert state.teach["model"].samples[0].defocus_m is None
+        assert state.teach["model"].samples[0].defocus_m == pytest.approx(1.2e-7)
 
     def test_a_retake_reacquires_the_anchor_frame(
         self, fast_pause, instant_settle, tmp_path
@@ -4188,6 +4189,27 @@ class TestTeachThenTrack:
         assert first_xy < names.index("acquire_haadf")
         assert round(scope.calls[first_xy][1]["dx"] * 1e9) == pytest.approx(
             -200, abs=5)
+
+    def test_a_taught_model_sets_the_interpolated_defocus_at_every_tilt(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+        for sample, df in zip(state.teach["model"].samples,
+                              (-100e-9, -50e-9, 0.0)):
+            sample.defocus_m = df
+
+        scope.alpha = 0.0
+        scope.calls.clear()
+        _track_command(fast_pause, scope, view, link, tmp_path,
+                       dict(SERIES, alpha_step_deg=1.0, use_teach=True),
+                       state=state, sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[-1][:2] == ("cmd_2", "done")
+        assert [kw["df_m"] for name, kw in scope.calls
+                if name == "set_defocus"] == pytest.approx(
+            [-100e-9, -100e-9, -75e-9, -50e-9, -25e-9, 0.0])
 
     def test_a_plain_series_never_feeds_forward(
         self, fast_pause, instant_settle, tmp_path

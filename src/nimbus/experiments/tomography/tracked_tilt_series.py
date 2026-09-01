@@ -10,10 +10,13 @@ experiment splits the labour the way the SSTEM-tomography field converged on:
     (and, optionally, focus) vs tilt → a per-axis interpolated model.
   * **Tracked run** (:func:`run_tracked_tilt_series`) — at each tilt: tilt, then
     **coarse feed-forward** the stage toward the taught position (best-effort;
-    the stage is unreliable but this gets us close), then measure the residual by
-    adjacent-frame cross-correlation and null it with **beam shift** — the
-    backlash-free fine corrector (calibrated 2x2, see :mod:`nimbus.workflows.beam_shift`).
-    A two-stage variance **autofocus** runs every tilt.
+    the stage is unreliable but this gets us close), then set the **taught
+    defocus** (linearly interpolated between anchors — applied as-is with
+    autofocus off, and as the search centre with it on), then measure the
+    residual by adjacent-frame cross-correlation and null it with **beam
+    shift** — the backlash-free fine corrector (calibrated 2x2, see
+    :mod:`nimbus.workflows.beam_shift`). A two-stage variance **autofocus**
+    runs every tilt when enabled.
 
 Beam shift is logged per frame so reconstruction can account for it. When the
 accumulated beam shift approaches the operator-set range limit the loop warns
@@ -244,18 +247,21 @@ def run_tracked_tilt_series(
     """Tracked tilt series: stage feed-forward + beam-shift residual + autofocus.
 
     Per tilt: tilt the stage; optionally feed-forward the stage toward the
-    taught position (``model``); run two-stage variance autofocus
-    (``autofocus``); measure the residual vs the previous frame and null it with
-    beam shift (``calibration``), up to ``residual_iters`` times or until below
-    ``residual_tol_m``; acquire + save the final frame with full bookkeeping.
+    taught position (``model``); set the defocus the model interpolates for
+    this tilt; run two-stage variance autofocus (``autofocus``) centered on
+    that taught defocus; measure the residual vs the previous frame and null it
+    with beam shift (``calibration``), up to ``residual_iters`` times or until
+    below ``residual_tol_m``; acquire + save the final frame with full
+    bookkeeping.
 
     Degrades gracefully: without ``calibration`` no beam-shift correction is
-    applied; without ``model`` no feed-forward; ``autofocus=True`` requires a
-    ``FocusControl`` microscope (refused up front in ``_require``, like
-    ``use_live_scan``); without ``autofocus`` focus is
-    left alone. ``align_dwell`` (default = ``dwell``) sets the dwell for the
-    residual-measurement frames — lower it to save dose. Warns when the beam
-    shift magnitude (in image metres, via the calibration) exceeds
+    applied; without ``model`` no feed-forward and no taught defocus (autofocus
+    then centres on the current defocus, as before); ``autofocus=True``
+    requires a ``FocusControl`` microscope (refused up front in ``_require``,
+    like ``use_live_scan``); with neither ``autofocus`` nor a model carrying
+    focus, focus is left alone. ``align_dwell`` (default = ``dwell``) sets the
+    dwell for the residual-measurement frames — lower it to save dose. Warns
+    when the beam shift magnitude (in image metres, via the calibration) exceeds
     ``beam_shift_warn_m`` — time for a manual stage re-center.
 
     ``should_stop`` is consulted before each tilt — never mid-correction —
@@ -413,12 +419,18 @@ def run_tracked_tilt_series(
                 if use_live_scan:
                     microscope.stop_live_scan()
 
-                # --- autofocus every tilt (centered on taught / running focus) -------
+                # --- taught defocus feed-forward -------------------------------------
+                taught_df: Optional[float] = None
+                if model is not None and isinstance(microscope, FocusControl):
+                    taught_df = model.predict_defocus(cum_alpha)
+                    if taught_df is not None:
+                        microscope.set_defocus(float(taught_df))
+                        running_df = float(taught_df)
+
+                # --- autofocus every tilt (searching from the taught focus) ----------
                 af_result: Optional[AutofocusResult] = None
                 if autofocus:
-                    center_df = None
-                    if model is not None:
-                        center_df = model.predict_defocus(cum_alpha)
+                    center_df = taught_df
                     if center_df is None:
                         center_df = running_df
                     af_result = autofocus_variance(
@@ -714,8 +726,11 @@ def run_teach_pass(
     The automated teach pass: at each anchor tilt, settle, optionally focus
     (at ``af_dwell`` — the focusing dwell is the operator's own number,
     separate from the acquisition ``dwell``; recentring frames run at
-    ``align_dwell``, defaulting to ``dwell``, same chain as the series),
-    recenter the stage against the
+    ``align_dwell``, defaulting to ``dwell``, same chain as the series).
+    Whatever set the focus — teach-time autofocus, a review nudge or
+    refocus, or the operator's own hand — the anchor records the lens's
+    ACTUAL defocus at accept time, so the model replays what was seen, not
+    an estimate. Then recenter the stage against the
     previous anchor frame, and only then acquire the anchor frame — so every
     anchor is taught in its recentered state and error does not compound. A
     measured shift past ``correlation_max_m`` (default: a quarter of the
@@ -868,6 +883,12 @@ def run_teach_pass(
                         if sink is not None and hasattr(sink, "mark_incomplete"):
                             sink.mark_incomplete()
                         break
+
+                if isinstance(microscope, FocusControl):
+                    try:
+                        running_df = float(microscope.get_defocus())
+                    except Exception:  # noqa: BLE001 — focus read optional
+                        pass
 
                 pos = microscope.get_stage_position()
                 run.log.step(i, alpha_rad=float(pos.alpha))
