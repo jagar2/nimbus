@@ -169,6 +169,8 @@ export const COMMAND_RING_CAP = 200;
 
 export type ConsoleTab = 'live' | 'workflows' | 'review';
 
+export type WorkflowKey = 'tilt' | 'point' | 'roi';
+
 export interface DiskStatus {
   path: string;
   freeBytes: number;
@@ -262,6 +264,12 @@ export interface AppState {
   canMove: boolean;
 
   tab: ConsoleTab;
+  /**
+   * One fact on purpose: which workflow is selected AND whether its wizard is
+   * open (null = the hub). Add a second "wizard open" flag and the two will
+   * eventually disagree about what the operator is looking at.
+   */
+  wf: WorkflowKey | null;
   sampleId: string | null;
   disk: DiskStatus | null;
 }
@@ -290,6 +298,7 @@ const INITIAL: AppState = {
   canAcquire: false,
   canMove: false,
   tab: 'live',
+  wf: null,
   sampleId: null,
   disk: null,
 };
@@ -568,6 +577,15 @@ export function setKernelAttached(attached: boolean): void {
 export function setTab(tab: ConsoleTab): void {
   if (tab === state.tab) return;
   set({ tab });
+}
+
+export function setWorkflow(wf: WorkflowKey | null): void {
+  if (wf === state.wf) return;
+  set({ wf });
+}
+
+export function openWorkflow(wf: WorkflowKey): void {
+  set({ wf, tab: 'workflows' });
 }
 
 export function setSampleId(sampleId: string | null): void {

@@ -226,7 +226,9 @@ let state: TomoState = {
 
 const listeners = new Set<() => void>();
 
-const tomoStore = {
+// Exported solely for non-React observers (the session run log); components
+// keep going through useTomo().
+export const tomoStore = {
   get(): TomoState {
     return state;
   },

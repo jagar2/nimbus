@@ -1,4 +1,5 @@
 import AcquirePanel from '../live/AcquirePanel';
+import WorkflowsHub from '../workflows/WorkflowsHub';
 import Viewport from '../viewport/Viewport';
 import { tabId, tabPanelId } from './TitleBar';
 import type { ConsoleTab } from '../store';
@@ -54,12 +55,15 @@ function Placeholder({ tab, title, lede, note }: PlaceholderProps) {
 
 export function WorkflowsTab() {
   return (
-    <Placeholder
-      tab="workflows"
-      title="Workflows"
-      lede="Tilt series, point EDS spectra and multi-ROI 2D EDS maps, each set up on its own page."
-      note="The hub, the wizards and the running view arrive with the workflow milestones. Until then, run workflows from the notebook — the pen chip above shows when one is holding the scope."
-    />
+    <div
+      className="workflows-tab"
+      role="tabpanel"
+      id={tabPanelId('workflows')}
+      aria-labelledby={tabId('workflows')}
+      tabIndex={0}
+    >
+      <WorkflowsHub />
+    </div>
   );
 }
 

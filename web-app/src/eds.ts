@@ -343,7 +343,9 @@ let blobSeq = 0;
 
 const listeners = new Set<() => void>();
 
-const edsStore = {
+// Exported solely for non-React observers (the session run log); components
+// keep going through useEds().
+export const edsStore = {
   get(): EdsState {
     return state;
   },

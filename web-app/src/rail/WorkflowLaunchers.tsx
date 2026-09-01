@@ -1,35 +1,33 @@
-import type { ReactElement } from 'react';
-import { setTab } from '../store';
-import { ChevronRightIcon, GridIcon, SpectrumIcon, TiltIcon } from '../icons';
-import type { IconProps } from '../icons';
+import { openWorkflow, useAppSelector } from '../store';
+import { ChevronRightIcon } from '../icons';
+import { WORKFLOWS } from '../workflows/catalog';
 import './rail.css';
 
-interface Launcher {
-  id: string;
-  name: string;
-  sub: string;
-  Icon: (props: IconProps) => ReactElement;
-}
-
-const LAUNCHERS: Launcher[] = [
-  { id: 'tilt', name: 'Tilt series', sub: 'tracked · teach and correct', Icon: TiltIcon },
-  { id: 'point', name: 'Point EDS', sub: 'detect or pick points', Icon: SpectrumIcon },
-  { id: 'multi', name: 'Multi-ROI maps', sub: 'detect or pick points', Icon: GridIcon },
-];
-
 export default function WorkflowLaunchers() {
+  const wf = useAppSelector((s) => s.wf);
+  const tab = useAppSelector((s) => s.tab);
+
   return (
     <>
-      {LAUNCHERS.map(({ id, name, sub, Icon }) => (
-        <button key={id} type="button" className="launcher" onClick={() => setTab('workflows')}>
-          <Icon size={18} />
-          <span className="launcher__text">
-            <span className="launcher__name">{name}</span>
-            <span className="launcher__sub">{sub}</span>
-          </span>
-          <ChevronRightIcon size={15} className="launcher__chev" />
-        </button>
-      ))}
+      {WORKFLOWS.map(({ key, short, sub, Icon }) => {
+        const on = tab === 'workflows' && wf === key;
+        return (
+          <button
+            key={key}
+            type="button"
+            className={on ? 'launcher launcher--current' : 'launcher'}
+            aria-current={on ? 'true' : undefined}
+            onClick={() => openWorkflow(key)}
+          >
+            <Icon size={18} />
+            <span className="launcher__text">
+              <span className="launcher__name">{short}</span>
+              <span className="launcher__sub">{sub}</span>
+            </span>
+            <ChevronRightIcon size={15} className="launcher__chev" />
+          </button>
+        );
+      })}
     </>
   );
 }
