@@ -488,6 +488,15 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
         if bad is not None:
             return bad
     if kind == "detect_blobs":
+        # Strict bool for the same reason as `on`: a coerced truthy string
+        # would silently spend a frame of dose the caller asked to avoid.
+        if "reuse_frame" in params and not isinstance(
+            params["reuse_frame"], bool
+        ):
+            return (
+                f"reuse_frame must be true or false, got "
+                f"{params['reuse_frame']!r}"
+            )
         for field, (low, high) in (
             ("min_sigma", BLOB_MIN_SIGMA_RANGE),
             ("max_sigma", BLOB_MAX_SIGMA_RANGE),

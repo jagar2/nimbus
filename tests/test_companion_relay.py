@@ -4357,6 +4357,62 @@ class TestDetectBlobs:
         assert state.frame.image.shape == BLOB_SHAPE
         assert state.live is False
 
+    def test_reuse_detects_on_the_held_frame_without_acquiring(self, fast_pause):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        held = HAADFFrame(
+            image=_blob_image(), pixel_size_m=1e-9, unit="m",
+        )
+        _blob_command(
+            fast_pause, scope, view, link, None, {"reuse_frame": True},
+            frame=held,
+        )
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "done")
+        assert reason.startswith("3 candidates")
+        assert fast_pause.REUSED_FRAME_REASON in reason
+        assert [name for name, _kw in scope.calls] == []
+        assert view.frames == []
+
+        blobs = [s for s in view.states if s["kind"] == "blobs"][-1]
+        assert blobs["status"] == "done"
+        assert blobs["n"] == 3 and blobs["found"] == 3
+        found = sorted(zip(blobs["y_px"], blobs["x_px"]))
+        assert found == sorted((float(y), float(x)) for y, x in BLOB_SPOTS)
+
+    def test_reuse_refuses_when_no_frame_is_held(self, fast_pause):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        _blob_command(
+            fast_pause, scope, view, link, None, {"reuse_frame": True},
+        )
+
+        cmd_id, status, reason = link.results[0]
+        assert (cmd_id, status) == ("cmd_1", "rejected")
+        assert reason == fast_pause.NO_FRAME_TO_DETECT_REASON
+        assert [name for name, _kw in scope.calls] == []
+        assert view.states == [] and view.frames == []
+
+    def test_the_default_still_acquires_a_fresh_frame(self, fast_pause):
+        scope, view, link = BlobScope(), _View(), StubRelay()
+        held = HAADFFrame(
+            image=_blob_image(), pixel_size_m=1e-9, unit="m",
+        )
+        _blob_command(
+            fast_pause, scope, view, link, None, {"reuse_frame": False},
+            frame=held,
+        )
+
+        assert link.results[0][1] == "done"
+        assert "acquire_haadf" in [name for name, _kw in scope.calls]
+        assert [title for _f, title in view.frames] == [
+            "attend · acquired on request"]
+
+    def test_reuse_frame_must_be_a_bool(self):
+        assert validate_params("detect_blobs", {"reuse_frame": True}) is None
+        assert validate_params("detect_blobs", {"reuse_frame": False}) is None
+        reason = validate_params("detect_blobs", {"reuse_frame": "yes"})
+        assert reason == "reuse_frame must be true or false, got 'yes'"
+
 
 STUDY_POINTS = {"x_px": [20.0, 4.0, 12.0], "y_px": [4.0, 20.0, 8.0]}
 

@@ -163,6 +163,16 @@ BLOB_ANALYSIS_ABSENT_REASON = (
     "Install them with: pip install 'nimbus[analysis]'"
 )
 
+# Reuse mode has nothing to aim detection at before the first acquisition —
+# refusing beats silently acquiring the frame the caller asked us not to.
+NO_FRAME_TO_DETECT_REASON = (
+    "no frame to detect on — acquire one first"
+)
+
+# Fills the report slot the acquire path uses for its archive note, so the
+# operator can read from the audit row alone that no dose was spent.
+REUSED_FRAME_REASON = "on the frame already held — nothing acquired"
+
 BLOB_NUM_SIGMA = 10
 BLOB_OVERLAP = 0.5
 
@@ -1175,7 +1185,8 @@ def _dispatch(
             return "rejected", "this microscope client cannot acquire a frame"
         return _detect_blobs_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
-            caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+            caps=caps, state=state, frame=frame, sample_id=sample_id,
+            data_root=data_root,
         )
     elif kind == "point_study":
         if not caps.get("point_study"):
@@ -1577,16 +1588,20 @@ def _detect_blobs_on_request(
     offset: tuple[float, float],
     caps: dict[str, bool],
     state: "_LoopState",
+    frame: Any = None,
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
 ) -> tuple[str, Optional[str]]:
-    """Acquire a fresh frame and publish the particles found on it.
+    """Publish the particles found on a frame — fresh or already held.
 
     Detection only — the beam does nothing beyond the frame itself, and the
     candidates go to the browser as a ``blobs`` state for the operator to
-    confirm or prune before any ``point_study`` fires. The frame is acquired
-    through the same path as ``acquire_frame`` and published, so what the
-    operator confirms on is literally what detection saw.
+    confirm or prune before any ``point_study`` fires. By default the frame
+    is acquired through the same path as ``acquire_frame`` and published;
+    with ``reuse_frame`` the held frame is analysed with zero acquisitions,
+    so a parameter tweak costs no dose. Either way, what the operator
+    confirms on is literally what detection saw — the held frame is the one
+    already on their screen.
     """
     min_sigma = params.get("min_sigma")
     min_sigma = (
@@ -1601,10 +1616,15 @@ def _detect_blobs_on_request(
         DEFAULT_BLOB_THRESHOLD if threshold is None else float(threshold)
     )
 
-    frame, archived = _acquire_on_request(
-        microscope, view, params, dwell=dwell, shape=shape, offset=offset,
-        caps=caps, state=state, sample_id=sample_id, data_root=data_root,
-    )
+    if params.get("reuse_frame", False):
+        if frame is None:
+            return "rejected", NO_FRAME_TO_DETECT_REASON
+        archived = REUSED_FRAME_REASON
+    else:
+        frame, archived = _acquire_on_request(
+            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+            caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+        )
 
     blobs = _log_blobs(
         frame, min_sigma=min_sigma, max_sigma=max_sigma, threshold=threshold
