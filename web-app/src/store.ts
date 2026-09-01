@@ -412,15 +412,59 @@ function estimateFps(arrivedAt: number): number | null {
   return intervals / span;
 }
 
+/**
+ * The socket's state — and, for anything but `open`, the invalidation that
+ * travels with it.
+ *
+ * Every fact the companion was maintaining for us — who holds the pen, what the
+ * scope can do, whether a kernel is listening, whether the publisher is up — is
+ * unverifiable the moment the socket is not open, and a remembered `true` is far
+ * more dangerous than an admitted unknown: it would leave the controls live for
+ * a tab that may have lost the pen while it was away. So the drop is part of the
+ * transition rather than a second call the caller has to remember: there is no
+ * reachable state in which the connection is not open and the control facts
+ * survive it. `synced` is cleared with them, and the reconnect burst rebuilds
+ * the lot. The last *frame* stays on screen: it is labelled with its own age and
+ * ages into staleness on its own.
+ */
 export function setConnection(connection: AppState['connection']): void {
-  if (connection !== 'open') {
-    // A dropped socket invalidates the rate estimate; the last frame stays
-    // visible and ages normally, but we must not claim a live frame rate.
-    arrivals = [];
-    set({ connection, fps: null });
+  if (connection === 'open') {
+    set({ connection });
     return;
   }
-  set({ connection });
+  penRev = null;
+  penWsSeen = false;
+  // A dropped socket invalidates the rate estimate; the last frame stays
+  // visible and ages normally, but we must not claim a live frame rate.
+  arrivals = [];
+  set({
+    connection,
+    fps: null,
+    publisher: 'unknown',
+    pen: null,
+    penSyncPending: false,
+    synced: false,
+    capabilities: {},
+    dose: { autoStopInSec: null, beamOn: false },
+    busy: null,
+    kernelAttached: false,
+    // Whether the scope is scanning is a fact only the companion can vouch for,
+    // and a remembered `false` would keep telling the operator the beam is
+    // blanked while nothing is watching it.
+    live: null,
+    // We can no longer be told how a restore ended, so stop implying we are
+    // watching one. The bookmark *list* survives — it is persisted data the
+    // companion owns, not control state, and blanking it would only flash an
+    // empty library at the operator on every blip. Whether this companion
+    // *serves* the library does not survive: the answer belongs to the
+    // connection that gave it, the next sync re-probes, and until it answers
+    // "we have not asked" is the honest value.
+    restoring: {},
+    bookmarksSupported: null,
+    // Disk space is the companion's fact; a remembered value would count down
+    // confidence we no longer have.
+    disk: null,
+  });
 }
 
 export function setPublisher(publisher: AppState['publisher']): void {
@@ -450,19 +494,52 @@ export function setStage(stage: Stage, ts: number): void {
  * when the *level* changes, so it samples slower and emits nothing while the
  * level holds. Otherwise every panel in the app would re-render four times a
  * second for a value that changes twice a minute.
+ *
+ * It runs whenever there is a frame to age, and stops when there is not —
+ * rather than for the lifetime of the module, which in tests and hot reloads is
+ * a timer outliving the page it was started for. Deliberately *not* also gated
+ * on having subscribers: a consumer reads its snapshot before it subscribes, so
+ * a ticker that waited for the first listener would hand that first render the
+ * level it had frozen at. The level this samples gates movement, and 4 Hz on an
+ * open console is not a price worth paying to be briefly wrong about it.
  */
 const STALENESS_TICK_MS = 250;
 let stalenessTimer: ReturnType<typeof setInterval> | null = null;
 
+function stalenessTickerWanted(): boolean {
+  return state.frame !== null;
+}
+
+function tickStaleness(): void {
+  const frame = state.frame;
+  if (!frame) return;
+  const age = Math.max(0, Date.now() / 1000 - frame.meta.localArrivedAt);
+  const level = levelForAge(age);
+  if (level !== state.staleness) set({ staleness: level });
+}
+
+function stopStalenessTicker(): void {
+  if (stalenessTimer === null) return;
+  clearInterval(stalenessTimer);
+  stalenessTimer = null;
+}
+
 function startStalenessTicker(): void {
-  if (stalenessTimer !== null) return;
+  if (stalenessTimer !== null || !stalenessTickerWanted()) return;
+  tickStaleness();
   stalenessTimer = setInterval(() => {
-    const frame = state.frame;
-    if (!frame) return;
-    const age = Math.max(0, Date.now() / 1000 - frame.meta.localArrivedAt);
-    const level = levelForAge(age);
-    if (level !== state.staleness) set({ staleness: level });
+    if (!stalenessTickerWanted()) {
+      stopStalenessTicker();
+      return;
+    }
+    tickStaleness();
   }, STALENESS_TICK_MS);
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    stopStalenessTicker();
+  });
 }
 
 /* ------------------------------------------------------- command relay --- */
@@ -509,44 +586,6 @@ export function applyPenFromRest(pen: Pen | null, rev?: number): void {
     return;
   }
   applyPen(pen, rev);
-}
-
-/**
- * The socket dropped.
- *
- * Every fact the companion was maintaining for us — who holds the pen, what the
- * scope can do, whether a kernel is listening — is now unverifiable, and a
- * remembered `true` is far more dangerous than an admitted unknown: it would
- * leave the controls live for a tab that may have lost the pen while it was
- * away. Drop the lot, clear `synced`, and let the reconnect burst rebuild it.
- * The last *frame* stays on screen: it is labelled with its own age and ages
- * into staleness on its own.
- */
-export function resetForDisconnect(): void {
-  penRev = null;
-  penWsSeen = false;
-  set({
-    pen: null,
-    penSyncPending: false,
-    synced: false,
-    capabilities: {},
-    dose: { autoStopInSec: null, beamOn: false },
-    busy: null,
-    kernelAttached: false,
-    // Whether the scope is scanning is a fact only the companion can vouch for,
-    // and a remembered `false` would keep telling the operator the beam is
-    // blanked while nothing is watching it.
-    live: null,
-    // We can no longer be told how a restore ended, so stop implying we are
-    // watching one. The bookmark *list* survives — it is persisted data the
-    // companion owns, not control state, and blanking it would only flash an
-    // empty library at the operator on every blip. `bookmarksSupported` is
-    // re-probed after the next sync, in case the companion came back newer.
-    restoring: {},
-    // Disk space is the companion's fact; a remembered value would count down
-    // confidence we no longer have.
-    disk: null,
-  });
 }
 
 /** We know a transition happened; we cannot say what it produced. */
@@ -649,7 +688,7 @@ export function markRestore(bookmarkId: string, clientRef: string): void {
   // our own POST has returned. If the log already has a terminal row for this
   // ref there is nothing left to wait for, and marking would strand the ring.
   const settled = state.commands.some(
-    (r) => r.clientRef === clientRef && RANK[r.status] === 2,
+    (r) => r.clientRef === clientRef && isTerminal(r.status),
   );
   if (settled) return;
 
@@ -689,6 +728,18 @@ function clearRestoreByRef(clientRef: string): void {
  * burst. A `queued` arriving after `done` must not un-finish a command in the
  * audit trail — a log that walks backwards is worse than no log, because the
  * operator reads it to find out what actually happened.
+ *
+ * The three terminal answers share a rank because none of them precedes
+ * another: ordering *between* them is not a rank question at all, it is a
+ * first-one-wins question, and `upsertCommand` settles it there. Ranking them
+ * against each other would only pick a different arbitrary winner; refusing to
+ * rewrite an outcome we have already shown the operator is the honest rule, and
+ * it is stable however the network reorders the rows.
+ *
+ * First-one-wins is a rule about *reported* outcomes, so it binds only rows the
+ * companion sent. A synthetic row is this tab's own guess at an outcome it was
+ * never told — "outcome unknown" written when a POST came back empty — and the
+ * server's answer is the fact that guess was standing in for. It always wins.
  */
 const RANK: Record<CommandStatus, number> = {
   queued: 0,
@@ -697,6 +748,12 @@ const RANK: Record<CommandStatus, number> = {
   rejected: 2,
   error: 2,
 };
+
+const TERMINAL_RANK = 2;
+
+function isTerminal(status: CommandStatus): boolean {
+  return RANK[status] === TERMINAL_RANK;
+}
 
 /**
  * Ids evicted from the ring, so a late transition for one of them is dropped
@@ -749,6 +806,8 @@ export function upsertCommand(row: CommandRow): void {
   if (at >= 0) {
     const prev = commands[at];
     if (RANK[row.status] < RANK[prev.status]) return; // never regress
+    // First reported outcome wins; a synthetic one is not a reported outcome.
+    if (row.status !== prev.status && isTerminal(prev.status) && !isLocal(prev)) return;
     // Merge rather than replace: a transition that omits `ms` or `reason` must
     // not erase what an earlier one told us.
     commands[at] = { ...prev, ...row };
@@ -765,7 +824,7 @@ export function upsertCommand(row: CommandRow): void {
   // A restore stops being "in progress" the moment the log has an outcome for
   // it — done, rejected or the local "outcome unknown" row alike. The audit
   // trail, not the card, is where the operator reads *which* of those it was.
-  if (row.clientRef && RANK[row.status] === 2) clearRestoreByRef(row.clientRef);
+  if (row.clientRef && isTerminal(row.status)) clearRestoreByRef(row.clientRef);
 }
 
 /**
@@ -777,7 +836,7 @@ export function upsertCommand(row: CommandRow): void {
  * copy of the truth that could disagree with the log the operator is reading.
  */
 export function commandSettled(clientRef: string): boolean {
-  return state.commands.some((r) => r.clientRef === clientRef && RANK[r.status] === 2);
+  return state.commands.some((r) => r.clientRef === clientRef && isTerminal(r.status));
 }
 
 /** Never collides, even across tabs sharing nothing but a clock. */

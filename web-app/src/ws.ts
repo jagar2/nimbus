@@ -1,6 +1,5 @@
 import {
   applyPenFromWs,
-  resetForDisconnect,
   setBookmarks,
   setBusy,
   setCapabilities,
@@ -14,6 +13,7 @@ import {
   setSampleId,
   setStage,
   setSynced,
+  store,
   upsertCommand,
   type Bookmark,
   type BookmarkProvenance,
@@ -27,6 +27,7 @@ import {
 } from './store';
 import {
   applyRoiStudy,
+  clearRoiWait,
   clearStudyAbort,
   markPointDone,
   pushSpectrum,
@@ -460,6 +461,23 @@ function toRoiMagModes(value: unknown): RoiMagMode[] {
   return out;
 }
 
+/**
+ * May a workflow put a wait on screen right now?
+ *
+ * Kernel liveness and workflow states reach us on different paths — the relay's
+ * polls, watched by the companion's own timeout, versus the publisher stream —
+ * so nothing orders them against each other. A wait that arrives after the
+ * kernel is gone is therefore not evidence the kernel is back; it is a message
+ * that outlived its sender, and adopting it would put Continue and Skip in front
+ * of the operator for a run with nothing left to answer them. A wait may only be
+ * established while somebody is attached to answer it. The reconnect burst is
+ * safe by construction: the companion queues its `kernel` message ahead of the
+ * cached workflow state.
+ */
+function kernelCanAnswer(): boolean {
+  return store.get().kernelAttached;
+}
+
 function handleRoiStudy(m: Record<string, unknown>): void {
   const status = m.status;
   const studyRaw = m.study;
@@ -495,6 +513,7 @@ function handleRoiStudy(m: Record<string, unknown>): void {
     return;
   }
   if (status === 'awaiting') {
+    if (!kernelCanAnswer()) return;
     applyRoiStudy({
       kind: 'awaiting',
       study,
@@ -515,6 +534,7 @@ function handleRoiStudy(m: Record<string, unknown>): void {
     return;
   }
   if (status === 'confirming') {
+    if (!kernelCanAnswer()) return;
     applyRoiStudy({
       kind: 'confirming',
       study,
@@ -605,10 +625,18 @@ function handleTeach(m: Record<string, unknown>): void {
     const n = numberOr(m.n, null);
     const i = numberOr(m.i, null);
     const verdicts = cleanVerdicts(m.verdicts);
-    // An unparseable awaiting clears rather than returns: leaving the
-    // previous wait's card up would offer actionable controls for an anchor
-    // the pass may no longer be on.
-    if (n === null || i === null || n <= 0 || i < 0 || verdicts.length === 0) {
+    // An unparseable awaiting — or one no kernel is left to answer, see
+    // `kernelCanAnswer` — clears rather than returns: leaving the previous
+    // wait's card up would offer actionable controls for an anchor the pass
+    // may no longer be on.
+    if (
+      !kernelCanAnswer() ||
+      n === null ||
+      i === null ||
+      n <= 0 ||
+      i < 0 ||
+      verdicts.length === 0
+    ) {
       clearTeachAwaiting();
       return;
     }
@@ -922,14 +950,14 @@ function open(): void {
     if (stableTimer !== null) clearTimeout(stableTimer);
     if (socket !== ws) return; // a replacement socket already took over
     socket = null;
-    setConnection('closed');
-    setPublisher('unknown');
     // We can no longer be told whether the relay is alive, who holds the pen or
     // what the scope can do, so stop claiming any of it: the reconnect burst
-    // re-establishes the lot. See `resetForDisconnect`.
-    resetForDisconnect();
+    // re-establishes the lot. `setConnection` drops it as part of the
+    // transition, so there is nothing to forget here.
+    setConnection('closed');
     clearTeachAwaiting();
     clearStudyAbort();
+    clearRoiWait();
     scheduleReconnect();
   };
 }

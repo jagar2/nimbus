@@ -563,14 +563,19 @@ export function canRoiNow(): boolean {
 
 /* ----------------------------------------------------------- mode & prefs --- */
 
-export function setMode(mode: EdsMode): void {
+export const ROI_MODE_BUSY =
+  'A map study is running — abort it in Workflows to change what Acquire does.';
+
+/** Null when the mode changed; the refusal to show the operator when it did not. */
+export function setMode(mode: EdsMode): string | null {
   const next: EdsMode = mode === state.mode ? 'off' : mode;
-  if (next !== 'roi' && roiBusy()) return;
+  if (next !== 'roi' && roiBusy()) return ROI_MODE_BUSY;
   if (next === 'off') {
     set({ mode: 'off', drawing: null });
-    return;
+    return null;
   }
   set({ mode: next, expanded: true, drawing: null });
+  return null;
 }
 
 export function setExpanded(expanded: boolean): void {
@@ -1071,16 +1076,19 @@ export function clearStudyAbort(): void {
 // Mirrors the teach card's kernel watch in workflows/run/review.ts: the ws
 // close path clears separately, and this catches the kernel detaching under a
 // socket that stays open.
-let studyKernelWasAttached = store.get().kernelAttached;
-const unwatchStudyKernel = store.subscribe(() => {
+let edsKernelWasAttached = store.get().kernelAttached;
+const unwatchEdsKernel = store.subscribe(() => {
   const attached = store.get().kernelAttached;
-  if (studyKernelWasAttached && !attached) clearStudyAbort();
-  studyKernelWasAttached = attached;
+  if (edsKernelWasAttached && !attached) {
+    clearStudyAbort();
+    clearRoiWait();
+  }
+  edsKernelWasAttached = attached;
 });
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
-    unwatchStudyKernel();
+    unwatchEdsKernel();
   });
 }
 
@@ -1486,6 +1494,41 @@ export function abortRoiStudy(): void {
     });
   });
   void dispatchCommand('abort_workflow', {}, clientRef);
+}
+
+/**
+ * A lost kernel can never answer the point handoff, and never will.
+ *
+ * The card offers Continue and Skip against a step nothing is left to run, so it
+ * comes down rather than sitting there gated. The wait parks back at
+ * `centering` — the phase the loop passes through on its way to the ask — so a
+ * kernel that reattaches and republishes the same `awaiting` is adopted as an
+ * advance rather than dropped as a replay. The study itself is the companion's
+ * to end: the run, its markers and the start handshake are left alone.
+ */
+export function clearRoiWait(): void {
+  const run = state.roiRun;
+  const waiting = run !== null && (run.phase === 'awaiting' || run.phase === 'confirming');
+  if (
+    !waiting &&
+    state.roiAsk === null &&
+    !state.roiActing &&
+    !state.roiAborting &&
+    state.roiSkipping === null
+  ) {
+    return;
+  }
+  cancelRoiActWatch();
+  cancelRoiAbortWatch();
+  set({
+    roiActing: false,
+    roiAborting: false,
+    roiActRef: null,
+    roiAbortRef: null,
+    roiSkipping: null,
+    roiAsk: null,
+    ...(run !== null && waiting ? { roiRun: { ...run, phase: 'centering' as RoiPhase } } : {}),
+  });
 }
 
 function adoptStudy(study: string): boolean {

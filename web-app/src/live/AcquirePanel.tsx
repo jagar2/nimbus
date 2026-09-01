@@ -318,7 +318,9 @@ export default function AcquirePanel() {
             aria-pressed={isImage}
             title="Take a single image with the dwell and scan size below"
             onClick={() => {
-              if (eds.mode !== 'off') setMode('off');
+              if (eds.mode === 'off') return;
+              const refused = setMode('off');
+              if (refused !== null) say(refused);
             }}
           >
             Image
@@ -329,7 +331,9 @@ export default function AcquirePanel() {
             aria-pressed={isMap}
             title="Drag a rectangle on the image, then map it with the EDS detector"
             onClick={() => {
-              if (!isMap) setMode('map');
+              if (isMap) return;
+              const refused = setMode('map');
+              if (refused !== null) say(refused);
             }}
           >
             EDS map
