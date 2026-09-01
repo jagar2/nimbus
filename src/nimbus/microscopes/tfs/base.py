@@ -475,6 +475,7 @@ class TFSMicroscopeBase:
             # measured axis, which is why TFS can fill this and JEOL cannot.
             calibration_source="vendor",
             exposure_s=float(exposure),
+            camera_name=self.DIFFRACTION_CAMERA_NAME,
         )
 
     def get_rotation_center(self) -> dict[str, float]:

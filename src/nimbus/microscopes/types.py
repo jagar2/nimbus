@@ -143,6 +143,13 @@ class DiffractionFrame:
     #: derived one without knowing which vendor wrote the file.
     calibration_source: str | None = None
 
+    #: Which camera produced the pattern, in the instrument's own name for it
+    #: (``TVCAM_B`` on the F200, ``BM-Ceta`` on the Themis). Same argument as
+    #: ``scan_controller`` on a frame: a microscope can carry more than one
+    #: camera, they differ in pixel pitch and sensor size, and an archive that
+    #: does not say which took the pattern cannot be compared with another.
+    camera_name: str | None = None
+
 
 class ScreenPosition(str, Enum):
     UP = "up"

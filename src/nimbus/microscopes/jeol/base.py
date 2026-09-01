@@ -997,6 +997,10 @@ class JEOLMicroscopeBase:
             # to ~17.221 ms rungs, so asking for 200 ms yields 206.656 ms.
             exposure_s=data.get("exposure_s"),
             calibration_source=data.get("calibration_source"),
+            # The server resolves the name — it is per-installation and only
+            # the instrument PC knows it — and it travels with the pattern so
+            # the archive records which camera took it.
+            camera_name=data.get("camera_name"),
         )
 
     def _refuse_unsettable_ed(self, spot_size) -> None:

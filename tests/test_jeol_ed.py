@@ -33,15 +33,18 @@ zmq = pytest.importorskip("zmq", reason="the server module imports pyzmq")
 
 from nimbus.servers.jeol.server import JEOLControl  # noqa: E402
 
-#: As reported by the instrument, with SightX running.
-ATTACHED = [
-    "HAADF",
-    "stem_DF",
-    "Scan External 1",
-    "Scan External 2",
-    "HR Camera1",
-    "bottomCCD",
-]
+#: What ``detectorext.get_attached_detector()` actually answers on the F200.
+#:
+#: **No camera in it, and there never will be.** PyJEM documents the call as
+#: returning "the list of available *ADF1* detectors in TEMCenter" — scan
+#: detectors — while the Detector Service GUI lists the camera kinds TVCAM_B
+#: and DFI_U. That mismatch is the whole reason the selection tests below
+#: assert the opposite of what they did a day ago.
+ATTACHED = ["ADF1", "EXT1", "EXT2"]
+
+#: The camera kind on this instrument, per the Detector Service GUI.
+#: Per-installation, not per model.
+CAMERA = "TVCAM_B"
 
 
 def _settings(exposure_us=103327.87586206899, index=6, width=2048, height=2048):
@@ -103,21 +106,39 @@ class _FakeCamera:
         return self.raw
 
 
-class _FakeDetectorMod:
+class _FakeDetectorExt:
+    """Stands in for ``PyJEM.detectorext``.
+
+    ``Detector(name)`` returns the camera **whatever name is asked for**, and
+    that is faithful: on the instrument ``Detector('TVCAM_B')`` opens even
+    though ``get_attached_detector()`` has never heard of it. Opening is not a
+    test, which is why nothing here pretends it is.
+    """
+
     def __init__(self, camera, names=None):
         self.camera = camera
         self.names = ATTACHED if names is None else names
+        self.opened: list[str] = []
 
     def get_attached_detector(self):
         return list(self.names)
 
     def Detector(self, name):  # noqa: N802 - vendor's capitalisation
+        self.opened.append(name)
         return self.camera
 
 
-def _control(camera, names=None, mode=("DIFF", 4), mag=(1500, "mm", "1500 mm")):
+def _control(
+    camera,
+    names=None,
+    mode=("DIFF", 4),
+    mag=(1500, "mm", "1500 mm"),
+    ed_camera=CAMERA,
+):
     control = JEOLControl.__new__(JEOLControl)
-    control._detector_mod = _FakeDetectorMod(camera, names)
+    ext = _FakeDetectorExt(camera, names)
+    control._detectorext_mod = ext
+    control.ed_camera_name = ed_camera
 
     class _EOS:
         def GetFunctionMode(self):  # noqa: N802
@@ -219,22 +240,107 @@ def test_livestart_precedes_the_snapshot():
 # --- camera selection -----------------------------------------------------
 
 
-def test_the_camera_is_chosen_by_name_from_what_is_attached():
+def test_the_declared_camera_is_opened_though_it_is_not_in_the_attached_list():
+    """The correction, and the single most important test in this file.
+
+    ``get_attached_detector()`` returns ADF1 scan detectors — PyJEM says so —
+    so TVCAM_B is not in it and never will be. An earlier version checked the
+    name against that list and refused when it was missing, which would have
+    rejected every camera on every JEOL while confidently naming SightX as the
+    cause. Opening must not depend on the enumeration.
+    """
     camera = _FakeCamera(raw=np.zeros((2048, 2048), dtype="<u2").tobytes())
     control = _control(camera)
-    _det, name, _mod = control._ed_camera()
-    assert name == "bottomCCD"
+
+    assert CAMERA not in control._detectorext_mod.get_attached_detector()
+
+    _det, name = control._ed_camera()
+    assert name == CAMERA
+    assert control._detectorext_mod.opened == [CAMERA]
 
 
-def test_no_camera_refuses_by_naming_what_is_attached():
-    """A camera missing because SightX is not running looks identical to one
-    that does not exist. The list is the only thing that tells them apart."""
+def test_an_explicit_name_overrides_the_declared_one():
     camera = _FakeCamera()
-    control = _control(camera, names=["HAADF", "stem_DF"])
+    control = _control(camera)
+    _det, name = control._ed_camera("DFI_U")
+    assert name == "DFI_U"
 
-    with pytest.raises(RuntimeError, match="SightX") as excinfo:
-        control._ed_camera()
-    assert "HAADF" in str(excinfo.value), "the refusal must show what WAS there"
+
+def test_an_undeclared_camera_falls_back_to_a_candidate_and_says_so(capsys):
+    """No ``--ed-camera``. The guess is allowed, but it must be audible: the
+    name is per-installation, so a silent default is one that is wrong on the
+    next microscope with nothing to show for it."""
+    camera = _FakeCamera()
+    control = _control(camera, ed_camera=None)
+
+    _det, name = control._ed_camera()
+
+    assert name == "TVCAM_B"
+    assert "no --ed-camera declared" in capsys.readouterr().out
+
+
+def test_the_probe_answers_none_rather_than_false_when_the_camera_will_not_talk():
+    """"Wrong name", "camera off" and "service down" are indistinguishable from
+    here. ``capabilities`` records a raise as None with the reason, and an
+    operator can act on "unknown" in a way they cannot act on a wrong False."""
+
+    class _Silent(_FakeCamera):
+        def get_detectorsetting(self):
+            raise RuntimeError("Detector service did not answer")
+
+    control = _control(_Silent())
+    with pytest.raises(RuntimeError, match="did not answer"):
+        control._probe_ed_camera()
+
+
+def test_a_scan_detector_is_not_reported_as_a_camera():
+    """ADF1 answers get_detectorsetting() perfectly happily. Reporting it as a
+    diffraction camera is the plausible wrong answer that reaches an archive."""
+
+    class _ScanDetector(_FakeCamera):
+        def get_detectorsetting(self):
+            return {"ImagingArea": {"Width": 512, "Height": 512}}
+
+    control = _control(_ScanDetector())
+    with pytest.raises(RuntimeError, match="not a camera"):
+        control._probe_ed_camera()
+
+
+def test_the_probe_accepts_a_camera_shaped_reply():
+    assert _control(_FakeCamera())._probe_ed_camera() is True
+
+
+def test_the_server_declares_the_camera_name_so_the_client_holds_none():
+    """The name is per-installation. A constant in the client would be right on
+    one microscope and quietly wrong on the next, which is the same mistake as
+    the hard-coded ``["EDS"]`` FEMTUS detector list."""
+    control = _control(_FakeCamera())
+
+    class _Gun:
+        def GetGunTypeEx(self):  # noqa: N802
+            return 12
+
+    control.model = "f200"
+    control.offline = False
+    control._gun = _Gun()
+    control.capabilities = lambda: {"present": {}, "undetermined": {}}
+
+    assert control.identify()["ed_camera_name"] == CAMERA
+
+
+def test_acquiring_never_opens_an_mdp_session():
+    """detectorext is the MDP module, but the camera runs without
+    set_mdp_enable(1). Taking the scan from TEM Center for a camera acquisition
+    would strand the raster for no reason."""
+    image = np.zeros((2048, 2048), dtype="<u2")
+    ext_calls = []
+
+    control = _control(_FakeCamera(raw=image.tobytes()))
+    control._detectorext_mod.set_mdp_enable = lambda v: ext_calls.append(v)
+
+    control.acquire_ed(0.1)
+
+    assert ext_calls == [], "acquire_ed touched the MDP"
 
 
 # --- exposure -------------------------------------------------------------
@@ -352,6 +458,7 @@ def test_the_client_returns_a_frame_with_an_absent_calibration():
             "high_tension_v": 200000.0,
             "pixel_to_inv_nm": None,
             "calibration_source": None,
+            "camera_name": CAMERA,
         }
     )
 
@@ -362,6 +469,9 @@ def test_the_client_returns_a_frame_with_an_absent_calibration():
     assert frame.unit is None, "no unit where there is no scale"
     assert frame.exposure_s == pytest.approx(0.10332787586206899)
     assert frame.camera_length_m == pytest.approx(1.5)
+    # The server resolves the name; dropping it here would leave the archive
+    # unable to say which camera took the pattern.
+    assert frame.camera_name == CAMERA
 
 
 def test_a_spot_size_the_server_cannot_set_is_refused():

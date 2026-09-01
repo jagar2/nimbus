@@ -56,25 +56,12 @@ except ImportError:  # pragma: no cover
     detectorext = None
     _HAS_DETECTOREXT = False
 
-# sightx is the SightX-backed detector surface, and it is where the cameras
-# live. Measured on the F200, 2026-08-31, with SightX running:
-#
-#   sightx.get_attached_detector() -> ['HAADF', 'stem_DF', 'Scan External 1',
-#                                      'Scan External 2', 'HR Camera1',
-#                                      'bottomCCD']
-#
-# The same API shape as ``detector`` — get_attached_detector, Detector(name),
-# snapshot_rawdata — so the camera is a different name on a path this server
-# already drives, not a new integration. Whether ``detector`` also sees the
-# cameras once SightX is running is **not established**, so ``_camera_mod``
-# tries the module already in hand first and falls back here.
-try:  # pragma: no cover
-    from PyJEM import sightx
-
-    _HAS_SIGHTX = True
-except ImportError:  # pragma: no cover
-    sightx = None
-    _HAS_SIGHTX = False
+# The cameras are on detectorext too, which is why there is no third detector
+# module here. Measured on the F200, 2026-09-01: ``Detector('TVCAM_B')`` opens
+# and ``livestart()`` runs the camera **with SightX closed**, through the same
+# module already imported above for the MDP. An earlier version reached the
+# camera through ``PyJEM.sightx``; that worked, but it needed a GUI running and
+# a second module for a surface this one already exposes.
 
 # Offline stubs, for development without an instrument. Same API surface,
 # canned values. Selected with --offline.
@@ -124,7 +111,7 @@ _INSTRUMENT_STATE_FIELDS = (
 class JEOLControl:
     """Thin wrapper over PyJEM. One instance per server process."""
 
-    def __init__(self, model, offline=False):
+    def __init__(self, model, offline=False, ed_camera=None):
         if offline:
             if not _HAS_PYJEM_OFFLINE:
                 raise RuntimeError(
@@ -142,6 +129,12 @@ class JEOLControl:
 
         self.model = model
         self.offline = offline
+        #: The diffraction camera's name on THIS instrument, declared at
+        #: startup with ``--ed-camera``. It is not a model constant: the
+        #: Detector Service names its kinds per installation, so the machine
+        #: the server runs on is the only place that knows. Reported in
+        #: ``identify()`` so the client never holds one.
+        self.ed_camera_name = ed_camera
         self._tem3 = tem3
         self._detector_mod = det
         self._detectorext_mod = None if offline else detectorext
@@ -175,6 +168,11 @@ class JEOLControl:
             "gun_type": gun_type,
             "gun_type_error": error,
             "offline": self.offline,
+            # Declared here so the client never carries a camera name of its
+            # own. The Detector Service names its kinds per installation, so a
+            # constant in the client would be right on one microscope and
+            # quietly wrong on the next.
+            "ed_camera_name": self.ed_camera_name,
             "capabilities": self.capabilities(),
         }
 
@@ -221,9 +219,10 @@ class JEOLControl:
         # an acquisition mid-flight.
         probe("eds_inserted", self._probe_eds_inserted)
         probe("detector_mechanics", self._probe_detector_mechanics)
-        # A diffraction camera, by name, from whatever is attached. The name
-        # differs between microscopes, so the client learns it here rather than
-        # holding a constant that is right on one instrument.
+        # A diffraction camera. **This one can only ever answer True or None**,
+        # never False — see _probe_ed_camera. ``probe`` records a raising
+        # callable as None with its reason, which is exactly the behaviour
+        # wanted, so it is registered the same way as the rest.
         probe("ed_camera", self._probe_ed_camera)
 
         if reasons:
@@ -236,16 +235,35 @@ class JEOLControl:
         return bool(eds.acquisition.check_communication())
 
     def _probe_ed_camera(self):
-        """Whether a diffraction camera is attached, and which.
+        """Whether the declared diffraction camera answers. **True or None.**
 
-        The name is printed rather than returned because ``probe`` coerces to
-        ``bool`` — the capability answers "can this instrument do ED", and the
-        client asks for the name only when it acquires. A camera absent because
-        SightX is not running reports ``False``, which is honest: it cannot be
-        used right now either way.
+        There is nothing to enumerate: ``get_attached_detector()`` returns ADF1
+        detectors and can never list a camera (see ``_ed_camera``). So the
+        probe asks the camera itself for its settings — read-only, and unlike
+        ``livestart()`` it does not start a camera at connect time on an
+        instrument nobody is standing at.
+
+        **It must not answer False.** A raise here could mean the name is
+        wrong, the camera is off, or the service is unreachable, and those are
+        indistinguishable from this side. Raising lets ``probe`` record it as
+        ``None`` with the reason attached, which is the discipline
+        ``capabilities`` already states: an operator can act on "unknown" in a
+        way they cannot act on a wrong ``False``.
+
+        A reply that is not camera-shaped is treated the same way. ``ADF1``
+        would answer this call happily, and reporting a scan detector as a
+        diffraction camera is the kind of plausible wrong answer that survives
+        all the way into an archive.
         """
-        _det, name, mod_name = self._ed_camera()
-        print("[INFO] ED camera available: %r via %s" % (name, mod_name))
+        det, name = self._ed_camera()
+        settings = det.get_detectorsetting() or {}
+        if "OutputImageInformation" not in settings:
+            raise RuntimeError(
+                "%r answered get_detectorsetting() without "
+                "OutputImageInformation, so it is not a camera: %r"
+                % (name, sorted(settings))
+            )
+        print("[INFO] ED camera %r answers as a camera" % (name,))
         return True
 
     #: ``get_detector_status()['Position']`` codes, from the PyJEM reference.
@@ -640,6 +658,14 @@ class JEOLControl:
         By name from its own attached list, never by index: index 0 is whatever
         happens to be first and differs between installations — the same reason
         ``_haadf`` does this on the TEM side.
+
+        **Trusting ``get_attached_detector()`` is correct here and wrong in
+        ``_ed_camera``, and the difference is not obvious.** PyJEM documents
+        that call as returning "the list of available *ADF1* detectors in
+        TEMCenter". Annular-field detectors are exactly what it enumerates, so
+        this is the right question to ask it. A camera is not, and can never
+        appear in the answer — which is why the diffraction path does not check
+        against it. Do not "fix" one of these to match the other.
         """
         attached = list(ext.get_attached_detector())
         for wanted in self._MDP_DETECTOR_NAMES:
@@ -746,9 +772,11 @@ class JEOLControl:
         """
         if self._detectorext_mod is None:
             raise RuntimeError(
-                "PyJEM.detectorext is unavailable, so the MDP scan controller "
-                "cannot be reached. EDS and any beam-positioned acquisition "
-                "run through the MDP, not the TEM raster."
+                "PyJEM.detectorext is unavailable, so neither the MDP scan "
+                "controller nor the diffraction camera can be reached. EDS and "
+                "any beam-positioned acquisition run through the MDP, not the "
+                "TEM raster; diffraction opens its camera on this module too, "
+                "though without an MDP session."
             )
         return self._detectorext_mod
 
@@ -1395,54 +1423,60 @@ class JEOLControl:
     # ED does NOT go through FEMTUS. Established on the instrument 2026-08-31:
     # femtus.acquisition.get_detectors() answers ['EDS', 'Image'], and 'Image'
     # is a STEM channel — FEMTUS refused it with "Image: No STEM detectors
-    # assigned." The cameras are on the SightX detector surface instead.
+    # assigned." The cameras are on the detectorext surface instead, reached
+    # with no MDP session: the camera runs without set_mdp_enable(1), and
+    # opening one would hijack the scan from TEM Center for no reason.
 
-    #: Camera names to try, in order. **Not a constant for one microscope.**
-    #: 'bottomCCD' is the F200's, confirmed by the operator, and the name
-    #: differs between instruments — which is exactly why this is a candidate
-    #: list checked against what is attached, the same shape as ``_haadf``,
-    #: rather than a hard-coded string. Hard-coding it would repeat the
-    #: ``["EDS"]`` FEMTUS detector list, which cost a session.
-    _ED_CAMERA_CANDIDATES = ("bottomCCD", "BottomCCD", "HR Camera1")
-
-    def _camera_mod(self):
-        """The module that can see the cameras, and its name.
-
-        ``detector`` is already in hand and has the identical surface; whether
-        it enumerates the cameras once SightX is running has not been
-        established. So it is asked first and ``sightx`` is the fallback,
-        rather than importing a second module unconditionally for a question
-        nobody has answered.
-        """
-        try:
-            names = list(self._detector_mod.get_attached_detector())
-        except Exception:
-            names = []
-        if any(n in names for n in self._ED_CAMERA_CANDIDATES):
-            return self._detector_mod, "detector"
-        if _HAS_SIGHTX and sightx is not None:
-            return sightx, "sightx"
-        return self._detector_mod, "detector"
+    #: Camera names to try when none was declared. **A convenience, not a
+    #: portability claim.**
+    #:
+    #: ``TVCAM_B`` and ``DFI_U`` are what the Detector Service GUI calls the
+    #: kinds on the F200, and the operator confirms they are configured
+    #: **per instrument** — exactly as ``bottomCCD`` was on the SightX surface.
+    #: So this is a starting guess for a machine nobody has declared one for,
+    #: and ``--ed-camera`` is the real answer. Do not read this list as
+    #: evidence that another JEOL will work unchanged; no second JEOL has been
+    #: tried.
+    _ED_CAMERA_CANDIDATES = ("TVCAM_B", "DFI_U")
 
     def _ed_camera(self, camera_name=None):
-        """The diffraction camera handle, its name, and the module it came from.
+        """The diffraction camera handle and the name it was opened under.
 
-        Refuses by naming what *is* attached. A camera absent because SightX is
-        not running looks identical to one that does not exist, and the list is
-        the only thing that tells the operator which.
+        **This deliberately does not consult ``get_attached_detector()``**, and
+        that is the whole correction. PyJEM documents that call as returning
+        "the list of available *ADF1* detectors in TEMCenter" — scan detectors
+        — and on the F200 it answers ``['ADF1', 'EXT1', 'EXT2']`` while the
+        Detector Service GUI lists ``TVCAM_B`` and ``DFI_U``. **A camera cannot
+        appear in it.** ``Detector('TVCAM_B')`` nevertheless opens and
+        ``livestart()`` runs the camera, with SightX closed.
+
+        An earlier version checked the name against that list and refused when
+        it was missing, which would have rejected every camera on every JEOL
+        while confidently naming the wrong cause. The method name promises a
+        general enumeration and delivers a category-specific one, with nothing
+        in the return value to say so.
+
+        So there is nothing to verify a name against, and the acquisition is
+        the test: an unusable name surfaces as FEMTUS's own error rather than
+        as a guess made here. See ``_mdp_detector_name``, which reads the same
+        call and is right to trust it — it wants ADF1 detectors, which is what
+        it returns.
         """
-        mod, mod_name = self._camera_mod()
-        names = list(mod.get_attached_detector())
-        wanted = (camera_name,) if camera_name else self._ED_CAMERA_CANDIDATES
-        for candidate in wanted:
-            if candidate in names:
-                return mod.Detector(candidate), candidate, mod_name
-        raise RuntimeError(
-            "no diffraction camera among the attached detectors. Wanted one of "
-            "%r, %s.get_attached_detector() returned %r. If SightX is not "
-            "running, start it — the cameras are not enumerated without it."
-            % (list(wanted), mod_name, names)
+        ext = self._detectorext()
+        wanted = camera_name or self.ed_camera_name
+        if wanted:
+            return ext.Detector(wanted), wanted
+        # Nothing declared. Open the first candidate rather than probing each:
+        # opening is not a test — only using it is — so trying them in turn
+        # would just move the same failure later while looking thorough.
+        first = self._ED_CAMERA_CANDIDATES[0]
+        print(
+            "[WARN] no --ed-camera declared for this instrument; trying %r. "
+            "The name is per-instrument (the Detector Service GUI lists the "
+            "kinds), so declare it at startup rather than relying on this."
+            % (first,)
         )
+        return ext.Detector(first), first
 
     @contextlib.contextmanager
     def _camera_live(self, det, name):
@@ -1568,8 +1602,8 @@ class JEOLControl:
         Returns the frame plus the inputs a later calibration needs, and the
         **read-back** exposure rather than the requested one — see below.
         """
-        det, name, mod_name = self._ed_camera(camera_name)
-        print("[INFO] ED camera %r via %s" % (name, mod_name))
+        det, name = self._ed_camera(camera_name)
+        print("[INFO] ED camera %r" % (name,))
 
         with self._camera_live(det, name):
             if binning is not None:
@@ -3506,7 +3540,7 @@ def _dispatch(microscope, msg, lock=None):
         }
 
 
-def main(model, port=7002, offline=False, bind="*"):
+def main(model, port=7002, offline=False, bind="*", ed_camera=None):
     """Serve one instrument.
 
     ``bind`` is the interface to listen on. It defaults to ``*`` (every
@@ -3522,7 +3556,7 @@ def main(model, port=7002, offline=False, bind="*"):
             "unknown --model %r; declared models: %s" % (model, ", ".join(_MODELS))
         )
 
-    microscope = JEOLControl(model, offline=offline)
+    microscope = JEOLControl(model, offline=offline, ed_camera=ed_camera)
 
     # Clear a stranded MDP before serving anything. If a previous run exited
     # without releasing it, the scan still belongs to the MDP and the first
@@ -3609,5 +3643,23 @@ if __name__ == "__main__":
         action="store_true",
         help="use PyJEM.offline stubs instead of the instrument",
     )
+    parser.add_argument(
+        "--ed-camera",
+        default=None,
+        help=(
+            "the diffraction camera's name on THIS instrument, as the Detector "
+            "Service GUI lists its kinds (e.g. TVCAM_B). Per-installation, not "
+            "per model, which is why it is declared here rather than held as a "
+            "constant in the client. get_attached_detector() cannot be used to "
+            "discover it: that call returns ADF1 scan detectors and never "
+            "lists a camera."
+        ),
+    )
     args = parser.parse_args()
-    main(args.model, port=args.port, offline=args.offline, bind=args.bind)
+    main(
+        args.model,
+        port=args.port,
+        offline=args.offline,
+        bind=args.bind,
+        ed_camera=args.ed_camera,
+    )
