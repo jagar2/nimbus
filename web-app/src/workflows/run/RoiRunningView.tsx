@@ -1,7 +1,9 @@
 import { AlertIcon } from '../../icons';
 import { useAppState } from '../../store';
 import {
+  DRIFT_UNVALIDATED_NOTE,
   formatMag,
+  formatMapBand,
   formatSeconds,
   roiAbortQueues,
   roiAwaiting,
@@ -119,6 +121,8 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
       ? Math.min(1, Math.max(0, i / n))
       : 0;
 
+  const bandLine = eds.mapRun === null ? null : formatMapBand(eds.mapRun);
+
   const gate = roiStepGateReason(app);
   const skipLocked = gate !== null || eds.roiActing || eds.roiAborting;
   const notice = gate ?? eds.roiRefused ?? (stalled ? null : eds.roiError);
@@ -207,6 +211,11 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
               : 'the maps run once every point is confirmed'}
         </span>
       </div>
+      {bandLine !== null && (
+        <p className="run__progress-note">
+          {`Drift correction · ${bandLine}. ${DRIFT_UNVALIDATED_NOTE}.`}
+        </p>
+      )}
     </section>
   );
 

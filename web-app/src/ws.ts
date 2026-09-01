@@ -37,8 +37,10 @@ import {
   setStudyDone,
   setStudyFailed,
   setStudyRunning,
+  type EdsMapBand,
   type EdsRoi,
   type EdsSpectrum,
+  type MapBandStatus,
   type RoiMagMode,
   type RoiPass,
 } from './eds';
@@ -329,13 +331,42 @@ function toSpectrum(m: Record<string, unknown>): EdsSpectrum | null {
   };
 }
 
+function toDriftCorrect(m: Record<string, unknown>): boolean | null {
+  const raw = pick(m, 'driftCorrect', 'drift_correct');
+  return typeof raw === 'boolean' ? raw : null;
+}
+
+function toBandStatus(value: unknown): MapBandStatus | null {
+  return value === 'corrected' || value === 'settled' || value === 'refused' ? value : null;
+}
+
+function toMapBand(m: Record<string, unknown>): EdsMapBand | null {
+  const index = numberOr(m.band, null);
+  if (index === null || index < 1) return null;
+  const note = pick(m, 'driftNote', 'drift_note');
+  return {
+    index: Math.round(index),
+    status: toBandStatus(pick(m, 'bandStatus', 'band_status')),
+    dxNm: numberOr(pick(m, 'driftDxNm', 'drift_dx_nm'), null),
+    dyNm: numberOr(pick(m, 'driftDyNm', 'drift_dy_nm'), null),
+    appliedTotalNm: numberOr(pick(m, 'appliedTotalNm', 'applied_total_nm'), null),
+    note: typeof note === 'string' ? note : null,
+  };
+}
+
 function handleEdsMap(m: Record<string, unknown>): void {
   const scanW = numberOr(pick(m, 'scanW', 'scan_w'), null);
   const scanH = numberOr(pick(m, 'scanH', 'scan_h'), null);
   if (scanW === null || scanH === null || scanW <= 0 || scanH <= 0) return;
 
   if (m.status === 'running') {
-    setMapRunning(Math.round(scanW), Math.round(scanH), numberOr(pick(m, 'etaS', 'eta_s'), null));
+    setMapRunning({
+      scanW: Math.round(scanW),
+      scanH: Math.round(scanH),
+      etaS: numberOr(pick(m, 'etaS', 'eta_s'), null),
+      driftCorrect: toDriftCorrect(m),
+      band: toMapBand(m),
+    });
     return;
   }
   if (m.status !== 'done') return;
@@ -349,6 +380,9 @@ function handleEdsMap(m: Record<string, unknown>): void {
     scanH: Math.round(scanH),
     totalCounts: counts,
     roi: toRoi(m),
+    driftCorrect: toDriftCorrect(m) === true,
+    bands: numberOr(m.bands, null),
+    corrections: numberOr(m.corrections, null),
     at: Date.now() / 1000,
   });
 }

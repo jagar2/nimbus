@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
+  DRIFT_BAND_TARGET_S,
+  DRIFT_UNVALIDATED_NOTE,
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
   MAX_SIGMA_MAX,
@@ -18,12 +20,15 @@ import {
   blobsGateReason,
   cleanRoiMag,
   clearBlobs,
+  driftGateReason,
+  driftOverheadSeconds,
   edsState,
   formatSeconds,
   removeBlob,
   requestDetectBlobs,
   roiGateReason,
   selectedBlobs,
+  setDriftCorrect,
   setMapDwellS,
   setMaxSigma,
   setMinSigma,
@@ -71,10 +76,8 @@ function pointKey(p: { x: number; y: number }): string {
 
 const FRAMES_ABSENT =
   'the companion takes one map per region and carries no frames-per-map parameter, so this cannot be set from here — repeat maps are separate runs';
-const DRIFT_ABSENT =
-  'drift correction is not a switch on this wire: the acquire pass cross-correlates onto the confirmed view whenever the session holds a beam-shift calibration, and nothing turns it off';
-const DRIFT_UNCALIBRATED =
-  'this session reports no beam-shift calibration, so the acquire pass restores each pose without a correlation onto the confirmed view — calibrate in the notebook and pass it to attend()';
+const DRIFT_PRE_MAP_ONLY =
+  'Off: the acquire pass still cross-correlates onto the confirmed view before each map whenever the session holds a beam-shift calibration — what this adds is correction inside the map, between bands.';
 const REFERENCE_DWELL_ABSENT =
   'the reference image is taken at the companion’s own scan settings — roi_study carries no reference dwell, only the map dwell below';
 const OVERLAP_ABSENT =
@@ -151,6 +154,8 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
 
   const scopeGate = roiGateReason(app);
   const calibrated = app.capabilities.beam_calibrated === true;
+  const driftGate = driftGateReason(app);
+  const driftOn = eds.driftCorrect && driftGate === null;
 
   const estimate = estimateRoi({
     points: n,
@@ -159,7 +164,9 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     scanW: eds.scanW,
     scanH: eds.scanH,
     dwellS: eds.mapDwellS,
+    driftCorrect: driftOn,
   });
+  const driftMapBands = estimate.bandsPerMap;
   const square = eds.scanW === eds.scanH;
   const gridLabel = square ? `${eds.scanW}²` : `${eds.scanW} × ${eds.scanH}`;
   const tooMany = n > MAX_STUDY_POINTS;
@@ -474,13 +481,20 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             </SettingsNote>
             <AbsentRow label="Frames per map" value="1" why={FRAMES_ABSENT} />
             <SettingsNote tone="warn">{FRAMES_ABSENT}</SettingsNote>
-            <AbsentRow
-              label="Drift correction"
-              value={calibrated ? 'automatic' : 'unavailable'}
-              why={calibrated ? DRIFT_ABSENT : DRIFT_UNCALIBRATED}
+            <ToggleRow
+              label="Drift correction inside each map"
+              checked={driftOn}
+              disabled={driftGate !== null}
+              onChange={setDriftCorrect}
             />
             <SettingsNote tone="warn">
-              {calibrated ? DRIFT_ABSENT : DRIFT_UNCALIBRATED}
+              {driftGate ??
+                `Each map is acquired in bands of about ${DRIFT_BAND_TARGET_S} s — roughly ${driftMapBands} band${driftMapBands === 1 ? '' : 's'} at this grid and dwell — and between bands the loop measures the drift and nulls it with the beam shift. ${DRIFT_UNVALIDATED_NOTE}.`}
+            </SettingsNote>
+            <SettingsNote>
+              {driftOn
+                ? `An estimated ${formatSeconds(driftOverheadSeconds(driftMapBands))} of the ${formatSeconds(estimate.perMapSeconds)} a map above is the realigning between bands.`
+                : DRIFT_PRE_MAP_ONLY}
             </SettingsNote>
           </SettingsGroup>
           <SettingsGroup title="Expected elements">
@@ -526,7 +540,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             }. At a stop you magnify in, frame the particle and confirm; the loop records the pose and returns to the survey magnification itself.`}
           </SettingsNote>
           <SettingsNote>
-            {`3 · Acquire pass, unattended, only after the last region is confirmed: each recorded pose is restored — magnify out, move, magnify back in, beam shift restored${calibrated ? ', then a cross-correlation onto the confirmed view' : ' (no correlation: this session has no beam-shift calibration)'} — and one ${gridLabel} map is collected at ${eds.mapDwellS} s a pixel.`}
+            {`3 · Acquire pass, unattended, only after the last region is confirmed: each recorded pose is restored — magnify out, move, magnify back in, beam shift restored${calibrated ? ', then a cross-correlation onto the confirmed view' : ' (no correlation: this session has no beam-shift calibration)'} — and one ${gridLabel} map is collected at ${eds.mapDwellS} s a pixel${driftOn ? `, in about ${driftMapBands} band${driftMapBands === 1 ? '' : 's'} with a drift correction between each — ${DRIFT_UNVALIDATED_NOTE}` : ''}.`}
           </SettingsNote>
           <SettingsNote>
             {`4 · ${formatSeconds(estimate.perMapSeconds)} a map × ${n} = ${formatSeconds(estimate.mapsSeconds)} of mapping. The pose restore before each map is not priced — nothing measures how long a magnify-out, move and correlation take, so the estimate below counts the maps only and will run long.`}
@@ -535,7 +549,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             {`5 · Each region's map is archived as its own run, and the study keeps the survey, the point list, the confirmed poses and the magnification of each${elements.length > 0 ? `. The ${elements.length} element${elements.length === 1 ? '' : 's'} you picked are not among them — they stay in this browser` : ''}.`}
           </SettingsNote>
           <SettingsNote>
-            {`Sent as mag_mode ${magMode === 'target_auto' ? ROI_MAG_MODE_DEFAULT : magMode}${sendPointMag === null ? ' with no point_mag — every region is asked fresh' : `, with point_mag for ${remembered} of ${n} region${n === 1 ? '' : 's'}`}.`}
+            {`Sent as mag_mode ${magMode === 'target_auto' ? ROI_MAG_MODE_DEFAULT : magMode}${sendPointMag === null ? ' with no point_mag — every region is asked fresh' : `, with point_mag for ${remembered} of ${n} region${n === 1 ? '' : 's'}`}${driftOn ? ', and drift_correct true' : ''}.`}
           </SettingsNote>
           {scopeGate !== null && <SettingsNote tone="warn">{scopeGate}</SettingsNote>}
           {currentGate() !== null && (
@@ -572,6 +586,9 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     square,
     gridLabel,
     calibrated,
+    driftGate,
+    driftOn,
+    driftMapBands,
     acquireGate,
     detectGate,
     scopeGate,
@@ -631,6 +648,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
               ? ROI_MAG_MODE_DEFAULT
               : magMode) as RoiMagMode,
             ...(sendPointMag !== null ? { pointMag: sendPointMag } : {}),
+            driftCorrect: driftOn,
           });
           onExit();
         }}

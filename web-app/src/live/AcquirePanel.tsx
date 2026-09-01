@@ -10,17 +10,24 @@ import {
 } from '../acquisition';
 import { STALE_VIEW_REASON, acquireFrame, acquireGateReason } from '../drive';
 import {
+  DRIFT_BAND_TARGET_S,
+  DRIFT_UNVALIDATED_NOTE,
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
   SCAN_MAX,
   SCAN_MIN,
   canMapNow,
+  driftBands,
+  driftGateReason,
+  driftOverheadSeconds,
   edsState,
   energyKeV,
+  formatMapBand,
   formatSeconds,
   mapGateReason,
-  mapSeconds,
+  mapSecondsCorrected,
   roiSize,
+  setDriftCorrect,
   setMapDwellS,
   setMode,
   setScanH,
@@ -159,6 +166,37 @@ function Row({
   );
 }
 
+interface SwitchRowProps {
+  id: string;
+  label: string;
+  checked: boolean;
+  disabled: boolean;
+  title: string;
+  onChange: (next: boolean) => void;
+}
+
+function SwitchRow({ id, label, checked, disabled, title, onChange }: SwitchRowProps) {
+  return (
+    <div className="acq-row">
+      <span className="acq-row__label" id={id}>
+        {label}
+      </span>
+      <button
+        type="button"
+        className="acq-toggle"
+        role="switch"
+        aria-checked={checked}
+        aria-labelledby={id}
+        disabled={disabled}
+        title={title}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="acq-toggle__knob" />
+      </button>
+    </div>
+  );
+}
+
 function SpectrumStrip({ spectrum }: { spectrum: EdsSpectrum | null }) {
   const shape = useMemo(() => {
     if (!spectrum) return null;
@@ -265,8 +303,18 @@ export default function AcquirePanel() {
     setScanH(next);
   };
 
+  const driftGate = driftGateReason(state);
+  const driftOn = eds.driftCorrect && driftGate === null;
+  const mapRun = eds.mapRun;
+  const publishedBands =
+    mapRun !== null && mapRun.driftCorrect && mapRun.scanW === scanW && mapRun.scanH === scanH
+      ? mapRun.bands
+      : null;
+  const bands = publishedBands ?? driftBands(scanW, scanH, eds.mapDwellS);
+  const bandLine = mapRun !== null ? formatMapBand(mapRun) : null;
+
   const estimateS = isMap
-    ? mapSeconds(scanW, scanH, eds.mapDwellS) * FRAMES
+    ? mapSecondsCorrected(scanW, scanH, eds.mapDwellS, driftOn, bands) * FRAMES
     : scanSeconds(acquisition) * FRAMES;
 
   const cta = isMap ? 'Start EDS map' : 'Acquire image';
@@ -387,6 +435,28 @@ export default function AcquirePanel() {
             stepDwell(1);
           }}
         />
+        {isMap && (
+          <>
+            <SwitchRow
+              id="acq-drift"
+              label="Drift correction"
+              checked={driftOn}
+              disabled={driftGate !== null}
+              title={
+                driftGate ??
+                `The map is acquired in row bands of about ${DRIFT_BAND_TARGET_S} s; between bands the companion measures the drift and nulls it with the beam shift. ${DRIFT_UNVALIDATED_NOTE}.`
+              }
+              onChange={setDriftCorrect}
+            />
+            <p className="acq-note">
+              {driftGate !== null
+                ? driftGate
+                : driftOn
+                  ? `About ${bands} band${bands === 1 ? '' : 's'} at the ${DRIFT_BAND_TARGET_S} s default, realigned between each — ${DRIFT_UNVALIDATED_NOTE}.`
+                  : `Off: the map runs as one set and nothing corrects the specimen moving under it. ${DRIFT_UNVALIDATED_NOTE}.`}
+            </p>
+          </>
+        )}
         <Row
           id="acq-frames"
           label="Frames"
@@ -418,9 +488,19 @@ export default function AcquirePanel() {
           <span className="acq-estimate__label">Estimated</span>
           <span className="mono acq-estimate__time">{formatSeconds(estimateS)}</span>
         </div>
+        {isMap && bandLine !== null && (
+          <div className="acq-estimate__line">
+            <span className="acq-estimate__label">Drift</span>
+            <span className="mono">{bandLine}</span>
+          </div>
+        )}
         <p className="acq-estimate__note">
           {isMap
-            ? `${scanW * scanH} spectra at ${eds.mapDwellS} s each, plus setup and per-pixel overhead.`
+            ? `${scanW * scanH} spectra at ${eds.mapDwellS} s each, plus setup and per-pixel overhead${
+                driftOn
+                  ? `, plus an estimated ${formatSeconds(driftOverheadSeconds(bands))} of realigning between ${bands} band${bands === 1 ? '' : 's'}`
+                  : ''
+              }.`
             : `${acquisition.size * acquisition.size} pixels at ${formatDwell(acquisition.dwellUs)} µs each, flyback not counted.`}
         </p>
       </div>
@@ -443,6 +523,11 @@ export default function AcquirePanel() {
         {flash !== null && (
           <p className="acq-flash" role="status" aria-live="polite">
             {flash}
+          </p>
+        )}
+        {isMap && eds.mapError !== null && (
+          <p className="acq-note acq-note--warn" role="status">
+            {eds.mapError}
           </p>
         )}
         {isMap && (

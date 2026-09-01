@@ -1,6 +1,7 @@
 import {
   abortPointStudy,
   abortRoiStudy,
+  formatMapBand,
   roiAbortable,
   roiBusy,
   studyAbortable,
@@ -79,6 +80,10 @@ export function useRunningWorkflow(): RunningWorkflow | null {
   if (roiBusy(eds)) {
     const run = eds.roiRun;
     const abortable = roiAbortable(eds);
+    const mapBand =
+      run !== null && run.phase === 'mapping' && eds.mapRun !== null
+        ? formatMapBand(eds.mapRun)
+        : null;
     // No capability tier on any of the three aborts: a capability says what
     // this companion can be asked to start, and the kernel applies none of
     // them to `abort_workflow`. Only the gates it does apply are named here.
@@ -88,7 +93,12 @@ export function useRunningWorkflow(): RunningWorkflow | null {
     return {
       wf: 'roi',
       name: 'Multi-ROI 2D EDS maps',
-      phase: run === null ? 'starting' : (ROI_PHASE[run.phase] ?? run.phase),
+      phase:
+        run === null
+          ? 'starting'
+          : mapBand === null
+            ? (ROI_PHASE[run.phase] ?? run.phase)
+            : `${ROI_PHASE[run.phase] ?? run.phase} · ${mapBand}`,
       i: run?.i ?? null,
       n: run?.n ?? null,
       abort: abortable ? abortRoiStudy : null,
@@ -117,10 +127,16 @@ export function useRunningWorkflow(): RunningWorkflow | null {
 
   if (eds.mapPending || eds.mapRun !== null) {
     const run = eds.mapRun;
+    const band = run === null ? null : formatMapBand(run);
     return {
       wf: null,
       name: 'EDS map',
-      phase: run === null ? 'starting' : `mapping ${run.scanW} × ${run.scanH}`,
+      phase:
+        run === null
+          ? 'starting'
+          : band === null
+            ? `mapping ${run.scanW} × ${run.scanH}`
+            : `mapping ${run.scanW} × ${run.scanH} · ${band}`,
       i: null,
       n: null,
       abort: null,

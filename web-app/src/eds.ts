@@ -23,11 +23,25 @@ export interface EdsSpectrum {
   at: number;
 }
 
+export type MapBandStatus = 'corrected' | 'settled' | 'refused';
+
+export interface EdsMapBand {
+  index: number;
+  status: MapBandStatus | null;
+  dxNm: number | null;
+  dyNm: number | null;
+  appliedTotalNm: number | null;
+  note: string | null;
+}
+
 export interface EdsMapRun {
   scanW: number;
   scanH: number;
   etaS: number | null;
   startedAt: number;
+  driftCorrect: boolean;
+  bands: number | null;
+  band: EdsMapBand | null;
 }
 
 export interface EdsMapResult {
@@ -36,6 +50,9 @@ export interface EdsMapResult {
   scanH: number;
   totalCounts: number[];
   roi: EdsRoi | null;
+  driftCorrect: boolean;
+  bands: number | null;
+  corrections: number | null;
   at: number;
 }
 
@@ -153,6 +170,16 @@ export const MAP_DWELL_DEFAULT_S = 1;
 export const MAP_SETUP_S = 60;
 export const MAP_OVERHEAD_S_PER_PX = 0.05;
 
+export const DRIFT_BAND_TARGET_S = 45;
+export const DRIFT_REALIGN_S = 2;
+
+export const DRIFT_UNVALIDATED_NOTE = 'first hardware validation pending';
+
+export const DRIFT_NEEDS_BANDS =
+  "drift correction needs a microscope that can acquire an EDS map one row band at a time; this session's cannot, so there is no moment inside a map at which to correct anything";
+export const DRIFT_NEEDS_CALIBRATION =
+  'drift correction needs a beam-shift calibration and this session holds none — the drift could be measured but not corrected. Pass a calibration to attend(), or leave drift correction off';
+
 export const SCAN_MIN = 4;
 export const SCAN_MAX = 256;
 export const SCAN_DEFAULT = 32;
@@ -213,6 +240,7 @@ interface EdsSettings {
   maxSigma: number;
   threshold: number;
   runImmediately: boolean;
+  driftCorrect: boolean;
 }
 
 interface EdsState extends EdsSettings {
@@ -224,6 +252,7 @@ interface EdsState extends EdsSettings {
   drawing: EdsRoi | null;
   mapPending: boolean;
   mapRun: EdsMapRun | null;
+  mapError: string | null;
   map: EdsMapResult | null;
   spectra: EdsSpectrum[];
   selected: number;
@@ -258,6 +287,7 @@ interface EdsState extends EdsSettings {
   roiScanW: number;
   roiScanH: number;
   roiDwellS: number;
+  roiDriftCorrect: boolean;
 }
 
 const STORAGE_KEY = 'nimbus.eds';
@@ -271,6 +301,7 @@ const DEFAULTS: EdsSettings = {
   maxSigma: MAX_SIGMA_DEFAULT,
   threshold: THRESHOLD_DEFAULT,
   runImmediately: false,
+  driftCorrect: false,
 };
 
 function inRange(value: unknown, min: number, max: number): value is number {
@@ -324,6 +355,7 @@ function load(): EdsSettings {
       maxSigma: cleanSigma(saved.maxSigma, MAX_SIGMA_MIN, MAX_SIGMA_MAX) ?? DEFAULTS.maxSigma,
       threshold: cleanThreshold(saved.threshold) ?? DEFAULTS.threshold,
       runImmediately: saved.runImmediately === true,
+      driftCorrect: saved.driftCorrect === true,
     };
   } catch {
     return DEFAULTS;
@@ -343,6 +375,7 @@ function save(value: EdsState): void {
         maxSigma: value.maxSigma,
         threshold: value.threshold,
         runImmediately: value.runImmediately,
+        driftCorrect: value.driftCorrect,
       }),
     );
   } catch {
@@ -362,6 +395,7 @@ let state: EdsState = {
   drawing: null,
   mapPending: false,
   mapRun: null,
+  mapError: null,
   map: null,
   spectra: [],
   selected: 0,
@@ -396,6 +430,7 @@ let state: EdsState = {
   roiScanW: initialSettings.scanW,
   roiScanH: initialSettings.scanH,
   roiDwellS: initialSettings.mapDwellS,
+  roiDriftCorrect: false,
 };
 
 let blobSeq = 0;
@@ -426,7 +461,8 @@ function set(patch: Partial<EdsState>): void {
     next.minSigma !== state.minSigma ||
     next.maxSigma !== state.maxSigma ||
     next.threshold !== state.threshold ||
-    next.runImmediately !== state.runImmediately;
+    next.runImmediately !== state.runImmediately ||
+    next.driftCorrect !== state.driftCorrect;
   state = next;
   if (settingsChanged) save(state);
   for (const cb of listeners) cb();
@@ -489,6 +525,16 @@ export function pointsGateReason(s: AppState): string | null {
 export function pointGateReason(s: AppState): string | null {
   if (!pointCapable(s)) return EDS_ABSENT_POINT;
   return gateReason(s);
+}
+
+export function driftCapable(s: AppState): boolean {
+  return s.capabilities.eds_map_bands === true && s.capabilities.beam_calibrated === true;
+}
+
+export function driftGateReason(s: AppState): string | null {
+  if (s.capabilities.eds_map_bands !== true) return DRIFT_NEEDS_BANDS;
+  if (s.capabilities.beam_calibrated !== true) return DRIFT_NEEDS_CALIBRATION;
+  return null;
 }
 
 export function mapGateReason(s: AppState): string | null {
@@ -628,6 +674,10 @@ export function setRunImmediately(runImmediately: boolean): void {
   set({ runImmediately });
 }
 
+export function setDriftCorrect(driftCorrect: boolean): void {
+  set({ driftCorrect });
+}
+
 export function setRoiScanW(value: number): void {
   const clean = cleanScan(value);
   if (clean === null) return;
@@ -709,6 +759,50 @@ export function clearRoi(): void {
 
 export function mapSeconds(scanW: number, scanH: number, dwellS: number): number {
   return MAP_SETUP_S + scanW * scanH * (dwellS + MAP_OVERHEAD_S_PER_PX);
+}
+
+// Mirrors band_bounds in nimbus/workflows/drift.py — the kernel computes the
+// real bands from the same arithmetic, and this drifts out of sync silently
+// if that file changes. One function, used by every estimate and grace window.
+export function driftBands(scanW: number, scanH: number, dwellS: number): number {
+  if (!(scanW > 0) || !(scanH > 0)) return 1;
+  const rowS = scanW * dwellS;
+  const height = rowS > 0 ? Math.floor(DRIFT_BAND_TARGET_S / rowS) : scanH;
+  const clamped = Math.max(1, Math.min(height, scanH));
+  return Math.ceil(scanH / clamped);
+}
+
+export function driftOverheadSeconds(bands: number): number {
+  return Math.max(0, bands - 1) * DRIFT_REALIGN_S;
+}
+
+export function mapSecondsCorrected(
+  scanW: number,
+  scanH: number,
+  dwellS: number,
+  driftCorrect: boolean,
+  bands: number | null = null,
+): number {
+  const base = mapSeconds(scanW, scanH, dwellS);
+  if (!driftCorrect) return base;
+  return base + driftOverheadSeconds(bands ?? driftBands(scanW, scanH, dwellS));
+}
+
+export function formatMapBand(run: EdsMapRun): string | null {
+  const band = run.band;
+  if (!run.driftCorrect || band === null) return null;
+  const parts = [run.bands === null ? `band ${band.index}` : `band ${band.index}/${run.bands}`];
+  if (band.status !== null) parts.push(band.status);
+  const moved =
+    band.dxNm === null || band.dyNm === null ? null : Math.hypot(band.dxNm, band.dyNm);
+  if (moved !== null && band.appliedTotalNm !== null) {
+    parts.push(`${Math.round(moved)} nm this band, ${Math.round(band.appliedTotalNm)} nm total`);
+  } else if (moved !== null) {
+    parts.push(`${Math.round(moved)} nm this band`);
+  } else if (band.appliedTotalNm !== null) {
+    parts.push(`${Math.round(band.appliedTotalNm)} nm total`);
+  }
+  return parts.join(' · ');
 }
 
 export function formatSeconds(seconds: number): string {
@@ -796,10 +890,23 @@ export function startMap(): void {
   const clientRef = nextClientRef();
   const note = state.note.trim();
   const { scanW, scanH, mapDwellS } = state;
-  set({ mapPending: true, expanded: true });
-  watchOutcome(clientRef, mapSeconds(scanW, scanH, mapDwellS) + MAP_GRACE_S, () => {
-    if (state.mapPending) set({ mapPending: false });
-  });
+  const driftCorrect = state.driftCorrect && driftCapable(store.get());
+  set({ mapPending: true, mapError: null, expanded: true });
+  watchOutcome(
+    clientRef,
+    mapSecondsCorrected(scanW, scanH, mapDwellS, driftCorrect) + MAP_GRACE_S,
+    (rejected) => {
+      if (!rejected) {
+        if (state.mapPending) set({ mapPending: false });
+        return;
+      }
+      set({
+        mapPending: false,
+        mapRun: null,
+        mapError: failureReason(clientRef, 'the companion refused this map'),
+      });
+    },
+  );
   void dispatchCommand(
     'eds_map',
     {
@@ -810,6 +917,7 @@ export function startMap(): void {
       scan_w: scanW,
       scan_h: scanH,
       eds_dwell_s: mapDwellS,
+      ...(driftCorrect ? { drift_correct: true } : {}),
       ...(note ? { note } : {}),
     },
     clientRef,
@@ -1245,7 +1353,12 @@ export function roiRemainingSeconds(s: EdsState = state): number {
   let total = 0;
   s.roiMarkers.forEach((m, idx) => {
     if (idx < from || m.status !== 'confirmed') return;
-    total += mapSeconds(m.scanW ?? s.roiScanW, m.scanH ?? s.roiScanH, m.dwellS ?? s.roiDwellS);
+    total += mapSecondsCorrected(
+      m.scanW ?? s.roiScanW,
+      m.scanH ?? s.roiScanH,
+      m.dwellS ?? s.roiDwellS,
+      s.roiDriftCorrect,
+    );
   });
   return total;
 }
@@ -1308,6 +1421,7 @@ function markRoi(markers: RoiMarker[], index: number, patch: Partial<RoiMarker>)
 export interface RoiStudyOptions {
   magMode?: RoiMagMode;
   pointMag?: (number | null)[];
+  driftCorrect?: boolean;
 }
 
 /**
@@ -1336,6 +1450,8 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
   const clientRef = nextClientRef();
   const note = state.note.trim();
   const { scanW, scanH, mapDwellS } = state;
+  const driftCorrect =
+    (options?.driftCorrect ?? state.driftCorrect) && driftCapable(store.get());
   cancelRoiStartWatch();
   cancelRoiActWatch();
   cancelRoiAbortWatch();
@@ -1360,6 +1476,7 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
     roiScanW: scanW,
     roiScanH: scanH,
     roiDwellS: mapDwellS,
+    roiDriftCorrect: driftCorrect,
     roiMarkers: points.map((b) => ({
       x: b.x,
       y: b.y,
@@ -1386,6 +1503,7 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
       scan_w: scanW,
       scan_h: scanH,
       eds_dwell_s: mapDwellS,
+      ...(driftCorrect ? { drift_correct: true } : {}),
       ...(magMode !== null ? { mag_mode: magMode } : {}),
       ...(pointMag !== null ? { point_mag: pointMag } : {}),
       ...(note ? { note } : {}),
@@ -1394,9 +1512,13 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
   );
 }
 
-function roiRefusalReason(clientRef: string): string {
+function failureReason(clientRef: string, fallback: string): string {
   const row = store.get().commands.find((r) => r.clientRef === clientRef);
-  return row?.reason ?? 'the companion refused this step';
+  return row?.reason ?? fallback;
+}
+
+function roiRefusalReason(clientRef: string): string {
+  return failureReason(clientRef, 'the companion refused this step');
 }
 
 export function confirmRoiStudy(): void {
@@ -1476,10 +1598,11 @@ export function abortRoiStudy(): void {
      grace must span that map — a flat constant would clear roiAborting
      mid-map and re-offer the button while the command is still pending. */
   const grace = roiAbortQueues()
-    ? mapSeconds(
+    ? mapSecondsCorrected(
         marker?.scanW ?? state.roiScanW,
         marker?.scanH ?? state.roiScanH,
         marker?.dwellS ?? state.roiDwellS,
+        state.roiDriftCorrect,
       ) + ROI_ABORT_GRACE_S
     : ROI_ABORT_GRACE_S;
   cancelRoiAbortWatch();
@@ -1854,10 +1977,55 @@ export function pushSpectrum(spectrum: EdsSpectrum): void {
   set({ spectra, selected: 0, pending: null, expanded: true });
 }
 
-export function setMapRunning(scanW: number, scanH: number, etaS: number | null): void {
+export interface MapProgress {
+  scanW: number;
+  scanH: number;
+  etaS: number | null;
+  /**
+   * null means "this publication didn't say" — the per-pixel progress rows
+   * omit drift_correct, and treating that as false would blank the band line
+   * every second between bands. Carried forward from the last row that spoke.
+   */
+  driftCorrect: boolean | null;
+  band: EdsMapBand | null;
+}
+
+// The dwell is recovered as etaS / pixels from the START publication only —
+// valid because band publications carry no eta, so a non-null etaS here is
+// always the whole map's, never one band's.
+function plannedBands(
+  progress: MapProgress,
+  previous: EdsMapRun | null,
+  driftCorrect: boolean,
+): number | null {
+  if (!driftCorrect) return null;
+  if (previous !== null && previous.bands !== null) return previous.bands;
+  const pixels = progress.scanW * progress.scanH;
+  if (progress.etaS === null || pixels <= 0) return null;
+  const dwellS = progress.etaS / pixels;
+  if (!(dwellS > 0)) return null;
+  return driftBands(progress.scanW, progress.scanH, dwellS);
+}
+
+export function setMapRunning(progress: MapProgress): void {
+  const held = state.mapRun;
+  const previous =
+    held !== null && held.scanW === progress.scanW && held.scanH === progress.scanH
+      ? held
+      : null;
+  const driftCorrect = progress.driftCorrect ?? previous?.driftCorrect ?? false;
   set({
     mapPending: false,
-    mapRun: { scanW, scanH, etaS, startedAt: Date.now() / 1000 },
+    mapError: null,
+    mapRun: {
+      scanW: progress.scanW,
+      scanH: progress.scanH,
+      etaS: progress.etaS ?? previous?.etaS ?? null,
+      startedAt: previous?.startedAt ?? Date.now() / 1000,
+      driftCorrect,
+      bands: plannedBands(progress, previous, driftCorrect),
+      band: progress.band ?? previous?.band ?? null,
+    },
     expanded: true,
   });
 }
@@ -1971,6 +2139,7 @@ export function setMapDone(result: EdsMapResult): void {
   set({
     mapPending: false,
     mapRun: null,
+    mapError: null,
     map: result,
     roi: result.roi ?? state.roi,
     expanded: true,

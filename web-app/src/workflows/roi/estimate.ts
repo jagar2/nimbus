@@ -1,4 +1,4 @@
-import { mapSeconds, type RoiMagMode } from '../../eds';
+import { driftBands, mapSecondsCorrected, type RoiMagMode } from '../../eds';
 
 export type RoiMagChoice = RoiMagMode | 'target_auto';
 
@@ -17,6 +17,7 @@ export interface RoiEstimateInput {
   scanW: number;
   scanH: number;
   dwellS: number;
+  driftCorrect: boolean;
 }
 
 export interface RoiEstimate {
@@ -24,6 +25,7 @@ export interface RoiEstimate {
   mapsSeconds: number;
   stops: number;
   spectraPerMap: number;
+  bandsPerMap: number;
 }
 
 export function roiStops(points: number, remembered: number, magMode: RoiMagChoice): number {
@@ -33,12 +35,20 @@ export function roiStops(points: number, remembered: number, magMode: RoiMagChoi
 }
 
 export function estimateRoi(input: RoiEstimateInput): RoiEstimate {
-  const perMapSeconds = mapSeconds(input.scanW, input.scanH, input.dwellS);
+  const bandsPerMap = driftBands(input.scanW, input.scanH, input.dwellS);
+  const perMapSeconds = mapSecondsCorrected(
+    input.scanW,
+    input.scanH,
+    input.dwellS,
+    input.driftCorrect,
+    bandsPerMap,
+  );
   return {
     perMapSeconds,
     mapsSeconds: perMapSeconds * input.points,
     stops: roiStops(input.points, input.remembered, input.magMode),
     spectraPerMap: input.scanW * input.scanH,
+    bandsPerMap,
   };
 }
 
