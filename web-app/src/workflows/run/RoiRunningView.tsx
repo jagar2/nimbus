@@ -13,6 +13,7 @@ import {
   roiRemainingSeconds,
   roiStalledAcquire,
   roiStepGateReason,
+  roiSurveyWaitKey,
   roiWaitKey,
   skipRoiStudy,
   useEds,
@@ -21,6 +22,7 @@ import {
 } from '../../eds';
 import type { RunningWorkflow } from '../running';
 import RoiHandoffCard from './RoiHandoffCard';
+import RoiSurveyCard from './RoiSurveyCard';
 import RunFrame, { type Chip, type Item, type ItemState } from './RunFrame';
 import './run.css';
 
@@ -76,7 +78,10 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
   const awaiting = roiAwaiting(eds);
   const confirming = roiConfirming(eds);
   const stalled = roiStalledAcquire(eds);
-  const needsYou = awaiting || stalled;
+  const survey = eds.roiSurvey;
+  const surveyParked = survey !== null && survey.phase === 'parked';
+  const surveying = survey !== null && survey.phase === 'surveying';
+  const needsYou = awaiting || stalled || surveyParked;
 
   const n = run?.n ?? running.n ?? markers.length;
   const i = run?.i ?? running.i;
@@ -89,12 +94,30 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
   const target = eds.roiMapTarget ?? confirmedSoFar;
   const mapped = markers.filter((m) => m.status === 'mapped').length;
 
+  const surveyResult = eds.roiSurveyResult;
+  const surveyChips: Chip[] =
+    survey === null && surveyResult === null
+      ? []
+      : [
+          {
+            key: 'survey',
+            label:
+              surveyResult === null
+                ? `Dwell survey · R${survey?.i ?? 1}`
+                : surveyResult.locked
+                  ? `Dwell survey · locked ${surveyResult.edsDwellS} s/px`
+                  : 'Dwell survey · skipped',
+            state: surveyParked ? 'needs-you' : surveying ? 'active' : 'done',
+          },
+        ];
+
   const chips: Chip[] = [
     {
       key: 'loop',
       label: `Reference loop · ${n} points`,
       state: acquiring ? 'done' : awaiting ? 'needs-you' : 'active',
     },
+    ...surveyChips,
     {
       key: 'maps',
       label: `Maps · ${target} points`,
@@ -127,7 +150,33 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
   const skipLocked = gate !== null || eds.roiActing || eds.roiAborting;
   const notice = gate ?? eds.roiRefused ?? (stalled ? null : eds.roiError);
 
-  const card = awaiting ? (
+  const card = surveyParked ? (
+    <RoiSurveyCard key={roiSurveyWaitKey(eds)} survey={survey} />
+  ) : surveying ? (
+    <section className="run__progress" aria-label="Survey pass running">
+      <div className="run__progress-head">
+        <span className="pill pill--neutral">
+          <span className="pill__dot pill__dot--live" />
+          no input needed
+        </span>
+        <span className="run__progress-phase">{running.phase}</span>
+      </div>
+      <h2 className="run__progress-title">
+        {`Survey pass ${survey.passes + 1} on R${survey.i} at ${survey.surveyDwellS} s / px`}
+      </h2>
+      <p className="run__progress-note">
+        {`One cheap map of this region, archived as its own run. The verdict is asked for when it lands — ${
+          survey.passes === 0
+            ? 'nothing has accumulated yet'
+            : `it adds to the ${survey.passes} pass${survey.passes === 1 ? '' : 'es'} already taken`
+        }.`}
+      </p>
+      <p className="run__progress-note">
+        Adding a pass, accepting and skipping are all refused while it runs — abort is the only
+        thing that acts here.
+      </p>
+    </section>
+  ) : awaiting ? (
     <RoiHandoffCard key={roiWaitKey(eds)} i={i ?? 1} n={n} ask={ask} />
   ) : stalled ? (
     <section className="run__progress run__progress--stalled" aria-label="Stalled map">

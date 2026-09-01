@@ -451,6 +451,30 @@
   flex: 1;
 }
 
+.run__survey-figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  align-items: center;
+}
+
+.run__survey-canvas {
+  width: 100%;
+  max-width: 320px;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  image-rendering: pixelated;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2, var(--panel));
+}
+
+.run__survey-caption {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
 @media (max-width: 1180px) {
   .run__cols {
     grid-template-columns: minmax(0, 1fr);

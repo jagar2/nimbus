@@ -79,6 +79,7 @@ export function useRunningWorkflow(): RunningWorkflow | null {
 
   if (roiBusy(eds)) {
     const run = eds.roiRun;
+    const survey = eds.roiSurvey;
     const abortable = roiAbortable(eds);
     const mapBand =
       run !== null && run.phase === 'mapping' && eds.mapRun !== null
@@ -94,11 +95,15 @@ export function useRunningWorkflow(): RunningWorkflow | null {
       wf: 'roi',
       name: 'Multi-ROI 2D EDS maps',
       phase:
-        run === null
-          ? 'starting'
-          : mapBand === null
-            ? (ROI_PHASE[run.phase] ?? run.phase)
-            : `${ROI_PHASE[run.phase] ?? run.phase} · ${mapBand}`,
+        survey !== null
+          ? survey.phase === 'surveying'
+            ? `survey pass ${survey.passes + 1} at ${survey.surveyDwellS} s/px`
+            : 'dwell survey · waiting for you'
+          : run === null
+            ? 'starting'
+            : mapBand === null
+              ? (ROI_PHASE[run.phase] ?? run.phase)
+              : `${ROI_PHASE[run.phase] ?? run.phase} · ${mapBand}`,
       i: run?.i ?? null,
       n: run?.n ?? null,
       abort: abortable ? abortRoiStudy : null,

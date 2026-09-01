@@ -1,5 +1,11 @@
 import { useSyncExternalStore } from 'react';
-import { edsStore, formatMag, type RoiPhase, type RoiStudyResult } from '../../eds';
+import {
+  edsStore,
+  formatMag,
+  type RoiPhase,
+  type RoiStudyResult,
+  type RoiSurveyOutcome,
+} from '../../eds';
 import { randomId } from '../../store';
 import { formatDeg, tomoStore } from '../../tomo';
 import { subscribeTeachReview, teachReviewState, teachWaitKey } from './review';
@@ -117,6 +123,8 @@ let seenRoiPending = false;
 let seenRoiStep = '';
 let seenRoiError = '';
 let seenRoiResult: RoiStudyResult | null = null;
+let seenSurveyStep = '';
+let seenSurveyResult: RoiSurveyOutcome | null = null;
 
 function roiText(phase: RoiPhase, i: number, n: number, mag: number | null): string {
   const at = `R${i} of ${n}`;
@@ -131,6 +139,32 @@ function roiText(phase: RoiPhase, i: number, n: number, mag: number | null): str
 
 function scanRoi(): void {
   const eds = edsStore.get();
+
+  const survey = eds.roiSurvey;
+  const surveyKey =
+    survey === null ? '' : `${eds.roiStudyId ?? ''}:${survey.phase}:${survey.passes}:${survey.gen}`;
+  if (surveyKey !== '' && surveyKey !== seenSurveyStep) {
+    push(
+      survey!.phase === 'surveying'
+        ? `dwell survey · pass ${survey!.passes + 1} on R${survey!.i} at ${survey!.surveyDwellS} s/px`
+        : `dwell survey · ${survey!.passes} pass${survey!.passes === 1 ? '' : 'es'} on R${survey!.i} — ${survey!.effectiveDwellS ?? survey!.passes * survey!.surveyDwellS} s/px accumulated, waiting for you`,
+      survey!.phase === 'surveying' ? 'machine' : 'human',
+    );
+  }
+  seenSurveyStep = surveyKey;
+
+  if (eds.roiSurveyResult !== seenSurveyResult) {
+    seenSurveyResult = eds.roiSurveyResult;
+    const result = eds.roiSurveyResult;
+    if (result !== null) {
+      push(
+        result.locked
+          ? `dwell survey accepted · the batch maps at ${result.edsDwellS} s/px (${result.passes} pass${result.passes === 1 ? '' : 'es'})`
+          : `dwell survey skipped after ${result.passes} pass${result.passes === 1 ? '' : 'es'} · the batch maps at ${result.edsDwellS} s/px`,
+        'good',
+      );
+    }
+  }
 
   if (eds.roiPending && !seenRoiPending) push('ROI study requested', 'machine');
   seenRoiPending = eds.roiPending;

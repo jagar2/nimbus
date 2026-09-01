@@ -18,6 +18,7 @@ export interface RoiEstimateInput {
   scanH: number;
   dwellS: number;
   driftCorrect: boolean;
+  surveyDwellS?: number | null;
 }
 
 export interface RoiEstimate {
@@ -26,6 +27,7 @@ export interface RoiEstimate {
   stops: number;
   spectraPerMap: number;
   bandsPerMap: number;
+  surveyPassSeconds: number | null;
 }
 
 export function roiStops(points: number, remembered: number, magMode: RoiMagChoice): number {
@@ -43,12 +45,17 @@ export function estimateRoi(input: RoiEstimateInput): RoiEstimate {
     input.driftCorrect,
     bandsPerMap,
   );
+  const surveyDwellS = input.surveyDwellS ?? null;
   return {
     perMapSeconds,
     mapsSeconds: perMapSeconds * input.points,
     stops: roiStops(input.points, input.remembered, input.magMode),
     spectraPerMap: input.scanW * input.scanH,
     bandsPerMap,
+    surveyPassSeconds:
+      surveyDwellS === null
+        ? null
+        : mapSecondsCorrected(input.scanW, input.scanH, surveyDwellS, false),
   };
 }
 

@@ -473,6 +473,11 @@ function toRunIds(value: unknown): (string | null)[] {
 /* A roi_study message without a valid pass is a protocol violation, not a
    legacy backend — the backend always sends it; drop, as for a missing
    study id. */
+function toSurveyRunIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((raw): raw is string => typeof raw === 'string' && raw !== '');
+}
+
 function toRoiPass(value: unknown): RoiPass | null {
   return value === 'setup' || value === 'acquire' ? value : null;
 }
@@ -534,6 +539,10 @@ function handleRoiStudy(m: Record<string, unknown>): void {
       n: total,
       runIds: toRunIds(pick(m, 'runIds', 'run_ids')),
       skipped: Math.round(skipped),
+      surveyRunIds: toSurveyRunIds(pick(m, 'surveyRunIds', 'survey_run_ids')),
+      surveyDwellS: numberOr(pick(m, 'surveyDwellS', 'survey_dwell_s'), null),
+      edsDwellS: numberOr(pick(m, 'edsDwellS', 'eds_dwell_s'), null),
+      lockedDwellS: numberOr(pick(m, 'lockedDwellS', 'locked_dwell_s'), null),
     });
     return;
   }
@@ -588,6 +597,51 @@ function handleRoiStudy(m: Record<string, unknown>): void {
       i: index,
       n: total,
       mag: numberOr(m.mag, null),
+    });
+    return;
+  }
+  if (status === 'surveying') {
+    applyRoiStudy({
+      kind: 'surveying',
+      study,
+      pass,
+      i: index,
+      n: total,
+      runId,
+      passes: Math.max(0, Math.round(numberOr(m.passes, 0) ?? 0)),
+      surveyDwellS: numberOr(pick(m, 'surveyDwellS', 'survey_dwell_s'), null),
+    });
+    return;
+  }
+  if (status === 'dwell_survey') {
+    if (!kernelCanAnswer()) return;
+    applyRoiStudy({
+      kind: 'dwell_survey',
+      study,
+      pass,
+      i: index,
+      n: total,
+      passes: Math.max(0, Math.round(numberOr(m.passes, 0) ?? 0)),
+      surveyDwellS: numberOr(pick(m, 'surveyDwellS', 'survey_dwell_s'), null),
+      effectiveDwellS: numberOr(pick(m, 'effectiveDwellS', 'effective_dwell_s'), null),
+      nextDwellS: numberOr(pick(m, 'nextDwellS', 'next_dwell_s'), null),
+      maxPasses: numberOr(pick(m, 'maxPasses', 'max_passes'), null),
+      runIds: toSurveyRunIds(pick(m, 'runIds', 'run_ids')),
+    });
+    return;
+  }
+  if (status === 'surveyed') {
+    applyRoiStudy({
+      kind: 'surveyed',
+      study,
+      pass,
+      i: index,
+      n: total,
+      passes: Math.max(0, Math.round(numberOr(m.passes, 0) ?? 0)),
+      runIds: toSurveyRunIds(pick(m, 'runIds', 'run_ids')),
+      surveyDwellS: numberOr(pick(m, 'surveyDwellS', 'survey_dwell_s'), null),
+      edsDwellS: numberOr(pick(m, 'edsDwellS', 'eds_dwell_s'), null),
+      locked: m.locked === true,
     });
     return;
   }

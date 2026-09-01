@@ -156,6 +156,38 @@ export interface RoiStudyResult {
   n: number;
   runIds: (string | null)[];
   skipped: number;
+  surveyRunIds: string[];
+  surveyDwellS: number | null;
+  surveyEdsDwellS: number | null;
+  lockedDwellS: number | null;
+  at: number;
+}
+
+export type RoiSurveyPhase = 'surveying' | 'parked';
+
+export interface RoiSurvey {
+  phase: RoiSurveyPhase;
+  i: number;
+  n: number;
+  gen: number;
+  passes: number;
+  surveyDwellS: number;
+  effectiveDwellS: number | null;
+  nextDwellS: number | null;
+  maxPasses: number | null;
+  runIds: string[];
+  runId: string | null;
+  at: number;
+}
+
+export interface RoiSurveyOutcome {
+  i: number;
+  n: number;
+  passes: number;
+  runIds: string[];
+  surveyDwellS: number | null;
+  edsDwellS: number | null;
+  locked: boolean;
   at: number;
 }
 
@@ -166,6 +198,15 @@ export const POINT_DWELL_DEFAULT_S = 50;
 export const MAP_DWELL_MIN_S = 0.01;
 export const MAP_DWELL_MAX_S = 60;
 export const MAP_DWELL_DEFAULT_S = 1;
+
+export const SURVEY_DWELL_MIN_S = 0.0001;
+export const SURVEY_DWELL_MAX_S = 60;
+export const SURVEY_DWELL_DEFAULT_S = 0.05;
+
+export function surveyMaxPasses(surveyDwellS: number): number {
+  if (!Number.isFinite(surveyDwellS) || surveyDwellS <= 0) return 0;
+  return Math.floor(MAP_DWELL_MAX_S / surveyDwellS);
+}
 
 export const MAP_SETUP_S = 60;
 export const MAP_OVERHEAD_S_PER_PX = 0.05;
@@ -234,6 +275,8 @@ const MAP_GRACE_S = 300;
 interface EdsSettings {
   pointDwellS: number;
   mapDwellS: number;
+  dwellSurvey: boolean;
+  surveyDwellS: number;
   scanW: number;
   scanH: number;
   minSigma: number;
@@ -288,6 +331,11 @@ interface EdsState extends EdsSettings {
   roiScanH: number;
   roiDwellS: number;
   roiDriftCorrect: boolean;
+  roiSurvey: RoiSurvey | null;
+  roiSurveyGen: number;
+  roiSurveyResult: RoiSurveyOutcome | null;
+  roiSurveyDwellS: number | null;
+  roiLockedDwellS: number | null;
 }
 
 const STORAGE_KEY = 'nimbus.eds';
@@ -295,6 +343,8 @@ const STORAGE_KEY = 'nimbus.eds';
 const DEFAULTS: EdsSettings = {
   pointDwellS: POINT_DWELL_DEFAULT_S,
   mapDwellS: MAP_DWELL_DEFAULT_S,
+  dwellSurvey: false,
+  surveyDwellS: SURVEY_DWELL_DEFAULT_S,
   scanW: SCAN_DEFAULT,
   scanH: SCAN_DEFAULT,
   minSigma: MIN_SIGMA_DEFAULT,
@@ -312,6 +362,12 @@ function cleanDwell(value: unknown, min: number, max: number): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   const clamped = Math.min(max, Math.max(min, value));
   return Math.round(clamped * 1000) / 1000;
+}
+
+function cleanSurveyDwell(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const clamped = Math.min(SURVEY_DWELL_MAX_S, Math.max(SURVEY_DWELL_MIN_S, value));
+  return Math.round(clamped * 10000) / 10000;
 }
 
 function cleanScan(value: unknown): number | null {
@@ -345,6 +401,8 @@ function load(): EdsSettings {
       mapDwellS: inRange(saved.mapDwellS, MAP_DWELL_MIN_S, MAP_DWELL_MAX_S)
         ? (cleanDwell(saved.mapDwellS, MAP_DWELL_MIN_S, MAP_DWELL_MAX_S) ?? DEFAULTS.mapDwellS)
         : DEFAULTS.mapDwellS,
+      dwellSurvey: saved.dwellSurvey === true,
+      surveyDwellS: cleanSurveyDwell(saved.surveyDwellS) ?? DEFAULTS.surveyDwellS,
       scanW: inRange(saved.scanW, SCAN_MIN, SCAN_MAX)
         ? (cleanScan(saved.scanW) ?? DEFAULTS.scanW)
         : DEFAULTS.scanW,
@@ -369,6 +427,8 @@ function save(value: EdsState): void {
       JSON.stringify({
         pointDwellS: value.pointDwellS,
         mapDwellS: value.mapDwellS,
+        dwellSurvey: value.dwellSurvey,
+        surveyDwellS: value.surveyDwellS,
         scanW: value.scanW,
         scanH: value.scanH,
         minSigma: value.minSigma,
@@ -431,6 +491,11 @@ let state: EdsState = {
   roiScanH: initialSettings.scanH,
   roiDwellS: initialSettings.mapDwellS,
   roiDriftCorrect: false,
+  roiSurvey: null,
+  roiSurveyGen: 0,
+  roiSurveyResult: null,
+  roiSurveyDwellS: null,
+  roiLockedDwellS: null,
 };
 
 let blobSeq = 0;
@@ -668,6 +733,16 @@ export function setThreshold(value: number): void {
   const clean = cleanThreshold(value);
   if (clean === null) return;
   set({ threshold: clean });
+}
+
+export function setDwellSurvey(dwellSurvey: boolean): void {
+  set({ dwellSurvey });
+}
+
+export function setSurveyDwellS(value: number): void {
+  const clean = cleanSurveyDwell(value);
+  if (clean === null) return;
+  set({ surveyDwellS: clean });
 }
 
 export function setRunImmediately(runImmediately: boolean): void {
@@ -1235,12 +1310,51 @@ export type RoiEvent =
   | { kind: 'mapping'; study: string; pass: RoiPass; i: number; n: number; runId: string | null }
   | { kind: 'mapped'; study: string; pass: RoiPass; i: number; n: number; runId: string | null }
   | {
+      kind: 'surveying';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      runId: string | null;
+      passes: number;
+      surveyDwellS: number | null;
+    }
+  | {
+      kind: 'dwell_survey';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      passes: number;
+      surveyDwellS: number | null;
+      effectiveDwellS: number | null;
+      nextDwellS: number | null;
+      maxPasses: number | null;
+      runIds: string[];
+    }
+  | {
+      kind: 'surveyed';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      passes: number;
+      runIds: string[];
+      surveyDwellS: number | null;
+      edsDwellS: number | null;
+      locked: boolean;
+    }
+  | {
       kind: 'done';
       study: string;
       pass: RoiPass;
       n: number;
       runIds: (string | null)[];
       skipped: number;
+      surveyRunIds: string[];
+      surveyDwellS: number | null;
+      edsDwellS: number | null;
+      lockedDwellS: number | null;
     }
   | { kind: 'aborted'; study: string; pass: RoiPass; i: number; n: number }
   | { kind: 'error'; study: string; pass: RoiPass; i: number; n: number; reason: string };
@@ -1319,6 +1433,34 @@ export function roiConfirming(s: EdsState = state): boolean {
 export function roiWaitKey(s: EdsState = state): string {
   const gen = s.roiAsk?.gen ?? s.roiAskGen;
   return `${s.roiStudyId ?? ''}:${s.roiRun === null ? '' : s.roiRun.i}:${gen}`;
+}
+
+export function roiSurveyWaitKey(s: EdsState = state): string {
+  const gen = s.roiSurvey?.gen ?? s.roiSurveyGen;
+  return `${s.roiStudyId ?? ''}:survey:${gen}`;
+}
+
+export function roiSurveying(s: EdsState = state): boolean {
+  return s.roiSurvey !== null && s.roiSurvey.phase === 'surveying';
+}
+
+export function roiSurveyParked(s: EdsState = state): boolean {
+  return s.roiSurvey !== null && s.roiSurvey.phase === 'parked';
+}
+
+export const SURVEY_NEEDS_A_PASS =
+  'no survey pass has finished yet — accepting now would lock a dwell of zero. Add a pass, or skip the survey';
+
+export function surveyAcceptReason(s: EdsState = state): string | null {
+  const survey = s.roiSurvey;
+  if (survey === null || survey.phase !== 'parked') return null;
+  if (survey.passes === 0) return SURVEY_NEEDS_A_PASS;
+  const ceiling = survey.maxPasses ?? surveyMaxPasses(survey.surveyDwellS);
+  if (survey.passes > ceiling) {
+    const locked = survey.effectiveDwellS ?? survey.passes * survey.surveyDwellS;
+    return `accepting ${survey.passes} passes would lock a map dwell of ${locked} s/px, past the ${MAP_DWELL_MAX_S} s/px a map may be asked for — at ${survey.surveyDwellS} s/px the survey can lock at most ${ceiling} passes`;
+  }
+  return null;
 }
 
 export function roiPass(s: EdsState = state): RoiPass | null {
@@ -1422,6 +1564,8 @@ export interface RoiStudyOptions {
   magMode?: RoiMagMode;
   pointMag?: (number | null)[];
   driftCorrect?: boolean;
+  dwellSurvey?: boolean;
+  surveyDwellS?: number;
 }
 
 /**
@@ -1452,6 +1596,9 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
   const { scanW, scanH, mapDwellS } = state;
   const driftCorrect =
     (options?.driftCorrect ?? state.driftCorrect) && driftCapable(store.get());
+  const askedSurveyDwell = cleanSurveyDwell(options?.surveyDwellS ?? state.surveyDwellS);
+  const surveyDwellS = askedSurveyDwell ?? SURVEY_DWELL_DEFAULT_S;
+  const dwellSurvey = options?.dwellSurvey ?? state.dwellSurvey;
   cancelRoiStartWatch();
   cancelRoiActWatch();
   cancelRoiAbortWatch();
@@ -1477,6 +1624,11 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
     roiScanH: scanH,
     roiDwellS: mapDwellS,
     roiDriftCorrect: driftCorrect,
+    roiSurvey: null,
+    roiSurveyGen: 0,
+    roiSurveyResult: null,
+    roiSurveyDwellS: dwellSurvey ? surveyDwellS : null,
+    roiLockedDwellS: null,
     roiMarkers: points.map((b) => ({
       x: b.x,
       y: b.y,
@@ -1503,6 +1655,7 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
       scan_w: scanW,
       scan_h: scanH,
       eds_dwell_s: mapDwellS,
+      ...(dwellSurvey ? { dwell_survey: true, survey_dwell_s: surveyDwellS } : {}),
       ...(driftCorrect ? { drift_correct: true } : {}),
       ...(magMode !== null ? { mag_mode: magMode } : {}),
       ...(pointMag !== null ? { point_mag: pointMag } : {}),
@@ -1554,6 +1707,59 @@ export function confirmRoiStudy(): void {
     { i: run.i, pass: 'setup', scan_w: roiScanW, scan_h: roiScanH, eds_dwell_s: roiDwellS },
     clientRef,
   );
+}
+
+function sendSurveyVerdict(verdict: 'pass' | 'accept'): void {
+  if (!allowRoiStep()) return;
+  const survey = state.roiSurvey;
+  if (survey === null || survey.phase !== 'parked') return;
+  if (state.roiActing || state.roiAborting) return;
+  if (verdict === 'accept' && surveyAcceptReason() !== null) return;
+  const clientRef = nextClientRef();
+  cancelRoiActWatch();
+  set({ roiActing: true, roiActRef: clientRef, roiRefused: null });
+  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, (rejected) => {
+    roiActWatch = null;
+    if (state.roiActRef !== clientRef) return;
+    set({
+      roiActing: false,
+      roiActRef: null,
+      roiRefused: rejected ? roiRefusalReason(clientRef) : state.roiRefused,
+    });
+  });
+  void dispatchCommand(
+    'roi_study_continue',
+    { i: survey.i, pass: 'setup', survey_verdict: verdict, passes: survey.passes },
+    clientRef,
+  );
+}
+
+export function addRoiSurveyPass(): void {
+  sendSurveyVerdict('pass');
+}
+
+export function acceptRoiSurvey(): void {
+  sendSurveyVerdict('accept');
+}
+
+export function skipRoiSurvey(): void {
+  if (!allowRoiStep()) return;
+  const survey = state.roiSurvey;
+  if (survey === null || survey.phase !== 'parked') return;
+  if (state.roiActing || state.roiAborting) return;
+  const clientRef = nextClientRef();
+  cancelRoiActWatch();
+  set({ roiActing: true, roiActRef: clientRef, roiRefused: null });
+  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, (rejected) => {
+    roiActWatch = null;
+    if (state.roiActRef !== clientRef) return;
+    set({
+      roiActing: false,
+      roiActRef: null,
+      roiRefused: rejected ? roiRefusalReason(clientRef) : state.roiRefused,
+    });
+  });
+  void dispatchCommand('roi_study_skip', { i: survey.i, pass: 'setup' }, clientRef);
 }
 
 export function skipRoiStudy(): void {
@@ -1632,8 +1838,10 @@ export function abortRoiStudy(): void {
 export function clearRoiWait(): void {
   const run = state.roiRun;
   const waiting = run !== null && (run.phase === 'awaiting' || run.phase === 'confirming');
+  const parked = state.roiSurvey !== null && state.roiSurvey.phase === 'parked';
   if (
     !waiting &&
+    !parked &&
     state.roiAsk === null &&
     !state.roiActing &&
     !state.roiAborting &&
@@ -1650,6 +1858,7 @@ export function clearRoiWait(): void {
     roiAbortRef: null,
     roiSkipping: null,
     roiAsk: null,
+    ...(parked ? { roiSurvey: null } : {}),
     ...(run !== null && waiting ? { roiRun: { ...run, phase: 'centering' as RoiPhase } } : {}),
   });
 }
@@ -1683,6 +1892,11 @@ function adoptStudy(study: string): boolean {
     roiMagContext: null,
     roiMapTarget: null,
     roiMarkers: [],
+    roiSurvey: null,
+    roiSurveyGen: 0,
+    roiSurveyResult: null,
+    roiSurveyDwellS: null,
+    roiLockedDwellS: null,
   });
   return true;
 }
@@ -1693,6 +1907,7 @@ function roiSettled(): boolean {
 
 function phaseOf(ev: RoiEvent): RoiPhase | null {
   if (ev.kind === 'done' || ev.kind === 'aborted') return null;
+  if (ev.kind === 'surveying' || ev.kind === 'dwell_survey' || ev.kind === 'surveyed') return null;
   if (ev.kind !== 'error') return ev.kind;
   /* An error parks by ITS OWN pass, never the run's: an acquire error
      always lands at restoring (a within-step regression the stall
@@ -1724,12 +1939,17 @@ function finishRoiStudy(ev: Extract<RoiEvent, { kind: 'done' }>): void {
     roiAsk: null,
     roiMagContext: null,
     roiMapTarget: null,
+    roiSurvey: null,
     roiResult: {
       status: 'done',
       i: null,
       n: ev.n,
       runIds: ev.runIds,
       skipped: ev.skipped,
+      surveyRunIds: ev.surveyRunIds,
+      surveyDwellS: ev.surveyDwellS,
+      surveyEdsDwellS: ev.edsDwellS,
+      lockedDwellS: ev.lockedDwellS,
       at: Date.now() / 1000,
     },
     roiMarkers: markers,
@@ -1758,12 +1978,17 @@ function endRoiStudy(ev: Extract<RoiEvent, { kind: 'aborted' }>): void {
     roiAsk: null,
     roiMagContext: null,
     roiMapTarget: null,
+    roiSurvey: null,
     roiResult: {
       status: 'aborted',
       i: ev.i,
       n: ev.n,
       runIds: markers.map((m) => m.runId),
       skipped: markers.filter((m) => m.status === 'skipped').length,
+      surveyRunIds: state.roiSurvey?.runIds ?? state.roiSurveyResult?.runIds ?? [],
+      surveyDwellS: state.roiSurveyDwellS,
+      surveyEdsDwellS: state.roiLockedDwellS ?? state.roiDwellS,
+      lockedDwellS: state.roiLockedDwellS,
       at: Date.now() / 1000,
     },
     roiMarkers: markers,
@@ -1771,9 +1996,157 @@ function endRoiStudy(ev: Extract<RoiEvent, { kind: 'aborted' }>): void {
   });
 }
 
+function surveyDwellOf(asked: number | null): number {
+  return asked ?? state.roiSurvey?.surveyDwellS ?? state.roiSurveyDwellS ?? state.roiDwellS;
+}
+
+function applySurveying(ev: Extract<RoiEvent, { kind: 'surveying' }>): void {
+  cancelRoiStartWatch();
+  cancelRoiActWatch();
+  const dwell = surveyDwellOf(ev.surveyDwellS);
+  const done = Math.max(0, ev.passes - 1);
+  set({
+    mode: 'roi',
+    expanded: true,
+    roiPending: false,
+    roiStartRef: null,
+    roiActing: false,
+    roiActRef: null,
+    roiRefused: null,
+    roiError: null,
+    roiAsk: null,
+    roiSurveyDwellS: dwell,
+    roiSurvey: {
+      phase: 'surveying',
+      i: ev.i,
+      n: ev.n,
+      gen: state.roiSurveyGen,
+      passes: done,
+      surveyDwellS: dwell,
+      effectiveDwellS: done * dwell,
+      nextDwellS: (done + 1) * dwell,
+      maxPasses: surveyMaxPasses(dwell),
+      runIds: state.roiSurvey?.runIds ?? [],
+      runId: ev.runId,
+      at: Date.now() / 1000,
+    },
+  });
+}
+
+// The gen rule: a park that follows a non-parked phase (a pass just ran, or
+// an error handed the survey back) is a NEW wait — the card remounts, resets
+// its local state and takes focus. A repeat publication of the same park is
+// a heartbeat and keeps the mount. Mirrors the teach/roi wait-generation
+// convention.
+// A repeat park (same region, same pass count) is a heartbeat: it must keep
+// the in-flight verdict and its watchdog, or the 5 s republish would re-arm
+// the buttons under a click that has not resolved. Anything else is a new
+// wait — gen bumps, the card remounts. Same convention as review.ts sameWait.
+function sameSurveyWait(
+  prev: RoiSurvey | null,
+  ev: Extract<RoiEvent, { kind: 'dwell_survey' }>,
+): boolean {
+  return (
+    prev !== null && prev.phase === 'parked' && prev.i === ev.i && prev.passes === ev.passes
+  );
+}
+
+function applySurveyPark(ev: Extract<RoiEvent, { kind: 'dwell_survey' }>): void {
+  cancelRoiStartWatch();
+  const repeat = sameSurveyWait(state.roiSurvey, ev);
+  if (!repeat) cancelRoiActWatch();
+  const dwell = surveyDwellOf(ev.surveyDwellS);
+  const gen = repeat ? state.roiSurveyGen : state.roiSurveyGen + 1;
+  set({
+    mode: 'roi',
+    expanded: true,
+    roiPending: false,
+    roiStartRef: null,
+    roiActing: repeat ? state.roiActing : false,
+    roiActRef: repeat ? state.roiActRef : null,
+    roiRefused: repeat ? state.roiRefused : null,
+    roiAsk: null,
+    roiSurveyGen: gen,
+    roiSurveyDwellS: dwell,
+    roiSurvey: {
+      phase: 'parked',
+      i: ev.i,
+      n: ev.n,
+      gen,
+      passes: ev.passes,
+      surveyDwellS: dwell,
+      effectiveDwellS: ev.effectiveDwellS ?? ev.passes * dwell,
+      nextDwellS: ev.nextDwellS ?? (ev.passes + 1) * dwell,
+      maxPasses: ev.maxPasses ?? surveyMaxPasses(dwell),
+      runIds: ev.runIds,
+      runId: null,
+      at: Date.now() / 1000,
+    },
+  });
+}
+
+function applySurveyed(ev: Extract<RoiEvent, { kind: 'surveyed' }>): void {
+  cancelRoiStartWatch();
+  cancelRoiActWatch();
+  const dwell = ev.edsDwellS ?? state.roiDwellS;
+  set({
+    mode: 'roi',
+    expanded: true,
+    roiPending: false,
+    roiStartRef: null,
+    roiActing: false,
+    roiActRef: null,
+    roiRefused: null,
+    roiError: null,
+    roiSurvey: null,
+    roiSurveyDwellS: ev.surveyDwellS ?? state.roiSurveyDwellS,
+    roiLockedDwellS: ev.locked ? dwell : null,
+    roiDwellS: dwell,
+    roiMarkers: state.roiMarkers.map((m) => ({ ...m, dwellS: dwell })),
+    roiSurveyResult: {
+      i: ev.i,
+      n: ev.n,
+      passes: ev.passes,
+      runIds: ev.runIds,
+      surveyDwellS: ev.surveyDwellS ?? state.roiSurveyDwellS,
+      edsDwellS: dwell,
+      locked: ev.locked,
+      at: Date.now() / 1000,
+    },
+  });
+}
+
 export function applyRoiStudy(ev: RoiEvent): void {
   if (!adoptStudy(ev.study)) return;
   if (roiSettled()) return;
+  if (ev.kind === 'surveying') {
+    applySurveying(ev);
+    return;
+  }
+  if (ev.kind === 'dwell_survey') {
+    applySurveyPark(ev);
+    return;
+  }
+  if (ev.kind === 'surveyed') {
+    applySurveyed(ev);
+    return;
+  }
+  // An error while a survey is live belongs to the survey, not the region:
+  // letting the generic stall path run would flip the run to awaiting and
+  // show the region handoff card mid-survey. The gen bump makes the re-park
+  // that follows a fresh wait, so the card remounts with the error visible.
+  if (ev.kind === 'error' && state.roiSurvey !== null) {
+    cancelRoiActWatch();
+    const gen = state.roiSurveyGen + 1;
+    set({
+      roiError: ev.reason,
+      roiActing: false,
+      roiActRef: null,
+      roiSurveyGen: gen,
+      roiSurvey: { ...state.roiSurvey, gen },
+    });
+    return;
+  }
   if (ev.kind === 'done') {
     finishRoiStudy(ev);
     return;

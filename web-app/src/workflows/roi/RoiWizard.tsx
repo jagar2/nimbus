@@ -14,6 +14,8 @@ import {
   ROI_MAG_MODE_DEFAULT,
   SCAN_MAX,
   SCAN_MIN,
+  SURVEY_DWELL_MAX_S,
+  SURVEY_DWELL_MIN_S,
   THRESHOLD_MAX,
   THRESHOLD_MIN,
   addManualPoint,
@@ -29,14 +31,17 @@ import {
   roiGateReason,
   selectedBlobs,
   setDriftCorrect,
+  setDwellSurvey,
   setMapDwellS,
   setMaxSigma,
   setMinSigma,
   setNote,
   setScanH,
   setScanW,
+  setSurveyDwellS,
   setThreshold,
   startRoiStudy,
+  surveyMaxPasses,
   useEds,
   type RoiMagMode,
 } from '../../eds';
@@ -157,6 +162,10 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
   const driftGate = driftGateReason(app);
   const driftOn = eds.driftCorrect && driftGate === null;
 
+  const surveyOn = eds.dwellSurvey;
+  const surveyDwell = eds.surveyDwellS;
+  const surveyCeiling = surveyMaxPasses(surveyDwell);
+
   const estimate = estimateRoi({
     points: n,
     remembered,
@@ -165,6 +174,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     scanH: eds.scanH,
     dwellS: eds.mapDwellS,
     driftCorrect: driftOn,
+    surveyDwellS: surveyOn ? surveyDwell : null,
   });
   const driftMapBands = estimate.bandsPerMap;
   const square = eds.scanW === eds.scanH;
@@ -497,6 +507,35 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
                 : DRIFT_PRE_MAP_ONLY}
             </SettingsNote>
           </SettingsGroup>
+          <SettingsGroup title="Dwell survey">
+            <ToggleRow
+              label="Survey the dwell on the first point"
+              checked={surveyOn}
+              onChange={setDwellSurvey}
+            />
+            <NumberField
+              id="roi-wiz-survey-dwell"
+              label="Pass dwell"
+              unit="s / px"
+              value={surveyDwell}
+              min={SURVEY_DWELL_MIN_S}
+              max={SURVEY_DWELL_MAX_S}
+              disabled={!surveyOn}
+              commit={setSurveyDwellS}
+              read={() => edsState().surveyDwellS}
+            />
+            <SettingsNote>
+              {surveyOn
+                ? `After R1 is confirmed the run stops and maps it at ${surveyDwell} s / px — ${formatSeconds(estimate.surveyPassSeconds ?? 0)} a pass at this grid. Each extra pass is another cheap map of the same region and the counts add up, so two passes read about like one map at ${surveyDwell * 2} s / px.`
+                : 'Off: every region is mapped at the dwell set above, chosen before anything was measured.'}
+            </SettingsNote>
+            <SettingsNote>
+              {`Accepting locks passes × ${surveyDwell} s / px as the map dwell for the whole batch, R1 included — its map is taken fresh in the acquire pass at the locked dwell, so the survey passes are never the batch's data. Skipping in the run leaves the batch at the ${eds.mapDwellS} s / px set above.`}
+            </SettingsNote>
+            <SettingsNote tone="warn">
+              {`A map may be asked for at most ${MAP_DWELL_MAX_S} s / px, so at ${surveyDwell} s / px up to ${surveyCeiling} pass${surveyCeiling === 1 ? '' : 'es'} fit under it — ${surveyCeiling} pass${surveyCeiling === 1 ? '' : 'es'} lock ${surveyCeiling * surveyDwell} s / px. The passes are separate archived runs, and the accumulated picture the run shows is a client-side sum — drift between passes blurs it slightly.`}
+            </SettingsNote>
+          </SettingsGroup>
           <SettingsGroup title="Expected elements">
             <PeriodicTable
               selected={elements}
@@ -539,6 +578,11 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
                 : 'and stops for you at every point'
             }. At a stop you magnify in, frame the particle and confirm; the loop records the pose and returns to the survey magnification itself.`}
           </SettingsNote>
+          {surveyOn && (
+            <SettingsNote>
+              {`2b · Dwell survey, attended, once: after R1 is confirmed the run maps it at ${surveyDwell} s / px and waits. Add passes until the accumulated counts look right — the counts add up — then accept, which locks passes × ${surveyDwell} s / px as the map dwell for every region, R1 included and re-mapped fresh at it. Skip and the batch maps at ${eds.mapDwellS} s / px. Up to ${surveyCeiling} pass${surveyCeiling === 1 ? '' : 'es'} fit under the ${MAP_DWELL_MAX_S} s / px ceiling, which is ${surveyCeiling * surveyDwell} s / px.`}
+            </SettingsNote>
+          )}
           <SettingsNote>
             {`3 · Acquire pass, unattended, only after the last region is confirmed: each recorded pose is restored — magnify out, move, magnify back in, beam shift restored${calibrated ? ', then a cross-correlation onto the confirmed view' : ' (no correlation: this session has no beam-shift calibration)'} — and one ${gridLabel} map is collected at ${eds.mapDwellS} s a pixel${driftOn ? `, in about ${driftMapBands} band${driftMapBands === 1 ? '' : 's'} with a drift correction between each — ${DRIFT_UNVALIDATED_NOTE}` : ''}.`}
           </SettingsNote>
@@ -549,7 +593,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             {`5 · Each region's map is archived as its own run, and the study keeps the survey, the point list, the confirmed poses and the magnification of each${elements.length > 0 ? `. The ${elements.length} element${elements.length === 1 ? '' : 's'} you picked are not among them — they stay in this browser` : ''}.`}
           </SettingsNote>
           <SettingsNote>
-            {`Sent as mag_mode ${magMode === 'target_auto' ? ROI_MAG_MODE_DEFAULT : magMode}${sendPointMag === null ? ' with no point_mag — every region is asked fresh' : `, with point_mag for ${remembered} of ${n} region${n === 1 ? '' : 's'}`}${driftOn ? ', and drift_correct true' : ''}.`}
+            {`Sent as mag_mode ${magMode === 'target_auto' ? ROI_MAG_MODE_DEFAULT : magMode}${sendPointMag === null ? ' with no point_mag — every region is asked fresh' : `, with point_mag for ${remembered} of ${n} region${n === 1 ? '' : 's'}`}${driftOn ? ', and drift_correct true' : ''}${surveyOn ? `, and dwell_survey true with survey_dwell_s ${surveyDwell}` : ''}.`}
           </SettingsNote>
           {scopeGate !== null && <SettingsNote tone="warn">{scopeGate}</SettingsNote>}
           {currentGate() !== null && (
@@ -594,6 +638,9 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     scopeGate,
     sendPointMag,
     rememberedList,
+    surveyOn,
+    surveyDwell,
+    surveyCeiling,
   ]);
 
   const nav = useWizard(steps);
@@ -608,22 +655,34 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
           label: 'Stops for you',
           value: `${estimate.stops} of ${n}`,
         },
+        ...(surveyOn
+          ? [
+              {
+                label: 'Dwell survey · R1',
+                value: `${formatSeconds(estimate.surveyPassSeconds ?? 0)} a pass`,
+              },
+            ]
+          : []),
       ]}
       attended={{
-        label: `Your time · ${estimate.stops} magnify-in${estimate.stops === 1 ? '' : 's'}`,
-        unpredictable: estimate.stops > 0,
-        value: estimate.stops === 0 ? 'none — nothing stops for you' : undefined,
+        label: surveyOn
+          ? `Your time · ${estimate.stops} magnify-in${estimate.stops === 1 ? '' : 's'} + the dwell survey`
+          : `Your time · ${estimate.stops} magnify-in${estimate.stops === 1 ? '' : 's'}`,
+        unpredictable: estimate.stops > 0 || surveyOn,
+        value: estimate.stops === 0 && !surveyOn ? 'none — nothing stops for you' : undefined,
       }}
       unattended={{ label: 'Unattended · maps', value: formatSeconds(estimate.mapsSeconds) }}
       total={{
         label: 'Total',
-        value: estimate.stops === 0 ? formatSeconds(estimate.mapsSeconds) : undefined,
-        unpredictable: estimate.stops > 0,
+        value: estimate.stops === 0 && !surveyOn ? formatSeconds(estimate.mapsSeconds) : undefined,
+        unpredictable: estimate.stops > 0 || surveyOn,
       }}
       note={
-        estimate.stops > 0
-          ? 'Every stop waits on you and never times out, so the setup pass cannot be estimated end to end. The unattended figure counts the maps only — the pose restore before each one is real time nobody has measured.'
-          : 'The unattended figure counts the maps only — the pose restore before each one is real time nobody has measured, so the run will go long.'
+        surveyOn
+          ? 'The dwell survey waits on you and takes as many passes as you ask for, so neither its time nor the batch dwell it locks can be estimated from here — the unattended figure below prices the maps at the dwell set in step 4, not at whatever the survey locks.'
+          : estimate.stops > 0
+            ? 'Every stop waits on you and never times out, so the setup pass cannot be estimated end to end. The unattended figure counts the maps only — the pose restore before each one is real time nobody has measured.'
+            : 'The unattended figure counts the maps only — the pose restore before each one is real time nobody has measured, so the run will go long.'
       }
     />
   );
@@ -649,6 +708,8 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
               : magMode) as RoiMagMode,
             ...(sendPointMag !== null ? { pointMag: sendPointMag } : {}),
             driftCorrect: driftOn,
+            dwellSurvey: surveyOn,
+            ...(surveyOn ? { surveyDwellS: surveyDwell } : {}),
           });
           onExit();
         }}
