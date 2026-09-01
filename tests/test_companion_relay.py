@@ -1629,6 +1629,42 @@ class TestDoseDeadline:
         assert states[-1] == {"kind": "live", "on": False}
 
 
+class TestLiveCadence:
+    def test_a_live_loop_does_not_spend_the_frame_interval_long_polling(
+        self, fast_pause
+    ):
+        scope = StubScope(delay=0.0)
+        relay = SleepyRelay()
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=1.0, poll_wait=30.0, publish_stage=False)
+
+        assert relay.waits, "the loop never polled"
+        assert max(relay.waits) <= fast_pause.LIVE_PERIOD
+        assert scope.frames >= 3
+        assert scope.frames <= int(1.0 / fast_pause.LIVE_PERIOD) + 2
+
+    def test_an_acquisition_longer_than_the_period_polls_without_waiting(
+        self, fast_pause
+    ):
+        scope = StubScope(delay=fast_pause.LIVE_PERIOD * 2)
+        relay = SleepyRelay()
+        attend(scope, address=_free_address(), relay=relay, shape=(8, 8),
+               max_seconds=1.0, poll_wait=30.0, publish_stage=False)
+
+        assert relay.waits and max(relay.waits) == 0.0
+
+    def test_a_paused_loop_keeps_its_long_poll(self, fast_pause):
+        relay = SleepyRelay()
+        state = fast_pause._LoopState(live=False, dwell=1e-6, shape=(8, 8))
+        fast_pause._relay_once(
+            StubScope(delay=0.0), _View(), relay, offset=(0.0, 0.0),
+            caps={}, state=state, budget=None, t0=time.monotonic(),
+            tick=time.monotonic(), poll_wait=0.05, caps_unheard=False,
+        )
+
+        assert relay.waits == [0.05]
+
+
 class TestRelayRobustness:
     def test_a_displaced_loop_stops_relaying_and_keeps_publishing(self):
         class Displacing(StubRelay):
@@ -2727,7 +2763,8 @@ class TestStayingAudible:
             StubScope(delay=0.0), view, link,
             offset=(0.0, 0.0), caps={"beam_blank": True},
             state=module._LoopState(dwell=1e-6, shape=(32, 32)), budget=None,
-            t0=time.monotonic(), poll_wait=0.0, caps_unheard=False, **kw,
+            t0=time.monotonic(), tick=time.monotonic(), poll_wait=0.0,
+            caps_unheard=False, **kw,
         )
 
     def test_every_relayed_command_declares_and_clears_busy(self, fast_pause):
@@ -2748,7 +2785,8 @@ class TestStayingAudible:
             StubScope(delay=0.0, raises_on="move_stage_by"), view, link,
             offset=(0.0, 0.0), caps={"beam_blank": True},
             state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
-            budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
+            budget=None, t0=time.monotonic(), tick=time.monotonic(),
+            poll_wait=0.0, caps_unheard=False,
         )
 
         assert link.results[0][1] == "error"
@@ -3336,7 +3374,8 @@ class TestTeachPassParameters:
         fast_pause._relay_once(
             NoFocusScope(delay=0.0), view, link, offset=(0.0, 0.0),
             caps={}, state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
-            budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
+            budget=None, t0=time.monotonic(), tick=time.monotonic(),
+            poll_wait=0.0, caps_unheard=False,
         )
         busy = [s for s in view.states if s["kind"] == "busy"][0]
         assert busy["command"] == "teach_pass"
@@ -3455,6 +3494,34 @@ class TestTeachPassCommand:
                        sample_id=ARCHIVE_SAMPLE)
         assert link2.results[0] == (
             "cmd_2", "rejected", fast_pause.NO_TEACH_MODEL_REASON)
+
+    def test_the_alignment_frames_run_at_the_probe_dwell(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        _teach_command(
+            fast_pause, scope, view, link, tmp_path,
+            dict(TEACH, autofocus=False, dwell_us=8.0, af_dwell_us=0.5),
+            sample_id=ARCHIVE_SAMPLE,
+        )
+        assert link.results[0][1] == "done"
+        dwells = {round(kw["dwell"] * 1e6, 3)
+                  for name, kw in scope.calls if name == "acquire_haadf"}
+        assert 0.5 in dwells and 8.0 in dwells
+
+    def test_without_a_probe_dwell_they_keep_the_acquisition_dwell(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        _teach_command(
+            fast_pause, scope, view, link, tmp_path,
+            dict(TEACH, autofocus=False, dwell_us=8.0),
+            sample_id=ARCHIVE_SAMPLE,
+        )
+        assert link.results[0][1] == "done"
+        dwells = {round(kw["dwell"] * 1e6, 3)
+                  for name, kw in scope.calls if name == "acquire_haadf"}
+        assert dwells == {8.0}
 
     def test_the_focusing_dwell_is_not_the_acquisition_dwell(
         self, fast_pause, instant_settle, tmp_path
@@ -4219,6 +4286,17 @@ class TestBrowserSeriesWiring:
         assert seen["af_dwell"] == pytest.approx(5e-7)
         assert seen["model"] is None and seen["stage_feedforward"] is False
 
+    def test_the_probe_dwell_prices_the_alignment_frames_too(
+        self, monkeypatch, fast_pause, tmp_path
+    ):
+        seen = self._capture(monkeypatch)
+        _track_command(fast_pause, TiltScope(delay=0.0), _View(), StubRelay(),
+                       tmp_path, dict(SERIES, dwell_us=3.0, af_dwell_us=1.25),
+                       sample_id=ARCHIVE_SAMPLE)
+        assert seen["align_dwell"] == pytest.approx(1.25e-6)
+        assert seen["align_dwell"] == seen["af_dwell"]
+        assert seen["dwell"] == pytest.approx(3e-6)
+
     def test_without_one_the_series_still_runs_uncorrected(
         self, monkeypatch, fast_pause, tmp_path
     ):
@@ -4226,6 +4304,7 @@ class TestBrowserSeriesWiring:
         _track_command(fast_pause, TiltScope(delay=0.0), _View(), StubRelay(),
                        tmp_path, dict(SERIES), sample_id=ARCHIVE_SAMPLE)
         assert seen["calibration"] is None and seen["af_dwell"] is None
+        assert seen["align_dwell"] is None
 
     def test_a_calibration_is_advertised_as_a_capability(self, monkeypatch):
         seen: list[dict] = []
@@ -4494,7 +4573,8 @@ class TestPointStudyParameters:
             StubScope(delay=0.0), view, link,
             offset=(0.0, 0.0), caps={"beam_blank": True},
             state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
-            budget=None, t0=time.monotonic(), poll_wait=0.0, caps_unheard=False,
+            budget=None, t0=time.monotonic(), tick=time.monotonic(),
+            poll_wait=0.0, caps_unheard=False,
         )
         busy = [s for s in view.states if s["kind"] == "busy"][0]
         assert (busy["command"], busy["expected_s"]) == ("point_study", 60.0)
@@ -4630,8 +4710,8 @@ class TestPointStudyCommand:
             scope, view, link, offset=(0.0, 0.0),
             caps=probe_capabilities(scope),
             state=fast_pause._LoopState(dwell=1e-6, shape=(32, 32)),
-            budget=1.0, t0=time.monotonic() - 60.0, poll_wait=0.0,
-            caps_unheard=False, sample_id=ARCHIVE_SAMPLE, data_root=tmp_path,
+            budget=1.0, t0=time.monotonic() - 60.0, tick=time.monotonic(),
+            poll_wait=0.0, caps_unheard=False, sample_id=ARCHIVE_SAMPLE, data_root=tmp_path,
             frame=_eds_frame(),
         )
 

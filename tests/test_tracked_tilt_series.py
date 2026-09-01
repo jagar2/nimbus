@@ -471,6 +471,18 @@ def test_teach_pass_focuses_at_its_own_dwell_and_acquires_at_the_other():
     assert all(a["defocus_m"] is not None for a in res.anchors)
 
 
+def test_teach_pass_correlates_at_the_alignment_dwell():
+    """Recentring frames use align_dwell, not the frame the operator keeps."""
+    m = _centered_scope(_RecordingScope)
+    run_teach_pass(
+        m, sample_id=SAMPLE, teach_alphas_rad=_teach_alphas(-60, -40),
+        dwell=4e-6, shape=(64, 64), align_dwell=5e-7, settle_seconds=0.0,
+        autofocus=False,
+    )
+
+    assert set(m.dwells) == {4e-6, 5e-7}
+
+
 def test_teach_pass_without_autofocus_records_no_defocus():
     m = _centered_scope(_RecordingScope)
     model, res = run_teach_pass(

@@ -11,8 +11,9 @@ re-entrant; a command executed from the companion's event loop, or from a
 background thread, would interleave with an acquisition and corrupt the REQ/REP
 state machine on hardware nobody can power-cycle remotely. So the companion
 never touches the scope: it holds a queue, and this loop drains it between
-frames. The cost is latency (up to one frame time plus ``poll_wait``), which is
-the right trade for a live view of a microscope.
+frames. The cost is latency — up to one frame time plus ``poll_wait``, though
+while live the poll is capped by ``LIVE_PERIOD`` so it is really one frame
+time — which is the right trade for a live view of a microscope.
 
 Failure rules, all of them deliberate:
 
@@ -120,6 +121,15 @@ CAPABILITY_REFRESH_EVERY = 30
 # second is fast enough that a resume feels immediate and slow enough that a
 # paused view costs the scope PC nothing.
 PAUSED_PERIOD = 1.0
+
+# While live, the command poll is bounded by what remains of this period, so
+# the wait fills the gap after a fast frame instead of adding half a second to
+# every one — the old flat poll capped the view at ~1 Hz regardless of dwell.
+# The 0.2 s floor (5 Hz ceiling) costs nothing real: every pickable dwell/size
+# scans slower than that, and it bounds both the wire bandwidth and the
+# get_stage_position COM round-trip the loop makes each iteration — a
+# scope-PC cost, not a local one. Paused iterations keep the full long poll.
+LIVE_PERIOD = 0.2
 
 # ``Illumination.Shift`` units are metres to within a few percent (measured at
 # 105 nm per 1e-7 units on the Themis), so beam-shift deltas cross the wire in
@@ -738,7 +748,8 @@ def attend(
                 relaying, caps_unheard = _relay_once(
                     microscope, view, link,
                     offset=offset, caps=caps, state=state, budget=budget,
-                    t0=t0, poll_wait=poll_wait, caps_unheard=caps_unheard,
+                    t0=t0, tick=tick, poll_wait=poll_wait,
+                    caps_unheard=caps_unheard,
                     sample_id=sample_id, data_root=data_root, frame=frame,
                     calibration=calibration,
                 )
@@ -776,6 +787,7 @@ def _relay_once(
     state: "_LoopState",
     budget: Optional[float],
     t0: float,
+    tick: float,
     poll_wait: float,
     caps_unheard: bool,
     sample_id: Optional[str] = None,
@@ -795,6 +807,8 @@ def _relay_once(
     # long as the operator asked for — the guardrail has to bound the *wait*,
     # not just the acquisitions.
     wait = poll_wait
+    if state.live:
+        wait = min(wait, max(0.0, LIVE_PERIOD - (time.monotonic() - tick)))
     if budget is not None:
         wait = min(wait, max(0.0, budget - (time.monotonic() - t0)))
     failures_before = _failures(link)
@@ -3455,6 +3469,7 @@ def _tilt_series_on_request(
             calibration=calibration,
             model=model,
             stage_feedforward=model is not None,
+            align_dwell=af_seconds,
             autofocus=autofocus,
             af_dwell=af_seconds,
             data_root=data_root,
@@ -3820,6 +3835,7 @@ def _teach_pass_on_request(
             dwell=seconds,
             shape=shape,
             offset=offset,
+            align_dwell=af_seconds,
             af_dwell=af_seconds,
             autofocus=autofocus,
             data_root=data_root,

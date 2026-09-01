@@ -131,6 +131,17 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
   const overlap = anchorOverlapWarning(tomo, app.frame);
   const scopeGate = tiltGateReason(app);
 
+  const dwellConsumers = [
+    ...(afMethod !== 'off' ? ['autofocus probes'] : []),
+    ...(calibrated ? ['the alignment frames that null the residual'] : []),
+    ...(predict ? ['the teach pass’s recentring frames'] : []),
+  ];
+  const dwellConsumerList =
+    dwellConsumers.length < 2
+      ? (dwellConsumers[0] ?? '')
+      : `${dwellConsumers.slice(0, -1).join(', ')} and ` +
+        `${dwellConsumers[dwellConsumers.length - 1]}`;
+
   const asked = {
     afMethod,
     coarseHalfRangeNm,
@@ -162,7 +173,7 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
     frameCols,
     dwellUs: tomo.dwellUs,
     afDwellUs: tomo.afDwellUs,
-    alignDwellUs: tomo.dwellUs,
+    alignDwellUs: tomo.afDwellUs,
     predict,
     correct: calibrated,
     afMethod: afMethod === 'off' ? 'off' : 'variance',
@@ -403,7 +414,7 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
               </SettingsNote>
             </SettingsGroup>
           )}
-          {afMethod !== 'off' && (
+          {(afMethod !== 'off' || calibrated || predict) && (
             <SettingsGroup title="Probe frames">
               <StepperRow
                 label="Probe dwell"
@@ -414,14 +425,20 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
                 incrementDisabled={tomo.afDwellUs >= AF_DWELL_LADDER[AF_DWELL_LADDER.length - 1]}
               />
               <SettingsNote>
-                {`Probe frames run at this dwell — ${formatSeconds(estimate.probeSeconds)} each against ` +
-                  `${formatSeconds(estimate.savedSeconds)} for the frame you keep. It is sent only while autofocus ` +
-                  'is on; without it the probes would fall back to the imaging dwell.'}
+                {`Every service frame runs at this dwell — ${dwellConsumerList} — ` +
+                  `${formatSeconds(estimate.probeSeconds)} each against ` +
+                  `${formatSeconds(estimate.savedSeconds)} for the frame you keep.`}
               </SettingsNote>
-              <SettingsNote>
-                {`${estimate.probesPerStep} probes × ${n} step${n === 1 ? '' : 's'} = ${estimate.probeFrames} extra ` +
-                  `frames of dose, ${formatSeconds(estimate.autofocusSeconds)} a step.`}
-              </SettingsNote>
+              {(afMethod !== 'off' || calibrated) && (
+                <SettingsNote>
+                  {`${afMethod === 'off' ? '' : `${estimate.probesPerStep} probes × ${n} ` +
+                    `step${n === 1 ? '' : 's'} = ${estimate.probeFrames} extra frames of dose, ` +
+                    `${formatSeconds(estimate.autofocusSeconds)} a step`}` +
+                    `${afMethod !== 'off' && calibrated ? ', plus ' : ''}` +
+                    `${calibrated ? `${estimate.alignFrames} alignment frames` : ''}` +
+                    `${afMethod === 'off' && calibrated ? ' across the series' : ''}.`}
+                </SettingsNote>
+              )}
             </SettingsGroup>
           )}
         </>
@@ -533,8 +550,8 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
                 `${predict ? `, feed-forward ${formatSeconds(estimate.feedForwardSeconds)}` : ''}` +
                 `${afMethod === 'off' ? '' : `, ${estimate.probesPerStep} probes at ${tomo.afDwellUs} µs ` +
                   `${formatSeconds(estimate.autofocusSeconds)}`}` +
-                `${calibrated ? `, ${CENTRING_DEFAULTS.residualIters} alignment frames at the ${tomo.dwellUs} µs ` +
-                  `imaging dwell plus ${RESIDUAL_OVERHEAD_S} s of correlation and settle ` +
+                `${calibrated ? `, ${CENTRING_DEFAULTS.residualIters} alignment frames at the ${tomo.afDwellUs} µs ` +
+                  `probe dwell plus ${RESIDUAL_OVERHEAD_S} s of correlation and settle ` +
                   `${formatSeconds(estimate.correctSeconds)}` : ''}` +
                 `, saved frame ${formatSeconds(estimate.savedSeconds)}.`}
             </SettingsNote>
@@ -578,6 +595,7 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
     coarseProbes,
     fineProbes,
     afDefaulted,
+    dwellConsumerList,
     n,
     anchors,
     lastAngle,

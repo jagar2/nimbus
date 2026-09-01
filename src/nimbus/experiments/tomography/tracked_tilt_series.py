@@ -691,6 +691,7 @@ def run_teach_pass(
     dwell: float,
     shape: tuple[int, int],
     offset: tuple[float, float] = (0.0, 0.0),
+    align_dwell: Optional[float] = None,
     af_dwell: Optional[float] = None,
     settle_seconds: float = 2.0,
     tilt_speed: Optional[float] = 0.05,
@@ -712,7 +713,9 @@ def run_teach_pass(
 
     The automated teach pass: at each anchor tilt, settle, optionally focus
     (at ``af_dwell`` — the focusing dwell is the operator's own number,
-    separate from the acquisition ``dwell``), recenter the stage against the
+    separate from the acquisition ``dwell``; recentring frames run at
+    ``align_dwell``, defaulting to ``dwell``, same chain as the series),
+    recenter the stage against the
     previous anchor frame, and only then acquire the anchor frame — so every
     anchor is taught in its recentered state and error does not compound. A
     measured shift past ``correlation_max_m`` (default: a quarter of the
@@ -744,7 +747,8 @@ def run_teach_pass(
 
     alphas = [float(a) for a in teach_alphas_rad]
     n = len(alphas)
-    af_dwell = float(af_dwell) if af_dwell is not None else float(dwell)
+    align_dwell = float(align_dwell) if align_dwell is not None else float(dwell)
+    af_dwell = float(af_dwell) if af_dwell is not None else align_dwell
     autofocus_kwargs = dict(autofocus_kwargs or {})
 
     model = RecenterModel()
@@ -811,7 +815,7 @@ def run_teach_pass(
                         dx, dy, probe = measure_actual_displacement(
                             microscope,
                             reference=prev_frame,
-                            dwell=dwell,
+                            dwell=align_dwell,
                             shape=shape,
                             offset=offset,
                         )
