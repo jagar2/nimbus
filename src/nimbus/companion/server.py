@@ -592,6 +592,8 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
         state["type"] = "state"
         if kind == "roi_study":
             hub.last_study = state
+        if kind == "teach":
+            hub.control.set_teach(state)
         if kind not in UNCACHED_STATE_KINDS:
             hub.last_state = state
             hub.last_state_mono = time.monotonic()

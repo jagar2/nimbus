@@ -57,6 +57,7 @@ import numpy as np
 from ..microscopes.capabilities import (
     EDSMapper,
     EDSSpectrometer,
+    FocusControl,
     STEMImager,
     Tiltable,
 )
@@ -67,6 +68,8 @@ from .control import (
     DEFAULT_BLOB_MIN_SIGMA,
     DEFAULT_BLOB_THRESHOLD,
     MAX_STUDY_POINTS,
+    TEACH_REVIEW_DRIVE_KINDS,
+    TEACH_VERDICTS,
     is_number,
     normalize_roi,
     scan_shape_for,
@@ -232,6 +235,37 @@ TEACH_MAG_TOLERANCE = 0.1
 TEACH_SETTLE_S = 2.0
 TEACH_FRAME_S = 4.0
 TEACH_AUTOFOCUS_S = 20.0
+
+NO_TEACH_REVIEW_REASON = (
+    "no anchor is awaiting review — a teach pass reviews its anchors only "
+    "when it was started with review on"
+)
+
+TEACH_REVIEW_BUSY_REASON = (
+    "an anchor is awaiting review — answer it with teach_review, or "
+    "abort_workflow to stop the pass"
+)
+
+TEACH_REVIEW_NO_FOCUS_REASON = (
+    "that verdict changes focus and this microscope client cannot — accept, "
+    "retake or abort"
+)
+
+TEACH_REVIEW_DEFOCUS_REASON = (
+    "change the focus with a teach_review nudge — a raw change_defocus during "
+    "a review is not carried into the taught model"
+)
+
+TEACH_VERDICT_DONE = {
+    "accept": "verdict accepted — recording anchor {i}/{n}",
+    "refocus": "verdict accepted — refocusing anchor {i}/{n}",
+    "retake": "verdict accepted — retaking anchor {i}/{n}",
+    "abort": "verdict accepted — aborting the teach pass at anchor {i}/{n}",
+}
+
+TEACH_REVIEW_POLL_S = 1.0
+
+TEACH_REVIEW_HEARTBEAT_S = 5.0
 
 WORKFLOW_RUNNING_REASON = "a tilt series is running — abort it first"
 
@@ -1068,7 +1102,8 @@ def _dispatch(
                     "detect_blobs", "point_study", "roi_study",
                     "roi_study_continue", "roi_study_skip",
                     "set_blank", "set_live", "set_scan", "restore_bookmark",
-                    "tilt_series", "teach_pass", "abort_workflow"):
+                    "tilt_series", "teach_pass", "teach_review",
+                    "abort_workflow"):
         return "rejected", f"unknown command kind {kind!r}"
     bad = validate_params(str(kind), params)
     if bad is not None:
@@ -1166,6 +1201,8 @@ def _dispatch(
             offset=offset, caps=caps, state=state, sample_id=sample_id,
             data_root=data_root,
         )
+    elif kind == "teach_review":
+        return "rejected", NO_TEACH_REVIEW_REASON
     elif kind == "abort_workflow":
         if state.study is not None:
             return _roi_study_abort(
@@ -3275,6 +3312,98 @@ def _teach_model_for(
     return teach["model"], None
 
 
+def _teach_review_row(
+    microscope: Any,
+    view: CompanionView,
+    link: KernelRelay,
+    row: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str],
+    data_root: Optional[str | Path],
+    run_id: str,
+    index: int,
+    total: int,
+) -> Optional[tuple]:
+    """Judge one relayed row against the anchor currently under review.
+
+    Returns the verdict tuple for ``run_teach_pass`` when the row is a valid
+    ``teach_review`` for *this* anchor, and ``None`` when the row was something
+    else — already executed (a drive command), already refused, or simply not
+    an answer — so the caller keeps waiting. Every check lives here on
+    purpose: a bad verdict must be a refusal the operator can correct, never
+    an exception that ends the pass.
+    """
+    kind = row.get("kind")
+    params = row.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    if kind == "abort_workflow":
+        _report(link, row, "done", f"teach pass aborted at anchor {index}/{total}")
+        return ("abort",)
+    if kind == "teach_review":
+        bad = validate_params("teach_review", params)
+        if bad is not None:
+            _report(link, row, "rejected", f"invalid parameters — {bad}")
+            return None
+        asked_run = params.get("run_id")
+        if asked_run is not None and str(asked_run) != run_id:
+            _report(link, row, "rejected", (
+                f"that verdict answers run {asked_run} — this pass is run "
+                f"{run_id}"
+            ))
+            return None
+        asked = int(params["i"])
+        if asked != index:
+            _report(link, row, "rejected", (
+                f"the pass is on anchor {index}/{total}, not anchor "
+                f"{asked} — look, then act"
+            ))
+            return None
+        verdict = str(params["verdict"])
+        if verdict in ("nudge", "refocus") and not isinstance(
+            microscope, FocusControl
+        ):
+            _report(link, row, "rejected", TEACH_REVIEW_NO_FOCUS_REASON)
+            return None
+        if verdict == "nudge":
+            delta = float(params["delta_m"])
+            _report(link, row, "done", (
+                f"verdict accepted — nudging anchor {index}/{total} by "
+                f"{delta * 1e9:+.0f} nm"
+            ))
+            return ("nudge", delta)
+        _report(
+            link, row, "done",
+            TEACH_VERDICT_DONE[verdict].format(i=index, n=total),
+        )
+        return (verdict,)
+    if kind in TEACH_REVIEW_DRIVE_KINDS:
+        try:
+            status, reason = _dispatch(
+                microscope, view, link, row, dwell=dwell, shape=shape,
+                offset=offset, caps=caps, state=state, sample_id=sample_id,
+                data_root=data_root,
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except InstrumentBusyError as exc:
+            status, reason = "rejected", _busy_reason(exc)
+        except Exception as exc:  # noqa: BLE001 — the review outlives one move
+            status, reason = "error", f"{type(exc).__name__}: {exc}"
+        _report(link, row, status, reason)
+        return None
+    if kind == "change_defocus":
+        _report(link, row, "rejected", TEACH_REVIEW_DEFOCUS_REASON)
+        return None
+    _report(link, row, "rejected", TEACH_REVIEW_BUSY_REASON)
+    return None
+
+
 def _teach_pass_on_request(
     microscope: Any,
     view: CompanionView,
@@ -3297,6 +3426,12 @@ def _teach_pass_on_request(
     abort archives the partial pass but discards its model: a model missing
     the range's far end clamps there, and clamped feed-forward drives the
     stage confidently to the wrong place.
+
+    With ``review`` on, each anchor additionally parks in an ``awaiting``
+    state (re-published every few seconds) and waits — indefinitely, handoffs
+    never time out — for a ``teach_review`` verdict from the browser; stage
+    and beam-shift moves are allowed during the wait, focus changes only
+    through the verdict. Without the flag the behaviour above is unchanged.
     """
     if sample_id is None:
         return "rejected", TEACH_PASS_NEEDS_SAMPLE_ID_REASON
@@ -3327,6 +3462,88 @@ def _teach_pass_on_request(
             alpha_deg=alpha_deg,
             run_id=run_id,
         )
+
+    # What the awaiting publication offers is the handoff card's whole input:
+    # the browser renders exactly these verdicts, so a client that cannot
+    # focus never shows a nudge it would have to refuse.
+    offered = [
+        verdict for verdict in TEACH_VERDICTS
+        if isinstance(microscope, FocusControl)
+        or verdict not in ("nudge", "refocus")
+    ]
+
+    # The one non-operator exit is displacement: a displaced relay can never
+    # be answered, and returning abort beats holding the scope forever.
+    def review_anchor(anchor: Any) -> tuple:
+        index = int(anchor.anchor_index) + 1
+        alpha_deg = float(np.rad2deg(float(anchor.alpha_rad)))
+
+        def publish_quietly(status: str, **fields: Any) -> None:
+            try:
+                view.publish_state(
+                    "teach", status=status, n=total, alpha_deg=alpha_deg,
+                    run_id=run_id, **fields,
+                )
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:  # noqa: BLE001 — a lost publication is not a lost anchor
+                log.warning("companion could not publish a teach review state")
+
+        def publish_awaiting() -> None:
+            publish_quietly(
+                "awaiting",
+                i=index,
+                attempt=int(anchor.attempt),
+                focus_score=float(anchor.focus_score),
+                defocus_m=(
+                    None if anchor.defocus_m is None else float(anchor.defocus_m)
+                ),
+                verdicts=list(offered),
+            )
+
+        publish_awaiting()
+        heard = time.monotonic()
+        while True:
+            if getattr(link, "displaced", False):
+                publish_quietly("aborted", i=progress["done"])
+                return ("abort",)
+            try:
+                rows = link.poll(TEACH_REVIEW_POLL_S)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:  # noqa: BLE001 — an injected relay may be anything
+                rows = []
+            rows = [
+                row for row in rows
+                if isinstance(row, dict) and row.get("id")
+            ]
+            aborting = any(row.get("kind") == "abort_workflow" for row in rows)
+            decision: Optional[tuple] = None
+            for row in rows:
+                if getattr(link, "displaced", False):
+                    break
+                if decision is not None or (
+                    aborting and row.get("kind") != "abort_workflow"
+                ):
+                    _report(link, row, "rejected", WORKFLOW_RUNNING_REASON)
+                    continue
+                decision = _teach_review_row(
+                    microscope, view, link, row, dwell=dwell, shape=shape,
+                    offset=offset, caps=caps, state=state,
+                    sample_id=sample_id, data_root=data_root, run_id=run_id,
+                    index=index, total=total,
+                )
+                if decision is None and row.get("kind") in TEACH_REVIEW_DRIVE_KINDS:
+                    publish_awaiting()
+                    heard = time.monotonic()
+            if decision is not None:
+                if decision[0] != "abort":
+                    publish_quietly("running", i=progress["done"])
+                return decision
+            now = time.monotonic()
+            if now - heard >= TEACH_REVIEW_HEARTBEAT_S:
+                publish_awaiting()
+                heard = now
 
     def on_anchor(i: int, _n: int, alpha_rad: float, _pos: Any) -> None:
         progress["done"] = int(i) + 1
@@ -3379,6 +3596,7 @@ def _teach_pass_on_request(
             should_stop=should_stop,
             on_settled=on_settled,
             on_anchor=on_anchor,
+            review=review_anchor if bool(params.get("review")) else None,
         )
     except (KeyboardInterrupt, SystemExit):
         raise

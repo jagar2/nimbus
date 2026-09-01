@@ -78,13 +78,14 @@ COMMAND_KINDS = (
     "restore_bookmark",
     "tilt_series",
     "teach_pass",
+    "teach_review",
     "abort_workflow",
 )
 # Kinds that produce a run and so inherit the session sample id when the
-# command carries none. ``roi_study_continue``/``roi_study_skip`` are
-# deliberately absent: they continue a run whose identity was pinned at start,
-# and injecting the session id here would let a mid-study change of the
-# title-bar field override that pin.
+# command carries none. ``roi_study_continue``/``roi_study_skip``/
+# ``teach_review`` are deliberately absent: they continue a run whose identity
+# was pinned at start, and injecting the session id here would let a mid-study
+# change of the title-bar field override that pin.
 RUN_KINDS = (
     "acquire_frame",
     "point_eds",
@@ -110,6 +111,7 @@ CAPABILITY_FOR: dict[str, str] = {
     "roi_study": "roi_study",
     "tilt_series": "tilt_series",
     "teach_pass": "tilt_series",
+    "teach_review": "tilt_series",
 }
 
 # Numeric parameters per kind: (required, optional). Anything else a caller
@@ -151,8 +153,22 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("alpha_start_deg", "alpha_end_deg", "anchor_step_deg"),
         ("dwell_us", "af_dwell_us"),
     ),
+    "teach_review": ((), ("delta_m",)),
     "abort_workflow": ((), ()),
 }
+
+# The operator's answer to a waiting teach anchor. A ``nudge`` carries
+# ``delta_m`` — a *defocus* delta in metres, handed straight to
+# ``change_defocus`` by ``_review_anchor`` — not a stage or beam-shift vector;
+# the handoff card's nudge control is a focus stepper.
+TEACH_VERDICTS = ("accept", "nudge", "refocus", "retake", "abort")
+
+# What the operator may drive while an anchor waits. Stage and beam-shift
+# moves are safe because the anchor pose is read *after* the review — a move
+# made here is exactly what gets taught. Focus is verdict-only (nudge or
+# refocus): a raw change_defocus would move the lens without entering the
+# taught model's defocus bookkeeping.
+TEACH_REVIEW_DRIVE_KINDS = ("move_stage_by", "move_stage_z", "add_beam_shift")
 
 # The pose ``restore_bookmark`` carries once the companion has resolved the id.
 # Bare axis names, in the microscope's own units (metres and radians) — the
@@ -248,9 +264,13 @@ KERNEL_LOST_REASON = (
 #
 # ``abort_workflow`` is the strongest case of all: a running series pauses
 # the live loop, so the view is stale precisely when aborting matters most.
+#
+# ``teach_review`` for the same reason as the roi_study pair: the live view is
+# off for the whole teach pass, so the view is stale exactly when a verdict
+# matters.
 STALE_EXEMPT = (
     "acquire_frame", "detect_blobs", "set_blank", "set_live", "set_scan",
-    "abort_workflow", "roi_study_continue", "roi_study_skip",
+    "abort_workflow", "roi_study_continue", "roi_study_skip", "teach_review",
 )
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
@@ -518,12 +538,30 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"pass must be one of {', '.join(ROI_PASSES)}, got "
                     f"{which!r}"
                 )
+    if kind in ("roi_study_continue", "roi_study_skip", "teach_review"):
         if "i" in params:
             index = params["i"]
             if not isinstance(index, int) or isinstance(index, bool):
                 return f"i must be an integer, got {index!r}"
             if index < 1:
                 return f"i must be 1 or greater, got {index!r}"
+    if kind == "teach_review":
+        verdict = params.get("verdict")
+        if verdict is None:
+            return "verdict is required"
+        if not isinstance(verdict, str) or verdict not in TEACH_VERDICTS:
+            return (
+                f"verdict must be one of {', '.join(TEACH_VERDICTS)}, got "
+                f"{verdict!r}"
+            )
+        if verdict == "nudge" and "delta_m" not in params:
+            return "delta_m is required for a nudge verdict"
+        if "i" not in params:
+            return "i is required — a verdict must name the anchor it judges"
+        if "run_id" in params:
+            run_id = params["run_id"]
+            if not isinstance(run_id, str) or not run_id.strip():
+                return f"run_id must be a non-empty string, got {run_id!r}"
     if kind in ("eds_map", "roi_study", "roi_study_continue"):
         low, high = SCAN_SIDE_RANGE
         for field in ("scan_w", "scan_h"):
@@ -602,6 +640,11 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 return (
                     f"use_teach must be true or false, got "
                     f"{params['use_teach']!r}"
+                )
+        else:
+            if "review" in params and not isinstance(params["review"], bool):
+                return (
+                    f"review must be true or false, got {params['review']!r}"
                 )
     if kind == "restore_bookmark":
         bookmark_id = params.get("bookmark_id")
@@ -714,6 +757,7 @@ class ControlPlane:
         self._disk_probe: Optional[Any] = None
         self.busy: Optional[dict[str, Any]] = None
         self.busy_until: Optional[float] = None
+        self.teach_awaiting = False
         self.commands: deque[dict[str, Any]] = deque(maxlen=AUDIT_RING)
         self.queue: deque[dict[str, Any]] = deque()
         self._priority_queued = 0
@@ -1280,6 +1324,15 @@ class ControlPlane:
             self.busy = busy
             self.broadcast(self.busy_message())
 
+    def set_teach(self, state: Any) -> None:
+        # The kernel is blocked inside the review callback and cannot be asked
+        # anything, so the teach status flowing past on its way to the browser
+        # is the companion's only evidence that an anchor is open. The flag is
+        # a veto input, not browser state — no broadcast, no snapshot field.
+        if not isinstance(state, dict):
+            return
+        self.teach_awaiting = state.get("status") == "awaiting"
+
     def clear_busy(self) -> None:
         self.busy_until = None
         if self.busy is not None:
@@ -1359,6 +1412,7 @@ class ControlPlane:
         being left spinning forever in the browser — an audit trail with a
         permanently in-flight move is worse than one that admits the gap.
         """
+        self.teach_awaiting = False
         lost: list[dict[str, Any]] = []
         for row in self.commands:
             if row.get("status") != "executing":
@@ -1558,7 +1612,15 @@ class ControlPlane:
             return ENDING_REASON
         if not self.kernel_attached:
             return NO_KERNEL_REASON
-        if kind not in STALE_EXEMPT:
+        # While a teach anchor waits, the scope is blanked and not scanning:
+        # no new frame will ever arrive, and the anchor frame on screen is the
+        # current truth. Exempting the drive kinds is the handoff working as
+        # designed — recentring against that frame is the whole job — and the
+        # exemption dies with the wait (any other teach status, or kernel
+        # loss, clears it).
+        if kind not in STALE_EXEMPT and not (
+            self.teach_awaiting and kind in TEACH_REVIEW_DRIVE_KINDS
+        ):
             if latest_frame_id is None:
                 return "stale frame — no frame has arrived yet"
             try:

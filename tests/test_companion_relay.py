@@ -45,6 +45,7 @@ from nimbus.companion.control import (
     OTHER_SESSION_REASON,
     PEN_CHANGED_REASON,
     STALE_AFTER,
+    TEACH_VERDICTS,
     ControlPlane,
     disk_status,
     normalize_roi,
@@ -3468,6 +3469,595 @@ class TestTeachPassCommand:
         dwells = {round(kw["dwell"] * 1e6, 3)
                   for name, kw in scope.calls if name == "acquire_haadf"}
         assert 0.5 in dwells and 8.0 in dwells
+
+
+class ReviewRelay(StubRelay):
+    """StubRelay whose exhausted script ends the wait instead of hanging it —
+    a handoff never times out, so a mistimed test must fail rather than spin."""
+
+    def poll(self, wait: float = 0.0) -> list[dict]:
+        if not self.batches:
+            raise SystemExit("the review wait ran out of scripted commands")
+        return super().poll(wait)
+
+
+class NoFocusTeachScope(TeachScope):
+    change_defocus = None
+
+
+class BlankingTeachScope(TeachScope):
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self.blanked = False
+
+    def get_beam_blanked(self) -> bool:
+        return self.blanked
+
+    def set_beam_blanked(self, blanked):
+        self._record("set_beam_blanked", on=blanked)
+        self.blanked = bool(blanked)
+        return self.blanked
+
+
+def _verdict(n: int, verdict: str, i: int = 1, **params) -> dict:
+    return _cmd(n, "teach_review", verdict=verdict, i=i, **params)
+
+
+REVIEW = dict(TEACH, review=True)
+
+
+class TestTeachReviewParameters:
+    def test_a_verdict_is_one_of_the_five(self):
+        assert validate_params(
+            "teach_review", {"verdict": "accept", "i": 1}) is None
+        assert validate_params("teach_review", {}) == "verdict is required"
+        reason = validate_params("teach_review", {"verdict": "confirm"})
+        assert reason is not None and "verdict must be one of" in reason
+        assert all(v in reason for v in TEACH_VERDICTS)
+
+    def test_a_nudge_carries_a_defocus_delta(self):
+        assert validate_params(
+            "teach_review",
+            {"verdict": "nudge", "delta_m": 1e-7, "i": 1}) is None
+        assert validate_params("teach_review", {"verdict": "nudge"}) == (
+            "delta_m is required for a nudge verdict")
+        reason = validate_params(
+            "teach_review", {"verdict": "nudge", "delta_m": "a bit"})
+        assert reason is not None and "delta_m must be a finite number" in reason
+
+    def test_a_verdict_must_name_the_anchor_it_judges(self):
+        assert validate_params("teach_review", {"verdict": "accept"}) == (
+            "i is required — a verdict must name the anchor it judges")
+
+    def test_a_verdict_may_name_the_run_it_answers(self):
+        assert validate_params(
+            "teach_review",
+            {"verdict": "accept", "i": 1, "run_id": "run_0007"}) is None
+        reason = validate_params(
+            "teach_review", {"verdict": "accept", "i": 1, "run_id": " "})
+        assert reason == "run_id must be a non-empty string, got ' '"
+
+    def test_a_verdict_may_name_the_anchor_it_judges(self):
+        assert validate_params(
+            "teach_review", {"verdict": "accept", "i": 2}) is None
+
+        reason = validate_params("teach_review", {"verdict": "accept", "i": 0})
+        assert reason == "i must be 1 or greater, got 0"
+        reason = validate_params("teach_review", {"verdict": "accept", "i": "2"})
+        assert reason == "i must be an integer, got '2'"
+
+    def test_the_pass_takes_a_review_flag(self):
+        assert validate_params("teach_pass", dict(TEACH, review=True)) is None
+        reason = validate_params("teach_pass", dict(TEACH, review="yes"))
+        assert reason is not None and "review must be true or false" in reason
+
+    def test_a_verdict_needs_the_pen_and_the_tilt_capability(self):
+        plane = _plane()
+        assert _submit(
+            plane, kind="teach_review",
+            params={"verdict": "accept", "i": 1},
+        )[1]["reason"] == NO_PEN_REASON
+        plane.claim(**PEN)
+        plane.set_capabilities({"tilt_series": False})
+        status, body = _submit(plane, kind="teach_review",
+                               params={"verdict": "accept", "i": 1})
+        assert status == 409 and "tilt_series" in body["reason"]
+        plane.set_capabilities({"tilt_series": True})
+        assert _submit(plane, kind="teach_review",
+                       params={"verdict": "accept", "i": 1})[0] == 200
+
+    def test_a_verdict_is_not_held_back_by_a_stale_view(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_capabilities({"tilt_series": True})
+        status, _body = _submit(
+            plane, kind="teach_review", params={"verdict": "accept", "i": 1},
+            frame_id=None, latest_frame_id=None, latest_frame_age=None,
+        )
+        assert status == 200
+
+
+AWAITING_TEACH = {
+    "kind": "teach", "status": "awaiting", "i": 1, "n": 3, "alpha_deg": -2.0,
+    "run_id": "run_0007", "attempt": 1, "focus_score": 0.5, "defocus_m": None,
+    "verdicts": list(TEACH_VERDICTS),
+}
+
+
+class TestTeachReviewStaleFrames:
+    def _drive(self, plane, **kw):
+        args = {"kind": "move_stage_by", "params": {"dx_m": 1e-7},
+                "frame_id": 7, "latest_frame_id": 7,
+                "latest_frame_age": STALE_AFTER + 30.0}
+        args.update(kw)
+        return _submit(plane, **args)
+
+    def _awaiting_plane(self):
+        plane = _plane()
+        plane.claim(**PEN)
+        plane.set_teach(dict(AWAITING_TEACH))
+        return plane
+
+    def test_the_stage_may_be_driven_against_an_anchor_older_than_the_guard(
+        self,
+    ):
+        plane = self._awaiting_plane()
+        assert plane.teach_awaiting is True
+        for kind, params in (
+            ("move_stage_by", {"dx_m": 1e-7}),
+            ("move_stage_z", {"dz_m": 1e-7}),
+            ("add_beam_shift", {"dx_m": 1e-7, "dy_m": 0.0}),
+        ):
+            assert self._drive(plane, kind=kind, params=params)[0] == 200
+
+    def test_the_guard_comes_back_when_the_anchor_resolves(self):
+        plane = self._awaiting_plane()
+        assert self._drive(plane)[0] == 200
+        plane.set_teach(dict(AWAITING_TEACH, status="running"))
+        assert plane.teach_awaiting is False
+        status, body = self._drive(plane)
+        assert status == 409 and "stale frame" in body["reason"]
+
+    def test_kernel_loss_clears_the_exemption(self):
+        plane = self._awaiting_plane()
+        assert self._drive(plane)[0] == 200
+        plane.mark_kernel_lost()
+        assert plane.teach_awaiting is False
+        status, body = self._drive(plane)
+        assert status == 409 and "stale frame" in body["reason"]
+
+    def test_nothing_but_the_drive_kinds_is_exempted(self):
+        plane = self._awaiting_plane()
+        plane.set_capabilities({"eds_point": True, "tilt_series": True})
+        status, body = self._drive(
+            plane, kind="point_eds", params={"x_px": 4.0, "y_px": 4.0})
+        assert status == 409 and "stale frame" in body["reason"]
+        status, body = self._drive(
+            plane, kind="teach_pass", params=dict(TEACH))
+        assert status == 409 and "stale frame" in body["reason"]
+
+    def test_an_awaiting_publication_sets_the_flag_on_its_way_to_the_browser(
+        self,
+    ):
+        pytest.importorskip("fastapi", reason="companion extra not installed")
+        from nimbus.companion.server import _Hub, _handle
+
+        hub = _Hub()
+        _handle(hub, [b"state", json.dumps(dict(AWAITING_TEACH)).encode()])
+        assert hub.control.teach_awaiting is True
+        assert hub.last_state is None
+
+        _handle(hub, [b"state", json.dumps(
+            dict(AWAITING_TEACH, status="running")).encode()])
+        assert hub.control.teach_awaiting is False
+
+    def test_the_exemption_covers_the_whole_staleness_guard(self):
+        plane = self._awaiting_plane()
+        assert self._drive(plane, latest_frame_age=1.0)[0] == 200
+        assert self._drive(plane, latest_frame_id=9)[0] == 200
+        assert self._drive(plane, latest_frame_id=None)[0] == 200
+
+
+class TestTeachReviewCommand:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_verdict_with_no_anchor_awaiting_is_refused(
+        self, fast_pause, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        fast_pause._run_one(
+            scope, view, link, _verdict(1, "accept"),
+            dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
+            caps=probe_capabilities(scope), state=fast_pause._LoopState(),
+            data_root=tmp_path, sample_id=ARCHIVE_SAMPLE,
+        )
+        assert link.results == [
+            ("cmd_1", "rejected", fast_pause.NO_TEACH_REVIEW_REASON)]
+        assert scope.calls == []
+
+    def test_a_pass_without_the_flag_never_awaits(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view, link = TeachScope(delay=0.0), _View(), StubRelay()
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(TEACH), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0][1] == "done"
+        assert [s for s in view.states
+                if s["kind"] == "teach" and s["status"] == "awaiting"] == []
+        assert state.teach is not None
+
+    def test_every_anchor_publishes_what_is_on_offer(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "accept", i=1)],
+            [], [_verdict(3, "accept", i=2)],
+            [], [_verdict(4, "accept", i=3)],
+        ])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        awaiting = [s for s in view.states
+                    if s["kind"] == "teach" and s["status"] == "awaiting"]
+        assert [s["i"] for s in awaiting] == [1, 2, 3]
+        assert all(s["n"] == 3 and s["attempt"] == 1 for s in awaiting)
+        assert [round(s["alpha_deg"], 6) for s in awaiting] == [-2.0, 0.0, 2.0]
+        assert all(s["verdicts"] == list(TEACH_VERDICTS) for s in awaiting)
+        assert all(s["defocus_m"] == 0.0 for s in awaiting)
+        assert all(isinstance(s["focus_score"], float) for s in awaiting)
+        assert all(s["run_id"] == state.teach["run_id"] for s in awaiting)
+        assert link.results[:3] == [
+            ("cmd_2", "done", "verdict accepted — recording anchor 1/3"),
+            ("cmd_3", "done", "verdict accepted — recording anchor 2/3"),
+            ("cmd_4", "done", "verdict accepted — recording anchor 3/3"),
+        ]
+
+    def test_a_verdict_for_another_anchor_is_refused(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "accept", i=3)], [_verdict(3, "accept", i=1)],
+            [], [_verdict(4, "accept", i=2)],
+            [], [_verdict(5, "abort", i=3)],
+        ])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "rejected",
+            "the pass is on anchor 1/3, not anchor 3 — look, then act",
+        )
+        assert link.results[1] == (
+            "cmd_3", "done", "verdict accepted — recording anchor 1/3")
+
+    def test_a_malformed_verdict_leaves_the_anchor_awaiting(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "nudge")], [_verdict(3, "accept", i=1)],
+            [], [_verdict(4, "abort", i=2)],
+        ])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "rejected",
+            "invalid parameters — delta_m is required for a nudge verdict",
+        )
+        assert link.results[1] == (
+            "cmd_3", "done", "verdict accepted — recording anchor 1/3")
+
+    def test_a_nudge_moves_the_focus_and_asks_again(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "nudge", delta_m=1.2e-7)],
+            [_verdict(3, "accept", i=1)],
+            [], [_verdict(4, "accept", i=2)],
+            [], [_verdict(5, "accept", i=3)],
+        ])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "done", "verdict accepted — nudging anchor 1/3 by +120 nm")
+        assert [kw["df_m"] for name, kw in scope.calls
+                if name == "change_defocus"] == [1.2e-7]
+        assert link.results[-1][1] == "done"
+
+        awaiting = [s for s in view.states
+                    if s["kind"] == "teach" and s["status"] == "awaiting"]
+        assert [(s["i"], s["attempt"]) for s in awaiting] == [
+            (1, 1), (1, 2), (2, 1), (3, 1)]
+        assert state.teach is not None and state.teach["n_anchors"] == 3
+        assert state.teach["model"].samples[0].defocus_m is None
+
+    def test_a_retake_reacquires_the_anchor_frame(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        plain, view = TeachScope(delay=0.0), _View()
+        _teach_command(
+            fast_pause, plain, view, ReviewRelay([
+                [], [_verdict(2, "accept", i=1)],
+                [], [_verdict(3, "accept", i=2)],
+                [], [_verdict(4, "accept", i=3)],
+            ]), tmp_path / "plain", dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "retake")], [_verdict(3, "accept", i=1)],
+            [], [_verdict(4, "accept", i=2)],
+            [], [_verdict(5, "accept", i=3)],
+        ])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "done", "verdict accepted — retaking anchor 1/3")
+        assert scope.frames == plain.frames + 1
+
+    def test_the_beam_is_blanked_for_the_wait_and_put_back_after(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = BlankingTeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "retake")], [_verdict(3, "accept", i=1)],
+            [], [_verdict(4, "accept", i=2)],
+            [], [_verdict(5, "accept", i=3)],
+        ])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        blanks = [kw["on"] for name, kw in scope.calls
+                  if name == "set_beam_blanked"]
+        assert blanks[:4] == [True, False, True, False]
+        assert scope.blanked is True
+
+    def test_focus_verdicts_are_not_offered_to_a_client_that_cannot_focus(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = NoFocusTeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "nudge", delta_m=1e-7)],
+            [_verdict(3, "accept", i=1)],
+            [], [_verdict(4, "accept", i=2)],
+            [], [_verdict(5, "accept", i=3)],
+        ])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "rejected", fast_pause.TEACH_REVIEW_NO_FOCUS_REASON)
+        awaiting = [s for s in view.states
+                    if s["kind"] == "teach" and s["status"] == "awaiting"]
+        assert all(s["verdicts"] == ["accept", "retake", "abort"]
+                   for s in awaiting)
+
+    def test_the_stage_may_be_driven_while_an_anchor_awaits(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [],
+            [_cmd(2, "move_stage_by", dx_m=3e-7),
+             _cmd(3, "change_defocus", delta_m=1e-7),
+             _cmd(4, "eds_map", x0_px=0, y0_px=0, x1_px=8, y1_px=8)],
+            [_verdict(5, "accept"), _cmd(6, "move_stage_by", dx_m=1e-7)],
+            [], [_verdict(7, "abort", i=2)],
+        ])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[4] == (
+            "cmd_6", "rejected", fast_pause.WORKFLOW_RUNNING_REASON)
+        assert link.results[0] == ("cmd_2", "done", None)
+        assert link.results[1] == (
+            "cmd_3", "rejected", fast_pause.TEACH_REVIEW_DEFOCUS_REASON)
+        assert link.results[2] == (
+            "cmd_4", "rejected", fast_pause.TEACH_REVIEW_BUSY_REASON)
+        assert ("move_stage_by", {"dx": 3e-7, "dy": 0.0, "dz": 0.0, "da": 0.0}
+                ) in scope.calls
+        assert not any(name == "change_defocus" for name, _kw in scope.calls)
+        anchor_one = [s for s in view.states
+                      if s["kind"] == "teach" and s["status"] == "awaiting"
+                      and s["i"] == 1]
+        assert len(anchor_one) == 2
+
+    def test_a_verdict_for_another_run_is_refused(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "accept", run_id="run_of_yesterday")],
+            [_verdict(3, "accept")],
+            [], [_verdict(4, "abort", i=2)],
+        ])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        assert link.results[0] == (
+            "cmd_2", "rejected",
+            f"that verdict answers run run_of_yesterday — this pass is run "
+            f"{run.name}",
+        )
+        assert link.results[1][1] == "done"
+        assert state.teach is None
+
+    def test_a_verdict_naming_this_run_is_honoured(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        awaiting: list[dict] = []
+
+        class _EchoView(_View):
+            def publish_state(self, kind, **fields) -> None:
+                super().publish_state(kind, **fields)
+                if kind == "teach" and fields.get("status") == "awaiting":
+                    awaiting.append(fields)
+                    link.batches.append(
+                        [_verdict(10 + len(awaiting), "accept",
+                                  i=fields["i"], run_id=fields["run_id"])]
+                    )
+                    link.batches.append([])
+
+        view = _EchoView()
+        link = ReviewRelay([[]])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert [row[1] for row in link.results] == ["done"] * 4
+        assert state.teach is not None and state.teach["n_anchors"] == 3
+
+    def test_an_abort_in_the_batch_beats_a_verdict_beside_it(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([
+            [], [_verdict(2, "accept"), _cmd(3, "abort_workflow")],
+        ])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "rejected", fast_pause.WORKFLOW_RUNNING_REASON)
+        assert link.results[1] == (
+            "cmd_3", "done", "teach pass aborted at anchor 1/3")
+        assert state.teach is None
+
+    def test_a_relay_displaced_mid_batch_executes_none_of_it(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        class DisplacedBatch(ReviewRelay):
+            def poll(self, wait: float = 0.0) -> list[dict]:
+                rows = super().poll(wait)
+                if rows:
+                    self.displaced = True
+                return rows
+
+        scope, view = TeachScope(delay=0.0), _View()
+        link = DisplacedBatch([[], [_cmd(2, "move_stage_by", dx_m=3e-7)]])
+        link.displaced = False
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert not any(kw.get("dx") == 3e-7 for name, kw in scope.calls
+                       if name == "move_stage_by")
+        assert link.results == [("cmd_1", "done", link.results[0][2])]
+        assert state.teach is None
+
+    def test_a_verdict_that_the_scope_refuses_errors_the_pass(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0, raises_on="change_defocus"), _View()
+        link = ReviewRelay([[], [_verdict(2, "nudge", delta_m=1.2e-7)]])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "done", "verdict accepted — nudging anchor 1/3 by +120 nm")
+        cmd_id, status, reason = link.results[1]
+        assert (cmd_id, status) == ("cmd_1", "error")
+        assert "themis_server rejected the move" in reason
+        assert [s for s in view.states if s["kind"] == "teach"][-1]["status"] == (
+            "error")
+        assert state.teach is None
+
+    def test_a_publisher_that_fails_does_not_end_the_wait(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        class _MuteView(_View):
+            def publish_state(self, kind, **fields) -> None:
+                if fields.get("status") == "awaiting":
+                    raise RuntimeError("the publisher timed out")
+                super().publish_state(kind, **fields)
+
+        scope, view = TeachScope(delay=0.0), _MuteView()
+        link = ReviewRelay([
+            [], [_verdict(2, "accept", i=1)],
+            [], [_verdict(3, "accept", i=2)],
+            [], [_verdict(4, "accept", i=3)],
+        ])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[-1][1] == "done"
+        assert state.teach is not None and state.teach["n_anchors"] == 3
+
+    def test_an_abort_verdict_publishes_no_running_state_after_itself(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([[], [_verdict(2, "abort")]])
+        _teach_command(fast_pause, scope, view, link, tmp_path, dict(REVIEW),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        teach = [s["status"] for s in view.states if s["kind"] == "teach"]
+        assert teach[teach.index("awaiting"):] == ["awaiting", "aborted"]
+
+    def test_an_abort_verdict_tears_the_pass_down(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        import json
+
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([[], [_verdict(2, "abort")]])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        assert link.results == [
+            ("cmd_2", "done",
+             "verdict accepted — aborting the teach pass at anchor 1/3"),
+            ("cmd_1", "done",
+             f"aborted at anchor 0/3 — archived as run {run.name}, and the "
+             "partial model was discarded"),
+        ]
+        manifest = json.loads((run / MANIFEST_NAME).read_text())
+        assert manifest["complete"] is False
+        assert state.teach is None
+        assert [s for s in view.states if s["kind"] == "teach"][-1]["status"] == (
+            "aborted")
+
+    def test_abort_workflow_while_awaiting_also_stops_the_pass(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        scope, view = TeachScope(delay=0.0), _View()
+        link = ReviewRelay([[], [_cmd(2, "abort_workflow")]])
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert link.results[0] == (
+            "cmd_2", "done", "teach pass aborted at anchor 1/3")
+        assert link.results[1][1] == "done"
+        assert state.teach is None
+
+    def test_a_displaced_relay_ends_the_wait_rather_than_holding_the_scope(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        class Displacing(ReviewRelay):
+            def poll(self, wait: float = 0.0) -> list[dict]:
+                self.displaced = True
+                return []
+
+        scope, view, link = TeachScope(delay=0.0), _View(), Displacing()
+        link.displaced = False
+        state = _teach_command(fast_pause, scope, view, link, tmp_path,
+                               dict(REVIEW), sample_id=ARCHIVE_SAMPLE)
+
+        assert state.teach is None
+        assert link.results[-1][1] == "done"
+        assert "partial model was discarded" in link.results[-1][2]
 
 
 class TestTeachThenTrack:
