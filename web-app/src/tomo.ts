@@ -571,6 +571,7 @@ export function startTeachPass(): void {
       anchor_step_deg: state.anchorStepDeg,
       dwell_us: state.teachDwellUs,
       autofocus: state.teachAutofocus,
+      review: true,
       ...(state.teachAutofocus ? { af_dwell_us: state.afDwellUs } : {}),
       ...(note ? { note } : {}),
     },

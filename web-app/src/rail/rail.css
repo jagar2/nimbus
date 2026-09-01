@@ -1125,3 +1125,18 @@
   color: var(--danger-text);
   text-wrap: pretty;
 }
+
+.rail .rail__promoted {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--amber-fill-3);
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+
+.rail .rail__promoted .section-label {
+  color: var(--amber-text);
+}
+
+.rail .rail__promoted .rail__body {
+  max-height: 60vh;
+}

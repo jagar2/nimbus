@@ -1,15 +1,31 @@
 import type { ReactNode } from 'react';
 import { ArchiveIcon } from '../icons';
+import type { RailPromotion } from '../rail/promotion';
 
 export interface RailFrameProps {
   instrument?: ReactNode;
   workflows?: ReactNode;
   library?: ReactNode;
+  promoted?: RailPromotion | null;
 }
 
-export default function RailFrame({ instrument, workflows, library }: RailFrameProps) {
+export default function RailFrame({
+  instrument,
+  workflows,
+  library,
+  promoted = null,
+}: RailFrameProps) {
   return (
     <aside className="rail" aria-label="Instrument">
+      {promoted !== null && (
+        <div className="rail__promoted">
+          <div className="rail__head">
+            <span className="section-label">{promoted.label}</span>
+            <span className="section-note">{promoted.note}</span>
+          </div>
+          <div className="rail__body">{promoted.node}</div>
+        </div>
+      )}
       <div className="rail__head">
         <span className="section-label">INSTRUMENT</span>
       </div>

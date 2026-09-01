@@ -5,6 +5,7 @@ import { WORKFLOWS, workflowDef } from './catalog';
 import { formatRunTime, lastRunFor, useSessionRuns, watchSessionRuns } from './runs';
 import type { SessionRun } from './runs';
 import { useRunningWorkflow, type RunningWorkflow } from './running';
+import RunningView from './run/RunningView';
 import TiltWizard from './tilt/TiltWizard';
 import './workflows.css';
 
@@ -19,6 +20,19 @@ export default function WorkflowsHub() {
 function WizardMount({ wf }: { wf: WorkflowKey }) {
   const def = workflowDef(wf);
   const running = useRunningWorkflow();
+  const isRunning = running !== null;
+  const wasRunning = useRef(false);
+
+  useEffect(() => {
+    if (isRunning) {
+      wasRunning.current = true;
+      return;
+    }
+    if (wasRunning.current) {
+      wasRunning.current = false;
+      setWorkflow(null);
+    }
+  }, [isRunning]);
 
   if (running === null) return <TiltWizard onExit={() => setWorkflow(null)} />;
 
@@ -32,15 +46,7 @@ function WizardMount({ wf }: { wf: WorkflowKey }) {
         <span className="hub__crumb-sep">/</span>
         <span className="hub__crumb">{def.name}</span>
       </div>
-      <RunningBanner running={running} />
-      <div className="card hub__stub">
-        <span className="section-label">RUNNING</span>
-        <p className="hub__stub-note">
-          The setup wizard is out of the way while this runs. Progress and abort are in the banner
-          above and in the audit trail; the full running view — phase chips, log and the handoff
-          prompt — lands next.
-        </p>
-      </div>
+      <RunningView running={running} />
     </div>
   );
 }

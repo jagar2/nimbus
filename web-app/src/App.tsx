@@ -7,6 +7,7 @@ import Instrument from './rail/Instrument';
 import WorkflowLaunchers from './rail/WorkflowLaunchers';
 import Library from './rail/Library';
 import LiveTools from './rail/LiveTools';
+import { useRailPromotion } from './rail/promotion';
 import ShortcutOverlay from './ShortcutOverlay';
 import { installKeyboard } from './keyboard';
 import { useAppSelector } from './store';
@@ -15,6 +16,7 @@ import './shell.css';
 export default function App() {
   const tab = useAppSelector((s) => s.tab);
   const ambientKind = useAppSelector((s) => (s.pen && !s.penMine ? s.pen.kind : null));
+  const promoted = useRailPromotion();
   useEffect(installKeyboard, []);
 
   const ambient = ambientKind ? `ambient ambient--${ambientKind}` : null;
@@ -24,6 +26,7 @@ export default function App() {
       <TitleBar />
       <div className="console__body">
         <RailFrame
+          promoted={promoted}
           instrument={<Instrument />}
           workflows={<WorkflowLaunchers />}
           library={<Library />}

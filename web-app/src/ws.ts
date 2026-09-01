@@ -48,6 +48,11 @@ import {
   type TiltStatus,
 } from './tomo';
 import { applyScanFromKernel } from './acquisition';
+import {
+  cleanVerdicts,
+  clearTeachAwaiting,
+  setTeachAwaiting,
+} from './workflows/run/review';
 
 /**
  * The single WebSocket to the companion process.
@@ -520,12 +525,40 @@ function handleTiltSeries(m: Record<string, unknown>): void {
 }
 
 function handleTeach(m: Record<string, unknown>): void {
+  const status = m.status;
+  const runIdRaw = pick(m, 'runId', 'run_id');
+  const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
+
+  if (status === 'awaiting') {
+    const n = numberOr(m.n, null);
+    const i = numberOr(m.i, null);
+    const verdicts = cleanVerdicts(m.verdicts);
+    // An unparseable awaiting clears rather than returns: leaving the
+    // previous wait's card up would offer actionable controls for an anchor
+    // the pass may no longer be on.
+    if (n === null || i === null || n <= 0 || i < 0 || verdicts.length === 0) {
+      clearTeachAwaiting();
+      return;
+    }
+    setTeachAwaiting({
+      i: Math.round(i),
+      n: Math.round(n),
+      alphaDeg: numberOr(pick(m, 'alphaDeg', 'alpha_deg'), null),
+      runId,
+      attempt: Math.round(numberOr(m.attempt, 1) ?? 1),
+      focusScore: numberOr(pick(m, 'focusScore', 'focus_score'), null),
+      defocusM: numberOr(pick(m, 'defocusM', 'defocus_m'), null),
+      verdicts,
+      at: Date.now() / 1000,
+    });
+    return;
+  }
+
+  clearTeachAwaiting();
+
   const n = numberOr(m.n, null);
   const i = numberOr(m.i, null);
   if (n === null || i === null || n <= 0 || i < 0) return;
-  const runIdRaw = pick(m, 'runId', 'run_id');
-  const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
-  const status = m.status;
 
   if (status === 'running') {
     setTeachRunning({
@@ -823,6 +856,7 @@ function open(): void {
     // what the scope can do, so stop claiming any of it: the reconnect burst
     // re-establishes the lot. See `resetForDisconnect`.
     resetForDisconnect();
+    clearTeachAwaiting();
     scheduleReconnect();
   };
 }
