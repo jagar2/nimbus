@@ -17,6 +17,7 @@ export interface RunningWorkflow {
 const ROI_PHASE: Record<string, string> = {
   centering: 'centring on the point',
   awaiting: 'waiting for you',
+  confirming: 'confirming automatically',
   confirmed: 'point confirmed',
   restoring: 'restoring the pose',
   mapping: 'mapping',

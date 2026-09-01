@@ -37,6 +37,7 @@ import {
   setStudyRunning,
   type EdsRoi,
   type EdsSpectrum,
+  type RoiMagMode,
   type RoiPass,
 } from './eds';
 import {
@@ -405,6 +406,24 @@ function toRoiPass(value: unknown): RoiPass | null {
   return value === 'setup' || value === 'acquire' ? value : null;
 }
 
+function toRoiMagMode(value: unknown): RoiMagMode | null {
+  return value === 'ask_every' || value === 'ask_once' ? value : null;
+}
+
+function toRoiMagRestores(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
+}
+
+function toRoiMagModes(value: unknown): RoiMagMode[] {
+  if (!Array.isArray(value)) return [];
+  const out: RoiMagMode[] = [];
+  for (const item of value) {
+    const mode = toRoiMagMode(item);
+    if (mode !== null && !out.includes(mode)) out.push(mode);
+  }
+  return out;
+}
+
 function handleRoiStudy(m: Record<string, unknown>): void {
   const status = m.status;
   const studyRaw = m.study;
@@ -451,6 +470,23 @@ function handleRoiStudy(m: Record<string, unknown>): void {
       dwellS: numberOr(pick(m, 'edsDwellS', 'eds_dwell_s'), null),
       x: numberOr(pick(m, 'xPx', 'x_px'), null),
       y: numberOr(pick(m, 'yPx', 'y_px'), null),
+      mag: numberOr(m.mag, null),
+      referenceMag: numberOr(pick(m, 'referenceMag', 'reference_mag'), null),
+      magMode: toRoiMagMode(pick(m, 'magMode', 'mag_mode')),
+      magModes: toRoiMagModes(pick(m, 'magModes', 'mag_modes')),
+      magRestores: toRoiMagRestores(pick(m, 'magRestores', 'mag_restores')),
+    });
+    return;
+  }
+  if (status === 'confirming') {
+    applyRoiStudy({
+      kind: 'confirming',
+      study,
+      pass,
+      i: index,
+      n: total,
+      mag: numberOr(m.mag, null),
+      magMode: toRoiMagMode(pick(m, 'magMode', 'mag_mode')),
     });
     return;
   }

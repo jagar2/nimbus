@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { edsStore, formatMag, type RoiPhase, type RoiStudyResult } from '../../eds';
 import { randomId } from '../../store';
 import { formatDeg, tomoStore } from '../../tomo';
 import { subscribeTeachReview, teachReviewState, teachWaitKey } from './review';
@@ -112,6 +113,58 @@ function scan(): void {
   seenWait = key;
 }
 
+let seenRoiPending = false;
+let seenRoiStep = '';
+let seenRoiError = '';
+let seenRoiResult: RoiStudyResult | null = null;
+
+function roiText(phase: RoiPhase, i: number, n: number, mag: number | null): string {
+  const at = `R${i} of ${n}`;
+  if (phase === 'centering') return `${at} · centring at the survey magnification`;
+  if (phase === 'awaiting') return `${at} — waiting for you to magnify in`;
+  if (phase === 'confirming') return `${at} · confirming at ${formatMag(mag)} automatically`;
+  if (phase === 'confirmed') return `${at} · pose recorded at ${formatMag(mag)}`;
+  if (phase === 'restoring') return `${at} · restoring the recorded pose`;
+  if (phase === 'mapping') return `${at} · mapping`;
+  return `${at} · map written`;
+}
+
+function scanRoi(): void {
+  const eds = edsStore.get();
+
+  if (eds.roiPending && !seenRoiPending) push('ROI study requested', 'machine');
+  seenRoiPending = eds.roiPending;
+
+  const run = eds.roiRun;
+  const key = run === null ? '' : `${eds.roiStudyId ?? ''}:${run.phase}:${run.i}`;
+  if (key !== '' && key !== seenRoiStep) {
+    const marker = eds.roiMarkers[run!.i - 1] ?? null;
+    const mag =
+      run!.phase === 'confirming' ? (eds.roiAsk?.mag ?? null) : (marker?.mag ?? null);
+    push(
+      roiText(run!.phase, run!.i, run!.n, mag),
+      run!.phase === 'awaiting' ? 'human' : 'machine',
+    );
+  }
+  seenRoiStep = key;
+
+  const error = eds.roiError ?? '';
+  if (error !== '' && error !== seenRoiError) push(`ROI study: ${error}`, 'bad');
+  seenRoiError = error;
+
+  if (eds.roiResult !== seenRoiResult) {
+    seenRoiResult = eds.roiResult;
+    const result = eds.roiResult;
+    if (result !== null) {
+      const skipped = result.skipped > 0 ? `, ${result.skipped} skipped` : '';
+      push(
+        `ROI study ${result.status} · ${result.i ?? result.n} of ${result.n} points${skipped}`,
+        result.status === 'done' ? 'good' : 'bad',
+      );
+    }
+  }
+}
+
 let watching = false;
 let unwatch: Array<() => void> = [];
 
@@ -119,7 +172,8 @@ export function watchJournal(): void {
   if (watching) return;
   watching = true;
   scan();
-  unwatch = [tomoStore.subscribe(scan), subscribeTeachReview(scan)];
+  scanRoi();
+  unwatch = [tomoStore.subscribe(scan), subscribeTeachReview(scan), edsStore.subscribe(scanRoi)];
 }
 
 export function unwatchJournal(): void {

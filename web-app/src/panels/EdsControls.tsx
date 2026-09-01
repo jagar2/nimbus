@@ -494,6 +494,7 @@ export function MapControls({ gate }: { gate: string | null }) {
 const ROI_PHASE_WORD: Record<string, string> = {
   centering: 'CENTERING',
   awaiting: 'YOUR TURN',
+  confirming: 'CONFIRMING',
   confirmed: 'CONFIRMED',
   restoring: 'RESTORING',
   mapping: 'MAPPING',

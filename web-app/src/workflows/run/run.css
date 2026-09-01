@@ -204,6 +204,19 @@
   background: var(--accent-fill);
 }
 
+.run__progress--stalled {
+  border-color: var(--amber-line-2);
+  background: var(--amber-fill);
+}
+
+.run__progress-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: var(--lh-body);
+  color: var(--text-3);
+  text-wrap: pretty;
+}
+
 .run__progress-head,
 .handoff__alert {
   display: flex;
@@ -286,6 +299,11 @@
   background: var(--amber-fill-2);
   box-shadow: inset 3px 0 0 var(--amber);
   color: var(--amber-text);
+}
+
+.run__item[data-state='skipped'] {
+  color: var(--text-4);
+  opacity: 0.7;
 }
 
 .run__item-dot {

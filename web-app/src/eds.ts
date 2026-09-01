@@ -74,6 +74,7 @@ export interface PointStudyResult {
 export type RoiPhase =
   | 'centering'
   | 'awaiting'
+  | 'confirming'
   | 'confirmed'
   | 'restoring'
   | 'mapping'
@@ -104,6 +105,27 @@ export interface RoiStudyRun {
   n: number;
   runId: string | null;
   startedAt: number;
+}
+
+export interface RoiMagContext {
+  referenceMag: number | null;
+  magModes: RoiMagMode[];
+  magRestores: boolean | null;
+}
+
+export interface RoiAsk {
+  i: number;
+  n: number;
+  gen: number;
+  auto: boolean;
+  mag: number | null;
+  referenceMag: number | null;
+  magMode: RoiMagMode | null;
+  magModes: RoiMagMode[];
+  magRestores: boolean | null;
+  x: number | null;
+  y: number | null;
+  at: number;
 }
 
 export interface RoiStudyResult {
@@ -209,6 +231,11 @@ interface EdsState extends EdsSettings {
   roiRun: RoiStudyRun | null;
   roiResult: RoiStudyResult | null;
   roiError: string | null;
+  roiRefused: string | null;
+  roiAsk: RoiAsk | null;
+  roiAskGen: number;
+  roiMagContext: RoiMagContext | null;
+  roiMapTarget: number | null;
   roiMarkers: RoiMarker[];
   roiScanW: number;
   roiScanH: number;
@@ -339,6 +366,11 @@ let state: EdsState = {
   roiRun: null,
   roiResult: null,
   roiError: null,
+  roiRefused: null,
+  roiAsk: null,
+  roiAskGen: 0,
+  roiMagContext: null,
+  roiMapTarget: null,
   roiMarkers: [],
   roiScanW: initialSettings.scanW,
   roiScanH: initialSettings.scanH,
@@ -934,6 +966,20 @@ export type RoiEvent =
       dwellS: number | null;
       x: number | null;
       y: number | null;
+      mag: number | null;
+      referenceMag: number | null;
+      magMode: RoiMagMode | null;
+      magModes: RoiMagMode[];
+      magRestores: boolean | null;
+    }
+  | {
+      kind: 'confirming';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      mag: number | null;
+      magMode: RoiMagMode | null;
     }
   | { kind: 'confirmed'; study: string; pass: RoiPass; i: number; n: number; mag: number | null }
   | { kind: 'restoring'; study: string; pass: RoiPass; i: number; n: number }
@@ -953,6 +999,7 @@ export type RoiEvent =
 const PHASE_RANK: Record<RoiPhase, number> = {
   centering: 0,
   awaiting: 1,
+  confirming: 1,
   confirmed: 2,
   restoring: 3,
   mapping: 4,
@@ -962,6 +1009,7 @@ const PHASE_RANK: Record<RoiPhase, number> = {
 const PHASE_PASS: Record<RoiPhase, RoiPass> = {
   centering: 'setup',
   awaiting: 'setup',
+  confirming: 'setup',
   confirmed: 'setup',
   restoring: 'acquire',
   mapping: 'acquire',
@@ -1013,6 +1061,15 @@ export function roiBusy(s: EdsState = state): boolean {
 
 export function roiAwaiting(s: EdsState = state): boolean {
   return s.roiRun !== null && s.roiRun.phase === 'awaiting';
+}
+
+export function roiConfirming(s: EdsState = state): boolean {
+  return s.roiRun !== null && s.roiRun.phase === 'confirming';
+}
+
+export function roiWaitKey(s: EdsState = state): string {
+  const gen = s.roiAsk?.gen ?? s.roiAskGen;
+  return `${s.roiStudyId ?? ''}:${s.roiRun === null ? '' : s.roiRun.i}:${gen}`;
 }
 
 export function roiPass(s: EdsState = state): RoiPass | null {
@@ -1154,6 +1211,11 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
     roiRun: null,
     roiResult: null,
     roiError: null,
+    roiRefused: null,
+    roiAsk: null,
+    roiAskGen: 0,
+    roiMagContext: null,
+    roiMapTarget: null,
     roiScanW: scanW,
     roiScanH: scanH,
     roiDwellS: mapDwellS,
@@ -1191,6 +1253,11 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
   );
 }
 
+function roiRefusalReason(clientRef: string): string {
+  const row = store.get().commands.find((r) => r.clientRef === clientRef);
+  return row?.reason ?? 'the companion refused this step';
+}
+
 export function confirmRoiStudy(): void {
   if (!allowRoiStep()) return;
   if (!roiAwaiting() || state.roiActing || state.roiAborting) return;
@@ -1203,16 +1270,21 @@ export function confirmRoiStudy(): void {
     roiActing: true,
     roiActRef: clientRef,
     roiError: null,
+    roiRefused: null,
     roiMarkers: markRoi(planMarkers(run.n), run.i - 1, {
       scanW: roiScanW,
       scanH: roiScanH,
       dwellS: roiDwellS,
     }),
   });
-  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, () => {
+  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, (rejected) => {
     roiActWatch = null;
     if (state.roiActRef !== clientRef) return;
-    set({ roiActing: false, roiActRef: null });
+    set({
+      roiActing: false,
+      roiActRef: null,
+      roiRefused: rejected ? roiRefusalReason(clientRef) : state.roiRefused,
+    });
   });
   void dispatchCommand(
     'roi_study_continue',
@@ -1234,12 +1306,18 @@ export function skipRoiStudy(): void {
     roiActing: true,
     roiActRef: clientRef,
     roiError: stalled ? state.roiError : null,
+    roiRefused: null,
     roiSkipping: run.i,
   });
-  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, () => {
+  roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, (rejected) => {
     roiActWatch = null;
     if (state.roiActRef !== clientRef) return;
-    set({ roiActing: false, roiActRef: null, roiSkipping: null });
+    set({
+      roiActing: false,
+      roiActRef: null,
+      roiSkipping: null,
+      roiRefused: rejected ? roiRefusalReason(clientRef) : state.roiRefused,
+    });
   });
   void dispatchCommand('roi_study_skip', { i: run.i, pass }, clientRef);
 }
@@ -1261,11 +1339,15 @@ export function abortRoiStudy(): void {
       ) + ROI_ABORT_GRACE_S
     : ROI_ABORT_GRACE_S;
   cancelRoiAbortWatch();
-  set({ roiAborting: true, roiAbortRef: clientRef });
-  roiAbortWatch = watchOutcome(clientRef, grace, () => {
+  set({ roiAborting: true, roiAbortRef: clientRef, roiRefused: null });
+  roiAbortWatch = watchOutcome(clientRef, grace, (rejected) => {
     roiAbortWatch = null;
     if (state.roiAbortRef !== clientRef) return;
-    set({ roiAborting: false, roiAbortRef: null });
+    set({
+      roiAborting: false,
+      roiAbortRef: null,
+      roiRefused: rejected ? roiRefusalReason(clientRef) : state.roiRefused,
+    });
   });
   void dispatchCommand('abort_workflow', {}, clientRef);
 }
@@ -1293,6 +1375,11 @@ function adoptStudy(study: string): boolean {
     roiRun: null,
     roiResult: null,
     roiError: null,
+    roiRefused: null,
+    roiAsk: null,
+    roiAskGen: 0,
+    roiMagContext: null,
+    roiMapTarget: null,
     roiMarkers: [],
   });
   return true;
@@ -1331,6 +1418,10 @@ function finishRoiStudy(ev: Extract<RoiEvent, { kind: 'done' }>): void {
     roiSkipping: null,
     roiRun: null,
     roiError: null,
+    roiRefused: null,
+    roiAsk: null,
+    roiMagContext: null,
+    roiMapTarget: null,
     roiResult: {
       status: 'done',
       i: null,
@@ -1361,6 +1452,10 @@ function endRoiStudy(ev: Extract<RoiEvent, { kind: 'aborted' }>): void {
     roiSkipping: null,
     roiRun: null,
     roiError: null,
+    roiRefused: null,
+    roiAsk: null,
+    roiMagContext: null,
+    roiMapTarget: null,
     roiResult: {
       status: 'aborted',
       i: ev.i,
@@ -1422,8 +1517,14 @@ export function applyRoiStudy(ev: RoiEvent): void {
   if (advanced) {
     patch.roiActing = false;
     patch.roiActRef = null;
+    patch.roiRefused = null;
   }
   if (skipDone || skipLost) patch.roiSkipping = null;
+  if (state.roiMapTarget === null && PHASE_PASS[phase] === 'acquire') {
+    patch.roiMapTarget = markers.filter(
+      (m) => m.status === 'confirmed' || m.status === 'mapped',
+    ).length;
+  }
 
   if (ev.kind === 'centering') {
     patch.roiRun = {
@@ -1434,6 +1535,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = null;
+    patch.roiAsk = null;
     patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
   } else if (ev.kind === 'awaiting') {
     patch.roiRun = {
@@ -1444,10 +1546,59 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = run !== null && run.i === ev.i ? state.roiError : null;
+    const ask = state.roiAsk;
+    const repeat =
+      ask !== null && !ask.auto && ask.i === ev.i && ask.gen === state.roiAskGen;
+    const gen = repeat ? ask.gen : state.roiAskGen + 1;
+    patch.roiAskGen = gen;
+    patch.roiMagContext = {
+      referenceMag: ev.referenceMag,
+      magModes: ev.magModes,
+      magRestores: ev.magRestores,
+    };
+    patch.roiAsk = {
+      i: ev.i,
+      n: ev.n,
+      gen,
+      auto: false,
+      mag: ev.mag,
+      referenceMag: ev.referenceMag,
+      magMode: ev.magMode,
+      magModes: ev.magModes,
+      magRestores: ev.magRestores,
+      x: ev.x,
+      y: ev.y,
+      at: Date.now() / 1000,
+    };
     patch.roiMarkers = focusMarkers(markers, ev.i, ev.x, ev.y);
     if (ev.scanW !== null) patch.roiScanW = ev.scanW;
     if (ev.scanH !== null) patch.roiScanH = ev.scanH;
     if (ev.dwellS !== null) patch.roiDwellS = ev.dwellS;
+  } else if (ev.kind === 'confirming') {
+    patch.roiRun = {
+      phase: 'confirming',
+      i: ev.i,
+      n: ev.n,
+      runId: null,
+      startedAt: Date.now() / 1000,
+    };
+    patch.roiError = null;
+    const context = state.roiMagContext;
+    patch.roiAsk = {
+      i: ev.i,
+      n: ev.n,
+      gen: state.roiAskGen,
+      auto: true,
+      mag: ev.mag,
+      referenceMag: context?.referenceMag ?? null,
+      magMode: ev.magMode,
+      magModes: context?.magModes ?? [],
+      magRestores: context?.magRestores ?? null,
+      x: null,
+      y: null,
+      at: Date.now() / 1000,
+    };
+    patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
   } else if (ev.kind === 'confirmed') {
     patch.roiRun = {
       phase: 'confirmed',
@@ -1457,6 +1608,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = null;
+    patch.roiAsk = null;
     patch.roiMarkers = markRoi(markers, ev.i - 1, {
       status: 'confirmed',
       mag: ev.mag,
@@ -1473,6 +1625,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = null;
+    patch.roiAsk = null;
     patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
   } else if (ev.kind === 'mapping') {
     patch.roiRun = {
@@ -1483,6 +1636,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = null;
+    patch.roiAsk = null;
     patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
   } else if (ev.kind === 'mapped') {
     patch.roiRun = {
@@ -1493,6 +1647,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = null;
+    patch.roiAsk = null;
     patch.roiMarkers = markRoi(focusMarkers(markers, ev.i, null, null), ev.i - 1, {
       status: 'mapped',
       runId: ev.runId,
@@ -1506,6 +1661,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       startedAt: Date.now() / 1000,
     };
     patch.roiError = ev.reason;
+    patch.roiAskGen = state.roiAskGen + 1;
     patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
   }
 
