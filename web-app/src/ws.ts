@@ -27,6 +27,7 @@ import {
 } from './store';
 import {
   applyRoiStudy,
+  clearStudyAbort,
   markPointDone,
   pushSpectrum,
   setBlobs,
@@ -389,12 +390,42 @@ function handlePointStudy(m: Record<string, unknown>): void {
   // points, the partial run is archived, and i/x_px/y_px/total_counts arrive
   // trimmed to the spectra that were actually collected.
   if (m.status !== 'done' && m.status !== 'aborted') return;
+  const total = Math.round(n);
+  const collected = Math.round(i);
+  const counts = toCounts(pick(m, 'totalCounts', 'total_counts'));
+  // The terminal is what the run row and the point flags are built from, so an
+  // incoherent one is a failure to report rather than a result to display.
+  // `?? []` would have made a missing array look exactly like the empty one a
+  // genuine i=0 abort sends, which is the difference between "nothing was
+  // collected" and "we were not told what was".
+  if (collected > total) {
+    setStudyFailed({
+      runId,
+      reason: `the companion reported ${collected} spectra collected out of ${total} points`,
+      i: total,
+      n: total,
+    });
+    return;
+  }
+  if (collected > 0 && (counts === null || counts.length !== collected)) {
+    setStudyFailed({
+      runId,
+      reason:
+        counts === null
+          ? `${collected}/${total} points collected, but the companion sent no spectrum totals`
+          : `${collected}/${total} points collected, but the companion sent ${counts.length} spectrum total${counts.length === 1 ? '' : 's'}`,
+      i: collected,
+      n: total,
+    });
+    return;
+  }
   setStudyDone({
     runId,
-    i: Math.round(i),
-    n: Math.round(n),
-    aborted: m.status === 'aborted',
-    totalCounts: toCounts(pick(m, 'totalCounts', 'total_counts')) ?? [],
+    status: m.status === 'aborted' ? 'aborted' : 'done',
+    reason: null,
+    i: collected,
+    n: total,
+    totalCounts: counts ?? [],
     at: Date.now() / 1000,
   });
 }
@@ -898,6 +929,7 @@ function open(): void {
     // re-establishes the lot. See `resetForDisconnect`.
     resetForDisconnect();
     clearTeachAwaiting();
+    clearStudyAbort();
     scheduleReconnect();
   };
 }

@@ -64,11 +64,14 @@ export interface PointStudyRun {
   startedAt: number;
 }
 
+export type PointTerminal = 'done' | 'aborted' | 'error';
+
 export interface PointStudyResult {
   runId: string | null;
+  status: PointTerminal;
+  reason: string | null;
   i: number;
   n: number;
-  aborted: boolean;
   totalCounts: number[];
   at: number;
 }
@@ -194,6 +197,11 @@ const POINT_GRACE_S = 90;
    still collecting — a flat constant would clear studyAborting mid-point and
    re-offer the button while the command is still pending. */
 const STUDY_ABORT_GRACE_S = 90;
+
+/* The ceiling on how long one point can hold an abort: the longest live time
+   the wire accepts. Used when nothing better is known — a study this tab did
+   not start, reconnected into, whose dwell it was never told. */
+const STUDY_ABORT_GRACE_MAX_S = POINT_DWELL_MAX_S + STUDY_ABORT_GRACE_S;
 const MAP_GRACE_S = 300;
 
 interface EdsSettings {
@@ -227,7 +235,7 @@ interface EdsState extends EdsSettings {
   studyPending: boolean;
   studyAborting: boolean;
   studyAbortRef: string | null;
-  studyDwellS: number;
+  studyDwellS: number | null;
   studyRun: PointStudyRun | null;
   study: PointStudyResult | null;
   roiPending: boolean;
@@ -365,7 +373,7 @@ let state: EdsState = {
   studyPending: false,
   studyAborting: false,
   studyAbortRef: null,
-  studyDwellS: POINT_DWELL_DEFAULT_S,
+  studyDwellS: null,
   studyRun: null,
   study: null,
   roiPending: false,
@@ -510,14 +518,6 @@ function allowDetect(): boolean {
 
 function allowStudy(): boolean {
   return canMoveNow() && studyCapable(store.get());
-}
-
-function allowStudyStep(): boolean {
-  return canAcquireNow() && studyCapable(store.get());
-}
-
-export function studyStepGateReason(s: AppState): string | null {
-  return acquireGateReason(s);
 }
 
 export function canPointNow(): boolean {
@@ -1016,16 +1016,72 @@ export function studyAbortable(s: EdsState = state): boolean {
   return s.studyRun !== null;
 }
 
+/**
+ * How long an abort may stay pending before the button is offered again.
+ *
+ * The abort is read between points, so it waits on the spectrum in progress.
+ * `studyDwellS` is only known for a study this tab started; after a reload or
+ * a reconnect into a running study it is null, and the previous run's value
+ * would be a guess wearing the clothes of a measurement. The run's own eta is
+ * the next best thing — it covers the whole remaining queue, so it is long in
+ * the safe direction — and failing that the wire's own ceiling.
+ */
+export function studyAbortGraceS(s: EdsState = state): number {
+  if (s.studyDwellS !== null) return s.studyDwellS + STUDY_ABORT_GRACE_S;
+  const eta = s.studyRun?.etaS ?? null;
+  if (eta !== null && Number.isFinite(eta) && eta > 0) {
+    return Math.min(eta, POINT_DWELL_MAX_S * MAX_STUDY_POINTS) + STUDY_ABORT_GRACE_S;
+  }
+  return STUDY_ABORT_GRACE_MAX_S;
+}
+
+/**
+ * Abort is not gated on the point-study capability.
+ *
+ * A capability describes what this companion can be asked to *start*; the
+ * kernel applies no capability check to `abort_workflow`, and refusing to send
+ * one because the companion no longer advertises `point_study` would strand a
+ * study that is demonstrably running. Only the gates the backend actually
+ * applies to an abort — connection, sync, kernel, pen — are checked here.
+ */
 export function abortPointStudy(): void {
-  if (!allowStudyStep()) return;
+  if (!canAcquireNow()) return;
   if (!studyAbortable() || state.studyAborting) return;
   const clientRef = nextClientRef();
   set({ studyAborting: true, studyAbortRef: clientRef });
-  watchOutcome(clientRef, state.studyDwellS + STUDY_ABORT_GRACE_S, () => {
+  watchOutcome(clientRef, studyAbortGraceS(), () => {
     if (state.studyAbortRef !== clientRef) return;
     set({ studyAborting: false, studyAbortRef: null });
   });
   void dispatchCommand('abort_workflow', {}, clientRef);
+}
+
+/**
+ * A lost kernel can never answer a pending abort, and never will.
+ *
+ * Without this the button reads "Aborting…" until the grace expires over a
+ * command nothing is left to consume, and `studyDwellS` keeps describing a run
+ * this tab can no longer vouch for.
+ */
+export function clearStudyAbort(): void {
+  if (!state.studyAborting && state.studyAbortRef === null && state.studyDwellS === null) return;
+  set({ studyAborting: false, studyAbortRef: null, studyDwellS: null });
+}
+
+// Mirrors the teach card's kernel watch in workflows/run/review.ts: the ws
+// close path clears separately, and this catches the kernel detaching under a
+// socket that stays open.
+let studyKernelWasAttached = store.get().kernelAttached;
+const unwatchStudyKernel = store.subscribe(() => {
+  const attached = store.get().kernelAttached;
+  if (studyKernelWasAttached && !attached) clearStudyAbort();
+  studyKernelWasAttached = attached;
+});
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    unwatchStudyKernel();
+  });
 }
 
 /* ------------------------------------------------------------ roi study --- */
@@ -1399,8 +1455,11 @@ export function skipRoiStudy(): void {
   void dispatchCommand('roi_study_skip', { i: run.i, pass }, clientRef);
 }
 
+/* Abort is not gated on `roi_study`, for the reason given on
+   `abortPointStudy`: the capability describes starting a study, and the kernel
+   applies no capability check to `abort_workflow`. */
 export function abortRoiStudy(): void {
-  if (!allowRoiStep()) return;
+  if (!canAcquireNow()) return;
   if (!roiAbortable() || state.roiAborting) return;
   const clientRef = nextClientRef();
   const run = state.roiRun;
@@ -1798,29 +1857,70 @@ export function markPointDone(x: number, y: number): void {
   });
 }
 
+/**
+ * Reconcile the point flags against the count the terminal reports.
+ *
+ * The per-point publications mark each point as it lands, but the terminal is
+ * the authority: an abort taken right after a spectrum finished can arrive
+ * before — or instead of — that point's own publication, leaving a spectrum
+ * that was archived looking uncollected and inviting a second dose on it.
+ * Points past `collected` are forced back to false for the same reason in
+ * reverse: nothing should look collected that the run did not reach.
+ */
+function markCollected(blobs: BlobPoint[], collected: number): BlobPoint[] {
+  let at = 0;
+  return blobs.map((b) => {
+    if (!b.selected) return b;
+    const done = at < collected;
+    at += 1;
+    return b.done === done ? b : { ...b, done };
+  });
+}
+
 export function setStudyDone(result: PointStudyResult): void {
   set({
     studyPending: false,
     studyAborting: false,
     studyAbortRef: null,
+    studyDwellS: null,
     studyRun: null,
     study: result,
     expanded: true,
-    // An abort leaves the queue part-collected, and each point that did land
-    // was marked as it landed. Sweeping the rest to done here would claim
-    // spectra the run never took.
-    blobs: result.aborted
-      ? state.blobs
-      : state.blobs.map((b) => (b.selected ? { ...b, done: true } : b)),
+    blobs:
+      result.status === 'done'
+        ? state.blobs.map((b) => (b.selected ? { ...b, done: true } : b))
+        : markCollected(state.blobs, result.i),
   });
 }
 
-export function setStudyFailed(): void {
+export interface StudyFailure {
+  runId: string | null;
+  reason: string;
+  i: number;
+  n: number;
+}
+
+export function setStudyFailed(failure?: StudyFailure): void {
   set({
     studyPending: false,
     studyAborting: false,
     studyAbortRef: null,
+    studyDwellS: null,
     studyRun: null,
+    ...(failure === undefined
+      ? {}
+      : {
+          study: {
+            runId: failure.runId,
+            status: 'error' as PointTerminal,
+            reason: failure.reason,
+            i: failure.i,
+            n: failure.n,
+            totalCounts: [],
+            at: Date.now() / 1000,
+          },
+          blobs: markCollected(state.blobs, failure.i),
+        }),
   });
 }
 

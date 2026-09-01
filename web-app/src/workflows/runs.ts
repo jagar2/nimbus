@@ -64,6 +64,14 @@ function tiltStatus(status: 'done' | 'aborted' | 'error'): RunStatus {
   return status;
 }
 
+function pointDetail(study: PointStudyResult): string {
+  if (study.status === 'error') {
+    return study.reason ?? `${study.i}/${study.n} points — the companion did not say what went wrong`;
+  }
+  if (study.status === 'aborted') return `${study.i}/${study.n} points`;
+  return `${study.n} points`;
+}
+
 // The watchers compare result-object identity: each source store keeps a
 // single latest-result slot and emits no events, so a new object reference is
 // the only edge there is. A cleared slot (null) re-arms the watcher, which is
@@ -131,10 +139,8 @@ function scanEds(): void {
         name: 'Point EDS spectra',
         runId: s.study.runId,
         at: s.study.at,
-        detail: s.study.aborted
-          ? `${s.study.i}/${s.study.n} points`
-          : `${s.study.n} points`,
-        status: s.study.aborted ? 'aborted' : 'complete',
+        detail: pointDetail(s.study),
+        status: tiltStatus(s.study.status),
       });
     }
   }

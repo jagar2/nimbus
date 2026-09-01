@@ -3,10 +3,7 @@ import {
   abortRoiStudy,
   roiAbortable,
   roiBusy,
-  roiCapable,
   studyAbortable,
-  studyCapable,
-  studyStepGateReason,
   useEds,
 } from '../eds';
 import { acquireGateReason } from '../drive';
@@ -82,11 +79,12 @@ export function useRunningWorkflow(): RunningWorkflow | null {
   if (roiBusy(eds)) {
     const run = eds.roiRun;
     const abortable = roiAbortable(eds);
+    // No capability tier on any of the three aborts: a capability says what
+    // this companion can be asked to start, and the kernel applies none of
+    // them to `abort_workflow`. Only the gates it does apply are named here.
     const roiAbortReason = !abortable
       ? 'the study has not reported a run yet — abort becomes available once it does'
-      : !roiCapable(app)
-        ? 'this companion cannot drive an ROI study'
-        : acquireGateReason(app);
+      : acquireGateReason(app);
     return {
       wf: 'roi',
       name: 'Multi-ROI 2D EDS maps',
@@ -104,9 +102,7 @@ export function useRunningWorkflow(): RunningWorkflow | null {
     const abortable = studyAbortable(eds);
     const studyAbortReason = !abortable
       ? 'the study has not reported a run yet — abort becomes available once it does'
-      : !studyCapable(app)
-        ? 'this companion cannot drive a point study'
-        : studyStepGateReason(app);
+      : acquireGateReason(app);
     return {
       wf: 'point',
       name: 'Point EDS spectra',
