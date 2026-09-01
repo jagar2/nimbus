@@ -19,6 +19,7 @@ import pytest
 
 from nimbus.companion.attend import probe_capabilities
 from nimbus.companion.control import (
+    ROI_MAG_MODE_UNIMPLEMENTED_REASON,
     STALE_AFTER,
     ControlPlane,
     validate_params,
@@ -223,7 +224,7 @@ class _Session:
         for _ in range(limit):
             study = self.state.study
             if study is None or study["phase"] not in (
-                "advancing", "acquiring"
+                "advancing", "acquiring", "confirming"
             ):
                 return
             self.pump()
@@ -523,6 +524,9 @@ class TestRoiStudyWalk:
             "kind": "roi_study", "study": study_id, "status": "awaiting",
             "i": 1, "n": 3, "scan_w": 4, "scan_h": 4, "eds_dwell_s": 0.001,
             "x_px": 20.0, "y_px": 4.0, "pass": "setup",
+            "ask": "magnify_in", "mag_mode": "ask_every",
+            "mag_modes": ["ask_every", "ask_once"], "reference_mag": 5000.0,
+            "mag": None, "mag_restores": True,
         }
         assert session.state.live is True
         assert all(s["study"] == study_id for s in _roi_states(session.view))
@@ -2543,3 +2547,451 @@ class TestRoiStudyRelay:
 
         assert sent[-1] == {**state, "type": "state"}
         assert hub.last_state["kind"] == "stage"
+
+
+# -- magnification modes ----------------------------------------------------
+
+
+class TestRoiStudyMagModeParameters:
+    def test_the_two_implemented_modes_are_accepted(self):
+        for mode in ("ask_every", "ask_once"):
+            assert validate_params(
+                "roi_study", dict(POINTS, mag_mode=mode)) is None
+
+    def test_the_automatic_mode_is_refused_with_its_reason(self):
+        reason = validate_params(
+            "roi_study", dict(POINTS, mag_mode="target_auto"))
+        assert reason == ROI_MAG_MODE_UNIMPLEMENTED_REASON
+        assert "not implemented" in reason
+
+    def test_an_unknown_mode_names_the_ones_there_are(self):
+        reason = validate_params("roi_study", dict(POINTS, mag_mode="zoom"))
+        assert reason == (
+            "mag_mode must be one of ask_every, ask_once, target_auto, got "
+            "'zoom'"
+        )
+        reason = validate_params("roi_study", dict(POINTS, mag_mode=3))
+        assert reason is not None and "mag_mode must be one of" in reason
+
+    def test_a_remembered_magnification_is_one_per_region(self):
+        assert validate_params(
+            "roi_study", dict(POINTS, point_mag=[5e4, None, 2e4])) is None
+        reason = validate_params("roi_study", dict(POINTS, point_mag=[5e4]))
+        assert reason == (
+            "point_mag holds 1 magnifications for 3 regions — one per region, "
+            "null where none is remembered"
+        )
+        reason = validate_params("roi_study", dict(POINTS, point_mag=5e4))
+        assert reason is not None and "must be a list" in reason
+
+    def test_a_remembered_magnification_must_be_a_magnification(self):
+        for bad in (0.0, float("nan"), 1e9, "50kx"):
+            reason = validate_params(
+                "roi_study", dict(POINTS, point_mag=[bad, None, None]))
+            assert reason is not None and "point_mag must hold null" in reason
+
+
+class TestRoiStudyMagModeIntake:
+    def test_the_kernel_refuses_the_automatic_mode_too(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        _cmd_id, status, reason = session.run(
+            "roi_study", **POINTS, mag_mode="target_auto")
+        assert status == "rejected"
+        assert reason.endswith(ROI_MAG_MODE_UNIMPLEMENTED_REASON)
+        assert session.state.study is None and session.scope.calls == []
+
+    def test_the_kernel_counts_the_remembered_magnifications(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        _cmd_id, status, reason = session.run(
+            "roi_study", **POINTS, point_mag=[5e4, None])
+        assert status == "rejected"
+        assert "one per region" in reason
+        assert session.state.study is None and session.scope.calls == []
+
+    def _intake(self, module, session, tmp_path, **params):
+        return module._roi_study_on_request(
+            session.scope, session.view, dict(POINTS, **params),
+            offset=(0.0, 0.0), caps=probe_capabilities(session.scope),
+            state=session.state, frame=session.frame,
+            sample_id=ARCHIVE_SAMPLE, data_root=tmp_path,
+        )
+
+    def test_the_kernel_refuses_in_the_browsers_words(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        for params, expected in (
+            ({"mag_mode": "target_auto"}, {"mag_mode": "target_auto"}),
+            ({"mag_mode": "zoom"}, {"mag_mode": "zoom"}),
+            ({"point_mag": [5e4, None]}, {"point_mag": [5e4, None]}),
+            ({"point_mag": 5e4}, {"point_mag": 5e4}),
+        ):
+            status, reason = self._intake(module, session, tmp_path, **params)
+            assert (status, session.state.study) == ("rejected", None)
+            assert reason == validate_params(
+                "roi_study", dict(POINTS, **expected))
+
+    def test_the_kernel_lets_no_unusable_number_reach_the_scope(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        for bad in (float("nan"), float("inf"), 0.0, "50kx"):
+            status, reason = self._intake(
+                module, session, tmp_path, point_mag=[bad, None, None])
+            assert status == "rejected"
+            assert reason is not None and "point_mag must hold null" in reason
+            assert session.state.study is None and session.scope.calls == []
+
+
+class TestRoiStudyAskEvery:
+    def test_the_awaiting_names_the_ask_and_what_the_loop_restores(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001)
+        awaiting = _roi_states(session.view)[-1]
+        assert awaiting["ask"] == module.ROI_ASK_MAGNIFY_IN
+        assert awaiting["mag_restores"] is True
+        assert awaiting["mag_mode"] == "ask_every"
+        assert awaiting["mag_modes"] == ["ask_every", "ask_once"]
+        assert awaiting["reference_mag"] == 5000.0
+        assert awaiting["mag"] is None
+
+    def test_a_remembered_magnification_is_set_before_the_operator_looks(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, point_mag=[50000.0, None, None])
+        assert session.scope.mag == 50000.0
+        awaiting = _roi_states(session.view)[-1]
+        assert (awaiting["status"], awaiting["mag"]) == ("awaiting", 50000.0)
+        assert session.state.study["phase"] == "awaiting"
+
+    def test_every_region_still_stops_when_every_one_is_remembered(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, point_mag=[50000.0] * 3)
+        assert _statuses(session.view) == ["centering", "awaiting"]
+        session.run("roi_study_continue")
+        assert _statuses(session.view)[-2:] == ["centering", "awaiting"]
+        assert session.state.study["i"] == 1
+
+
+class TestRoiStudyAskOnce:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_only_the_first_region_stops_and_the_rest_reuse_the_answer(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        started = session.run(
+            "roi_study", **POINTS, scan_w=4, scan_h=4, eds_dwell_s=0.001,
+            mag_mode="ask_once")
+        assert "awaiting — magnify in, then continue" in started[2]
+        assert _statuses(session.view) == ["centering", "awaiting"]
+
+        session.scope.set_stem_magnification(50000.0)
+        mark = len(session.scope.calls)
+        session.run("roi_study_continue")
+
+        assert _statuses(session.view)[2:] == [
+            "confirmed",
+            "centering", "confirming", "confirmed",
+            "centering", "confirming", "confirmed",
+            "restoring", "mapping", "mapped",
+            "restoring", "mapping", "mapped",
+            "restoring", "mapping", "mapped",
+            "done",
+        ]
+        assert [
+            s["mag"] for s in _roi_states(session.view)
+            if s["status"] == "confirmed"
+        ] == [50000.0, 50000.0, 50000.0]
+        assert [
+            s["asked"] for s in _roi_states(session.view)
+            if s["status"] == "confirmed"
+        ] == [True, False, False]
+        commanded = [
+            kw["mag"] for n, kw in session.scope.calls[mark:]
+            if n == "set_stem_magnification"
+        ]
+        assert 5000.0 in commanded and 50000.0 in commanded
+
+    def test_a_remembered_magnification_beats_the_reused_one(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run(
+            "roi_study", **POINTS, scan_w=4, scan_h=4, eds_dwell_s=0.001,
+            mag_mode="ask_once", point_mag=[None, 20000.0, None])
+        session.scope.set_stem_magnification(50000.0)
+        session.run("roi_study_continue")
+        assert [
+            s["mag"] for s in _roi_states(session.view)
+            if s["status"] == "confirmed"
+        ] == [50000.0, 20000.0, 50000.0]
+
+    def test_a_region_the_loop_answers_itself_refuses_a_confirm(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, mag_mode="ask_once",
+                    point_mag=[20000.0, None, None], pump=False)
+        assert session.state.study["phase"] == "confirming"
+
+        for kind in ("roi_study_continue", "roi_study_skip"):
+            _cmd_id, status, reason = session.run(kind, pump=False)
+            assert (status, reason) == (
+                "rejected", module.ROI_STUDY_AUTO_REASON)
+
+    def test_an_automatic_confirm_that_fails_hands_the_region_back(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, mag_mode="ask_once",
+                    point_mag=[20000.0, None, None], pump=False)
+        session.scope.raises_on = "acquire_haadf"
+        session.pump()
+
+        assert session.state.study["phase"] == "awaiting"
+        assert session.state.study["mag_asked"][0] is True
+        assert _statuses(session.view)[-2:] == ["error", "awaiting"]
+
+
+class TestRoiStudyRememberedMagnificationInTheManifest:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_the_manifest_carries_the_mode_and_a_magnification_per_region(
+        self, module, tmp_path
+    ):
+        import zarr
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, mag_mode="ask_once",
+                    point_mag=[None, 20000.0, None])
+        session.scope.set_stem_magnification(100000.0)
+        session.run("roi_study_continue")
+
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        names = [
+            name for name in _runs(tmp_path)
+            if json.loads(
+                (tmp_path / ARCHIVE_SAMPLE / name / MANIFEST_NAME).read_text()
+            )["experiment"] == "roi_study"
+        ]
+        assert len(names) == 1
+        store = zarr.open_group(
+            str(tmp_path / ARCHIVE_SAMPLE / names[0] / "store.zarr"), mode="r")
+        survey = dict(
+            store["entry/measurement/event_00000/nimbus_point"].attrs)
+        assert survey["_field_mag_mode"] == "ask_once"
+
+        events = sorted(
+            key for key in store["entry/measurement"].group_keys()
+            if key.startswith("event_")
+        )
+        records = [
+            dict(store[f"entry/measurement/{name}/nimbus_point"].attrs)
+            for name in events[1:]
+        ]
+        assert [r["_field_confirmed_mag"] for r in records] == [
+            100000.0, 20000.0, 100000.0]
+        assert [r["_field_requested_mag"] for r in records] == [
+            0.0, 20000.0, 100000.0]
+        assert [r["_field_requested_mag_read"] for r in records] == [0, 1, 1]
+        assert [r["_field_mag_asked"] for r in records] == [1, 0, 0]
+
+
+class TestRoiStudyAutomaticConfirmNeverSpins:
+    def _confirming(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, mag_mode="ask_once",
+                    point_mag=[20000.0, None, None], pump=False)
+        assert session.state.study["phase"] == "confirming"
+        return session
+
+    def test_a_refused_automatic_confirm_hands_the_region_back(
+        self, module, tmp_path, monkeypatch
+    ):
+        session = self._confirming(module, tmp_path)
+        monkeypatch.setattr(
+            module, "_roi_study_continue_on_request",
+            lambda *a, **kw: ("rejected", module.EDS_NEEDS_SAMPLE_ID_REASON),
+        )
+        session.pump()
+
+        assert session.state.study["phase"] == "awaiting"
+        assert session.state.study["mag_asked"][0] is True
+        assert _statuses(session.view)[-2:] == ["error", "awaiting"]
+        assert _roi_states(session.view)[-2]["reason"] == (
+            module.EDS_NEEDS_SAMPLE_ID_REASON)
+
+        monkeypatch.undo()
+        _cmd_id, status, _reason = session.run(
+            "roi_study_continue", pump=False)
+        assert status == "done"
+
+    def test_a_region_handed_back_is_never_pumped_again(
+        self, module, tmp_path, monkeypatch
+    ):
+        session = self._confirming(module, tmp_path)
+        calls = []
+
+        def refuse(*a, **kw):
+            calls.append(1)
+            return "rejected", "no"
+
+        monkeypatch.setattr(
+            module, "_roi_study_continue_on_request", refuse)
+        for _ in range(6):
+            session.pump()
+
+        assert len(calls) == 1
+        assert session.state.study["phase"] == "awaiting"
+        assert session.state.study["i"] == 0
+
+
+class TestRoiStudyUnreadableMagnification:
+    def test_a_magnification_that_cannot_be_replayed_is_never_reused(
+        self, module, tmp_path
+    ):
+        class BadMagScope(RoiScope):
+            def get_stem_magnification(self):
+                self._record("get_stem_magnification")
+                return self.mag
+
+        session = _Session(module, tmp_path, scope=BadMagScope())
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, mag_mode="ask_once", pump=False)
+        session.scope.mag = float("nan")
+        _cmd_id, status, _reason = session.run(
+            "roi_study_continue", pump=False)
+
+        assert status == "done"
+        assert session.state.study["answered_mag"] is None
+        assert session.state.study["point_mag"][0] is None
+        reasons = [
+            s["reason"] for s in _roi_states(session.view)
+            if s["status"] == "error"
+        ]
+        assert reasons and "not a magnification this study will replay" in (
+            reasons[-1])
+
+        session.scope.mag = 0.0
+        session.pump()
+        assert session.state.study["phase"] == "awaiting"
+        assert session.state.study["i"] == 1
+
+    def test_a_zero_reading_never_reaches_set_stem_magnification(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", x_px=[8.0, 16.0], y_px=[8.0, 16.0],
+                    scan_w=4, scan_h=4, eds_dwell_s=0.001,
+                    mag_mode="ask_once", pump=False)
+        session.scope.mag = 0.0
+        session.run("roi_study_continue", pump=False)
+        session.scope.mag = 5000.0
+        mark = len(session.scope.calls)
+        session.pump()
+
+        commanded = [
+            kw["mag"] for n, kw in session.scope.calls[mark:]
+            if n == "set_stem_magnification"
+        ]
+        assert 0.0 not in commanded
+        assert session.state.study["phase"] == "awaiting"
+
+
+class TestRoiStudyRemembersWhatItWasHanded:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def _study_store(self, tmp_path):
+        import zarr
+
+        from nimbus.runs.storage import MANIFEST_NAME
+
+        names = [
+            name for name in _runs(tmp_path)
+            if json.loads(
+                (tmp_path / ARCHIVE_SAMPLE / name / MANIFEST_NAME).read_text()
+            )["experiment"] == "roi_study"
+        ]
+        assert len(names) == 1
+        return zarr.open_group(
+            str(tmp_path / ARCHIVE_SAMPLE / names[0] / "store.zarr"), mode="r")
+
+    def _records(self, store):
+        events = sorted(
+            key for key in store["entry/measurement"].group_keys()
+            if key.startswith("event_")
+        )
+        return [
+            dict(store[f"entry/measurement/{name}/nimbus_point"].attrs)
+            for name in events[1:]
+        ]
+
+    def test_an_abort_keeps_the_magnifications_it_never_reached(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, point_mag=[None, 20000.0, 100000.0])
+        session.scope.set_stem_magnification(50000.0)
+        session.run("roi_study_continue")
+        session.run("abort_workflow")
+
+        records = self._records(self._study_store(tmp_path))
+        assert [r["_field_remembered_mag"] for r in records] == [
+            50000.0, 20000.0, 100000.0]
+        assert [r["_field_remembered_mag_read"] for r in records] == [1, 1, 1]
+        assert [r["_field_confirmed_mag"] for r in records] == [
+            50000.0, 0.0, 0.0]
+        assert [r["_field_mag_asked"] for r in records] == [1, 1, 0]
+
+    def test_a_skipped_region_keeps_the_magnification_it_came_in_with(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, point_mag=[20000.0, None, 100000.0])
+        session.run("roi_study_skip")
+        session.run("roi_study_skip")
+        session.run("roi_study_skip")
+
+        records = self._records(self._study_store(tmp_path))
+        assert [r["_field_remembered_mag"] for r in records] == [
+            20000.0, 0.0, 100000.0]
+        assert [r["_field_remembered_mag_read"] for r in records] == [1, 0, 1]
+        assert [r["_field_skipped"] for r in records] == [1, 1, 1]
+
+    def test_a_region_never_visited_never_claims_it_was_asked(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001)
+        assert session.state.study["mag_asked"] == [True, False, False]
+        session.run("abort_workflow")
+
+        records = self._records(self._study_store(tmp_path))
+        assert [r["_field_mag_asked"] for r in records] == [1, 0, 0]
+        assert [r["_field_confirmed"] for r in records] == [0, 0, 0]

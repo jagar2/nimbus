@@ -24,6 +24,9 @@ class RoiRecord:
     frame_pixel_size_m: Optional[float] = None
     stage_confirmed_m: Optional[tuple[float, float]] = None
     confirmed_mag: Optional[float] = None
+    requested_mag: Optional[float] = None
+    remembered_mag: Optional[float] = None
+    mag_asked: bool = False
     confirmed_defocus_m: Optional[float] = None
     confirmed_beam_shift: Optional[tuple[float, float]] = None
     restored_mag: Optional[float] = None
@@ -54,6 +57,7 @@ def archive_roi_study(
     scan_shape: tuple[int, int] = (32, 32),
     eds_dwell: float = 1.0,
     reference_mag: Optional[float] = None,
+    mag_mode: str = "ask_every",
     beam_calibrated: bool = False,
     beam_calibration: Optional[dict[str, float]] = None,
     aborted: bool = False,
@@ -111,6 +115,19 @@ def archive_roi_study(
                     ],
                     "roi_run_ids": [roi.run_id for roi in rois],
                     "roi_skipped": [bool(roi.skipped) for roi in rois],
+                    "mag_mode": str(mag_mode),
+                    # The value Run-this-again feeds straight back as
+                    # ``point_mag``: what the operator confirmed where a
+                    # region was confirmed, else the value this run was
+                    # handed, else null. A region skipped, stalled or never
+                    # reached before an abort keeps the magnification it came
+                    # in with rather than losing it.
+                    "roi_mag": [
+                        roi.confirmed_mag if roi.remembered_mag is None
+                        else roi.remembered_mag
+                        for roi in rois
+                    ],
+                    "roi_mag_asked": [bool(roi.mag_asked) for roi in rois],
                 },
             )
 
@@ -127,6 +144,7 @@ def archive_roi_study(
                 "reference_mag": float(
                     0.0 if reference_mag is None else reference_mag
                 ),
+                "mag_mode": str(mag_mode),
                 "beam_calibrated": int(bool(beam_calibrated)),
                 **{
                     str(key): float(value)
@@ -173,6 +191,19 @@ def archive_roi_study(
                         else roi.stage_confirmed_m[1]
                     ),
                     "confirmed_mag": float(roi.confirmed_mag or 0.0),
+                    "requested_mag_read": int(roi.requested_mag is not None),
+                    "requested_mag": float(roi.requested_mag or 0.0),
+                    "remembered_mag_read": int(
+                        roi.remembered_mag is not None
+                        or roi.confirmed_mag is not None
+                    ),
+                    "remembered_mag": float(
+                        (
+                            roi.confirmed_mag if roi.remembered_mag is None
+                            else roi.remembered_mag
+                        ) or 0.0
+                    ),
+                    "mag_asked": int(bool(roi.mag_asked)),
                     "beam_shift_read": int(
                         roi.confirmed_beam_shift is not None
                     ),

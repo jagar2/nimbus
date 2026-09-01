@@ -68,10 +68,14 @@ from .control import (
     DEFAULT_BLOB_MIN_SIGMA,
     DEFAULT_BLOB_THRESHOLD,
     MAX_STUDY_POINTS,
+    ROI_MAG_MODES_IMPLEMENTED,
+    ROI_MAG_RANGE,
     TEACH_REVIEW_DRIVE_KINDS,
     TEACH_VERDICTS,
     is_number,
     normalize_roi,
+    roi_mag_mode_error,
+    roi_point_mag_error,
     scan_shape_for,
     teach_alphas_deg,
     tilt_alphas_deg,
@@ -191,6 +195,21 @@ ROI_STUDY_STALLED_REASON = (
 ROI_STUDY_STEP_BUSY_REASON = (
     "that region has already been acted on — wait for the next one to be "
     "awaiting"
+)
+
+ROI_STUDY_AUTO_REASON = (
+    "this region's magnification was already answered — the study is "
+    "recording it without stopping, so there is nothing to confirm or skip"
+)
+
+ROI_ASK_MAGNIFY_IN = "magnify_in"
+
+ROI_MAG_MODE_DEFAULT = "ask_every"
+
+ROI_STUDY_UNREADABLE_MAG_REASON = (
+    "roi {i} confirmed at a magnification of {mag!r}, which is not a "
+    "magnification this study will replay — the regions after it fall back to "
+    "asking rather than reusing a reading the scope cannot mean"
 )
 
 ROI_STUDY_ACQUIRING_REASON = (
@@ -1809,6 +1828,18 @@ def _roi_study_on_request(
     note = params.get("note")
     note = note if isinstance(note, str) and note.strip() else None
     total = len(xs)
+    refusal = roi_mag_mode_error(params.get("mag_mode"))
+    if refusal is None:
+        refusal = roi_point_mag_error(params.get("point_mag"), total)
+    if refusal is not None:
+        return "rejected", refusal
+    mag_mode = params.get("mag_mode")
+    mag_mode = ROI_MAG_MODE_DEFAULT if mag_mode is None else str(mag_mode)
+    remembered = params.get("point_mag")
+    point_mag: list[Optional[float]] = (
+        [None] * total if remembered is None
+        else [None if value is None else float(value) for value in remembered]
+    )
 
     origin = microscope.get_stage_position()
     reference_mag = float(microscope.get_stem_magnification())
@@ -1835,6 +1866,11 @@ def _roi_study_on_request(
         "fine_nulled": [False] * total,
         "beam_shift_baseline": _roi_read_beam_shift(microscope),
         "sample_id": sample_id,
+        "mag_mode": mag_mode,
+        "point_mag": point_mag,
+        "answered_mag": None,
+        "mag_asked": [False] * total,
+        "requested_mag": [None] * total,
         "phase": "centering",
         "pass": "setup",
         "acq_step": "restoring",
@@ -1846,7 +1882,13 @@ def _roi_study_on_request(
     )
     if status != "done":
         return status, reason
-    return "done", f"roi 1/{total} is awaiting — adjust, then continue"
+    if state.study is not None and state.study["phase"] == "confirming":
+        return "done", (
+            f"roi 1/{total} is recording at "
+            f"{float(state.study['requested_mag'][0]) / 1000.0:g} kx — "
+            f"mag_mode {mag_mode} does not stop here"
+        )
+    return "done", f"roi 1/{total} is awaiting — magnify in, then continue"
 
 
 def _roi_stage_target(
@@ -1950,12 +1992,84 @@ def _roi_centre(
     frame = _roi_fine_centre(
         microscope, study, i, frame, offset=offset, state=state
     )
+    # The remembered magnification is applied only after fine-centring: the
+    # correlator registers against the survey, so it must run at survey mag.
+    wanted = _roi_wanted_mag(study, i)
+    if wanted is not None:
+        try:
+            frame = _roi_mag_in(
+                microscope, wanted, frame, offset=offset, state=state
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 — the study is retryable
+            study["phase"] = "stalled"
+            _publish_roi_error(view, state, _exc_reason(exc))
+            return "error", _exc_reason(exc)
+    study["requested_mag"][i] = wanted
     state.frame = frame
     view.publish_frame(frame, title=f"attend · roi {i + 1}/{total}")
     study["centred"] = True
-    study["phase"] = "awaiting"
-    _publish_roi_awaiting(view, state)
+    if _roi_asks(study, i):
+        study["mag_asked"][i] = True
+        study["phase"] = "awaiting"
+        _publish_roi_awaiting(view, state)
+        return "done", None
+    study["mag_asked"][i] = False
+    study["phase"] = "confirming"
+    _publish_roi(
+        view, state, status="confirming", i=i + 1, n=total,
+        mag=float(wanted), mag_mode=study["mag_mode"],
+    )
     return "done", None
+
+
+def _roi_replayable_mag(value: Any) -> bool:
+    """Whether a magnification is one the loop will ever command.
+
+    The bound the browser is held to at intake, applied again to every
+    read-back: a zero, a NaN or a wild number reaching
+    ``set_stem_magnification`` would drive the column somewhere nobody asked
+    for, and in ask_once it would do it once per remaining region.
+    """
+    low, high = ROI_MAG_RANGE
+    return is_number(value) and low <= float(value) <= high
+
+
+def _roi_wanted_mag(study: dict[str, Any], i: int) -> Optional[float]:
+    remembered = study["point_mag"][i]
+    if _roi_replayable_mag(remembered):
+        return float(remembered)
+    if study["mag_mode"] == "ask_once":
+        answered = study["answered_mag"]
+        return None if answered is None else float(answered)
+    return None
+
+
+def _roi_asks(study: dict[str, Any], i: int) -> bool:
+    # The mode governs stopping; a remembered mag only pre-dials the value.
+    # ask_every therefore really asks at every point — the conservative
+    # reading of the spec's "only stops where a point has none", which is
+    # taken literally only by ask_once. Flagged as an open design decision in
+    # the issue tracker; flipping it is a one-line change here.
+    if study["mag_mode"] == "ask_once":
+        return _roi_wanted_mag(study, i) is None
+    return True
+
+
+def _roi_mag_in(
+    microscope: Any,
+    mag: float,
+    frame: Any,
+    *,
+    offset: tuple[float, float],
+    state: "_LoopState",
+) -> Any:
+    here = float(microscope.get_stem_magnification())
+    if not _mag_differs(here, float(mag)):
+        return frame
+    microscope.set_stem_magnification(float(mag))
+    return microscope.acquire_haadf(state.scan_dwell, state.scan_shape, offset)
 
 
 def _roi_measure_shift_m(reference: Any, target: Any) -> tuple[float, float]:
@@ -2155,7 +2269,43 @@ def _publish_roi_awaiting(view: CompanionView, state: "_LoopState") -> None:
         eds_dwell_s=float(study["eds_dwell_s"]),
         x_px=float(study["x_px"][i]),
         y_px=float(study["y_px"][i]),
+        # A constant, not a fact to check: set_stem_magnification is a hard
+        # capability gate at roi_study intake, so the loop always zooms back
+        # out itself and the wizard must never draw a zoom-out confirmation.
+        ask=ROI_ASK_MAGNIFY_IN,
+        mag_mode=study["mag_mode"],
+        mag_modes=list(ROI_MAG_MODES_IMPLEMENTED),
+        reference_mag=float(study["reference_mag"]),
+        mag=_optional_float(study["requested_mag"][i]),
+        mag_restores=True,
     )
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    return None if value is None else float(value)
+
+
+def _roi_hand_back(
+    view: CompanionView, state: "_LoopState", reason: Optional[str]
+) -> None:
+    """Give a region the loop could not record back to the operator.
+
+    Every exit from the automatic confirm that is not a recorded pose ends
+    here, refusal and exception alike: the region parks awaiting with the
+    reason beside it, which is the one state where continue and skip both
+    work. Leaving it in ``confirming`` would spin the pump forever against a
+    condition — a missing sample id, a displaced pen — that only a person can
+    clear.
+    """
+    study = state.study
+    if study is None:
+        return
+    i = min(int(study["i"]), int(study["n"]) - 1)
+    study["mag_asked"][i] = True
+    study["phase"] = "awaiting"
+    if reason:
+        _publish_roi_error(view, state, reason)
+    _publish_roi_awaiting(view, state)
 
 
 def _roi_step_refusal(
@@ -2171,6 +2321,8 @@ def _roi_step_refusal(
     elif phase == "stalled":
         if not allow_stalled:
             return ROI_STUDY_STALLED_REASON
+    elif phase == "confirming":
+        return ROI_STUDY_AUTO_REASON
     elif phase != "awaiting":
         return ROI_STUDY_STEP_BUSY_REASON
     elif not study["centred"]:
@@ -2208,6 +2360,7 @@ def _roi_study_continue_on_request(
     data_root: Optional[str | Path] = None,
     budget: Optional[float] = None,
     t0: Optional[float] = None,
+    auto: bool = False,
 ) -> tuple[str, Optional[str]]:
     """The operator has framed this region: record the pose, nothing more.
 
@@ -2225,9 +2378,10 @@ def _roi_study_continue_on_request(
         return "rejected", NO_ROI_STUDY_REASON
     if sample_id is None:
         return "rejected", EDS_NEEDS_SAMPLE_ID_REASON
-    refusal = _roi_step_refusal(study, params)
-    if refusal is not None:
-        return "rejected", refusal
+    if not auto:
+        refusal = _roi_step_refusal(study, params)
+        if refusal is not None:
+            return "rejected", refusal
     i, total = int(study["i"]), int(study["n"])
     rows, cols = int(study["scan_h"]), int(study["scan_w"])
     if params.get("scan_w") is not None:
@@ -2261,13 +2415,14 @@ def _roi_study_continue_on_request(
         )
     except (KeyboardInterrupt, SystemExit):
         raise
+    # A failed automatic confirm degrades to awaiting, not stalled: the
+    # region is handed back to the operator, who can fix the framing and
+    # answer — stalling would kill the study for a fault a human can clear.
     except _RoiAlignRefused as exc:
-        _publish_roi_error(view, state, str(exc))
-        _publish_roi_awaiting(view, state)
+        _roi_hand_back(view, state, str(exc))
         return "error", str(exc)
     except BaseException as exc:  # noqa: BLE001 — the study outlives one read
-        _publish_roi_error(view, state, _exc_reason(exc))
-        _publish_roi_awaiting(view, state)
+        _roi_hand_back(view, state, _exc_reason(exc))
         return "error", _exc_reason(exc)
     pose["reference"] = here
     frame_rows, frame_cols = (int(n) for n in here.image.shape[:2])
@@ -2282,9 +2437,18 @@ def _roi_study_continue_on_request(
         "frame_cols": frame_cols,
         "frame_pixel_size_m": float(getattr(here, "pixel_size_m", 0.0) or 0.0),
     }
+    if _roi_replayable_mag(pose["mag"]):
+        study["point_mag"][i] = float(pose["mag"])
+        if study["answered_mag"] is None:
+            study["answered_mag"] = float(pose["mag"])
+    else:
+        _publish_roi_error(view, state, ROI_STUDY_UNREADABLE_MAG_REASON.format(
+            i=i + 1, mag=pose["mag"]
+        ))
     _publish_roi(
         view, state, status="confirmed", i=i + 1, n=total,
-        mag=float(pose["mag"]),
+        mag=float(pose["mag"]), mag_mode=study["mag_mode"],
+        asked=bool(study["mag_asked"][i]),
     )
     study["phase"] = "advancing"
     return "done", (
@@ -2387,6 +2551,16 @@ def _roi_study_pump(
             microscope, view, caps=caps, state=state, sample_id=sample_id,
             data_root=data_root, budget=budget, t0=t0,
         )
+        return
+    if study["phase"] == "confirming":
+        status, reason = _roi_study_continue_on_request(
+            microscope, view, {}, dwell=state.scan_dwell,
+            shape=state.scan_shape, offset=offset, caps=caps, state=state,
+            sample_id=sample_id, data_root=data_root, budget=budget, t0=t0,
+            auto=True,
+        )
+        if status != "done" and study["phase"] == "confirming":
+            _roi_hand_back(view, state, reason)
         return
     if study["phase"] != "advancing":
         return
@@ -2943,6 +3117,9 @@ def _roi_records(study: dict[str, Any]) -> list[Any]:
                     else (float(pose["x"]), float(pose["y"]))
                 ),
                 confirmed_mag=None if pose is None else float(pose["mag"]),
+                requested_mag=_optional_float(study["requested_mag"][index]),
+                remembered_mag=_optional_float(study["point_mag"][index]),
+                mag_asked=bool(study["mag_asked"][index]),
                 confirmed_defocus_m=None if pose is None else pose["defocus"],
                 confirmed_beam_shift=(
                     None if pose is None else pose.get("beam_shift")
@@ -3042,6 +3219,7 @@ def _roi_study_finish(
                 scan_shape=(int(study["scan_h"]), int(study["scan_w"])),
                 eds_dwell=float(study["eds_dwell_s"]),
                 reference_mag=study.get("reference_mag"),
+                mag_mode=str(study["mag_mode"]),
                 beam_calibrated=study.get("calibration") is not None,
                 beam_calibration=_roi_calibration_record(
                     study.get("calibration")

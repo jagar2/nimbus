@@ -200,6 +200,24 @@ ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
 # rewound the region index must not act on the acquire pass.
 ROI_PASSES = ("setup", "acquire")
 
+# How the reference loop sets magnification per region: ask_every stops at
+# every region (a remembered value is pre-dialled but a human still frames);
+# ask_once stops only where no answer exists and reuses the first; target_auto
+# is listed so the wizard can draw it disabled, but refused at intake — see
+# the reason below.
+ROI_MAG_MODES = ("ask_every", "ask_once", "target_auto")
+
+ROI_MAG_MODES_IMPLEMENTED = ("ask_every", "ask_once")
+
+ROI_MAG_MODE_UNIMPLEMENTED_REASON = (
+    "mag_mode target_auto is not implemented — no target magnification "
+    "reaches the loop, and nothing has checked that an unattended magnify-in "
+    "lands on the region, so every reference image would be framed blind; "
+    "use ask_every or ask_once"
+)
+
+ROI_MAG_RANGE = (1.0, 1e7)
+
 BLOB_MIN_SIGMA_RANGE = (0.5, 100.0)
 BLOB_MAX_SIGMA_RANGE = (1.0, 200.0)
 BLOB_THRESHOLD_RANGE = (0.001, 1.0)
@@ -530,6 +548,15 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 f"eds_dwell_s must be between {low:g} and {high:g} s, got "
                 f"{params['eds_dwell_s']!r}"
             )
+    if kind == "roi_study":
+        bad = roi_mag_mode_error(params.get("mag_mode"))
+        if bad is not None:
+            return bad
+        bad = roi_point_mag_error(
+            params.get("point_mag"), len(list(params["x_px"]))
+        )
+        if bad is not None:
+            return bad
     if kind in ("roi_study_continue", "roi_study_skip"):
         if "pass" in params:
             which = params["pass"]
@@ -682,6 +709,56 @@ def teach_alphas_deg(params: dict[str, Any]) -> list[float]:
             "alpha_step_deg": params["anchor_step_deg"],
         }
     )
+
+
+def roi_mag_mode_error(mode: Any) -> Optional[str]:
+    """The reason a magnification mode is unusable, or None.
+
+    Shared by the browser's intake and the kernel's re-check so an operator
+    reading a refusal in the audit log sees one sentence, not two spellings of
+    it.
+    """
+    if mode is None:
+        return None
+    if not isinstance(mode, str) or mode not in ROI_MAG_MODES:
+        return (
+            f"mag_mode must be one of {', '.join(ROI_MAG_MODES)}, got {mode!r}"
+        )
+    if mode not in ROI_MAG_MODES_IMPLEMENTED:
+        return ROI_MAG_MODE_UNIMPLEMENTED_REASON
+    return None
+
+
+def roi_point_mag_error(mags: Any, points: int) -> Optional[str]:
+    """The reason a remembered-magnification list is unusable, or None.
+
+    Shape before contents: a list of the wrong length is one sentence about
+    the list, and only a list that lines up with the regions is worth checking
+    value by value. ``None`` entries are the point of the list — they are the
+    regions Run-this-again has nothing to reload.
+    """
+    if mags is None:
+        return None
+    if not isinstance(mags, (list, tuple)):
+        return (
+            "point_mag must be a list of remembered magnifications, got "
+            f"{type(mags).__name__}"
+        )
+    if len(mags) != points:
+        return (
+            f"point_mag holds {len(mags)} magnifications for {points} regions "
+            "— one per region, null where none is remembered"
+        )
+    low, high = ROI_MAG_RANGE
+    for value in mags:
+        if value is None:
+            continue
+        if not is_number(value) or not (low <= float(value) <= high):
+            return (
+                f"point_mag must hold null or a magnification between {low:g} "
+                f"and {high:g}, got {value!r}"
+            )
+    return None
 
 
 def normalize_roi(params: dict[str, Any]) -> tuple[float, float, float, float]:
