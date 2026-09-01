@@ -97,6 +97,8 @@ interface RawFrameHeader {
   title: string | null;
   info: string | null;
   source: string;
+  origin?: string | null;
+  client_ref?: string | null;
   received_at: number;
 }
 
@@ -113,6 +115,8 @@ function toMeta(h: RawFrameHeader): IncomingFrame['meta'] {
     title: h.title ?? null,
     info: h.info ?? null,
     source: h.source,
+    origin: h.origin ?? null,
+    clientRef: h.client_ref ?? null,
     receivedAt: h.received_at,
   };
 }

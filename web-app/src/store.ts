@@ -28,6 +28,8 @@ export interface FrameMeta {
   title: string | null;
   info: string | null;
   source: string;
+  origin: string | null;
+  clientRef: string | null;
   /** Companion arrival time, epoch seconds — companion clock, display only. */
   receivedAt: number;
   /**

@@ -10,9 +10,12 @@ import { useAppState, type Frame, type Stage } from '../../store';
  * Frames arrive on one stream from one publisher, so "a frame whose id is not
  * the one I saw before I asked" is not an answer to "did *my* acquire land?" —
  * while the live loop is running, one of its own frames wins that race every
- * time, and the survey becomes an image nobody chose. The kernel titles the
- * live loop's frames `attend · frame N` and the commanded one exactly this, so
- * the title is what tells them apart. See `_acquire_on_request` in attend.py.
+ * time, and the survey becomes an image nobody chose. A kernel new enough to
+ * stamp provenance answers it outright by echoing the command's `client_ref`
+ * on the frame it produced. Older kernels send no provenance at all, and there
+ * the title is all there is to tell them apart: the live loop's frames are
+ * titled `attend · frame N` and the commanded one exactly this. See
+ * `_acquire_on_request` in attend.py.
  */
 const ACQUIRED_TITLE = 'attend · acquired on request';
 
@@ -73,16 +76,22 @@ export function useSurveyCapture(options?: SurveyCaptureOptions): SurveyCapture 
   );
   const [captureError, setCaptureError] = useState<string | null>(null);
 
-  // Adopt the frame our own acquire produced, and nothing else: it has to have
-  // arrived after we asked, carry the kernel's commanded-frame title, and not
-  // be the frame we were already looking at.
+  // Adopt the frame our own acquire produced, and nothing else. A frame that
+  // carries a client ref names the command it came from, so matching ours
+  // settles it on its own; without provenance we fall back to the older test —
+  // arrived after we asked, carrying the commanded-frame title, and not the
+  // frame we were already looking at.
   useEffect(() => {
     if (capture === null) return;
     const frame = app.frame;
     if (frame === null) return;
-    if (frame.meta.frameId === capture.from) return;
-    if (frame.meta.localArrivedAt < capture.at) return;
-    if (frame.meta.title !== ACQUIRED_TITLE) return;
+    if (frame.meta.clientRef !== null) {
+      if (frame.meta.clientRef !== capture.ref) return;
+    } else {
+      if (frame.meta.frameId === capture.from) return;
+      if (frame.meta.localArrivedAt < capture.at) return;
+      if (frame.meta.title !== ACQUIRED_TITLE) return;
+    }
     setCapture(null);
     setCaptureError(null);
     setSurvey(frame);
