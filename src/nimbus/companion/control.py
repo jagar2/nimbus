@@ -126,14 +126,14 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "point_eds": (("x_px", "y_px"), ("eds_dwell_s",)),
     "eds_map": (
         ("x0_px", "y0_px", "x1_px", "y1_px"),
-        ("eds_dwell_s", "scan_w", "scan_h"),
+        ("eds_dwell_s", "scan_w", "scan_h", "band_rows"),
     ),
     "detect_blobs": (
         (),
         ("dwell_us", "size", "min_sigma", "max_sigma", "threshold"),
     ),
     "point_study": ((), ("eds_dwell_s",)),
-    "roi_study": ((), ("eds_dwell_s", "scan_w", "scan_h")),
+    "roi_study": ((), ("eds_dwell_s", "scan_w", "scan_h", "band_rows")),
     "roi_study_continue": ((), ("eds_dwell_s", "scan_w", "scan_h", "i")),
     "roi_study_skip": ((), ("i",)),
     "set_blank": ((), ()),
@@ -192,6 +192,31 @@ EDS_POINT_DWELL_RANGE = (0.001, 300.0)
 EDS_MAP_DWELL_RANGE = (0.0001, 60.0)
 SCAN_SIDE_RANGE = (4, 256)
 DEFAULT_SCAN_SIDE = 32
+
+# Bands of a drift-corrected map. One row is a legitimate band on a slow map
+# and the widest is the map itself; past that the number is a typo, and the
+# band height only ever divides a grid whose side is already capped at 256.
+BAND_ROWS_RANGE = (1, 256)
+
+# Kinds whose acquisition can be asked to correct drift between row bands.
+DRIFT_CORRECT_KINDS = ("eds_map", "roi_study")
+
+DRIFT_NEEDS_CALIBRATION_REASON = (
+    "drift correction needs a beam-shift calibration and this session holds "
+    "none — the drift could be measured but not corrected. Pass a calibration "
+    "to attend(), or leave drift correction off"
+)
+
+DRIFT_NEEDS_BANDS_REASON = (
+    "drift correction needs a microscope that can acquire an EDS map one row "
+    "band at a time; this session's cannot, so there is no moment inside a map "
+    "at which to correct anything"
+)
+
+#: Shown wherever drift correction is offered. It has not run on a microscope
+#: yet: the band cycling and the beam shift's effect on the next band's beam
+#: positions are reasoned from the single-set path, not measured.
+DRIFT_UNVALIDATED_NOTE = "first hardware validation pending"
 
 ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
 
@@ -557,6 +582,25 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                 f"eds_dwell_s must be between {low:g} and {high:g} s, got "
                 f"{params['eds_dwell_s']!r}"
             )
+    if kind in DRIFT_CORRECT_KINDS:
+        # Strict bool, same rule as ``on``: a coerced truthy string would put
+        # the beam shift into the middle of a map nobody asked to correct.
+        if "drift_correct" in params and not isinstance(
+            params["drift_correct"], bool
+        ):
+            return (
+                f"drift_correct must be true or false, got "
+                f"{params['drift_correct']!r}"
+            )
+        if "band_rows" in params:
+            low, high = BAND_ROWS_RANGE
+            rows = params["band_rows"]
+            if not isinstance(rows, int) or isinstance(rows, bool):
+                return f"band_rows must be an integer, got {rows!r}"
+            if not (low <= rows <= high):
+                return (
+                    f"band_rows must be between {low} and {high}, got {rows!r}"
+                )
     if kind == "roi_study":
         bad = roi_mag_mode_error(params.get("mag_mode"))
         if bad is not None:
@@ -1687,7 +1731,9 @@ class ControlPlane:
         frame (except for the kinds in :data:`STALE_EXEMPT`, which are how you
         get one). Parameter parsing comes last of the cheap checks so the
         operator is not told about a malformed field on a command they were
-        never allowed to send.
+        never allowed to send — with one exception after it, the
+        drift-correction check, which is conditional on a parameter and so must
+        not speak before that parameter is known to be well formed.
         """
         if kind not in COMMAND_KINDS:
             return f"unknown command kind {kind!r}"
@@ -1732,6 +1778,21 @@ class ControlPlane:
         bad = validate_params(kind, params)
         if bad is not None:
             return f"invalid parameters — {bad}"
+        # After the parameters, not before: a malformed band_rows is a typo the
+        # operator can fix, and hearing "this session cannot correct drift"
+        # instead would send them looking at the microscope. Conditional on a
+        # parameter rather than on the kind, so it cannot live in
+        # CAPABILITY_FOR either — an uncorrected map is still perfectly
+        # runnable on a session that cannot correct one.
+        if (
+            kind in DRIFT_CORRECT_KINDS
+            and isinstance(params, dict)
+            and params.get("drift_correct") is True
+        ):
+            if not self.capabilities.get("eds_map_bands", False):
+                return DRIFT_NEEDS_BANDS_REASON
+            if not self.capabilities.get("beam_calibrated", False):
+                return DRIFT_NEEDS_CALIBRATION_REASON
         return None
 
     def take_queued(self, kernel_id: Any = None) -> list[dict[str, Any]]:

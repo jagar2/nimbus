@@ -831,14 +831,16 @@ class TestAttend:
     def test_probe_capabilities_reflects_the_client(self):
         assert probe_capabilities(StubScope()) == {
             "beam_blank": True, "mag_read": True,
-            "eds_point": True, "eds_map": True, "tilt_series": True,
+            "eds_point": True, "eds_map": True, "eds_map_bands": False,
+            "tilt_series": True,
             "detect_blobs": analysis_available(), "point_study": True,
             "roi_study": True}
         assert probe_capabilities(
             NoEDSScope(blank=False, mag=False)
         ) == {
             "beam_blank": False, "mag_read": False,
-            "eds_point": False, "eds_map": False, "tilt_series": True,
+            "eds_point": False, "eds_map": False, "eds_map_bands": False,
+            "tilt_series": True,
             "detect_blobs": analysis_available(), "point_study": False,
             "roi_study": False}
 
@@ -2688,6 +2690,7 @@ class TestEDSMapCommand:
         assert running == {
             "kind": "eds_map", "status": "running",
             "scan_w": 4, "scan_h": 5, "eta_s": pytest.approx(0.02),
+            "drift_correct": False,
         }
         assert done["status"] == "done" and done["run_id"] == run.name
         assert (done["scan_w"], done["scan_h"]) == (4, 5)

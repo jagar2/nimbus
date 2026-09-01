@@ -4,6 +4,7 @@ import numpy as np
 
 from ..metadata.fields import empty_state
 from .types import (
+    EDSMapBand,
     DiffractionFrame,
     EDSMap,
     EDSSpectrum,
@@ -249,6 +250,58 @@ class MockMicroscope:
             haadf=haadf,
             beam_positions_m=beam_positions,
             scan_shape=(rows, cols),
+        )
+
+    def acquire_eds_map_band(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int] = (512, 512),
+        row_start: int = 0,
+        row_end: int | None = None,
+        offset: tuple[float, float] = (0.0, 0.0),
+        with_haadf: bool = True,
+        dispersion_index: int = 14,
+        spot_size: int = 3,
+    ) -> EDSMapBand:
+        rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        row_start = int(row_start)
+        row_end = rows if row_end is None else int(row_end)
+        self._record(
+            "acquire_eds_map_band",
+            scan_shape=scan_shape,
+            eds_dwell=eds_dwell,
+            haadf_dwell=haadf_dwell,
+            haadf_shape=haadf_shape,
+            row_start=row_start,
+            row_end=row_end,
+            offset=offset,
+            with_haadf=with_haadf,
+            dispersion_index=dispersion_index,
+            spot_size=spot_size,
+        )
+        if not (0 <= row_start < row_end <= rows):
+            raise ValueError(
+                f"row band ({row_start}, {row_end}) is not inside a {rows}-row "
+                "map"
+            )
+        band_rows = row_end - row_start
+        haadf = (
+            self.acquire_haadf(haadf_dwell, haadf_shape, offset)
+            if with_haadf else None
+        )
+        cube = self._rng.poisson(
+            50, size=(band_rows, cols, 4000)
+        ).astype(np.float32)
+        return EDSMapBand(
+            cube=cube,
+            dispersion_ev=5.0,
+            offset_ev=0.0,
+            beam_positions_m=np.zeros((band_rows, cols, 2), dtype=float),
+            row_start=row_start,
+            row_end=row_end,
+            haadf=haadf,
         )
 
     def acquire_ed(

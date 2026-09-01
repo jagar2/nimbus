@@ -305,6 +305,10 @@ def test_the_lazy_exports_still_export(without_analysis):
     processing = importlib.import_module("nimbus.processing")
 
     assert set(workflows.__all__) == {
+        "DRIFT_BAND_TARGET_S",
+        "DriftRate",
+        "band_bounds",
+        "measure_drift_rate",
         "AlignmentResult",
         "EucentricOutOfFrame",
         "EucentricResult",

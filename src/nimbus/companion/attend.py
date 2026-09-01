@@ -56,6 +56,7 @@ from typing import Any, Optional
 import numpy as np
 
 from ..microscopes.capabilities import (
+    BandedEDSMapper,
     EDSMapper,
     EDSSpectrometer,
     FocusControl,
@@ -68,6 +69,9 @@ from .control import (
     DEFAULT_BLOB_MAX_SIGMA,
     DEFAULT_BLOB_MIN_SIGMA,
     DEFAULT_BLOB_THRESHOLD,
+    DRIFT_NEEDS_BANDS_REASON,
+    DRIFT_NEEDS_CALIBRATION_REASON,
+    DRIFT_UNVALIDATED_NOTE,
     MAX_STUDY_POINTS,
     ROI_MAG_MODES_IMPLEMENTED,
     ROI_MAG_RANGE,
@@ -484,6 +488,11 @@ def probe_capabilities(microscope: Any) -> dict[str, bool]:
         "mag_read": callable(getattr(microscope, "get_stem_magnification", None)),
         "eds_point": images and spectra,
         "eds_map": isinstance(microscope, EDSMapper) or (images and spectra),
+        # Whether a map can be *stopped part-way*, which is what inline drift
+        # correction is made of. Shape check only, as everywhere here: a
+        # deployed server too old to honour row bands surfaces one command
+        # later, as a refusal from the client that counted the rows it got.
+        "eds_map_bands": isinstance(microscope, BandedEDSMapper),
         "detect_blobs": images and analysis_available(),
         "point_study": images and spectra,
         "roi_study": (
@@ -1193,6 +1202,7 @@ def _dispatch(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, frame=frame, sample_id=sample_id,
             data_root=data_root, budget=budget, t0=t0,
+            calibration=calibration,
         )
     elif kind == "detect_blobs":
         if not caps.get("detect_blobs"):
@@ -1456,6 +1466,7 @@ def _eds_map_on_request(
     data_root: Optional[str | Path] = None,
     budget: Optional[float] = None,
     t0: Optional[float] = None,
+    calibration: Any = None,
 ) -> tuple[str, Optional[str]]:
     """One EDS map, archived as a run; blocks the loop while it runs.
 
@@ -1467,6 +1478,14 @@ def _eds_map_on_request(
         return "rejected", EDS_NEEDS_SAMPLE_ID_REASON
     if frame is None:
         return "rejected", NO_FRAME_REASON
+    drift_correct = bool(params.get("drift_correct"))
+    if drift_correct:
+        if not caps.get("eds_map_bands"):
+            return "rejected", DRIFT_NEEDS_BANDS_REASON
+        if calibration is None:
+            return "rejected", DRIFT_NEEDS_CALIBRATION_REASON
+    band_rows = params.get("band_rows")
+    band_rows = None if band_rows is None else int(band_rows)
     state.live = False
     state.busy = None
     x0_px, y0_px, x1_px, y1_px = normalize_roi(params)
@@ -1494,7 +1513,8 @@ def _eds_map_on_request(
         rows=rows, cols=cols, eds_dwell=eds_dwell, note=note,
         map_offset_m=roi_offset_m, corners=(x0_px, y0_px, x1_px, y1_px),
         run_id=run_id, sample_id=sample_id, data_root=data_root,
-        budget=budget, t0=t0,
+        budget=budget, t0=t0, drift_correct=drift_correct,
+        band_rows=band_rows, calibration=calibration, offset=offset,
     )
     return "done", f"archived as run {run_id}"
 
@@ -1518,6 +1538,13 @@ def _acquire_eds_map(
     data_root: Optional[str | Path] = None,
     budget: Optional[float] = None,
     t0: Optional[float] = None,
+    drift_correct: bool = False,
+    band_rows: Optional[int] = None,
+    calibration: Any = None,
+    offset: tuple[float, float] = (0.0, 0.0),
+    reference: Any = None,
+    align_dwell: Optional[float] = None,
+    align_shape: Optional[tuple[int, int]] = None,
 ) -> None:
     method = "native" if isinstance(microscope, EDSMapper) else "rastered"
     x0_px, y0_px, x1_px, y1_px = corners
@@ -1527,6 +1554,7 @@ def _acquire_eds_map(
         scan_w=cols,
         scan_h=rows,
         eta_s=cols * rows * eds_dwell,
+        drift_correct=bool(drift_correct),
     )
     last_published = [time.monotonic()]
     map_started = time.monotonic()
@@ -1556,6 +1584,44 @@ def _acquire_eds_map(
             beam_on=not state.blanked,
         )
 
+    bands: list[dict[str, Any]] = []
+    summary: dict[str, Any] = {}
+    planned = 1
+    on_band = None
+    if drift_correct:
+        from ..workflows.drift import band_bounds
+
+        planned = len(band_bounds(rows, cols, eds_dwell, band_rows=band_rows))
+        summary = {
+            "beam_shift_start": _roi_read_beam_shift(microscope),
+            "applied_dx_m": 0.0,
+            "applied_dy_m": 0.0,
+            "applied_total_m": 0.0,
+            "corrections": 0,
+            "limit_m": ROI_BEAM_SHIFT_WARN_M,
+            "restored": False,
+            "validation": DRIFT_UNVALIDATED_NOTE,
+        }
+        # The correction frames are taken the way the reference was, not the
+        # way the map's companion survey is: a correlation between two
+        # differently-shaped frames is refused, and a reference handed in by
+        # the ROI pass was framed at that pose's dwell and size.
+        align_dwell = dwell if align_dwell is None else float(align_dwell)
+        align_shape = (
+            shape if align_shape is None
+            else tuple(int(n) for n in align_shape)
+        )
+        if reference is None:
+            reference = _roi_acquire_bracketed(
+                microscope, caps, state, align_dwell, align_shape, offset
+            )
+        on_band = _map_band_corrector(
+            microscope, view, caps=caps, state=state,
+            calibration=calibration, reference=reference, dwell=align_dwell,
+            shape=align_shape, offset=offset, run_id=run_id, rows=rows,
+            cols=cols, bands=bands, summary=summary,
+        )
+
     try:
         from ..experiments.eds_map import run_eds_map
 
@@ -1572,6 +1638,10 @@ def _acquire_eds_map(
             data_root=data_root,
             run_id=run_id,
             on_progress=on_progress,
+            drift_correct=drift_correct,
+            band_rows=band_rows,
+            on_band=on_band,
+            drift_summary=summary,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -1579,7 +1649,8 @@ def _acquire_eds_map(
         _blank_quietly(microscope, caps, state)
         raise
     _blank(microscope, caps, state)
-    view.publish_frame(eds_map.haadf, title="attend · EDS map survey")
+    if eds_map.haadf is not None:
+        view.publish_frame(eds_map.haadf, title="attend · EDS map survey")
     view.publish_state(
         "eds_map",
         status="done",
@@ -1591,7 +1662,168 @@ def _acquire_eds_map(
         y0_px=y0_px,
         x1_px=x1_px,
         y1_px=y1_px,
+        drift_correct=bool(drift_correct),
+        **(
+            {}
+            if not drift_correct
+            else {
+                "bands": planned,
+                "corrections": sum(
+                    1 for band in bands if band.get("status") == "corrected"
+                ),
+                "drift_note": DRIFT_UNVALIDATED_NOTE,
+            }
+        ),
     )
+
+
+def _map_band_corrector(
+    microscope: Any,
+    view: CompanionView,
+    *,
+    caps: dict[str, bool],
+    state: "_LoopState",
+    calibration: Any,
+    reference: Any,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    run_id: str,
+    rows: int,
+    cols: int,
+    bands: list[dict[str, Any]],
+    summary: dict[str, Any],
+):
+    """Between two bands of one map: measure the field, put it back.
+
+    The same measure-and-null the ROI acquire pass runs before a map, run
+    *inside* one — one bracketed frame, the gated correlation against the
+    reference the map started from, one beam-shift correction. The reference is
+    the map's own, held for the whole map: correcting each band against the
+    previous one would let the error accumulate band by band, which is the
+    thing being corrected.
+
+    Two ways to stop: a single residual past what the beam shift can carry, or
+    a *running total* of corrections past it. The second is the one a slow map
+    reaches — every band's correction is small and they all point the same way,
+    and a beam walked half a micron off axis is being asked to image through
+    optics nobody calibrated. Either way the remaining bands would be somewhere
+    else, and half a map that says where it stopped beats a whole one that does
+    not.
+
+    What is applied is **not** taken back at the end. The corrections cancelled
+    real specimen motion, so the shift the map finishes at is the one pointing
+    at the field the map was taken of; putting it back would move the field off
+    on the last frame, and the tilt series already accumulates and warns rather
+    than restoring. What the map owes instead is a record — ``summary`` carries
+    the shift it started from and the total it applied, and every band carries
+    its own delta.
+    """
+    from ..workflows.beam_shift import null_residual
+
+    def _would_exceed(dx: float, dy: float) -> float:
+        return float(math.hypot(
+            float(summary["applied_dx_m"]) + dx,
+            float(summary["applied_dy_m"]) + dy,
+        ))
+
+    def on_band(index: int, row_start: int, row_end: int) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "index": int(index),
+            "row_start": int(row_start),
+            "row_end": int(row_end),
+        }
+        bands.append(record)
+        frame = _roi_acquire_bracketed(
+            microscope, caps, state, dwell, shape, offset
+        )
+        dx, dy = _roi_measure_shift_m(reference, frame)
+        record["dx_m"], record["dy_m"] = float(dx), float(dy)
+        residual = float(math.hypot(dx, dy))
+        record["residual_m"] = residual
+        record["applied_total_before_m"] = float(summary["applied_total_m"])
+        if residual > ROI_BEAM_SHIFT_WARN_M:
+            record["status"] = "refused"
+            raise _RoiAlignRefused(
+                f"the map's field has moved {residual * 1e9:.0f} nm "
+                f"({dx * 1e9:+.0f}, {dy * 1e9:+.0f}) by row {row_end}, past "
+                f"the {ROI_BEAM_SHIFT_WARN_M * 1e9:.0f} nm the beam shift can "
+                "carry — the stage, not the beam, is what is wrong, and the "
+                f"{row_end} rows acquired so far are archived"
+            )
+        if residual <= ROI_ALIGN_TOL_PX * float(frame.pixel_size_m):
+            record["status"] = "settled"
+        elif _would_exceed(dx, dy) > ROI_BEAM_SHIFT_WARN_M:
+            record["status"] = "refused"
+            record["applied_total_would_be_m"] = _would_exceed(dx, dy)
+            raise _RoiAlignRefused(
+                f"correcting this band would put the beam shift "
+                f"{_would_exceed(dx, dy) * 1e9:.0f} nm off where the map "
+                f"started, past the {ROI_BEAM_SHIFT_WARN_M * 1e9:.0f} nm it is "
+                "trusted over — the accumulated drift is a stage recentring, "
+                f"not a beam correction, and the {row_end} rows acquired so "
+                "far are archived. The shift already applied is left where it "
+                "is; the run metadata says how much it is"
+            )
+        else:
+            null_residual(microscope, calibration, dx, dy)
+            record["status"] = "corrected"
+            summary["applied_dx_m"] = float(summary["applied_dx_m"]) + dx
+            summary["applied_dy_m"] = float(summary["applied_dy_m"]) + dy
+            summary["applied_total_m"] = float(math.hypot(
+                summary["applied_dx_m"], summary["applied_dy_m"]
+            ))
+            summary["corrections"] = int(summary["corrections"]) + 1
+            summary["beam_shift_end"] = _roi_read_beam_shift(microscope)
+        record["applied_total_m"] = float(summary["applied_total_m"])
+        _publish_map_band(
+            view, run_id, record, rows=rows, cols=cols, row_end=row_end
+        )
+        return record
+
+    return on_band
+
+
+def _publish_map_band(
+    view: CompanionView,
+    run_id: str,
+    record: dict[str, Any],
+    *,
+    rows: int,
+    cols: int,
+    row_end: int,
+) -> None:
+    """Say where the map is. Never let saying it change what happened.
+
+    This runs *after* the beam shift has moved the column, so a publisher that
+    raises here would lose a correction the instrument has already made — the
+    band record is the archive's account of it and it is written either way.
+    """
+    try:
+        view.publish_state(
+            "eds_map",
+            status="running",
+            run_id=run_id,
+            i=int(row_end) * int(cols),
+            n=int(rows) * int(cols),
+            scan_w=int(cols),
+            scan_h=int(rows),
+            drift_correct=True,
+            band=int(record["index"]) + 1,
+            band_status=str(record.get("status", "")),
+            drift_dx_nm=float(record.get("dx_m", 0.0)) * 1e9,
+            drift_dy_nm=float(record.get("dy_m", 0.0)) * 1e9,
+            applied_total_nm=float(record.get("applied_total_m", 0.0)) * 1e9,
+            drift_note=DRIFT_UNVALIDATED_NOTE,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001 — a lost message is not a lost correction
+        log.warning(
+            "companion could not publish band %s of a drift-corrected map",
+            int(record["index"]) + 1,
+            exc_info=True,
+        )
 
 
 def _detect_blobs_on_request(
@@ -1895,6 +2127,14 @@ def _roi_study_on_request(
     )
     note = params.get("note")
     note = note if isinstance(note, str) and note.strip() else None
+    drift_correct = bool(params.get("drift_correct"))
+    if drift_correct:
+        if not caps.get("eds_map_bands"):
+            return "rejected", DRIFT_NEEDS_BANDS_REASON
+        if calibration is None:
+            return "rejected", DRIFT_NEEDS_CALIBRATION_REASON
+    band_rows = params.get("band_rows")
+    band_rows = None if band_rows is None else int(band_rows)
     total = len(xs)
     refusal = roi_mag_mode_error(params.get("mag_mode"))
     if refusal is None:
@@ -1925,6 +2165,8 @@ def _roi_study_on_request(
         "scan_h": rows,
         "eds_dwell_s": eds_dwell,
         "note": note,
+        "drift_correct": drift_correct,
+        "band_rows": band_rows,
         "reference_mag": reference_mag,
         "run_ids": [None] * total,
         "skipped": [False] * total,
@@ -3076,6 +3318,12 @@ def _roi_acquire_map(
     )
     label = f"roi_{i + 1:02d}/{total:02d}"
     note = label if study["note"] is None else f"{study['note']} {label}"
+    pose = study["poses"][i]
+    # The reference the region was aligned onto minutes ago, reused as the
+    # map's own: it is the view the operator confirmed, and it is still alive
+    # here because _roi_drop_reference runs after the map, not before it.
+    reference = None if pose is None else pose.get("reference")
+    drift_correct = bool(study.get("drift_correct")) and reference is not None
 
     from ..runs.sink import new_run_id
 
@@ -3098,7 +3346,17 @@ def _roi_acquire_map(
             note=note, map_offset_m=(0.0, 0.0),
             corners=(0.0, 0.0, float(frame_cols - 1), float(frame_rows - 1)),
             run_id=run_id, sample_id=sample_id, data_root=data_root,
-            budget=budget, t0=t0,
+            budget=budget, t0=t0, drift_correct=drift_correct,
+            band_rows=study.get("band_rows"),
+            calibration=study.get("calibration"),
+            offset=tuple(
+                float(v) for v in (pose or {}).get("offset", (0.0, 0.0))
+            ),
+            reference=reference,
+            align_dwell=None if pose is None else float(pose.get("dwell", 0.0)),
+            align_shape=None if pose is None else tuple(
+                int(n) for n in pose["shape"]
+            ),
         )
     except (KeyboardInterrupt, SystemExit):
         raise

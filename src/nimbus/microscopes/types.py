@@ -64,6 +64,25 @@ class EDSMap:
 
 
 @dataclass(slots=True)
+class EDSMapBand:
+    """One row band of an :class:`EDSMap`, acquired on its own.
+
+    ``cube`` and ``beam_positions_m`` cover rows ``row_start`` (inclusive) to
+    ``row_end`` (exclusive) of the map's grid; the caller stitches them.
+    ``haadf`` is the companion survey when this band asked for one — only the
+    first band of a map needs to, the rest describe the same field.
+    """
+
+    cube: np.ndarray  # (row_end - row_start, cols, channels)
+    dispersion_ev: float
+    offset_ev: float
+    beam_positions_m: np.ndarray  # (row_end - row_start, cols, 2)
+    row_start: int
+    row_end: int
+    haadf: HAADFFrame | None = None
+
+
+@dataclass(slots=True)
 class DiffractionFrame:
     """Single electron-diffraction pattern."""
 

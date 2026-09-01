@@ -9,10 +9,19 @@ from ..transport import Transport
 from ..types import (
     DiffractionFrame,
     EDSMap,
+    EDSMapBand,
     EDSSpectrum,
     HAADFFrame,
     ScreenPosition,
     StagePosition,
+)
+
+
+BANDED_EDS_MAP_NO_DATA = (
+    "Banded EDS map (server 'eds_map' route with row bounds) returned no "
+    "data. Deploy this branch's themis_server.py on the microscope PC and "
+    "restart the server process, or turn drift correction off. Check the "
+    "server console for an 'Unknown instruction' or 'error:' line."
 )
 
 
@@ -423,6 +432,98 @@ class TFSMicroscopeBase:
             beam_positions_m=np.asarray(beam_positions, dtype=float),
             scan_shape=(int(scan_shape[0]), int(scan_shape[1])),
         )
+
+    def acquire_eds_map_band(
+        self,
+        scan_shape: tuple[int, int],
+        eds_dwell: float,
+        haadf_dwell: float,
+        haadf_shape: tuple[int, int],
+        row_start: int,
+        row_end: int,
+        offset: tuple[float, float] = (0.0, 0.0),
+        with_haadf: bool = True,
+        dispersion_index: int | None = None,
+        spot_size: int | None = None,
+    ) -> EDSMapBand:
+        """One row band of the ``scan_shape`` grid — the drift-correctable form
+        of :meth:`acquire_eds_map`.
+
+        The band's row coordinates come from the full ``scan_shape``, so the
+        bands of one map stitch back into a registered cube. ``with_haadf``
+        asks for the companion survey; only the first band of a map needs it.
+
+        Not yet run on hardware: band cycling (one ``AcquireSet`` per band,
+        ``ClearSeries`` between) is validated by argument from the single-set
+        path, not by a scope session — first hardware validation pending.
+        """
+        if dispersion_index is None:
+            dispersion_index = self.DEFAULT_DISPERSION_INDEX
+        if spot_size is None:
+            spot_size = self.DEFAULT_STEM_SPOT_SIZE
+        rows = int(scan_shape[0])
+        row_start, row_end = int(row_start), int(row_end)
+        if not (0 <= row_start < row_end <= rows):
+            raise ValueError(
+                f"row band ({row_start}, {row_end}) is not inside a {rows}-row "
+                "map"
+            )
+        data = self._call(
+            "eds_map",
+            scan_shape=scan_shape,
+            eds_dwell=eds_dwell,
+            haadf_dwell=haadf_dwell,
+            haadf_shape=haadf_shape,
+            offset=offset,
+            dispersion_number=dispersion_index,
+            spotnumber=spot_size,
+            row_start=row_start,
+            row_end=row_end,
+            with_haadf=bool(with_haadf),
+        )
+        if data is None:
+            raise RuntimeError(BANDED_EDS_MAP_NO_DATA)
+        cube, dispersion, haadf_image, cal_x, unit, beam_positions = data
+        cube = np.asarray(cube, dtype=np.float32)
+        # A server that predates the band arguments ignores them and acquires
+        # the whole grid, which would stitch band 2 over band 1 and archive a
+        # map of the same rows N times. The shape is the only evidence the
+        # client gets, so it is checked rather than trusted.
+        if cube.shape[0] != row_end - row_start:
+            raise RuntimeError(
+                f"asked for rows {row_start}-{row_end} of a {rows}-row map and "
+                f"got {cube.shape[0]} rows back — the deployed themis_server.py "
+                "does not honour row bands; deploy this branch's server and "
+                "restart it, or turn drift correction off"
+            )
+        haadf = None
+        if haadf_image is not None:
+            if self.HAADF_ROT90_K:
+                haadf_image = np.rot90(haadf_image, k=self.HAADF_ROT90_K)
+            haadf = HAADFFrame(
+                image=haadf_image, pixel_size_m=float(cal_x), unit=str(unit)
+            )
+        return EDSMapBand(
+            cube=cube,
+            dispersion_ev=float(dispersion),
+            offset_ev=0.0,
+            beam_positions_m=np.asarray(beam_positions, dtype=float),
+            row_start=row_start,
+            row_end=row_end,
+            haadf=haadf,
+        )
+
+    def set_drift_rate(self, x: float, y: float) -> Any:
+        """Write ``ScanningServer.SetDriftRate`` — units and effect UNKNOWN.
+
+        Exposed for the scope experiment that is meant to settle whether TIA's
+        drift compensation reaches spot-mode positions at all. Nothing in the
+        map path calls it; do not build on it before that session.
+        """
+        return self._call("set_drift_rate", x=float(x), y=float(y))
+
+    def get_drift_rate(self) -> Any:
+        return self._call("get_drift_rate")
 
     def acquire_ed(
         self,
