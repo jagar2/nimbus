@@ -4660,6 +4660,68 @@ class TestPointStudyCommand:
         assert link.results[0] == ("cmd_1", "rejected", BUSY_REASON)
 
 
+class TestPointStudyAbort:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_an_abort_between_points_leaves_a_partial_archive(
+        self, fast_pause, tmp_path
+    ):
+        import json
+
+        from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME
+
+        scope, view = StubScope(delay=0.0), _View()
+        link = StubRelay([
+            [],
+            [_cmd(2, "move_stage_by", dx_m=1e-7),
+             _cmd(3, "abort_workflow")],
+        ])
+        _study_command(fast_pause, scope, view, link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        run = _one_run(tmp_path)
+        assert (run / ARCHIVE_NAME).is_file()
+        assert len([kw for name, kw in scope.calls
+                    if name == "acquire_eds"]) == 1
+        manifest = json.loads((run / MANIFEST_NAME).read_text())
+        # Partial on purpose: the spectrum it took is packaged and kept, but a
+        # queue stopped at point 1 of 3 must not read as a finished study.
+        assert manifest["complete"] is False
+
+        assert link.results == [
+            ("cmd_2", "rejected", fast_pause.POINT_STUDY_RUNNING_REASON),
+            ("cmd_3", "done", "point study aborted at point 1/3"),
+            ("cmd_1", "done",
+             f"aborted at point 1/3 — archived as run {run.name}"),
+        ]
+        states = [s for s in view.states if s["kind"] == "point_study"]
+        assert states[-1] == {
+            "kind": "point_study", "status": "aborted", "run_id": run.name,
+            "i": 1, "n": 3,
+            "x_px": STUDY_POINTS["x_px"][:1], "y_px": STUDY_POINTS["y_px"][:1],
+            "total_counts": [28],
+        }
+        assert ("set_beam_blanked", {"on": True}) in scope.calls
+
+    def test_a_displaced_relay_is_not_an_abort(self, fast_pause, tmp_path):
+        class _Displaced(StubRelay):
+            displaced = True
+
+        scope, view, link = StubScope(delay=0.0), _View(), _Displaced()
+        _study_command(fast_pause, scope, view, link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001),
+                       sample_id=ARCHIVE_SAMPLE)
+
+        assert link.polls == 0
+        assert view.states[-1]["status"] == "done"
+        assert len([kw for name, kw in scope.calls
+                    if name == "acquire_eds"]) == 3
+
+
 OTHER_SAMPLE = "fkf-tio2-20260101-01"
 
 

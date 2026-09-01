@@ -182,6 +182,8 @@ STUDY_NEEDS_POINTS_REASON = (
     "refused — a point study needs at least one confirmed point"
 )
 
+POINT_STUDY_RUNNING_REASON = "a point study is running — abort it first"
+
 ROI_STUDY_UNSUPPORTED_REASON = (
     "refused — this microscope client cannot both move the stage and acquire "
     "an EDS map at a magnification it can read back and set"
@@ -1192,9 +1194,9 @@ def _dispatch(
         if not caps.get("point_study"):
             return "rejected", "this microscope client has no EDS spectrometer"
         return _point_study_on_request(
-            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
-            caps=caps, state=state, frame=frame, sample_id=sample_id,
-            data_root=data_root, budget=budget, t0=t0,
+            microscope, view, link, params, dwell=dwell, shape=shape,
+            offset=offset, caps=caps, state=state, frame=frame,
+            sample_id=sample_id, data_root=data_root, budget=budget, t0=t0,
         )
     elif kind == "roi_study":
         if not caps.get("roi_study"):
@@ -1668,6 +1670,7 @@ def _log_blobs(
 def _point_study_on_request(
     microscope: Any,
     view: CompanionView,
+    link: KernelRelay,
     params: dict[str, Any],
     *,
     dwell: float,
@@ -1744,6 +1747,32 @@ def _point_study_on_request(
                 beam_on=not state.blanked,
             )
 
+    def should_stop() -> bool:
+        # A displaced relay can neither receive a real abort nor honestly
+        # refuse other rows — letting the study finish and archive beats
+        # killing an hour of dose on a relay handover.
+        if getattr(link, "displaced", False):
+            return False
+        try:
+            rows = link.poll(0.0)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 — an injected relay may be anything
+            return False
+        stop = False
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            if row.get("kind") == "abort_workflow":
+                _report(
+                    link, row, "done",
+                    f"point study aborted at point {progress['done']}/{total}",
+                )
+                stop = True
+            else:
+                _report(link, row, "rejected", POINT_STUDY_RUNNING_REASON)
+        return stop
+
     try:
         from ..experiments.point_study import run_point_study
 
@@ -1753,12 +1782,12 @@ def _point_study_on_request(
             note=note,
             points_pixel=points,
             survey=frame,
-            haadf_dwell=dwell,
             shape=shape,
             offset=offset,
             eds_dwell=eds_dwell,
             data_root=data_root,
             run_id=run_id,
+            should_stop=should_stop,
             on_point=on_point,
         )
     except (KeyboardInterrupt, SystemExit):
@@ -1772,16 +1801,21 @@ def _point_study_on_request(
         raise
     _blank(microscope, caps, state)
     view.publish_frame(result.survey, title="attend · point study survey")
+    collected = len(result.points)
     view.publish_state(
         "point_study",
-        status="done",
+        status="aborted" if result.aborted else "done",
         run_id=run_id,
-        i=total,
+        i=collected,
         n=total,
-        x_px=xs,
-        y_px=ys,
+        x_px=xs[:collected],
+        y_px=ys[:collected],
         total_counts=[_sum_counts(p.eds) for p in result.points],
     )
+    if result.aborted:
+        return "done", (
+            f"aborted at point {collected}/{total} — archived as run {run_id}"
+        )
     return "done", f"archived as run {run_id}"
 
 

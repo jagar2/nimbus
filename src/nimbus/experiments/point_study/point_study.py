@@ -26,6 +26,7 @@ class PointStudyResult:
     survey: HAADFFrame
     points: list[PointSpectrum] = field(default_factory=list)
     metadata: dict = field(default_factory=dict)
+    aborted: bool = False
 
 
 def run_point_study(
@@ -47,6 +48,7 @@ def run_point_study(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
     on_point: Optional[Callable[[int, int, tuple[int, int]], None]] = None,
 ) -> PointStudyResult:
     """One survey, one spectrum per point, one archived run.
@@ -69,8 +71,19 @@ def run_point_study(
         )
     if not isinstance(microscope, EDSSpectrometer):
         raise TypeError("a point study requires an EDSSpectrometer microscope.")
+    if hasattr(microscope, "acquire_eds_with_survey"):
+        raise ValueError(
+            "this instrument positions EDS through an external scan "
+            "controller, which addresses the field as a fraction in "
+            "[-1, 1] rather than in metres, and a point study has no "
+            "beam_fraction path. Metres cannot be converted here: the "
+            "controller's pixel calibration is a separate, unmeasured "
+            "quantity, and silently reusing the survey's metres would "
+            "put every spectrum near the field centre."
+        )
 
     total = len(points)
+    acquire_survey = survey is None
 
     with archived_run(
         "point_study",
@@ -103,7 +116,7 @@ def run_point_study(
                 sample_source=sample_source,
                 elements=elements,
                 parameters={
-                    "haadf_dwell_s": haadf_dwell,
+                    "haadf_dwell_s": haadf_dwell if acquire_survey else None,
                     "points": total,
                     "eds_dwell_s": eds_dwell,
                     "dispersion_index": dispersion_index,
@@ -125,6 +138,10 @@ def run_point_study(
             result = PointStudyResult(survey=survey, metadata=survey_metadata)
 
             for i, (y, x) in enumerate(points):
+                if should_stop is not None and should_stop():
+                    result.aborted = True
+                    run_files.mark_incomplete()
+                    break
                 beam_x_m, beam_y_m = pixel_to_beam_position_m(
                     (y, x), survey_shape, pixel_size_m, rot90_k=rot90_k
                 )
