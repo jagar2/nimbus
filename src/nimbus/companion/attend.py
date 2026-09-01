@@ -63,7 +63,11 @@ from ..microscopes.capabilities import (
     STEMImager,
     Tiltable,
 )
-from ..microscopes.geometry import pixel_to_beam_position_m
+from ..microscopes.geometry import (
+    normalised_to_pixel,
+    pixel_to_beam_position_m,
+    pixel_to_normalised,
+)
 from ..microscopes.tfs.transport import InstrumentBusyError
 from .control import (
     DEFAULT_BLOB_MAX_SIGMA,
@@ -1476,6 +1480,11 @@ def _point_eds_on_request(
     note = params.get("note")
     note = note if isinstance(note, str) and note.strip() else None
     beam_position_m = _beam_position_m(frame, x_px, y_px)
+    # Both representations of the same click, every time. The experiment picks
+    # the one its instrument can act on and records which; computing the
+    # fraction only for the columns thought to need it would put the capability
+    # test in two places, and the one here would be the stale copy.
+    beam_fraction = _beam_fraction(frame, x_px, y_px)
 
     from ..runs.sink import new_run_id
 
@@ -1488,6 +1497,7 @@ def _point_eds_on_request(
             sample_id=sample_id,
             note=note,
             beam_position_m=beam_position_m,
+            beam_fraction=beam_fraction,
             haadf_dwell=dwell,
             shape=shape,
             offset=offset,
@@ -1566,21 +1576,46 @@ def _eds_map_on_request(
     )
     note = params.get("note")
     note = note if isinstance(note, str) and note.strip() else None
-    # ASPIRATIONAL: neither map mechanism crops to the ROI today — the
-    # rastered grid spans the whole HAADF and the server ignores offset —
-    # so the acquisition covers the full field of view. The centre is
-    # passed anyway and the corners ride the done message, recording the
-    # operator's intent for when the server honours offset.
+    # WHERE THE MAP GOES, PER MECHANISM.
+    #
+    # JEOL honours the box: the external scan controller takes a region in its
+    # own survey pixels, and ``_map_region_px`` puts a ``cols x rows`` grid at
+    # the box's centre. The extent is still the grid's, not the box's — that
+    # controller collects one spectrum per survey pixel — so a large box does
+    # not make a large map, it moves one.
+    #
+    # Themis does not: the rastered grid spans the whole HAADF and TIA's
+    # ``AcquireSet`` has no region, so the acquisition covers the full field
+    # however the box was drawn. ``roi_offset_m`` is passed anyway and the
+    # corners ride the done message, recording the operator's intent.
     roi_offset_m = _beam_position_m(
         frame, (x0_px + x1_px) / 2.0, (y0_px + y1_px) / 2.0
     )
+    region = None
+    if getattr(microscope, "EDS_MAP_HONOURS_REGION", False):
+        # REFUSED, NOT NULLED. Dropping the region here because a band-by-band
+        # map cannot carry one would run a centred map while the operator
+        # watched the box they drew — the aim silently discarded and the
+        # acquisition proceeding anyway, which is the exact failure this whole
+        # path exists to remove. The experiment's own refusal is used so the
+        # kernel and the experiment cannot disagree about why.
+        if drift_correct:
+            from ..experiments.eds_map import REGION_WITH_DRIFT_REASON
+
+            return "rejected", REGION_WITH_DRIFT_REASON
+        try:
+            region = _map_region_px(
+                frame, (x0_px, y0_px, x1_px, y1_px), shape, (rows, cols)
+            )
+        except ValueError as exc:
+            return "rejected", str(exc)
 
     from ..runs.sink import new_run_id
 
     run_id = new_run_id()
     _acquire_eds_map(
         microscope, view, dwell=dwell, shape=shape, caps=caps, state=state,
-        rows=rows, cols=cols, eds_dwell=eds_dwell, note=note,
+        rows=rows, cols=cols, eds_dwell=eds_dwell, note=note, region=region,
         map_offset_m=roi_offset_m, corners=(x0_px, y0_px, x1_px, y1_px),
         run_id=run_id, sample_id=sample_id, data_root=data_root,
         budget=budget, t0=t0, drift_correct=drift_correct,
@@ -1618,6 +1653,7 @@ def _acquire_eds_map(
     align_shape: Optional[tuple[int, int]] = None,
     origin: str = "acquire",
     client_ref: Optional[str] = None,
+    region: Optional[tuple[int, int, int, int]] = None,
 ) -> None:
     method = "native" if isinstance(microscope, EDSMapper) else "rastered"
     x0_px, y0_px, x1_px, y1_px = corners
@@ -1708,6 +1744,7 @@ def _acquire_eds_map(
             haadf_dwell=dwell,
             haadf_shape=shape,
             offset=map_offset_m,
+            eds_map_region=region,
             data_root=data_root,
             run_id=run_id,
             on_progress=on_progress,
@@ -1738,6 +1775,15 @@ def _acquire_eds_map(
         y0_px=y0_px,
         x1_px=x1_px,
         y1_px=y1_px,
+        # WHERE THE MAP ACTUALLY LANDED, in the published survey's pixels, or
+        # absent when the mechanism centres its own grid. The corners above are
+        # what was drawn; only this says what was mapped, and the two differ
+        # whenever the grid is not the size of the box.
+        **(
+            {}
+            if getattr(eds_map, "region_px", None) is None
+            else {"region_px": [int(v) for v in eds_map.region_px]}
+        ),
         drift_correct=bool(drift_correct),
         **(
             {}
@@ -2034,6 +2080,9 @@ def _point_study_on_request(
     note = params.get("note")
     note = note if isinstance(note, str) and note.strip() else None
     points = [(int(round(y)), int(round(x))) for x, y in zip(xs, ys)]
+    # The same click in both representations, in the same order — see
+    # ``_point_eds_on_request``.
+    points_fraction = [_beam_fraction(frame, x, y) for x, y in zip(xs, ys)]
     total = len(points)
 
     from ..runs.sink import new_run_id
@@ -2106,7 +2155,12 @@ def _point_study_on_request(
             sample_id=sample_id,
             note=note,
             points_pixel=points,
+            points_fraction=points_fraction,
             survey=frame,
+            # Sizes the per-point survey the external-scan path is obliged to
+            # raster; unused on the metres path, where the study's survey is
+            # the frame handed in above.
+            haadf_dwell=dwell,
             shape=shape,
             offset=offset,
             eds_dwell=eds_dwell,
@@ -4575,12 +4629,110 @@ def _teach_pass_on_request(
 
 
 def _beam_position_m(frame: Any, x_px: float, y_px: float) -> tuple[float, float]:
+    """The click in metres from the frame centre, or NaN where that is unknown.
+
+    An external scan controller's survey carries no pixel calibration, and on
+    that column the metres are not what aims anything — the fraction is. This
+    used to call ``float(None)`` and raise, so a point or a map clicked on an
+    uncalibrated frame failed with a ``TypeError`` about floats before the
+    fraction that would have worked was ever looked at.
+
+    NaN rather than a substituted number: it archives as "not computable",
+    which is what it is, and it cannot be mistaken for a position downstream.
+    """
+    pixel_size_m = getattr(frame, "pixel_size_m", None)
+    if pixel_size_m is None:
+        return float("nan"), float("nan")
     return pixel_to_beam_position_m(
         (int(round(y_px)), int(round(x_px))),
         tuple(int(n) for n in frame.image.shape),
-        float(frame.pixel_size_m),
+        float(pixel_size_m),
         rot90_k=int(getattr(frame, "rot90_k", 0) or 0),
     )
+
+
+def _beam_fraction(frame: Any, x_px: float, y_px: float) -> tuple[float, float]:
+    """A clicked pixel as ``(x, y)`` in ``[-1, 1]``, the way a separate scan
+    controller addresses its field.
+
+    Computed from the PUBLISHED frame's shape and ``rot90_k`` — the array the
+    operator clicked on — and needing no pixel calibration, which is why it
+    works on a column where the metres are not established. The convention is
+    the server's own ``normalised_axis``: ``-1 + 2 * index / count``, a
+    left-edge axis spanning ``[-1, 1)``.
+
+    **Assumes the published frame and the controller's field cover the same
+    area.** The fraction is measured in this frame and spent in the
+    controller's; nothing in the companion can check that the two coincide, and
+    ``nimbus verify-targeting`` is the on-scope proof that they do.
+    """
+    return pixel_to_normalised(
+        (int(round(y_px)), int(round(x_px))),
+        tuple(int(n) for n in frame.image.shape),
+        rot90_k=int(getattr(frame, "rot90_k", 0) or 0),
+    )
+
+
+def _map_region_px(
+    frame: Any,
+    corners: tuple[float, float, float, float],
+    survey_shape: tuple[int, int],
+    grid: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """The drawn box -> ``(left, top, width, height)`` in raw survey pixels.
+
+    **The region is the grid.** A controller that collects one spectrum per
+    region pixel makes the box's size and the requested ``rows x cols`` the
+    same number, so this honours the box's *centre* and takes its size from the
+    grid. The map therefore covers ``cols x rows`` survey pixels around what
+    was drawn — the pitch is the survey's, not the box's — and it is clamped so
+    the whole grid stays inside the survey.
+
+    The corners cross frames the same way a clicked point does: through
+    :func:`_beam_fraction`, so the box and the points it might contain cannot
+    disagree about where the field is. That carries the same dependency —
+    **the published frame and the controller's field cover the same area**,
+    which only ``nimbus verify-targeting`` can confirm.
+    """
+    x0_px, y0_px, x1_px, y1_px = corners
+    rows, cols = int(grid[0]), int(grid[1])
+    survey_rows, survey_cols = int(survey_shape[0]), int(survey_shape[1])
+    if rows > survey_rows or cols > survey_cols:
+        raise ValueError(
+            f"a {cols}x{rows} map needs {cols}x{rows} survey pixels and the "
+            f"survey is {survey_cols}x{survey_rows}. The region cannot be "
+            "placed, and centring a smaller one would put the map somewhere "
+            "other than where it was drawn. Ask for a smaller grid or a "
+            "larger survey."
+        )
+
+    a = _beam_fraction(frame, x0_px, y0_px)
+    b = _beam_fraction(frame, x1_px, y1_px)
+    # Rotation can swap which corner is which, so the centre is taken from the
+    # midpoint rather than from either corner's identity.
+    centre = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+    row_c, col_c = normalised_to_pixel(centre, (survey_rows, survey_cols), 0)
+
+    left = min(max(_anchor(col_c, cols), 0), survey_cols - cols)
+    top = min(max(_anchor(row_c, rows), 0), survey_rows - rows)
+    return left, top, cols, rows
+
+
+def _anchor(centre_px: int, extent: int) -> int:
+    """The first index of a run of ``extent`` pixels centred on ``centre_px``.
+
+    A run covering ``left .. left + extent - 1`` has its centre at
+    ``left + (extent - 1) / 2``, so the anchor is ``centre - (extent - 1) / 2``
+    — **not** ``centre - extent / 2``, which is half a pixel out and lands a
+    1x1 grid one pixel before the point it was aimed at.
+
+    Rounded half-**up** rather than through ``round()``, whose ties-to-even
+    would make that half-pixel depend on the parity of the coordinate: an even
+    extent always produces a tie, so the same box would aim correctly at one
+    column and one pixel short at the next. A rule that is wrong predictably is
+    worth more here than one that is right on average.
+    """
+    return math.floor(centre_px - (extent - 1) / 2.0 + 0.5)
 
 
 def _counts(values: Any) -> list[int]:

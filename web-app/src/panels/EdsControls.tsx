@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  MAP_AIMING_NOTE,
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
   MAX_SIGMA_MAX,
@@ -469,13 +470,13 @@ export function MapControls({ gate }: { gate: string | null }) {
           <p className="panel-caption">
             Costs dose — {eds.scanW * eds.scanH} spectra at {eds.mapDwellS} s each.
           </p>
-      {/* Same weight as a gate explanation on purpose: an operator who
-          skips this line would run a map believing it was cropped. Delete
-          together with the "not cropped yet" caption when the server
-          honours offset. */}
+      {/* Same weight as a gate explanation on purpose: an operator who skips
+          this line would run a map believing the rectangle bounded it. It no
+          longer reads "not cropped yet" because on one of the two columns it
+          now is aimed — but aimed is not cropped, and saying so plainly is
+          worth more than either half of the truth on its own. */}
           <p className="drive-status">
-            Maps the full field of view for now — the drawn ROI is recorded with the run, and
-            cropping lands with the next server patch.
+            {MAP_AIMING_NOTE}
           </p>
         </div>
       ) : (

@@ -768,7 +768,8 @@ class StubScope:
 
     def acquire_eds(self, beam_position, dwell, dispersion_index=None,
                     spot_size=None):
-        self._record("acquire_eds", beam_position=beam_position, dwell=dwell)
+        self._record("acquire_eds", beam_position=beam_position, dwell=dwell,
+                     dispersion_index=dispersion_index, spot_size=spot_size)
         return EDSSpectrum(
             counts=np.arange(8, dtype=np.float32),
             dispersion_ev=10.0,

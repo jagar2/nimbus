@@ -38,6 +38,23 @@ DRIFT_NEEDS_BANDS_REASON = (
     "grid in a single call, and there is no moment in it to correct anything"
 )
 
+#: Refused, not resolved in favour of one of them.
+#:
+#: A caller holding both an aim and a correction has asked for two things that
+#: cannot both happen, and either silent answer is a lie: dropping the region
+#: maps the middle of the field while the operator watches a box they drew,
+#: and dropping the correction runs an uncorrected map labelled as corrected.
+#: Named so the kernel can refuse with the experiment's own words instead of
+#: quietly nulling one of them before the experiment ever sees the conflict.
+REGION_WITH_DRIFT_REASON = (
+    "a drawn map region and drift correction cannot be combined: a "
+    "drift-corrected map is acquired band by band, and each band is a grid of "
+    "its own rows — so the region a band needs is not the region the whole "
+    "map was asked for. Banded regions are unimplemented rather than "
+    "approximated. Turn off drift correction to map the drawn area, or accept "
+    "a centred map by clearing the region."
+)
+
 
 def run_eds_map(
     microscope: STEMImager,  # also EDSSpectrometer (rastered) or EDSMapper (native)
@@ -113,6 +130,23 @@ def run_eds_map(
     #: measure, and both returned an empty cube. Set this when the point of
     #: the run is to find out how long something takes.
     eds_timeout_s: Optional[float] = None,
+    #: JEOL ``"native"`` only. ``(left, top, width, height)`` in the *raw* MDP
+    #: survey's pixels — the part of the field the map covers.
+    #:
+    #: On that controller the region **is** the grid: FEMTUS collects one
+    #: spectrum per region pixel, so ``(width, height)`` must equal
+    #: ``(cols, rows)`` of ``scan_shape`` or the server refuses rather than
+    #: reshaping a cube into a grid the data does not have. The region
+    #: therefore chooses *where* the map sits in the field; ``scan_shape``
+    #: chooses how much of the field it covers, at the survey's pixel pitch.
+    #:
+    #: ``None`` leaves the server to centre the grid in the survey.
+    #:
+    #: **Assumes the frame the region was drawn on and the controller's field
+    #: cover the same area.** The region is computed from a picking frame and
+    #: applied to the MDP's own survey; nothing here can check that the two
+    #: coincide. ``nimbus verify-targeting`` is the on-scope proof.
+    eds_map_region: Optional[tuple[int, int, int, int]] = None,
     haadf_dwell: float = 3e-5,
     haadf_shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -250,6 +284,34 @@ def run_eds_map(
     if sweeps < 1:
         raise ValueError(f"sweeps must be at least 1, got {sweeps!r}")
 
+    if eds_map_region is not None:
+        if method != "native":
+            raise ValueError(
+                "eds_map_region is a native-mechanism parameter: the rastered "
+                "loop places each point itself and has no region to send, so "
+                "passing one would silently map the whole field anyway."
+            )
+        left, top, width, height = (int(v) for v in eds_map_region)
+        if width <= 0 or height <= 0:
+            raise ValueError(
+                f"eds_map_region must have a positive size, got {eds_map_region!r}"
+            )
+        if (height, width) != (int(scan_shape[0]), int(scan_shape[1])):
+            raise ValueError(
+                f"eds_map_region is {width}x{height} pixels and scan_shape is "
+                f"{int(scan_shape[1])}x{int(scan_shape[0])}. On a controller "
+                "that collects one spectrum per region pixel these are the "
+                "same number, and a disagreement means the cube would not "
+                "have the shape it is about to be reshaped into."
+            )
+        if left < 0 or top < 0:
+            raise ValueError(
+                f"eds_map_region starts at ({left}, {top}), outside the survey"
+            )
+        if drift_correct:
+            raise ValueError(REGION_WITH_DRIFT_REASON)
+        eds_map_region = (left, top, width, height)
+
     # Checked after the mechanism and the dwell, so a caller who asked for
     # drift correction on the wrong mechanism is told about the mechanism
     # rather than about an argument they did get right.
@@ -321,6 +383,13 @@ def run_eds_map(
                     eds_kwargs["settings_mode"] = eds_settings_mode
                 if eds_timeout_s is not None:
                     eds_kwargs["timeout_s"] = eds_timeout_s
+                # Also JEOL-only and also absent from the protocol. Forwarded
+                # only when given, so a mapper that centres its own grid — TIA
+                # does, and ignores any region — raises on an argument it does
+                # not take rather than being told where to put a map it will
+                # put in the middle regardless.
+                if eds_map_region is not None:
+                    eds_kwargs["region"] = eds_map_region
                 # Seconds go down the wire and the server converts, because
                 # what FEMTUS counts DwellTime in is contested (vendor says
                 # microseconds, operator says milliseconds) and the constant
@@ -401,6 +470,11 @@ def run_eds_map(
                 parameters={
                     "method": method,
                     "scan_shape": eds_map.scan_shape,
+                    # Asked for and read back. They differ when the server
+                    # predates the region or clamped it, and the difference is
+                    # the only sign that the map is not where it was sent.
+                    "eds_map_region_requested": eds_map_region,
+                    "eds_map_region_px": getattr(eds_map, "region_px", None),
                     "eds_dwell_s": eds_dwell,
                     "haadf_dwell_s": haadf_dwell,
                     "dispersion_index": dispersion_index,

@@ -216,6 +216,24 @@ export const DRIFT_REALIGN_S = 2;
 
 export const DRIFT_UNVALIDATED_NOTE = 'first hardware validation pending';
 
+/**
+ * What the drawn box actually does, which is not the same on both columns.
+ *
+ * Lives here rather than in a panel because two panels say it and they must
+ * not drift apart — one of them telling an operator the map was aimed while
+ * the other says it covers the field is worse than either being wrong.
+ *
+ * It used to read "maps the full field of view for now, cropping lands with
+ * the next server patch". On a column whose EDS runs on its own scan
+ * controller the box is now sent and honoured. But "the box is the map" would
+ * be the opposite overclaim: that controller collects one spectrum per survey
+ * pixel, so the map's extent is the scan size and the box only says where to
+ * centre it. The run reports the region it actually mapped; a caption is not
+ * the place to be believed over that.
+ */
+export const MAP_AIMING_NOTE =
+  'Where the box goes depends on your column. On one whose EDS runs on its own scan controller, the box aims the map: a grid of the scan size above is placed at the centre of what you drew, so the box moves the map rather than resizing it — the extent is the scan size in the controller’s own survey pixels. The run reports back the region it actually mapped; that is the one to believe, not the rectangle. On a column whose EDS is on the TEM raster, the box does not aim anything yet: the map covers the full field of view, and the drawn area is only recorded with the run.';
+
 export const DRIFT_NEEDS_BANDS =
   "drift correction needs a microscope that can acquire an EDS map one row band at a time; this session's cannot, so there is no moment inside a map at which to correct anything";
 export const DRIFT_NEEDS_CALIBRATION =

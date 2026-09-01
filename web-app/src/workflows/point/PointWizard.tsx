@@ -56,19 +56,19 @@ const ENDLESS_ABSENT =
   'point_study carries no collection mode and no sweep count — control.py accepts eds_dwell_s and the point list, nothing else — so Sweep is not a choice here, it is simply what happens. Endless would be wrong for this workflow anyway: it collects until somebody stops it, and a queue of points has nobody watching each one — the abort this run does have stops the whole queue, not one endless spectrum.';
 
 const HAADF_ABSENT =
-  'point_study has no HAADF-alongside switch and no HAADF dwell. The survey from step 1 is handed to the experiment as the run’s one image and no other frame is taken. If your detector’s own scan controller images the field before each spectrum, that image is internal to it and is thrown away.';
+  'point_study has no HAADF-alongside switch and no HAADF dwell of its own. The survey from step 1 is handed to the experiment as the run’s one image, and it is the only image archived. On a column whose scan controller images the field before each spectrum, those frames are rastered at the companion’s live dwell and thrown away — they cost time and dose, and none of them reaches the archive, because the point list describes the step 1 survey and swapping in a different image per point would leave every point describing a different frame.';
 
 const ELEMENTS_CLIENT_ONLY =
   'point_study takes no element list — the companion passes none to the experiment, and a list of symbols would be emptied by the parameter clip before the command was even queued. Nothing here reaches the scope; the selection is kept in this browser for when REVIEW can quantify the spectra.';
 
 const DISPERSION_ABSENT =
-  'dispersion index 13 and spot size 3 are the experiment’s own defaults, sent explicitly on every point — they override whatever the microscope class would otherwise have used. point_study carries no parameter for either, so neither can be changed from here.';
+  'On a column whose EDS is on the TEM raster, dispersion index 13 and spot size 3 are sent explicitly on every point, exactly as they always have been — measured on real sessions and written down in WORKFLOWS.md, so they override whatever the microscope class declares. On a column whose EDS runs on its own scan controller the experiment defers to the instrument instead: that client refuses a dispersion index it cannot apply, rather than letting the archive claim a setting the acquisition never used. point_study carries no parameter for either, so neither can be changed from here.';
 
 const ED_OFF =
   'Electron diffraction stays off, and this is not a default you can flip: run_point_study has no diffraction pass at all — the parameter exists only on the single-point experiment. It stays off deliberately, because the testing log requires a scientist present, and it is never quietly turned on.';
 
 const POSITION_REPR =
-  'Each point is sent as a pixel in the survey. The experiment converts it to beam_position_m — metres from the survey centre — using the survey’s own pixel size, and nothing this companion reports says which representation your instrument’s EDS wants. On a column whose EDS runs on a separate scan controller the position must be a beam_fraction of the field in [−1, 1] instead, and a point study has no beam_fraction path — so rather than aim blind it refuses the run outright, before any dose is spent. The refusal is the check; you will see it here as a rejected command, not as spectra collected at the wrong place.';
+  'Each point is sent as a pixel in the survey, and the companion converts it twice: to beam_position_m — metres from the survey centre, using the survey’s own pixel size — and to a fraction of the field, (x, y) in [−1, 1]. The experiment uses whichever one its instrument can act on and records which did the aiming. A column whose EDS runs on its own scan controller takes the fraction, which needs no pixel calibration; a column whose EDS is on the TEM raster takes the metres. Neither is guessed here and neither is substituted for the other: an instrument offered only metres it cannot use still refuses the run outright, before any dose. What both rest on is that the survey you picked on and the field the spectrometer addresses cover the same area — the companion cannot check that. Run `nimbus verify-targeting` on this column before you trust a point list.';
 
 const ABORT_BETWEEN_POINTS =
   'You can stop it while it runs. The abort is read between points, so the spectrum being collected finishes first and the queue stops there; the points already collected are kept and archived as a run marked incomplete.';
@@ -519,7 +519,7 @@ export default function PointWizard({ onExit }: PointWizardProps) {
               {`2 · Unattended, one point at a time: the beam is parked and a spectrum is collected for about ${eds.pointDwellS} s — the budget above, spent in whole sweeps, so the real figure lands near it rather than on it. The stage never moves, the magnification never changes, and nothing stops for you.`}
             </SettingsNote>
             <SettingsNote>
-              {`3 · ${eds.pointDwellS} s × ${n} ≈ ${formatSeconds(estimate.collectSeconds)} of planned collection. The detector session the spectrometer opens and closes around each point is not priced — nothing here has measured it — so the run goes long, and by more than a little on a column whose EDS images the field before each spectrum.`}
+              {`3 · ${eds.pointDwellS} s × ${n} ≈ ${formatSeconds(estimate.collectSeconds)} of planned collection. The detector session the spectrometer opens and closes around each point is not priced — nothing here has measured it — so the run goes long. On a column whose EDS runs on its own scan controller it goes long by a lot: that controller will not collect without first rastering a survey, so every point pays for one, and ${n} point${n === 1 ? '' : 's'} means ${n} survey${n === 1 ? '' : 's'} rather than the one taken in step 1. The overhead per point is a whole frame, not a settling time.`}
             </SettingsNote>
             <SettingsNote>
               {`4 · One run is written: the survey, one spectrum per point collected, and the point list${elements.length > 0 ? `. The ${elements.length} element${elements.length === 1 ? '' : 's'} you picked are not among them — they stay in this browser` : ''}.`}

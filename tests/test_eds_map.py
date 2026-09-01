@@ -342,6 +342,95 @@ def test_the_region_survives_the_wire_and_the_rotation():
     assert 0 <= top and top + h <= m.haadf.image.shape[0]
 
 
+def test_the_region_the_caller_asks_for_reaches_the_server_as_femtus_sees_it():
+    """The console's drawn box, on the wire.
+
+    nimbus speaks ``(left, top, width, height)``; FEMTUS wants a dict with a
+    ``Shape``. The client is the vendor boundary, so it does the translation —
+    and until it did, the box was computed, logged and dropped, and every map
+    landed in the middle of the field looking exactly as it should.
+    """
+    from nimbus.microscopes.jeol import F200Microscope
+
+    seen: list[dict] = []
+
+    def identify(msg):
+        return {"model": "f200", "capabilities": {
+            "eds": True, "eds_inserted": True,
+            "external_scan_controller": True}}
+
+    def handler(msg):
+        seen.append(msg)
+        return (np.zeros((4, 5, 8)), 5.0, 0.0, np.zeros((32, 32)), 1e-9,
+                "completed", (7, 11, 5, 4))
+
+    client = F200Microscope(InProcessTransport(
+        {"acquire_eds_map": handler, "identify": identify}))
+    client.acquire_eds_map(
+        scan_shape=(4, 5), eds_dwell=1.0, haadf_dwell=1e-5,
+        haadf_shape=(32, 32), region=(7, 11, 5, 4),
+    )
+
+    assert seen[0]["region"] == {
+        "Left": 7, "Top": 11, "Width": 5, "Height": 4,
+        "Points": None, "Shape": "Rectangle",
+    }
+
+
+def test_no_region_still_leaves_the_server_to_centre_the_grid():
+    """``None`` is not the same as a region covering the field: the server
+    centres a grid of the requested size, and a client that invented a
+    whole-survey box would get a map of everything instead."""
+    from nimbus.microscopes.jeol import F200Microscope
+
+    seen: list[dict] = []
+
+    def identify(msg):
+        return {"model": "f200", "capabilities": {
+            "eds": True, "eds_inserted": True,
+            "external_scan_controller": True}}
+
+    def handler(msg):
+        seen.append(msg)
+        return (np.zeros((2, 2, 4)), 5.0, 0.0, np.zeros((16, 16)), 1e-9,
+                "completed", (7, 7, 2, 2))
+
+    client = F200Microscope(InProcessTransport(
+        {"acquire_eds_map": handler, "identify": identify}))
+    client.acquire_eds_map(
+        scan_shape=(2, 2), eds_dwell=1.0, haadf_dwell=1e-5, haadf_shape=(16, 16),
+    )
+    assert seen[0]["region"] is None
+
+
+def test_a_region_that_is_not_the_grid_is_refused_before_the_instrument():
+    """FEMTUS collects one spectrum per region pixel, so the region *is* the
+    grid. A 16x16 box with a 4x4 grid asked for 256 spectra and reshaped them
+    into 16 — which is where the "region sent was the whole survey" cube came
+    from. Refused in the experiment, before any dose."""
+    from nimbus.microscopes.mock import MockMicroscope
+
+    with pytest.raises(ValueError, match="same number"):
+        run_eds_map(
+            MockMicroscope(rng=np.random.default_rng(0)), sample_id="fkf-test-20260808-01",
+            method="native", scan_shape=(4, 4), eds_dwell_per_pixel=0.001,
+            eds_map_region=(0, 0, 16, 16),
+        )
+
+
+def test_a_region_on_the_rastered_mechanism_is_refused():
+    """The client-side loop places every point itself and has no region to
+    send, so accepting one would map the whole field while looking obeyed."""
+    from nimbus.microscopes.mock import MockMicroscope
+
+    with pytest.raises(ValueError, match="native-mechanism"):
+        run_eds_map(
+            MockMicroscope(rng=np.random.default_rng(0)), sample_id="fkf-test-20260808-01",
+            method="rastered", scan_shape=(4, 4), eds_dwell=0.001,
+            eds_map_region=(0, 0, 4, 4),
+        )
+
+
 def test_a_server_without_the_region_warns_rather_than_inventing_one():
     """The two halves are updated by hand, separately, and drift."""
     from nimbus.microscopes.jeol import F200Microscope

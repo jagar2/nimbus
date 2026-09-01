@@ -12,6 +12,7 @@ import { STALE_VIEW_REASON, acquireFrame, acquireGateReason } from '../drive';
 import {
   DRIFT_BAND_TARGET_S,
   DRIFT_UNVALIDATED_NOTE,
+  MAP_AIMING_NOTE,
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
   SCAN_MAX,
@@ -336,7 +337,7 @@ export default function AcquirePanel() {
 
   const ctaWhyId = useId();
   const ctaWhy =
-    reason ?? (isMap ? 'Map the drawn area with the EDS detector' : 'Take one frame');
+    reason ?? (isMap ? 'Run an EDS map aimed at the drawn area' : 'Take one frame');
 
   const act = () => {
     if (reason !== null) {
@@ -532,8 +533,7 @@ export default function AcquirePanel() {
         )}
         {isMap && (
           <p className="acq-note">
-            Maps the full field of view for now — the drawn area is recorded with the run, and
-            cropping lands with the next server patch.
+            {MAP_AIMING_NOTE}
           </p>
         )}
       </div>

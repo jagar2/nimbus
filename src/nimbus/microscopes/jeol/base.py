@@ -130,6 +130,15 @@ class JEOLMicroscopeBase:
     DEFAULT_DISPERSION_INDEX: int = 0
     DEFAULT_STEM_SPOT_SIZE: int = 3
 
+    #: Whether ``acquire_eds_map`` takes a ``region`` and puts the map there.
+    #:
+    #: Asked as a flag rather than guessed from the signature, because the two
+    #: mappers fail differently: TIA has no region at all and centres its grid,
+    #: so a caller that sent one and assumed it was honoured would archive a
+    #: map of the middle of the field labelled with the operator's box. A
+    #: caller that reads False must say the map is centred, not draw the box.
+    EDS_MAP_HONOURS_REGION: bool = True
+
     #: CCW 90-degree rotations applied to a raw frame at acquire time.
     #:
     #: **Derived, not declared.** ``__init_subclass__`` copies it from
@@ -228,6 +237,7 @@ class JEOLMicroscopeBase:
         dwell_per_pixel: float | None = None,
         settings_mode: str | None = None,
         timeout_s: float | None = None,
+        region: tuple[int, int, int, int] | None = None,
     ) -> EDSMap:
         """A spectrum image rastered by the external scan controller.
 
@@ -246,6 +256,15 @@ class JEOLMicroscopeBase:
         calibration is its own and the map's positions are its grid, not
         metres; fabricating metre coordinates from the TEM raster's scale would
         register the map to the wrong field.
+
+        ``region`` is ``(left, top, width, height)`` in the **raw** MDP
+        survey's pixels — before ``HAADF_ROT90_K`` is applied — because that is
+        the space FEMTUS addresses. The returned ``region_px`` is rotated to
+        match the survey the caller receives, so a caller that wants to check
+        what was honoured must rotate its request the same way rather than
+        compare the two directly. ``None`` leaves the server to centre the grid.
+        Its size must equal ``scan_shape``: FEMTUS collects one spectrum per
+        region pixel, so the region is not a crop of the grid, it *is* the grid.
 
         ``dwell_per_pixel`` is **seconds**, converted on the server. It is the
         operator's number and it bypasses the budget-to-sweeps conversion, so
@@ -271,6 +290,21 @@ class JEOLMicroscopeBase:
             dwell_per_pixel_s=dwell_per_pixel,
             settings_mode=settings_mode,
             timeout_s=timeout_s,
+            # FEMTUS's own vocabulary is assembled here rather than in the
+            # shared layer: nimbus speaks (left, top, width, height), and the
+            # dict with its "Shape" and "Points" members belongs to the vendor
+            # boundary this class is.
+            region=(
+                None if region is None
+                else {
+                    "Left": int(region[0]),
+                    "Top": int(region[1]),
+                    "Width": int(region[2]),
+                    "Height": int(region[3]),
+                    "Points": None,
+                    "Shape": "Rectangle",
+                }
+            ),
         )
         if data is None:
             raise RuntimeError(

@@ -13,12 +13,27 @@ from ...runs import Sink, run_context
 from ...runs.storage import archived_run
 
 
+#: What a Themis point study has always sent, and still sends.
+#:
+#: Named rather than left as bare literals in the signature so that the next
+#: reader finds out these are *measured* — they come from real sessions and are
+#: written down in WORKFLOWS.md, which is why they survive a change that gave
+#: every other path the instrument's own declared defaults. Whether Themis
+#: should move to its declared dispersion index 14 is a question for the
+#: instrument, answered on it.
+THEMIS_MEASURED_DISPERSION_INDEX = 13
+THEMIS_MEASURED_SPOT_SIZE = 3
+
+
 @dataclass(slots=True)
 class PointSpectrum:
     point_index: int
     pixel_position: tuple[int, int]
     beam_position_m: tuple[float, float]
     eds: EDSSpectrum
+    #: The position as a fraction of the scan field, ``(x, y)`` in ``[-1, 1]``,
+    #: when that is what the instrument was given. ``None`` on the metres path.
+    beam_fraction: Optional[tuple[float, float]] = None
 
 
 @dataclass(slots=True)
@@ -34,6 +49,18 @@ def run_point_study(
     *,
     sample_id: str,
     points_pixel: list[tuple[int, int]],
+    #: One ``(x, y)`` in ``[-1, 1]`` per entry of ``points_pixel``, in the same
+    #: order. Required on instruments whose EDS runs on a separate scan
+    #: controller, which addresses the field as a fraction rather than in
+    #: metres.
+    #:
+    #: **Ignored entirely elsewhere** — not recorded, not returned. A caller
+    #: that computes fractions for every instrument it drives (the companion
+    #: does; the click is the same click either way) leaves a metres run's
+    #: result and archive exactly as they were before this parameter existed.
+    #: Length is still checked against ``points_pixel`` on both paths, because
+    #: a mismatch is a caller bug worth naming rather than a value to ignore.
+    points_fraction: Optional[list[tuple[float, float]]] = None,
     note: str | None = None,
     sample_source: SampleSource | None = None,
     survey: Optional[HAADFFrame] = None,
@@ -41,8 +68,21 @@ def run_point_study(
     shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
     eds_dwell: float = 50.0,
-    dispersion_index: int = 13,
-    spot_size: int = 3,
+    #: ``None`` resolves **differently on the two aiming paths**, deliberately.
+    #:
+    #: On the metres path it stays 13 / 3. Those are not arbitrary: they are
+    #: the settings measured on Themis sessions and written down in
+    #: WORKFLOWS.md, and moving that instrument to its declared 14 is a change
+    #: to a working acquisition that belongs on the on-scope checklist, not in
+    #: a targeting fix.
+    #:
+    #: On the external-scan path they are resolved from the instrument, because
+    #: 13 is not a value a JEOL client will accept at all — it refuses a
+    #: dispersion index it cannot apply rather than let the archive claim a
+    #: setting the acquisition never used. There is no measured JEOL number to
+    #: preserve here; that path had never run.
+    dispersion_index: Optional[int] = None,
+    spot_size: Optional[int] = None,
     data_root: Optional[str] = None,
     save_basename: str = "point_study",
     sink: Optional[Sink] = None,
@@ -60,6 +100,20 @@ def run_point_study(
     companion does this — no second exposure); omit it to acquire one here.
     ``on_point(i, total, (y, x))`` fires as the beam reaches each point —
     the companion's audibility hook, same idea as the map's ``on_progress``.
+
+    **On an external scan controller the beam is aimed by fraction, and each
+    point pays for its own survey.** Pass ``points_fraction`` alongside
+    ``points_pixel``; every point is then one ``acquire_eds_with_survey`` call,
+    which rasters an MDP survey before it collects. That per-point survey is
+    the mechanism's price, not an oversight — the controller will not collect
+    without one — so a study of N points on such an instrument costs N surveys
+    where the metres path costs one.
+
+    **Both paths assume the survey the points were picked on and the field the
+    spectrometer addresses cover the same area.** ``points_fraction`` is a
+    fraction of the *picking* frame's field, sent to the controller as a
+    fraction of *its* field; nothing here can check that those coincide.
+    ``nimbus verify-targeting`` is the on-scope proof.
     """
     validate_sample_id(sample_id)
 
@@ -71,15 +125,47 @@ def run_point_study(
         )
     if not isinstance(microscope, EDSSpectrometer):
         raise TypeError("a point study requires an EDSSpectrometer microscope.")
-    if hasattr(microscope, "acquire_eds_with_survey"):
+
+    external_scan = hasattr(microscope, "acquire_eds_with_survey")
+    fractions: Optional[list[tuple[float, float]]] = None
+    if points_fraction is not None:
+        fractions = [(float(x), float(y)) for x, y in points_fraction]
+        if len(fractions) != len(points):
+            raise ValueError(
+                f"points_fraction has {len(fractions)} entries and "
+                f"points_pixel has {len(points)}. They are the same points in "
+                "two representations, so a length mismatch means one point "
+                "would be archived with another's pixel."
+            )
+    if external_scan and fractions is None:
         raise ValueError(
             "this instrument positions EDS through an external scan "
             "controller, which addresses the field as a fraction in "
-            "[-1, 1] rather than in metres, and a point study has no "
-            "beam_fraction path. Metres cannot be converted here: the "
+            "[-1, 1] rather than in metres. Pass points_fraction=, one "
+            "(x, y) per point. Metres cannot be converted here: the "
             "controller's pixel calibration is a separate, unmeasured "
             "quantity, and silently reusing the survey's metres would "
             "put every spectrum near the field centre."
+        )
+
+    # SCOPED TO THE PATH THAT NEEDED IT.
+    #
+    # The external-scan client refuses a dispersion index it cannot apply, so
+    # 13 would stop a JEOL study before its first spectrum; there it asks the
+    # instrument and the archive records what was used. The metres path keeps
+    # 13 / 3 byte for byte — measured on Themis, recorded in WORKFLOWS.md, and
+    # not something to change on the way past.
+    if dispersion_index is None:
+        dispersion_index = (
+            getattr(microscope, "DEFAULT_DISPERSION_INDEX", None)
+            if external_scan
+            else THEMIS_MEASURED_DISPERSION_INDEX
+        )
+    if spot_size is None:
+        spot_size = (
+            getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
+            if external_scan
+            else THEMIS_MEASURED_SPOT_SIZE
         )
 
     total = len(points)
@@ -106,7 +192,14 @@ def run_point_study(
             run_files.offer_preview(survey.image, survey.pixel_size_m)
 
             survey_shape = tuple(int(n) for n in survey.image.shape[:2])
-            pixel_size_m = float(survey.pixel_size_m)
+            # An MDP survey has no calibration yet, and the fraction path does
+            # not need one. Metres are recorded as NaN there rather than
+            # invented, so nothing reads a position that was never computed.
+            pixel_size_m = (
+                float(survey.pixel_size_m)
+                if survey.pixel_size_m is not None
+                else float("nan")
+            )
             rot90_k = int(getattr(survey, "rot90_k", 0) or 0)
 
             survey_metadata = acquisition_metadata(
@@ -145,14 +238,37 @@ def run_point_study(
                 beam_x_m, beam_y_m = pixel_to_beam_position_m(
                     (y, x), survey_shape, pixel_size_m, rot90_k=rot90_k
                 )
+                # GATED ON THE PATH, NOT ON WHAT WAS SUPPLIED. The parameter
+                # is documented as ignored where the instrument aims in
+                # metres, and a fraction that leaked into the result or the
+                # archive there would not be ignored — it would be an extra
+                # column appearing in Themis runs on the strength of a caller
+                # that passes fractions to every instrument it drives.
+                fraction = fractions[i] if external_scan else None
                 run.log.step(i, pixel=(y, x))
 
-                eds = microscope.acquire_eds(
-                    beam_position=(beam_x_m, beam_y_m),
-                    dwell=eds_dwell,
-                    dispersion_index=dispersion_index,
-                    spot_size=spot_size,
-                )
+                if external_scan:
+                    # One call per point, and it rasters its own survey first:
+                    # the controller refuses to collect without one. The survey
+                    # is discarded here — the study's survey is the frame the
+                    # points were picked on, and swapping in a per-point image
+                    # would leave the point list describing a different frame
+                    # for every point.
+                    eds, _point_survey = microscope.acquire_eds_with_survey(
+                        fraction,
+                        eds_dwell,
+                        dispersion_index=dispersion_index,
+                        spot_size=spot_size,
+                        survey_shape=shape,
+                        survey_dwell=haadf_dwell,
+                    )
+                else:
+                    eds = microscope.acquire_eds(
+                        beam_position=(beam_x_m, beam_y_m),
+                        dwell=eds_dwell,
+                        dispersion_index=dispersion_index,
+                        spot_size=spot_size,
+                    )
 
                 point_metadata = acquisition_metadata(
                     microscope,
@@ -164,6 +280,15 @@ def run_point_study(
                         "point_index": i,
                         "pixel_position": (y, x),
                         "beam_position_m": (beam_x_m, beam_y_m),
+                        # Which one actually aimed the beam. Recording both
+                        # without saying which was acted on leaves a reader to
+                        # guess, and on the external-scan path beam_position_m
+                        # is not what the instrument was given.
+                        "beam_fraction": fraction,
+                        "beam_positioned_by": (
+                            "external_scan_controller" if external_scan
+                            else "tem_raster"
+                        ),
                         "eds_dwell_s": eds_dwell,
                         "dispersion_index": dispersion_index,
                         "spot_size": spot_size,
@@ -177,6 +302,13 @@ def run_point_study(
                     "beam_x_m": beam_x_m,
                     "beam_y_m": beam_y_m,
                 }
+                if fraction is not None:
+                    # Flat scalars, because the store takes scalars — and only
+                    # on the path that used them, so a metres run's record is
+                    # unchanged rather than carrying two empty columns.
+                    point["beam_fraction_x"] = float(fraction[0])
+                    point["beam_fraction_y"] = float(fraction[1])
+                    point["positioned_by_external_scan"] = int(external_scan)
 
                 if sink is not None:
                     sink.append(
@@ -195,6 +327,7 @@ def run_point_study(
                         pixel_position=(y, x),
                         beam_position_m=(beam_x_m, beam_y_m),
                         eds=eds,
+                        beam_fraction=fraction,
                     )
                 )
                 run.step_done()

@@ -46,6 +46,12 @@ class TFSMicroscopeBase:
     DEFAULT_STEM_SPOT_SIZE: int = 3
     DEFAULT_ED_SPOT_SIZE: int = 9
 
+    #: TIA's ``AcquireSet`` maps the positions it is given and has no region
+    #: parameter, so a drawn ROI cannot be honoured here — the map covers the
+    #: field. Declared False rather than left absent so a caller reads an
+    #: answer instead of a missing attribute.
+    EDS_MAP_HONOURS_REGION: bool = False
+
     # Number of CCW 90° rotations applied to raw HAADF images so they
     # display in microscope orientation. The TFS server returns the
     # image in TIA's native orientation, which is rotated relative to
