@@ -762,6 +762,7 @@ def attend(
                         frame,
                         title=f"attend · frame {n}",
                         info=f"{elapsed:5.1f}s · {fps:4.1f} fps",
+                        origin="live",
                     )
 
             if publish_stage:
@@ -1136,6 +1137,23 @@ def _report(
         pass
 
 
+def _client_ref(row: dict[str, Any]) -> Optional[str]:
+    """The browser's correlation string for this command, or ``None``.
+
+    Stamped onto the frames the command produces so a browser can adopt *its
+    own* acquire rather than whichever frame happened to arrive next — while
+    the live loop is running, one of its frames wins that race every time.
+    Opaque here: the companion clips and stores it, we only carry it back.
+    """
+    try:
+        ref = row.get("clientRef")
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001 — a row of an unexpected shape
+        return None
+    return ref if isinstance(ref, str) and ref else None
+
+
 def _session_sample_id(
     params: dict[str, Any], state: "_LoopState", sample_id: Optional[str]
 ) -> Optional[str]:
@@ -1201,6 +1219,7 @@ def _dispatch(
     if bad is not None:
         return "rejected", f"invalid parameters — {bad}"
     sample_id = _session_sample_id(params, state, sample_id)
+    client_ref = _client_ref(row)
     if state.frame is not None:
         frame = state.frame
 
@@ -1223,6 +1242,7 @@ def _dispatch(
         _acquired, archived = _acquire_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+            client_ref=client_ref,
         )
         return "done", archived
     elif kind == "point_eds":
@@ -1231,7 +1251,7 @@ def _dispatch(
         return _point_eds_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, frame=frame, sample_id=sample_id,
-            data_root=data_root,
+            data_root=data_root, client_ref=client_ref,
         )
     elif kind == "eds_map":
         if not caps.get("eds_map"):
@@ -1240,7 +1260,7 @@ def _dispatch(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, frame=frame, sample_id=sample_id,
             data_root=data_root, budget=budget, t0=t0,
-            calibration=calibration,
+            calibration=calibration, client_ref=client_ref,
         )
     elif kind == "detect_blobs":
         if not caps.get("detect_blobs"):
@@ -1250,7 +1270,7 @@ def _dispatch(
         return _detect_blobs_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, frame=frame, sample_id=sample_id,
-            data_root=data_root,
+            data_root=data_root, client_ref=client_ref,
         )
     elif kind == "point_study":
         if not caps.get("point_study"):
@@ -1259,6 +1279,7 @@ def _dispatch(
             microscope, view, link, params, dwell=dwell, shape=shape,
             offset=offset, caps=caps, state=state, frame=frame,
             sample_id=sample_id, data_root=data_root, budget=budget, t0=t0,
+            client_ref=client_ref,
         )
     elif kind == "roi_study":
         if not caps.get("roi_study"):
@@ -1330,6 +1351,7 @@ def _acquire_on_request(
     state: "_LoopState",
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    client_ref: Optional[str] = None,
 ) -> tuple[Any, Optional[str]]:
     """One frame at the settings the operator asked for, then stop.
 
@@ -1394,7 +1416,12 @@ def _acquire_on_request(
                 if result.directory is not None:
                     archived = f"{archived} in {result.directory}"
             state.frame = frame
-            view.publish_frame(frame, title="attend · acquired on request")
+            view.publish_frame(
+                frame,
+                title="attend · acquired on request",
+                origin="acquire",
+                client_ref=client_ref,
+            )
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:
@@ -1424,6 +1451,7 @@ def _point_eds_on_request(
     frame: Any = None,
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    client_ref: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
     """One spectrum at the clicked pixel, archived as a run.
 
@@ -1473,7 +1501,10 @@ def _point_eds_on_request(
         _blank_quietly(microscope, caps, state)
         raise
     _blank(microscope, caps, state)
-    view.publish_frame(result.haadf, title="attend · point EDS")
+    view.publish_frame(
+        result.haadf, title="attend · point EDS", origin="acquire",
+        client_ref=client_ref,
+    )
     view.publish_state(
         "eds_spectrum",
         run_id=run_id,
@@ -1505,6 +1536,7 @@ def _eds_map_on_request(
     budget: Optional[float] = None,
     t0: Optional[float] = None,
     calibration: Any = None,
+    client_ref: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
     """One EDS map, archived as a run; blocks the loop while it runs.
 
@@ -1553,6 +1585,7 @@ def _eds_map_on_request(
         run_id=run_id, sample_id=sample_id, data_root=data_root,
         budget=budget, t0=t0, drift_correct=drift_correct,
         band_rows=band_rows, calibration=calibration, offset=offset,
+        client_ref=client_ref,
     )
     return "done", f"archived as run {run_id}"
 
@@ -1583,6 +1616,8 @@ def _acquire_eds_map(
     reference: Any = None,
     align_dwell: Optional[float] = None,
     align_shape: Optional[tuple[int, int]] = None,
+    origin: str = "acquire",
+    client_ref: Optional[str] = None,
 ) -> None:
     method = "native" if isinstance(microscope, EDSMapper) else "rastered"
     x0_px, y0_px, x1_px, y1_px = corners
@@ -1688,7 +1723,10 @@ def _acquire_eds_map(
         raise
     _blank(microscope, caps, state)
     if eds_map.haadf is not None:
-        view.publish_frame(eds_map.haadf, title="attend · EDS map survey")
+        view.publish_frame(
+            eds_map.haadf, title="attend · EDS map survey", origin=origin,
+            client_ref=client_ref,
+        )
     view.publish_state(
         "eds_map",
         status="done",
@@ -1877,6 +1915,7 @@ def _detect_blobs_on_request(
     frame: Any = None,
     sample_id: Optional[str] = None,
     data_root: Optional[str | Path] = None,
+    client_ref: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
     """Publish the particles found on a frame — fresh or already held.
 
@@ -1910,6 +1949,7 @@ def _detect_blobs_on_request(
         frame, archived = _acquire_on_request(
             microscope, view, params, dwell=dwell, shape=shape, offset=offset,
             caps=caps, state=state, sample_id=sample_id, data_root=data_root,
+            client_ref=client_ref,
         )
 
     blobs = _log_blobs(
@@ -1967,6 +2007,7 @@ def _point_study_on_request(
     data_root: Optional[str | Path] = None,
     budget: Optional[float] = None,
     t0: Optional[float] = None,
+    client_ref: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
     """Point EDS at every confirmed point, archived as one run.
 
@@ -2084,7 +2125,10 @@ def _point_study_on_request(
         _blank_quietly(microscope, caps, state)
         raise
     _blank(microscope, caps, state)
-    view.publish_frame(result.survey, title="attend · point study survey")
+    view.publish_frame(
+        result.survey, title="attend · point study survey", origin="acquire",
+        client_ref=client_ref,
+    )
     collected = len(result.points)
     view.publish_state(
         "point_study",
@@ -2366,7 +2410,9 @@ def _roi_centre(
             return "error", _exc_reason(exc)
     study["requested_mag"][i] = wanted
     state.frame = frame
-    view.publish_frame(frame, title=f"attend · roi {i + 1}/{total}")
+    view.publish_frame(
+        frame, title=f"attend · roi {i + 1}/{total}", origin="workflow"
+    )
     study["centred"] = True
     if _roi_asks(study, i):
         study["mag_asked"][i] = True
@@ -2802,7 +2848,10 @@ def _roi_study_continue_on_request(
     pose["reference"] = here
     frame_rows, frame_cols = (int(n) for n in here.image.shape[:2])
     state.frame = here
-    view.publish_frame(here, title=f"attend · roi {i + 1}/{total} confirmed")
+    view.publish_frame(
+        here, title=f"attend · roi {i + 1}/{total} confirmed",
+        origin="workflow",
+    )
     study["poses"][i] = pose
     study["effective"][i] = {
         "scan_h": int(rows),
@@ -3734,6 +3783,8 @@ def _roi_map_region(
             align_shape=None if pose is None else tuple(
                 int(n) for n in pose["shape"]
             ),
+            # Driven by the study pump, not by one click: no command owns it.
+            origin="workflow",
         )
     finally:
         _clear_busy(view)
@@ -4096,27 +4147,31 @@ def _tilt_series_on_request(
     try:
         from ..experiments.tomography import run_tracked_tilt_series
 
-        result = run_tracked_tilt_series(
-            microscope,
-            sample_id=sample_id,
-            note=note,
-            tilt_steps_rad=tilt_steps_rad,
-            dwell=seconds,
-            shape=shape,
-            offset=offset,
-            use_live_scan=False,
-            calibration=calibration,
-            model=model,
-            stage_feedforward=model is not None,
-            align_dwell=af_seconds,
-            autofocus=autofocus,
-            af_dwell=af_seconds,
-            data_root=data_root,
-            run_id=run_id,
-            live=view,
-            should_stop=should_stop,
-            on_tilt=on_tilt,
-        )
+        # The experiment streams its tilts through the ``live=`` duck type and
+        # knows nothing about commands; the provenance is stamped from out
+        # here so those frames are not mistaken for a commanded acquire.
+        with view.publishing_as("workflow"):
+            result = run_tracked_tilt_series(
+                microscope,
+                sample_id=sample_id,
+                note=note,
+                tilt_steps_rad=tilt_steps_rad,
+                dwell=seconds,
+                shape=shape,
+                offset=offset,
+                use_live_scan=False,
+                calibration=calibration,
+                model=model,
+                stage_feedforward=model is not None,
+                align_dwell=af_seconds,
+                autofocus=autofocus,
+                af_dwell=af_seconds,
+                data_root=data_root,
+                run_id=run_id,
+                live=view,
+                should_stop=should_stop,
+                on_tilt=on_tilt,
+            )
     except (KeyboardInterrupt, SystemExit):
         raise
     # Deliberately broad: _require refuses with TypeError and that refusal
@@ -4466,25 +4521,27 @@ def _teach_pass_on_request(
     try:
         from ..experiments.tomography import run_teach_pass
 
-        model, result = run_teach_pass(
-            microscope,
-            sample_id=sample_id,
-            note=note,
-            teach_alphas_rad=[float(np.deg2rad(a)) for a in alphas_deg],
-            dwell=seconds,
-            shape=shape,
-            offset=offset,
-            align_dwell=af_seconds,
-            af_dwell=af_seconds,
-            autofocus=autofocus,
-            data_root=data_root,
-            run_id=run_id,
-            live=view,
-            should_stop=should_stop,
-            on_settled=on_settled,
-            on_anchor=on_anchor,
-            review=review_anchor if bool(params.get("review")) else None,
-        )
+        # Same as the tilt series: the anchors it streams are workflow frames.
+        with view.publishing_as("workflow"):
+            model, result = run_teach_pass(
+                microscope,
+                sample_id=sample_id,
+                note=note,
+                teach_alphas_rad=[float(np.deg2rad(a)) for a in alphas_deg],
+                dwell=seconds,
+                shape=shape,
+                offset=offset,
+                align_dwell=af_seconds,
+                af_dwell=af_seconds,
+                autofocus=autofocus,
+                data_root=data_root,
+                run_id=run_id,
+                live=view,
+                should_stop=should_stop,
+                on_settled=on_settled,
+                on_anchor=on_anchor,
+                review=review_anchor if bool(params.get("review")) else None,
+            )
     except (KeyboardInterrupt, SystemExit):
         raise
     except TypeError as exc:

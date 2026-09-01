@@ -570,7 +570,8 @@ class _DummyView:
         self.dwell_us = None
         self.frames: list = []
 
-    def publish_frame(self, frame, *, title=None, info=None) -> None:
+    def publish_frame(self, frame, *, title=None, info=None, origin=None,
+                      client_ref=None) -> None:
         self.frames.append((frame, title, self.dwell_us))
 
 

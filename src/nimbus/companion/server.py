@@ -529,6 +529,15 @@ def validate_frame(meta: Any, payload: bytes) -> Optional[str]:
         value = meta.get(key)
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return f"{key} {value!r} is not numeric"
+    # Provenance is optional in both directions: a kernel older than the field
+    # omits it, and a kernel newer than this companion may send an ``origin``
+    # this build has never heard of. Only the *type* is checked — rejecting an
+    # unknown value would throw away the pixels over a label, and the browser
+    # already has to tolerate a frame with no provenance at all.
+    for key in ("origin", "client_ref"):
+        value = meta.get(key)
+        if value is not None and not isinstance(value, str):
+            return f"{key} {value!r} is not a string"
     try:
         # The header is re-encoded for the browser, whose JSON.parse rejects
         # NaN/Infinity — catch that here rather than at fan-out time.

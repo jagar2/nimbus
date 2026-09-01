@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import functools
 import json
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -119,12 +120,30 @@ class _View:
         self.dwell_us = None
         self.frames: list = []
         self.states: list[dict] = []
+        self.provenance: list[tuple] = []
+        self.origin = None
+        self.client_ref = None
 
-    def publish_frame(self, frame, *, title=None, info=None) -> None:
+    def publish_frame(self, frame, *, title=None, info=None, origin=None,
+                      client_ref=None) -> None:
         self.frames.append((frame, title))
+        self.provenance.append((origin or self.origin,
+                                client_ref or self.client_ref))
 
-    def update(self, image, *, title=None, info=None) -> None:
+    def update(self, image, *, title=None, info=None, origin=None,
+               client_ref=None) -> None:
         self.frames.append((image, title))
+        self.provenance.append((origin or self.origin,
+                                client_ref or self.client_ref))
+
+    @contextmanager
+    def publishing_as(self, origin, *, client_ref=None):
+        previous = (self.origin, self.client_ref)
+        self.origin, self.client_ref = origin, client_ref
+        try:
+            yield self
+        finally:
+            self.origin, self.client_ref = previous
 
     def publish_state(self, kind, **fields) -> None:
         self.states.append({"kind": kind, **fields})
@@ -508,6 +527,23 @@ class TestRoiStudyWalk:
     def _archive_stack(self):
         pytest.importorskip("zarr", reason="the working store needs zarr>=3")
         pytest.importorskip("h5py")
+
+    def test_every_frame_the_study_publishes_is_a_workflow_frame(
+        self, module, tmp_path
+    ):
+        """No click owns a study frame — the pump takes them between commands
+        as well as inside one — so they carry ``origin: workflow`` and no ref.
+        A browser waiting on its own acquire must not adopt one of these."""
+        session = _Session(module, tmp_path)
+        session.run("roi_study", **POINTS, scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001)
+        session.run("roi_study_continue", scan_w=4, scan_h=4)
+
+        assert session.view.provenance
+        assert set(session.view.provenance) == {("workflow", None)}
+        # The titles stay the operator-facing prose they always were.
+        assert [title for _frame, title in session.view.frames][:2] == [
+            "attend · roi 1/3", "attend · roi 1/3 confirmed"]
 
     def test_one_run_per_region_labelled_and_dropped(self, module, tmp_path):
         from nimbus.runs.storage import ARCHIVE_NAME, MANIFEST_NAME

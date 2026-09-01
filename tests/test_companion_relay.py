@@ -13,6 +13,7 @@ import json
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -807,6 +808,14 @@ class NoEDSScope(StubScope):
 
 def _cmd(n: int, kind: str, **params) -> dict:
     return {"id": f"cmd_{n}", "kind": kind, "params": params, "status": "executing"}
+
+
+def _row(n: int, kind: str, client_ref: str | None = None, **params) -> dict:
+    """A command row as the browser's would arrive: with its correlation id."""
+    row = _cmd(n, kind, **params)
+    if client_ref is not None:
+        row["clientRef"] = client_ref
+    return row
 
 
 class TestAttend:
@@ -2293,12 +2302,32 @@ class _View:
         self.dwell_us = None
         self.frames: list = []
         self.states: list[dict] = []
+        # (origin, client_ref) per published frame, in step with self.frames —
+        # the machine provenance the browser adopts a survey by.
+        self.provenance: list[tuple] = []
+        self.origin = None
+        self.client_ref = None
 
-    def publish_frame(self, frame, *, title=None, info=None) -> None:
+    def publish_frame(self, frame, *, title=None, info=None, origin=None,
+                      client_ref=None) -> None:
         self.frames.append((frame, title))
+        self.provenance.append((origin or self.origin,
+                                client_ref or self.client_ref))
 
-    def update(self, image, *, title=None, info=None) -> None:
+    def update(self, image, *, title=None, info=None, origin=None,
+               client_ref=None) -> None:
         self.frames.append((image, title))
+        self.provenance.append((origin or self.origin,
+                                client_ref or self.client_ref))
+
+    @contextmanager
+    def publishing_as(self, origin, *, client_ref=None):
+        previous = (self.origin, self.client_ref)
+        self.origin, self.client_ref = origin, client_ref
+        try:
+            yield self
+        finally:
+            self.origin, self.client_ref = previous
 
     def publish_state(self, kind, **fields) -> None:
         self.states.append({"kind": kind, **fields})
@@ -2315,11 +2344,136 @@ def _one_run(root, sample_id=ARCHIVE_SAMPLE):
 
 def _acquire(module, scope, view, link, tmp_path, **kw):
     module._run_one(
-        scope, view, link, _cmd(1, "acquire_frame", **kw.pop("params", {})),
+        scope, view, link,
+        _row(1, "acquire_frame", kw.pop("client_ref", None),
+             **kw.pop("params", {})),
         dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
         caps={"beam_blank": True}, state=module._LoopState(),
         data_root=tmp_path, **kw,
     )
+
+
+def _published_frames(monkeypatch) -> list[dict]:
+    """Capture the provenance of every frame the loop publishes."""
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        CompanionView, "publish_frame",
+        lambda self, frame, *, title=None, info=None, origin=None,
+        client_ref=None: seen.append(
+            {"title": title, "origin": origin, "client_ref": client_ref}
+        ),
+    )
+    return seen
+
+
+class TestFrameProvenance:
+    """Every frame says what produced it, in a field a machine may read.
+
+    The browser has to know whether the frame on screen is the one *it* asked
+    for — while the live loop runs, one of its own frames wins that race every
+    time — and matching on the display title makes a copy edit a functional
+    change. ``origin`` and ``client_ref`` carry that; the titles here are
+    asserted unchanged alongside, because they are still what the operator
+    reads.
+    """
+
+    def test_the_live_loop_marks_its_own_frames_live(self, monkeypatch):
+        published = _published_frames(monkeypatch)
+        attend(StubScope(), address=_free_address(), relay=StubRelay(),
+               shape=(8, 8), max_seconds=0.2, poll_wait=0.0,
+               publish_stage=False)
+
+        assert published
+        assert {f["origin"] for f in published} == {"live"}
+        assert {f["client_ref"] for f in published} == {None}
+        assert published[0]["title"] == "attend · frame 1"
+
+    def test_a_commanded_acquire_carries_the_ref_that_asked_for_it(
+        self, fast_pause, tmp_path
+    ):
+        view, link = _View(), StubRelay()
+        _acquire(fast_pause, StubScope(delay=0.0), view, link, tmp_path,
+                 client_ref="ref-1")
+
+        assert view.provenance == [("acquire", "ref-1")]
+        # The display string is untouched: it is prose for the operator, not
+        # the thing the browser keys off.
+        assert [title for _frame, title in view.frames] == [
+            "attend · acquired on request"]
+
+    def test_an_acquire_nobody_correlated_is_still_marked_acquired(
+        self, fast_pause, tmp_path
+    ):
+        """A keyboard shortcut, or a client too old to send a ref: the origin
+        stands on its own and the ref is simply absent."""
+        view, link = _View(), StubRelay()
+        _acquire(fast_pause, StubScope(delay=0.0), view, link, tmp_path)
+
+        assert view.provenance == [("acquire", None)]
+
+    def test_a_failed_acquire_publishes_nothing_to_correlate(
+        self, fast_pause, tmp_path
+    ):
+        view, link = _View(), StubRelay()
+        _acquire(fast_pause, StubScope(raises_on="acquire_haadf"), view, link,
+                 tmp_path, client_ref="ref-2")
+
+        assert view.provenance == []
+        assert link.results[0][1] == "error"
+
+
+class TestExperimentFrameProvenance:
+    """The same field on the frames an experiment produces."""
+
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+
+    def test_a_point_eds_survey_belongs_to_the_click(self, fast_pause, tmp_path):
+        view, link = _View(), StubRelay()
+        _eds_command(fast_pause, StubScope(delay=0.0), view, link, tmp_path,
+                     "point_eds",
+                     {"x_px": 20.0, "y_px": 4.0, "eds_dwell_s": 0.01},
+                     sample_id=ARCHIVE_SAMPLE, client_ref="ref-eds")
+
+        assert view.provenance == [("acquire", "ref-eds")]
+        assert [title for _frame, title in view.frames] == ["attend · point EDS"]
+
+    def test_an_eds_map_survey_belongs_to_the_click(self, fast_pause, tmp_path):
+        view, link = _View(), StubRelay()
+        _eds_command(fast_pause, StubScope(delay=0.0), view, link, tmp_path,
+                     "eds_map",
+                     dict(ROI, scan_w=4, scan_h=5, eds_dwell_s=0.001),
+                     sample_id=ARCHIVE_SAMPLE, client_ref="ref-map")
+
+        assert view.provenance == [("acquire", "ref-map")]
+
+    def test_a_point_study_survey_belongs_to_the_click(
+        self, fast_pause, tmp_path
+    ):
+        view, link = _View(), StubRelay()
+        _study_command(fast_pause, StubScope(delay=0.0), view, link, tmp_path,
+                       dict(STUDY_POINTS, eds_dwell_s=0.001),
+                       sample_id=ARCHIVE_SAMPLE, client_ref="ref-study")
+
+        assert view.provenance == [("acquire", "ref-study")]
+
+    def test_the_frames_a_tilt_series_streams_are_workflow_frames(
+        self, fast_pause, instant_settle, tmp_path
+    ):
+        """A routine handed ``live=view`` publishes through the plain
+        ``LiveView`` duck type and cannot label anything; the command handler
+        stamps them, and no single click owns them, so there is no ref."""
+        view, link = _View(), StubRelay()
+        _tilt_command(fast_pause, TiltScope(delay=0.0), view, link, tmp_path,
+                      dict(SERIES), sample_id=ARCHIVE_SAMPLE,
+                      client_ref="ref-tilt")
+
+        assert view.frames  # the tilts themselves
+        assert set(view.provenance) == {("workflow", None)}
+        # And the stamp is put back afterwards, so the next live frame is live.
+        assert view.origin is None and view.client_ref is None
 
 
 class TestAcquireArchives:
@@ -2466,7 +2620,7 @@ def _eds_frame(pixel_size_m: float = 1e-9, rot90_k: int = 0) -> HAADFFrame:
 def _eds_command(module, scope, view, link, tmp_path, kind, params, **kw):
     frame = kw.pop("frame", _eds_frame())
     module._run_one(
-        scope, view, link, _cmd(1, kind, **params),
+        scope, view, link, _row(1, kind, kw.pop("client_ref", None), **params),
         dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
         caps=probe_capabilities(scope), state=module._LoopState(),
         data_root=tmp_path, frame=frame, **kw,
@@ -2887,7 +3041,8 @@ def instant_settle(monkeypatch):
 
 def _tilt_command(module, scope, view, link, tmp_path, params, **kw):
     module._run_one(
-        scope, view, link, _cmd(1, "tilt_series", **params),
+        scope, view, link,
+        _row(1, "tilt_series", kw.pop("client_ref", None), **params),
         dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
         caps=probe_capabilities(scope), state=module._LoopState(),
         data_root=tmp_path, frame=_eds_frame(), **kw,
@@ -4524,7 +4679,8 @@ STUDY_POINTS = {"x_px": [20.0, 4.0, 12.0], "y_px": [4.0, 20.0, 8.0]}
 def _study_command(module, scope, view, link, tmp_path, params, **kw):
     frame = kw.pop("frame", _eds_frame())
     module._run_one(
-        scope, view, link, _cmd(1, "point_study", **params),
+        scope, view, link,
+        _row(1, "point_study", kw.pop("client_ref", None), **params),
         dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
         caps=probe_capabilities(scope), state=module._LoopState(),
         data_root=tmp_path, frame=frame, **kw,
