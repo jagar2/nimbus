@@ -5,6 +5,7 @@ import { WORKFLOWS, workflowDef } from './catalog';
 import { formatRunTime, lastRunFor, useSessionRuns, watchSessionRuns } from './runs';
 import type { SessionRun } from './runs';
 import { useRunningWorkflow, type RunningWorkflow } from './running';
+import TiltWizard from './tilt/TiltWizard';
 import './workflows.css';
 
 watchSessionRuns();
@@ -19,6 +20,8 @@ function WizardMount({ wf }: { wf: WorkflowKey }) {
   const def = workflowDef(wf);
   const running = useRunningWorkflow();
 
+  if (running === null) return <TiltWizard onExit={() => setWorkflow(null)} />;
+
   return (
     <div className="hub hub--wizard">
       <div className="hub__crumbs">
@@ -29,13 +32,13 @@ function WizardMount({ wf }: { wf: WorkflowKey }) {
         <span className="hub__crumb-sep">/</span>
         <span className="hub__crumb">{def.name}</span>
       </div>
-      {running !== null && <RunningBanner running={running} />}
+      <RunningBanner running={running} />
       <div className="card hub__stub">
-        <span className="section-label">WIZARD UNDER CONSTRUCTION</span>
+        <span className="section-label">RUNNING</span>
         <p className="hub__stub-note">
-          The {def.name.toLowerCase()} wizard — range and frame, centring, autofocus, teach pass,
-          review — is being built on this mount point. Until it lands, start a series from the
-          notebook; anything already running shows in the banner above and in the audit trail.
+          The setup wizard is out of the way while this runs. Progress and abort are in the banner
+          above and in the audit trail; the full running view — phase chips, log and the handoff
+          prompt — lands next.
         </p>
       </div>
     </div>
