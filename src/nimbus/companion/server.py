@@ -53,11 +53,13 @@ from .._optional import missing
 
 try:
     from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
-    from fastapi.responses import HTMLResponse, JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, Response
     from fastapi.staticfiles import StaticFiles
 except ImportError as exc:  # pragma: no cover - covered by a sys.modules test
     raise missing("The companion server", exc, extra="companion") from exc
 
+from ..runs import catalog
+from ..runs.storage import resolve_data_root
 from .bookmarks import (
     MAX_BOOKMARKS,
     POSE_KEYS,
@@ -88,6 +90,7 @@ __all__ = [
     "kernel_token_path",
     "pack_frame_message",
     "read_kernel_token",
+    "sniff_image_type",
     "validate_frame",
     "write_kernel_token",
 ]
@@ -99,6 +102,17 @@ DEFAULT_PUBLISHER_TIMEOUT = 15.0
 
 # Payload sizes the browser can unpack, and the only dtypes we forward.
 ITEMSIZE = {"uint8": 1, "uint16": 2, "int32": 4, "float32": 4, "float64": 8}
+
+#: Content types for the quick-look images ``runs/storage.py`` writes, keyed by
+#: the file's own leading bytes rather than by the name in the manifest.
+PREVIEW_SIGNATURES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+)
+
+#: Elements one net-counts request will compute. Each is a full pass over the
+#: cube, and no screen browses more than a handful at once.
+MAX_NET_ELEMENTS = 8
 
 # Broadcast but never cached: writing these into last_state would evict
 # the stage pose that stage_pose() and bookmark saves read back.
@@ -119,6 +133,14 @@ def pack_frame_message(header: dict[str, Any], array_bytes: bytes) -> bytes:
     """
     blob = json.dumps(header, allow_nan=False).encode("utf-8")
     return struct.pack("<I", len(blob)) + blob + array_bytes
+
+
+def sniff_image_type(blob: bytes) -> Optional[str]:
+    """The content type the bytes themselves declare, or ``None``."""
+    for signature, media_type in PREVIEW_SIGNATURES:
+        if blob.startswith(signature):
+            return media_type
+    return None
 
 
 def default_static_dir() -> Path:
@@ -681,6 +703,7 @@ def create_app(
     kernel_token: Optional[str] = None,
     max_clients: int = DEFAULT_MAX_CLIENTS,
     bookmarks_file: Optional[str | Path] = None,
+    data_root: Optional[str | Path] = None,
 ) -> FastAPI:
     """Build the companion ASGI app.
 
@@ -702,6 +725,11 @@ def create_app(
     ``bookmarks_file`` overrides where the ROI library is persisted (default
     ``~/.nimbus/companion/bookmarks.json``) — a second companion on one
     machine, or a test, keeps its own.
+
+    ``data_root`` is where ``/api/runs`` looks for archived runs; ``None``
+    means ``NIMBUS_DATA_ROOT``, resolved per request rather than at startup so
+    a companion started before the variable was exported reports the same
+    refusal the experiments do instead of serving an empty gallery.
     """
     static_path = Path(static_dir) if static_dir is not None else default_static_dir()
 
@@ -739,6 +767,7 @@ def create_app(
     app.state.static_dir = static_path
     app.state.kernel_token = kernel_token
     app.state.max_clients = max(1, int(max_clients))
+    app.state.data_root = data_root
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:  # noqa: ANN202
@@ -1074,6 +1103,184 @@ def create_app(
                 body.get("reason"),
                 kernel_id,
             )
+        )
+
+    # -- REVIEW: the runs already on disk ----------------------------------
+
+    # The error split the browser can act on: 503 = no data root configured
+    # (an installation fact, retrying won't help), 404 = this run/asset does
+    # not exist, 409 = it exists but cannot be read (store gone, corrupt
+    # zarr, uncalibrated axis), 400 = the query itself is wrong. The root
+    # resolves per request, not at startup, so setting NIMBUS_DATA_ROOT
+    # mid-session just starts working — and it resolves exactly once, inside
+    # the worker, so the value the listing walks is the value the refusal
+    # named.
+    def _catalog_bytes(
+        fn: Callable[..., Any], args: tuple, kwargs: dict[str, Any]
+    ) -> tuple[int, bytes]:
+        """Whole request in the worker thread: resolve, read, encode.
+
+        Encoding is here rather than in a ``JSONResponse`` because a net-count
+        map is a megabyte of floats, and FastAPI's recursive encode-then-render
+        of that runs on the event loop — which is the loop feeding every live
+        frame to every browser.
+        """
+        try:
+            root = resolve_data_root(app.state.data_root)
+        except RuntimeError as exc:
+            return 503, _error_bytes("no data root", str(exc))
+        try:
+            payload = fn(*args, root=root, **kwargs)
+        except catalog.RunNotFound as exc:
+            return 404, _error_bytes("unknown run", str(exc))
+        except catalog.TooMany as exc:
+            return 400, _error_bytes("too many", str(exc))
+        except catalog.RunUnreadable as exc:
+            return 409, _error_bytes("run unreadable", str(exc))
+        try:
+            return 200, json.dumps(payload, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            # allow_nan=False, because the browser's JSON.parse refuses
+            # NaN/Infinity — the same rule frame headers are held to.
+            return 409, _error_bytes(
+                "run unreadable",
+                f"this run does not encode as strict JSON ({exc})",
+            )
+
+    def _error_bytes(error: str, reason: str) -> bytes:
+        return json.dumps({"error": error, "reason": reason}).encode("utf-8")
+
+    def _bad_request(reason: str) -> Response:
+        return Response(
+            content=_error_bytes("bad request", reason),
+            media_type="application/json",
+            status_code=400,
+        )
+
+    async def _catalog_json(fn: Callable[..., Any], *args: Any, **kwargs: Any):
+        status, blob = await asyncio.to_thread(_catalog_bytes, fn, args, kwargs)
+        return Response(
+            content=blob, media_type="application/json", status_code=status
+        )
+
+    def _optional_index(value: int) -> int | None:
+        return None if value < 0 else value
+
+    @app.get("/api/runs")
+    async def list_runs(  # noqa: ANN202
+        sample_id: str = "", limit: int = 0, refresh: bool = False
+    ):
+        if limit < 0:
+            return _bad_request(
+                f"limit={limit} is not a number of runs — omit it, or pass 0, "
+                "for the whole listing"
+            )
+        return await _catalog_json(
+            catalog.list_runs,
+            sample_id=sample_id or None,
+            limit=limit or None,
+            refresh=refresh,
+        )
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run(run_id: str):  # noqa: ANN202
+        return await _catalog_json(catalog.run_detail, run_id)
+
+    @app.get("/api/runs/{run_id}/preview")
+    async def get_run_preview(run_id: str):  # noqa: ANN202
+        status, payload = await asyncio.to_thread(_read_preview, run_id)
+        if status != 200:
+            return Response(
+                content=payload, media_type="application/json", status_code=status
+            )
+        media_type, image = payload
+        return Response(content=image, media_type=media_type)
+
+    def _read_preview(run_id: str):
+        """Open the file once, in the worker, and decide its type from the
+        bytes that came back.
+
+        Validating a path and then handing it to a file response opens it
+        twice, and a rename between the two is a different file; trusting the
+        manifest's filename suffix for the content type is trusting a string
+        written by whatever produced the run directory.
+        """
+        try:
+            root = resolve_data_root(app.state.data_root)
+        except RuntimeError as exc:
+            return 503, _error_bytes("no data root", str(exc))
+        try:
+            _name, image = catalog.read_preview(run_id, root=root)
+        except catalog.RunNotFound as exc:
+            return 404, _error_bytes("unknown run", str(exc))
+        except catalog.RunUnreadable as exc:
+            return 409, _error_bytes("run unreadable", str(exc))
+        media_type = sniff_image_type(image)
+        if media_type is None:
+            return 409, _error_bytes(
+                "run unreadable",
+                "the preview file is not a PNG or a JPEG — its first bytes "
+                "match no image signature, so it is not served under a guessed "
+                "content type",
+            )
+        return 200, (media_type, image)
+
+    @app.get("/api/runs/{run_id}/spectra")
+    async def get_run_spectra(  # noqa: ANN202
+        run_id: str, event: int = -1, point: int = -1
+    ):
+        if event < -1 or point < -1:
+            return _bad_request(
+                "event= and point= are indices; omit them for every spectrum "
+                "the run holds"
+            )
+        return await _catalog_json(
+            catalog.read_spectra,
+            run_id,
+            event=_optional_index(event),
+            point=_optional_index(point),
+        )
+
+    @app.get("/api/runs/{run_id}/map")
+    async def get_run_map(run_id: str, event: int = -1):  # noqa: ANN202
+        if event < -1:
+            return _bad_request(
+                f"event={event} is not an event index — omit it for the first "
+                "event holding a map"
+            )
+        return await _catalog_json(
+            catalog.read_map, run_id, event=_optional_index(event)
+        )
+
+    @app.get("/api/runs/{run_id}/map/net")
+    async def get_run_net_map(  # noqa: ANN202
+        run_id: str, elements: str = "", event: int = -1
+    ):
+        if event < -1:
+            return _bad_request(
+                f"event={event} is not an event index — omit it for the first "
+                "event holding a map"
+            )
+        wanted: list[str] = []
+        for name in elements.split(","):
+            name = name.strip()
+            if name and name not in wanted:
+                wanted.append(name)
+        if not wanted:
+            return _bad_request(
+                "net counts are computed per element and there is no default "
+                "set — pass ?elements=Fe,O"
+            )
+        if len(wanted) > MAX_NET_ELEMENTS:
+            return _bad_request(
+                f"{len(wanted)} elements is more than one request serves "
+                f"({MAX_NET_ELEMENTS}); each one is a full pass over the cube"
+            )
+        return await _catalog_json(
+            catalog.read_net_map,
+            run_id,
+            wanted,
+            event=_optional_index(event),
         )
 
     @app.get("/api/state")
