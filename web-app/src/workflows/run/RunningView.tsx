@@ -16,6 +16,7 @@ import {
 } from '../tilt/estimate';
 import type { RunningWorkflow } from '../running';
 import HandoffCard from './HandoffCard';
+import PointRunningView from './PointRunningView';
 import RoiRunningView from './RoiRunningView';
 import RunFrame, { type Chip, type Item, type ItemState } from './RunFrame';
 import { teachWaitKey, useTeachReview } from './review';
@@ -39,6 +40,7 @@ export interface RunningViewProps {
 
 export default function RunningView({ running }: RunningViewProps) {
   if (running.wf === 'roi') return <RoiRunningView running={running} />;
+  if (running.wf === 'point') return <PointRunningView running={running} />;
   return <TiltRunningView running={running} />;
 }
 
@@ -82,7 +84,7 @@ function TiltRunningView({ running }: RunningViewProps) {
     frameCols,
     dwellUs: tomo.dwellUs,
     afDwellUs: tomo.afDwellUs,
-    alignDwellUs: tomo.dwellUs,
+    alignDwellUs: tomo.afDwellUs,
     predict,
     correct: app.capabilities.beam_calibrated === true,
     afMethod: tomo.autofocus ? 'variance' : 'off',

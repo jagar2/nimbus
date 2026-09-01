@@ -24,7 +24,7 @@ export interface Item {
   word: string;
 }
 
-const RUN_START_KINDS = ['teach_pass', 'tilt_series', 'roi_study'];
+const RUN_START_KINDS = ['teach_pass', 'tilt_series', 'roi_study', 'point_study'];
 
 function clock(t: number): string {
   const d = new Date(t * 1000);

@@ -131,8 +131,10 @@ function scanEds(): void {
         name: 'Point EDS spectra',
         runId: s.study.runId,
         at: s.study.at,
-        detail: `${s.study.n} points`,
-        status: 'complete',
+        detail: s.study.aborted
+          ? `${s.study.i}/${s.study.n} points`
+          : `${s.study.n} points`,
+        status: s.study.aborted ? 'aborted' : 'complete',
       });
     }
   }

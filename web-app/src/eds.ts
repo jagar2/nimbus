@@ -66,7 +66,9 @@ export interface PointStudyRun {
 
 export interface PointStudyResult {
   runId: string | null;
+  i: number;
   n: number;
+  aborted: boolean;
   totalCounts: number[];
   at: number;
 }
@@ -187,6 +189,11 @@ const ROI_ABORT_GRACE_S = 60;
 // spectrum legitimately answers nothing for five minutes, and the pending
 // marker must not clear while the study is still honestly running.
 const POINT_GRACE_S = 90;
+
+/* The abort is only read between points, so its grace must span the point
+   still collecting — a flat constant would clear studyAborting mid-point and
+   re-offer the button while the command is still pending. */
+const STUDY_ABORT_GRACE_S = 90;
 const MAP_GRACE_S = 300;
 
 interface EdsSettings {
@@ -218,6 +225,9 @@ interface EdsState extends EdsSettings {
   detectPending: boolean;
   detectedAt: number | null;
   studyPending: boolean;
+  studyAborting: boolean;
+  studyAbortRef: string | null;
+  studyDwellS: number;
   studyRun: PointStudyRun | null;
   study: PointStudyResult | null;
   roiPending: boolean;
@@ -353,6 +363,9 @@ let state: EdsState = {
   detectPending: false,
   detectedAt: null,
   studyPending: false,
+  studyAborting: false,
+  studyAbortRef: null,
+  studyDwellS: POINT_DWELL_DEFAULT_S,
   studyRun: null,
   study: null,
   roiPending: false,
@@ -497,6 +510,14 @@ function allowDetect(): boolean {
 
 function allowStudy(): boolean {
   return canMoveNow() && studyCapable(store.get());
+}
+
+function allowStudyStep(): boolean {
+  return canAcquireNow() && studyCapable(store.get());
+}
+
+export function studyStepGateReason(s: AppState): string | null {
+  return acquireGateReason(s);
 }
 
 export function canPointNow(): boolean {
@@ -823,6 +844,43 @@ export function removeBlob(id: number): void {
 }
 
 /**
+ * Rewrite the visit order of the selected points.
+ *
+ * `point_study` visits `x_px`/`y_px` in the order they are sent, and that array
+ * is built by `selectedBlobs`, so list order *is* beam order. `ids` must be a
+ * permutation of the currently selected ids — anything else is refused rather
+ * than half-applied, because a partial reorder silently sends the beam
+ * somewhere nobody asked for. Unselected blobs keep the slots they hold.
+ */
+export function reorderSelectedBlobs(ids: number[]): void {
+  if (studyBusy() || roiBusy()) return;
+  const selected = selectedBlobs();
+  if (ids.length !== selected.length) return;
+  const byId = new Map(selected.map((b) => [b.id, b]));
+  const next: BlobPoint[] = [];
+  for (const id of ids) {
+    const blob = byId.get(id);
+    if (blob === undefined) return;
+    byId.delete(id);
+    next.push(blob);
+  }
+  let at = 0;
+  set({
+    blobs: state.blobs.map((b) => (b.selected ? next[at++] : b)),
+  });
+}
+
+export function moveSelectedBlob(id: number, dir: 1 | -1): void {
+  const ids = selectedBlobs().map((b) => b.id);
+  const from = ids.indexOf(id);
+  const to = from + dir;
+  if (from < 0 || to < 0 || to >= ids.length) return;
+  ids[from] = ids[to];
+  ids[to] = id;
+  reorderSelectedBlobs(ids);
+}
+
+/**
  * Is this pixel inside the frame the companion is showing?
  *
  * A point is dispatched as a pixel index into the study's frame, so one pixel
@@ -924,6 +982,9 @@ export function startPointStudy(): void {
   const dwellS = state.pointDwellS;
   set({
     studyPending: true,
+    studyAborting: false,
+    studyAbortRef: null,
+    studyDwellS: dwellS,
     study: null,
     expanded: true,
     blobs: state.blobs.map((b) => ({ ...b, done: false })),
@@ -949,6 +1010,22 @@ export function roiLabel(index: number): string {
 
 export function studySeconds(points: number, dwellS: number): number {
   return points * dwellS;
+}
+
+export function studyAbortable(s: EdsState = state): boolean {
+  return s.studyRun !== null;
+}
+
+export function abortPointStudy(): void {
+  if (!allowStudyStep()) return;
+  if (!studyAbortable() || state.studyAborting) return;
+  const clientRef = nextClientRef();
+  set({ studyAborting: true, studyAbortRef: clientRef });
+  watchOutcome(clientRef, state.studyDwellS + STUDY_ABORT_GRACE_S, () => {
+    if (state.studyAbortRef !== clientRef) return;
+    set({ studyAborting: false, studyAbortRef: null });
+  });
+  void dispatchCommand('abort_workflow', {}, clientRef);
 }
 
 /* ------------------------------------------------------------ roi study --- */
@@ -1724,15 +1801,27 @@ export function markPointDone(x: number, y: number): void {
 export function setStudyDone(result: PointStudyResult): void {
   set({
     studyPending: false,
+    studyAborting: false,
+    studyAbortRef: null,
     studyRun: null,
     study: result,
     expanded: true,
-    blobs: state.blobs.map((b) => (b.selected ? { ...b, done: true } : b)),
+    // An abort leaves the queue part-collected, and each point that did land
+    // was marked as it landed. Sweeping the rest to done here would claim
+    // spectra the run never took.
+    blobs: result.aborted
+      ? state.blobs
+      : state.blobs.map((b) => (b.selected ? { ...b, done: true } : b)),
   });
 }
 
 export function setStudyFailed(): void {
-  set({ studyPending: false, studyRun: null });
+  set({
+    studyPending: false,
+    studyAborting: false,
+    studyAbortRef: null,
+    studyRun: null,
+  });
 }
 
 export function setMapDone(result: EdsMapResult): void {

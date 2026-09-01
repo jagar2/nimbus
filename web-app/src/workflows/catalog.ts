@@ -34,7 +34,7 @@ export const WORKFLOWS: WorkflowDef[] = [
       'Parks the beam on each point in turn and collects a spectrum, with dwell ' +
       'and live time per point.',
     Icon: SpectrumIcon,
-    milestone: 'M4',
+    milestone: null,
   },
   {
     key: 'roi',

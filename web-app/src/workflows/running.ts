@@ -1,4 +1,14 @@
-import { abortRoiStudy, roiAbortable, roiBusy, roiCapable, useEds } from '../eds';
+import {
+  abortPointStudy,
+  abortRoiStudy,
+  roiAbortable,
+  roiBusy,
+  roiCapable,
+  studyAbortable,
+  studyCapable,
+  studyStepGateReason,
+  useEds,
+} from '../eds';
 import { acquireGateReason } from '../drive';
 import { abortGateReason, abortTiltSeries, formatDeg, useTomo } from '../tomo';
 import { useAppState, type WorkflowKey } from '../store';
@@ -91,15 +101,21 @@ export function useRunningWorkflow(): RunningWorkflow | null {
 
   if (eds.studyPending || eds.studyRun !== null) {
     const run = eds.studyRun;
+    const abortable = studyAbortable(eds);
+    const studyAbortReason = !abortable
+      ? 'the study has not reported a run yet — abort becomes available once it does'
+      : !studyCapable(app)
+        ? 'this companion cannot drive a point study'
+        : studyStepGateReason(app);
     return {
       wf: 'point',
       name: 'Point EDS spectra',
       phase: run === null ? 'starting' : 'collecting spectra',
       i: run?.i ?? null,
       n: run?.n ?? null,
-      abort: null,
-      abortReason: 'this companion has no abort for a point study — stop it from the notebook',
-      aborting: false,
+      abort: abortable ? abortPointStudy : null,
+      abortReason: studyAbortReason,
+      aborting: eds.studyAborting,
     };
   }
 

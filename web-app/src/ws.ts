@@ -385,10 +385,15 @@ function handlePointStudy(m: Record<string, unknown>): void {
     setStudyFailed();
     return;
   }
-  if (m.status !== 'done') return;
+  // `aborted` is terminal exactly like `done`: the study stopped between
+  // points, the partial run is archived, and i/x_px/y_px/total_counts arrive
+  // trimmed to the spectra that were actually collected.
+  if (m.status !== 'done' && m.status !== 'aborted') return;
   setStudyDone({
     runId,
+    i: Math.round(i),
     n: Math.round(n),
+    aborted: m.status === 'aborted',
     totalCounts: toCounts(pick(m, 'totalCounts', 'total_counts')) ?? [],
     at: Date.now() / 1000,
   });

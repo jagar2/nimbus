@@ -1,7 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
-import { acquisitionParams, scanSeconds } from '../../acquisition';
-import { dispatchCommand, nextClientRef } from '../../api';
-import { acquireGateReason } from '../../drive';
+import { useMemo, useState } from 'react';
 import {
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
@@ -39,7 +36,7 @@ import {
   type RoiMagMode,
 } from '../../eds';
 import { NumberField } from '../../panels/EdsControls';
-import { useAppState, type Frame, type Stage } from '../../store';
+import { useAppState } from '../../store';
 import {
   EstimateCard,
   RadioCardGroup,
@@ -52,8 +49,10 @@ import {
   useWizard,
   type WizardStep,
 } from '../../wizard';
-import { PeriodicTable } from './PeriodicTable';
-import { SurveyPicker } from './SurveyPicker';
+import { AbsentRow } from '../shared/AbsentRow';
+import { PeriodicTable } from '../shared/PeriodicTable';
+import { SurveyPicker } from '../shared/SurveyPicker';
+import { formatShiftUm, useSurveyCapture } from '../shared/useSurveyCapture';
 import {
   DWELL_LADDER_S,
   SCAN_LADDER,
@@ -64,34 +63,6 @@ import {
   type RoiSettings,
 } from './estimate';
 import './roi.css';
-
-const STAGE_MOVED_M = 5e-8;
-
-/**
- * The title the kernel puts on the frame `acquire_frame` produced.
- *
- * Frames arrive on one stream from one publisher, so "a frame whose id is not
- * the one I saw before I asked" is not an answer to "did *my* acquire land?" —
- * while the live loop is running, one of its own frames wins that race every
- * time, and the survey becomes an image nobody chose. The kernel titles the
- * live loop's frames `attend · frame N` and the commanded one exactly this, so
- * the title is what tells them apart. See `_acquire_on_request` in attend.py.
- */
-const ACQUIRED_TITLE = 'attend · acquired on request';
-
-/**
- * Backstop for a request that never comes back at all.
- *
- * The audit row clears the wait on a refusal, but an outcome that never
- * arrives — kernel gone mid-scan, socket dropped past the reconnect burst —
- * would otherwise leave the button reading "Acquiring…" forever. The frame's
- * own scan time plus a wide margin: too short and a legitimate long acquire is
- * declared lost, which is worse than waiting.
- */
-const ACQUIRE_GRACE_S = 60;
-
-const SURVEY_SUPERSEDED =
-  'the survey is no longer what the companion is aiming at — re-acquire it';
 
 /** Points are identified by where they sit, because that is all the wire carries. */
 function pointKey(p: { x: number; y: number }): string {
@@ -113,25 +84,6 @@ const ELEMENTS_CLIENT_ONLY =
 const DETECT_REUSES =
   'Detect runs on the survey itself — no frame is acquired, no dose is spent, and the survey does not change, so σ and threshold can be tried as often as you like';
 
-function stageShiftM(a: Stage | null, b: Stage | null): number | null {
-  if (a === null || b === null) return null;
-  return Math.hypot(b.x - a.x, b.y - a.y);
-}
-
-function formatShiftUm(metres: number): string {
-  return `${(metres * 1e6).toFixed(2)} µm`;
-}
-
-function AbsentRow({ label, value, why }: { label: string; value: string; why: string }) {
-  return (
-    <SettingsRow label={label}>
-      <span className="roi-absent" title={why}>
-        {value}
-      </span>
-    </SettingsRow>
-  );
-}
-
 export interface RoiWizardProps {
   onExit: () => void;
   preset?: RoiSettings;
@@ -141,12 +93,6 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
   const eds = useEds();
   const app = useAppState();
 
-  const [survey, setSurvey] = useState<Frame | null>(null);
-  const [surveyStage, setSurveyStage] = useState<Stage | null>(null);
-  const [capture, setCapture] = useState<{ ref: string; at: number; from: number | null } | null>(
-    null,
-  );
-  const [captureError, setCaptureError] = useState<string | null>(null);
   const [magMode, setMagMode] = useState<RoiMagChoice>(preset?.magMode ?? ROI_MAG_MODE_DEFAULT);
   const [remember, setRemember] = useState(true);
   const [elements, setElements] = useState<string[]>([]);
@@ -175,52 +121,26 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     return out;
   });
 
-  const capturing = capture !== null;
-
-  // Adopt the frame our own acquire produced, and nothing else: it has to have
-  // arrived after we asked, carry the kernel's commanded-frame title, and not
-  // be the frame we were already looking at.
-  useEffect(() => {
-    if (capture === null) return;
-    const frame = app.frame;
-    if (frame === null) return;
-    if (frame.meta.frameId === capture.from) return;
-    if (frame.meta.localArrivedAt < capture.at) return;
-    if (frame.meta.title !== ACQUIRED_TITLE) return;
-    setCapture(null);
-    setCaptureError(null);
-    setSurvey(frame);
-    setSurveyStage(app.stage);
+  const {
+    survey,
+    liveFrame,
+    capturing,
+    captureError,
+    acquireGate,
+    captureSurvey,
+    surveyMoved,
+    stageMoved,
+    shiftM,
+    supersededReason,
+  } = useSurveyCapture({
     // A point is a position in a survey, and a magnification is a point's. A
     // new survey is a new image, so both go with the old one rather than
     // hanging over onto pixels that mean something else now.
-    setMagByPoint(new Map());
-    clearBlobs();
-  }, [capture, app.frame, app.stage]);
-
-  // A refused acquire is an outcome too. Without this the button says
-  // "Acquiring…" for the rest of the session over a command the companion
-  // never ran, and the reason it gave sits unread in the audit strip.
-  useEffect(() => {
-    if (capture === null) return;
-    const row = app.commands.find((r) => r.clientRef === capture.ref);
-    if (row === undefined) return;
-    if (row.status !== 'rejected' && row.status !== 'error') return;
-    setCapture(null);
-    setCaptureError(row.reason ?? 'the companion refused it without saying why');
-  }, [capture, app.commands]);
-
-  useEffect(() => {
-    if (capture === null) return;
-    const timer = setTimeout(
-      () => {
-        setCapture(null);
-        setCaptureError('no answer from the companion — the frame never arrived. Try again.');
-      },
-      (scanSeconds() + ACQUIRE_GRACE_S) * 1000,
-    );
-    return () => clearTimeout(timer);
-  }, [capture]);
+    onAdopt: () => {
+      setMagByPoint(new Map());
+      clearBlobs();
+    },
+  });
 
   const points = selectedBlobs(eds);
   const n = points.length;
@@ -229,15 +149,8 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
   const remembered = remember ? rememberedList.filter((m) => m !== null).length : 0;
   const sendPointMag = remember && remembered > 0 ? rememberedList : null;
 
-  const acquireGate = acquireGateReason(app);
   const scopeGate = roiGateReason(app);
   const calibrated = app.capabilities.beam_calibrated === true;
-
-  const liveFrame = app.frame;
-  const surveyMoved =
-    survey !== null && liveFrame !== null && liveFrame.meta.frameId !== survey.meta.frameId;
-  const shift = stageShiftM(surveyStage, app.stage);
-  const stageMoved = shift !== null && shift > STAGE_MOVED_M;
 
   const estimate = estimateRoi({
     points: n,
@@ -269,23 +182,9 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
    * rule: it reads the held frame, so it only describes the survey while the
    * two are the same frame.
    */
-  const currentGate = () => {
-    if (survey === null) return null;
-    if (liveFrame === null || liveFrame.meta.frameId !== survey.meta.frameId) {
-      return SURVEY_SUPERSEDED;
-    }
-    return null;
-  };
+  const currentGate = () => supersededReason;
 
   const detectGate = blobsGateReason(app) ?? currentGate();
-
-  const captureSurvey = () => {
-    if (acquireGate !== null || capture !== null) return;
-    const ref = nextClientRef();
-    setCaptureError(null);
-    setCapture({ ref, at: Date.now() / 1000, from: app.frame?.meta.frameId ?? null });
-    void dispatchCommand('acquire_frame', acquisitionParams(), ref);
-  };
 
   const steps = useMemo<WizardStep[]>(() => {
     const surveyStep: WizardStep = {
@@ -330,10 +229,10 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
                 (survey.meta.dwellUs === null ? '' : ` · ${survey.meta.dwellUs} µs`)}
             </SettingsNote>
           )}
-          {survey !== null && surveyMoved && (
+          {survey !== null && (surveyMoved || stageMoved) && (
             <SettingsNote tone={stageMoved ? 'warn' : 'default'}>
-              {stageMoved && shift !== null
-                ? `The stage has moved ${formatShiftUm(shift)} since the survey was captured, so the points you pick will not sit where you picked them. Re-acquire.`
+              {stageMoved && shiftM !== null
+                ? `The stage has moved ${formatShiftUm(shiftM)} since the survey was captured, so the points you pick will not sit where you picked them. Re-acquire.`
                 : 'The companion has taken newer frames since this one. The study aims at the frame that is current when it starts, so re-acquire if you have moved the stage since.'}
             </SettingsNote>
           )}
@@ -354,25 +253,26 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
               the study centres on and asks you to zoom in before its map.
             </SettingsNote>
             <SettingsRow label="Placed">
-              <span className="mono roi-value">
+              <span className="mono wf-value">
                 {`${n} point${n === 1 ? '' : 's'}${manual > 0 ? ` · ${manual} by hand` : ''}`}
               </span>
             </SettingsRow>
             {n > 0 && (
-              <ol className="roi-list">
+              <ol className="wf-list">
                 {points.map((p, i) => (
-                  <li className="roi-list__row" key={p.id}>
-                    <span className="roi-list__name">R{i + 1}</span>
-                    <span className="mono roi-list__at">
+                  <li className="wf-list__row" key={p.id}>
+                    <span className="wf-list__name">R{i + 1}</span>
+                    <span className="mono wf-list__at">
                       {Math.round(p.x)}, {Math.round(p.y)}
                     </span>
-                    <span className="roi-list__mag">
+                    <span className="wf-list__rest">
                       {formatPointMag(rememberedList[i])}
                     </span>
                     <button
                       type="button"
                       className="btn btn--quiet btn--xs"
                       title={`Drop R${i + 1} from the list`}
+                      aria-label={`Drop region ${i + 1} of ${n} at ${Math.round(p.x)}, ${Math.round(p.y)}`}
                       onClick={() => removeBlob(p.id)}
                     >
                       Drop
@@ -403,7 +303,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             </SettingsNote>
           </SettingsGroup>
           <SettingsGroup title="Detection">
-            <div className="roi-fields">
+            <div className="wf-fields">
               <NumberField
                 id="roi-wiz-min-sigma"
                 label="Min σ"
@@ -595,7 +495,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
               }
             />
             <SettingsRow label="Included">
-              <span className="mono roi-value">
+              <span className="mono wf-value">
                 {elements.length === 0 ? 'none' : elements.join(' ')}
               </span>
             </SettingsRow>
@@ -640,7 +540,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
           {scopeGate !== null && <SettingsNote tone="warn">{scopeGate}</SettingsNote>}
           {currentGate() !== null && (
             <SettingsNote tone="warn">
-              {`${SURVEY_SUPERSEDED}. The points below are positions in an image the study would not be looking at.`}
+              {`${currentGate()}. The points below are positions in an image the study would not be looking at.`}
             </SettingsNote>
           )}
         </SettingsGroup>
@@ -654,8 +554,10 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     survey,
     surveyMoved,
     stageMoved,
-    shift,
+    shiftM,
     capturing,
+    captureSurvey,
+    supersededReason,
     captureError,
     liveFrame,
     magMode,
