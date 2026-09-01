@@ -8,6 +8,7 @@ import { useRunningWorkflow, type RunningWorkflow } from './running';
 import RunningView from './run/RunningView';
 import PointWizard from './point/PointWizard';
 import RoiWizard from './roi/RoiWizard';
+import { clearRoiPreset, takeRoiPreset, type RoiPresetHandoff } from './review/preset';
 import TiltWizard from './tilt/TiltWizard';
 import './workflows.css';
 
@@ -24,6 +25,8 @@ function WizardMount({ wf }: { wf: WorkflowKey }) {
   const running = useRunningWorkflow();
   const isRunning = running !== null;
   const wasRunning = useRef(false);
+  const handoff = useRef<RoiPresetHandoff | null | undefined>(undefined);
+  if (handoff.current === undefined) handoff.current = wf === 'roi' ? takeRoiPreset() : null;
 
   useEffect(() => {
     if (isRunning) {
@@ -37,7 +40,18 @@ function WizardMount({ wf }: { wf: WorkflowKey }) {
   }, [isRunning]);
 
   if (running === null) {
-    if (wf === 'roi') return <RoiWizard onExit={() => setWorkflow(null)} />;
+    if (wf === 'roi') {
+      const preset = handoff.current?.settings;
+      return (
+        <RoiWizard
+          {...(preset === undefined ? {} : { preset })}
+          onExit={() => {
+            clearRoiPreset();
+            setWorkflow(null);
+          }}
+        />
+      );
+    }
     if (wf === 'point') return <PointWizard onExit={() => setWorkflow(null)} />;
     return <TiltWizard onExit={() => setWorkflow(null)} />;
   }

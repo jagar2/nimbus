@@ -1,8 +1,8 @@
 import AcquirePanel from '../live/AcquirePanel';
 import WorkflowsHub from '../workflows/WorkflowsHub';
+import ReviewPage from '../workflows/review/ReviewPage';
 import Viewport from '../viewport/Viewport';
 import { tabId, tabPanelId } from './TitleBar';
-import type { ConsoleTab } from '../store';
 
 export function LiveTab() {
   return (
@@ -25,34 +25,6 @@ export function LiveTab() {
   );
 }
 
-interface PlaceholderProps {
-  tab: ConsoleTab;
-  title: string;
-  lede: string;
-  note: string;
-}
-
-function Placeholder({ tab, title, lede, note }: PlaceholderProps) {
-  return (
-    <div
-      className="page"
-      role="tabpanel"
-      id={tabPanelId(tab)}
-      aria-labelledby={tabId(tab)}
-      tabIndex={0}
-    >
-      <div className="page__head">
-        <h1 className="page__title">{title}</h1>
-        <p className="page__lede">{lede}</p>
-      </div>
-      <div className="card page__card">
-        <span className="section-label">NOT BUILT YET</span>
-        <p className="page__note">{note}</p>
-      </div>
-    </div>
-  );
-}
-
 export function WorkflowsTab() {
   return (
     <div
@@ -69,11 +41,14 @@ export function WorkflowsTab() {
 
 export function ReviewTab() {
   return (
-    <Placeholder
-      tab="review"
-      title="Review"
-      lede="Every run that has been written, with its contact sheet, its maps and the settings to run it again."
-      note="Run listing reads run manifests the companion does not yet serve. Runs written today are on disk under the data root and can be opened from the notebook."
-    />
+    <div
+      className="review-tab"
+      role="tabpanel"
+      id={tabPanelId('review')}
+      aria-labelledby={tabId('review')}
+      tabIndex={0}
+    >
+      <ReviewPage />
+    </div>
   );
 }

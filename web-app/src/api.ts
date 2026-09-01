@@ -173,6 +173,72 @@ export function post(
   return request('POST', path, payload, timeoutMs);
 }
 
+/* ------------------------------------------------------------------ get --- */
+
+export interface GetOutcome<T> {
+  ok: boolean;
+  value?: T;
+  reason?: string;
+  status?: number;
+  noAnswer?: boolean;
+  aborted?: boolean;
+}
+
+export const GET_TIMEOUT_MS = 30000;
+
+export async function getJson<T>(
+  path: string,
+  signal?: AbortSignal,
+  timeoutMs: number = GET_TIMEOUT_MS,
+): Promise<GetOutcome<T>> {
+  if (signal?.aborted) return { ok: false, aborted: true };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const relay = () => controller.abort();
+  signal?.addEventListener('abort', relay);
+  try {
+    const res = await fetch(path, { signal: controller.signal });
+    if (signal?.aborted) return { ok: false, aborted: true };
+    let text = '';
+    try {
+      text = await res.text();
+    } catch {
+      if (signal?.aborted) return { ok: false, aborted: true };
+      text = '';
+    }
+    if (signal?.aborted) return { ok: false, aborted: true };
+    let body: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = text ? JSON.parse(text) : null;
+      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+    } catch {
+      body = null;
+    }
+    if (signal?.aborted) return { ok: false, aborted: true };
+    if (!res.ok) {
+      return { ok: false, status: res.status, reason: reasonFrom(body, text, res.status) };
+    }
+    if (body === null) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: 'the companion answered, but not with the JSON object this route promises',
+      };
+    }
+    return { ok: true, status: res.status, value: body as T };
+  } catch {
+    if (signal?.aborted) return { ok: false, aborted: true };
+    return {
+      ok: false,
+      noAnswer: true,
+      reason: 'no response from companion — the read did not complete',
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', relay);
+  }
+}
+
 /* ------------------------------------------------------------- commands --- */
 
 let commandSeq = 0;
