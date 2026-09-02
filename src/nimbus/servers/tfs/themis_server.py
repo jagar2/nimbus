@@ -853,6 +853,12 @@ class TIAControl:
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
         self._acq.RemoveAllAcqDevices()
+        # Saved and handed back, as point_edx does. This route set it and left
+        # it, so a diffraction acquisition changed the column's spot size for
+        # whoever used the microscope next -- and on FEI a lower number is more
+        # current, so the value left behind was the one meant to protect the
+        # camera, applied to everything afterwards.
+        prev_spotnumber = self._ill.SpotsizeIndex
         self._ill.SpotsizeIndex = int(spotnumber)
         ceta = self._camera_by_name(camera_name)
         self._acq.AddAcqDevice(ceta)
@@ -873,6 +879,7 @@ class TIAControl:
         ed_display = current_window.FindDisplay(current_window.DisplayNames[1])
         unit_name = ed_display.SpatialUnit.unitString
         pixel_to_inv_nm = ed_display.Image.Calibration.DeltaX
+        self._ill.SpotsizeIndex = prev_spotnumber
         self._acq_manager.unlinkAllSignals()
         return ed_data, pixel_to_inv_nm, unit_name
 

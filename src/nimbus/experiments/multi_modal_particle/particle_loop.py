@@ -286,11 +286,21 @@ def run_particle_loop(
     # whether or not anything was set. That is a better record than echoing a
     # requested index, which is the distinction the exposure ladder taught.
     #
-    # spot_size keeps resolving a default: it is saved and restored around the
-    # acquisition, so it does not outlive the run, and beam current is part of
-    # what makes an EDS dwell mean anything.
-    if spot_size is None:
-        spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
+    # **spot_size stays None too, and this one had teeth.**
+    #
+    # It resolved DEFAULT_STEM_SPOT_SIZE and handed the result to BOTH
+    # modalities. TFS declares two: DEFAULT_STEM_SPOT_SIZE = 3 for imaging and
+    # spectroscopy, DEFAULT_ED_SPOT_SIZE = 9 for diffraction. So every
+    # diffraction acquisition ran at the STEM value and the ED one was
+    # unreachable through this path.
+    #
+    # On FEI a LOWER spot number is MORE probe current, so 3 puts considerably
+    # more beam on the camera than 9 -- and the ED default exists precisely to
+    # keep it off. A shared-layer default was removing a vendor's safety margin
+    # on the modality documented as needing a scientist beside the column.
+    #
+    # None now reaches each client method, which resolves the default for its
+    # own modality: acquire_eds -> STEM, acquire_ed -> ED.
 
     if run_eds and not isinstance(microscope, EDSSpectrometer):
         raise TypeError("run_eds=True requires an EDSSpectrometer microscope.")
