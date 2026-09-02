@@ -1,12 +1,27 @@
-"""Single-position multi-modal acquisition: HAADF + ED + EDS at one beam position.
+"""Single-position acquisition: HAADF, EDS and diffraction at one beam position.
 
-Ported from ``action/haadf_ed_eds.py``. Capability-bound; works on any TFS
-instrument satisfying ``STEMImager + EDSSpectrometer + Diffractor``.
+Three entry points over one implementation:
 
-⚠ Safety: ED acquisition involves a CCD camera. Per the user testing log,
-do not run real ED unsupervised — operate with a scientist nearby for
-holder / camera-protector safety. The ``run_ed`` flag below defaults to
-False for this reason.
+    run_point_eds         HAADF + EDS          no camera
+    run_point_ed          HAADF + diffraction  ⚠ fires the camera
+    run_point_multimodal  all three            ⚠ fires the camera
+
+**Named separately because the names have to mean what they say.**
+``run_point_eds`` used to carry a ``run_ed`` flag, and a function named for
+X-ray spectroscopy that can fire the diffraction camera is a surprise in the
+one place surprises are expensive.
+
+The combined form keeps a name of its own rather than being dropped: the beam
+is parked once, so a spectrum and a pattern from ``run_point_multimodal``
+describe the same spot. Two separate calls park twice, and specimen drift
+decides how far apart they land.
+
+Capability-bound; works on any instrument satisfying ``STEMImager`` plus
+``EDSSpectrometer`` or ``Diffractor`` as the modality requires.
+
+⚠ Safety: diffraction involves a camera. Per the user testing log, do not run
+it unsupervised — operate with a scientist nearby for holder / camera-protector
+safety.
 """
 
 from __future__ import annotations
@@ -40,7 +55,7 @@ class PointEDSResult:
     metadata: dict
 
 
-def run_point_eds(
+def _run_point(
     microscope: STEMImager,  # also requires EDSSpectrometer for run_eds, Diffractor for run_ed
     *,
     sample_id: str,
@@ -89,7 +104,13 @@ def run_point_eds(
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
 ) -> PointEDSResult:
-    """Single-position multi-modal acquisition.
+    """The shared core. Callers use the three named entry points below.
+
+    Kept as one implementation because **the beam is parked once**: HAADF,
+    EDS and ED all come from that parking, so a caller wanting two of them at
+    the same place gets the same place. Two separate calls would park twice,
+    and specimen drift between them is exactly what makes a spectrum and a
+    pattern stop describing one spot.
 
     Workflow:
       1. Acquire a HAADF survey, parking the beam at ``beam_position_m``.
@@ -121,7 +142,7 @@ def run_point_eds(
     if run_eds and eds_dwell is None:
         if eds_dwell_time_raw is None:
             raise TypeError(
-                "run_point_eds needs eds_dwell — seconds of EDS collection. "
+                "point EDS needs eds_dwell — seconds of EDS collection. "
                 "There is no default: how long a spectrum needs is set by the "
                 "count rate, which belongs to the spectrometer, the beam "
                 "current and the specimen, and a duration that suits one "
@@ -306,4 +327,137 @@ def run_point_eds(
         ed=ed,
         beam_position_m=beam_position_m,
         metadata=metadata,
+    )
+
+
+# --- the named entry points ----------------------------------------------
+#
+# One implementation, three names, because the names have to mean what they
+# say. `run_point_eds` used to take a `run_ed` flag, and a function named for
+# X-ray spectroscopy that can fire the diffraction camera is a surprise in the
+# one place surprises are expensive: ED is the modality that needs a scientist
+# beside the column for camera-protector safety.
+#
+# The combined case keeps a name of its own rather than being deleted. The beam
+# is parked once, so a spectrum and a pattern from `run_point_multimodal` come
+# from the same spot; two separate calls park twice and specimen drift decides
+# how far apart they land.
+
+
+def run_point_eds(
+    microscope: STEMImager,
+    *,
+    sample_id: str,
+    beam_position_m: tuple[float, float],
+    eds_dwell: Optional[float] = None,
+    note: str | None = None,
+    sample_source: SampleSource | None = None,
+    beam_fraction: tuple[float, float] | None = None,
+    haadf_dwell: float = 3e-5,
+    shape: tuple[int, int] = (512, 512),
+    offset: tuple[float, float] = (0.0, 0.0),
+    eds_collection_mode: str = "Sweep",
+    eds_sweep_count: int = 1,
+    eds_dwell_time_raw: Optional[int] = None,
+    dispersion_index: Optional[int] = None,
+    spot_size: Optional[int] = None,
+    save_dir: Optional[str] = None,
+    data_root: Optional[str] = None,
+    save_basename: str = "point_eds",
+    sink: Optional[Sink] = None,
+    run_id: Optional[str] = None,
+    elements: Optional[list[str]] = None,
+) -> PointEDSResult:
+    """HAADF survey, beam parked, then **one EDS spectrum**. No diffraction.
+
+    ``beam_fraction`` is required on an instrument whose EDS runs on a separate
+    scan controller — JEOL addresses that field as a fraction in ``[-1, 1]``
+    rather than in metres, and metres cannot be converted for it.
+    """
+    return _run_point(
+        microscope, sample_id=sample_id, note=note, sample_source=sample_source,
+        beam_position_m=beam_position_m, beam_fraction=beam_fraction,
+        haadf_dwell=haadf_dwell, shape=shape, offset=offset,
+        run_eds=True, eds_dwell=eds_dwell,
+        eds_collection_mode=eds_collection_mode, eds_sweep_count=eds_sweep_count,
+        eds_dwell_time_raw=eds_dwell_time_raw, dispersion_index=dispersion_index,
+        spot_size=spot_size, run_ed=False, save_dir=save_dir,
+        data_root=data_root, save_basename=save_basename, sink=sink,
+        run_id=run_id, elements=elements,
+    )
+
+
+def run_point_ed(
+    microscope: STEMImager,
+    *,
+    sample_id: str,
+    beam_position_m: tuple[float, float],
+    note: str | None = None,
+    sample_source: SampleSource | None = None,
+    haadf_dwell: float = 3e-5,
+    shape: tuple[int, int] = (512, 512),
+    offset: tuple[float, float] = (0.0, 0.0),
+    ed_exposure: float = 0.5,
+    ed_image_size: int = 2,
+    ed_binning: int = 2,
+    spot_size: Optional[int] = None,
+    save_dir: Optional[str] = None,
+    data_root: Optional[str] = None,
+    save_basename: str = "point_ed",
+    sink: Optional[Sink] = None,
+    run_id: Optional[str] = None,
+) -> PointEDSResult:
+    """HAADF survey, beam parked, then **one diffraction pattern**. No EDS.
+
+    ⚠ **Not unattended.** A focused diffraction spot on a bottom-mounted camera
+    is a hardware risk, so operate with a scientist beside the column. nimbus
+    will not move the screen or retract the HAADF for you: on JEOL it refuses
+    if the HAADF is inserted rather than driving it, because a physical motion
+    buried inside an acquire call stops being visible.
+
+    No ``beam_fraction``: that exists for the external scan controller EDS runs
+    on, and diffraction is read from wherever the beam was parked.
+    """
+    return _run_point(
+        microscope, sample_id=sample_id, note=note, sample_source=sample_source,
+        beam_position_m=beam_position_m, haadf_dwell=haadf_dwell, shape=shape,
+        offset=offset, run_eds=False, run_ed=True, ed_exposure=ed_exposure,
+        ed_image_size=ed_image_size, ed_binning=ed_binning, spot_size=spot_size,
+        save_dir=save_dir, data_root=data_root, save_basename=save_basename,
+        sink=sink, run_id=run_id,
+    )
+
+
+def run_point_multimodal(
+    microscope: STEMImager,
+    *,
+    sample_id: str,
+    beam_position_m: tuple[float, float],
+    eds_dwell: Optional[float] = None,
+    **kwargs,
+) -> PointEDSResult:
+    """HAADF, EDS **and** diffraction, from a single beam parking.
+
+    The reason to prefer this over two calls: the beam is parked once, so the
+    spectrum and the pattern describe the same spot. Two calls park twice and
+    specimen drift decides how far apart they land — measured at 67.6 s per
+    particle on the F200, drift is not hypothetical.
+
+    The three arguments that have no sensible default are named; the rest are
+    forwarded to the core and documented there. Unlike its two siblings this
+    one spans both modalities, so spelling out thirty parameters would restate
+    their signatures rather than clarify this one.
+
+    Carries the same ⚠ as :func:`run_point_ed`: this fires the camera.
+    """
+    kwargs.pop("run_eds", None)
+    kwargs.pop("run_ed", None)
+    return _run_point(
+        microscope,
+        sample_id=sample_id,
+        beam_position_m=beam_position_m,
+        eds_dwell=eds_dwell,
+        run_eds=True,
+        run_ed=True,
+        **kwargs,
     )

@@ -18,26 +18,62 @@ def test_point_eds_returns_haadf_and_eds_by_default():
         sample_id="fkf-test-20260808-01",
         beam_position_m=(0.0, 0.0),
         shape=(32, 32),
-        run_ed=False, eds_dwell=1.0)
+        eds_dwell=1.0)
     assert result.haadf is not None
     assert result.eds is not None
-    assert result.ed is None
+    assert result.ed is None, (
+        "run_point_eds must never fire the camera: that is run_point_ed's job, "
+        "and it is the modality that needs a scientist beside the column"
+    )
     assert result.beam_position_m == (0.0, 0.0)
 
 
-def test_point_eds_skips_eds_when_disabled():
+def test_point_ed_returns_a_pattern_and_no_spectrum():
+    """The split the operator asked for: "it is weird that run_point_eds ran
+    ed". Each name now does one modality, so neither can surprise."""
+    from nimbus.experiments.point_eds import run_point_ed
+
     mic = MockMicroscope(rng=np.random.default_rng(0))
-    result = run_point_eds(
+    result = run_point_ed(
         mic,
         sample_id="fkf-test-20260808-01",
         beam_position_m=(1e-7, -1e-7),
         shape=(32, 32),
-        run_eds=False,
-        run_ed=False,
     )
     assert result.haadf is not None
+    assert result.ed is not None
     assert result.eds is None
-    assert result.ed is None
+
+
+def test_run_point_eds_cannot_be_asked_for_diffraction():
+    """The flag is gone, not defaulted. A caller reaching for it gets a
+    TypeError naming the function that does it."""
+    import pytest
+
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    with pytest.raises(TypeError, match="run_ed"):
+        run_point_eds(
+            mic, sample_id="fkf-test-20260808-01",
+            beam_position_m=(0.0, 0.0), eds_dwell=1.0, run_ed=True,
+        )
+
+
+def test_multimodal_parks_the_beam_once_for_both():
+    """Why the combined form keeps a name instead of being dropped: two calls
+    park twice, and specimen drift decides how far apart they land."""
+    from nimbus.experiments.point_eds import run_point_multimodal
+
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    result = run_point_multimodal(
+        mic,
+        sample_id="fkf-test-20260808-01",
+        beam_position_m=(0.0, 0.0),
+        shape=(32, 32),
+        eds_dwell=1.0,
+    )
+    assert result.haadf is not None
+    assert result.eds is not None
+    assert result.ed is not None
 
 
 def test_survey_for_particles_then_run_loop_two_step():
@@ -78,7 +114,7 @@ def test_survey_for_particles_then_run_loop_two_step():
             survey=survey,
             particle_indices=[0, 2],   # only first and third blob
             run_eds=True,
-            run_ed=False, eds_dwell=1.0)
+            eds_dwell=1.0)
         assert len(result.acquisitions) == 2
         assert result.acquisitions[0].pixel_position == (10, 20)
         assert result.acquisitions[1].pixel_position == (50, 60)
@@ -131,7 +167,7 @@ def test_particle_loop_returns_one_acquisition_per_blob():
             sample_id="fkf-test-20260808-01",
             shape=(64, 64),
             run_eds=True,
-            run_ed=False, eds_dwell=1.0)
+            eds_dwell=1.0)
         assert len(result.acquisitions) == 2
         assert result.acquisitions[0].pixel_position == (10, 20)
         assert result.acquisitions[1].pixel_position == (40, 50)

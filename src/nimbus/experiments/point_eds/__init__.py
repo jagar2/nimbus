@@ -1,3 +1,13 @@
-from .point_eds import PointEDSResult, run_point_eds
+from .point_eds import (
+    PointEDSResult,
+    run_point_ed,
+    run_point_eds,
+    run_point_multimodal,
+)
 
-__all__ = ["run_point_eds", "PointEDSResult"]
+__all__ = [
+    "PointEDSResult",
+    "run_point_ed",
+    "run_point_eds",
+    "run_point_multimodal",
+]
