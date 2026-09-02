@@ -323,3 +323,75 @@ def test_the_servers_defer_their_annotations():
                 "not defer annotations, so it may fail on the microscope PC's "
                 "older Python"
             )
+
+
+# --- activation ----------------------------------------------------------
+#
+# The Themis PC runs a portable WinPython with wheels extracted into it and no
+# conda on PATH. `--vendor tfs` inherited the JEOL default of `conda activate
+# vjem312`, so the launcher failed at its first line — before any import check
+# could say why.
+
+
+def test_the_tfs_launcher_does_not_activate_conda_by_default(tmp_path):
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    stage(tmp_path, vendor="tfs")
+    launcher = (tmp_path / "nimbus" / VENDORS["tfs"].launcher).read_text()
+    assert "conda activate" not in launcher
+    assert "vjem312" not in launcher
+
+
+def test_the_jeol_launcher_still_activates_conda(tmp_path):
+    """The JEOL PC does have Miniconda, and that must not regress."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    stage(tmp_path, vendor="jeol", model="f200")
+    launcher = (tmp_path / "nimbus" / VENDORS["jeol"].launcher).read_text()
+    assert "call conda activate vjem312" in launcher
+
+
+def test_a_portable_interpreter_is_put_on_path_not_activated(tmp_path):
+    """WinPython has nothing to activate: prepending to PATH is the whole of
+    it, which is why the block has no error branch."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    home = r"C:\WPy64-3890\python-3.8.9.amd64"
+    stage(tmp_path, vendor="tfs", python_dir=home)
+    launcher = (tmp_path / "nimbus" / VENDORS["tfs"].launcher).read_text()
+    assert f"set PATH={home};{home}\\Scripts;%PATH%" in launcher
+    assert "conda" not in launcher
+
+
+def test_env_and_python_dir_together_are_refused(tmp_path):
+    import pytest
+
+    from nimbus.tools.stage_server import stage
+
+    with pytest.raises(ValueError, match="not both"):
+        stage(tmp_path, vendor="tfs", env="x", python_dir="y")
+
+
+def test_each_vendor_names_a_wheel_matching_its_interpreter(tmp_path):
+    """An abi3 wheel built for 3.12 does not load on WinPython 3.8, and the
+    failure is an import error with no hint that the tag is the cause."""
+    from nimbus.tools.stage_server import stage
+
+    stage(tmp_path / "j", vendor="jeol", model="f200")
+    assert "cp312" in (tmp_path / "j" / "nimbus" / "README.txt").read_text()
+
+    stage(tmp_path / "t", vendor="tfs")
+    assert "cp38" in (tmp_path / "t" / "nimbus" / "README.txt").read_text()
+
+
+def test_the_readme_is_written_for_every_vendor(tmp_path):
+    """It was not: an orphaned {env} placeholder raised KeyError after the
+    launcher had already been written, leaving a bundle with no instructions."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    for vendor in VENDORS:
+        target = tmp_path / vendor
+        stage(target, vendor=vendor, model="f200" if vendor == "jeol" else None)
+        readme = target / "nimbus" / "README.txt"
+        assert readme.exists(), f"{vendor} bundle has no README"
+        assert "{" not in readme.read_text(), "an unfilled placeholder survived"
