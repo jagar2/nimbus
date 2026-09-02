@@ -150,3 +150,29 @@ def test_every_listed_file_actually_exists_in_the_package():
     package_root = Path(__import__("nimbus").__file__).parent
     for relative in SERVER_FILES:
         assert (package_root / relative).exists(), f"{relative} moved or was renamed"
+
+
+def test_ed_camera_is_baked_into_the_launcher(tmp_path):
+    """Declared once at staging rather than typed at every start.
+
+    The camera's name is per-installation and no PyJEM call can enumerate it —
+    ``get_attached_detector()`` returns ADF1 scan detectors — so somebody has to
+    say it. Better the person building the bundle, once, than the operator every
+    morning: the one who forgets gets a server that falls back to a guess.
+    """
+    from nimbus.tools.stage_server import LAUNCHER_NAME, stage
+
+    stage(tmp_path, model="f200", ed_camera="TVCAM_B")
+    launcher = (tmp_path / "nimbus" / LAUNCHER_NAME).read_text()
+    assert "--ed-camera TVCAM_B" in launcher
+    # %* must still follow it, so a one-off override on the command line wins.
+    assert launcher.index("--ed-camera") < launcher.index("%*")
+
+
+def test_omitting_ed_camera_leaves_the_launcher_as_it_was(tmp_path):
+    from nimbus.tools.stage_server import LAUNCHER_NAME, stage
+
+    stage(tmp_path, model="f200")
+    launcher = (tmp_path / "nimbus" / LAUNCHER_NAME).read_text()
+    assert "--ed-camera" not in launcher
+    assert "--model f200 --port 7002 %*" in launcher

@@ -75,6 +75,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.materials",
         "list or extend the lab's material vocabulary",
     ),
+    "ed-calibration": (
+        "nimbus.tools.ed_calibration",
+        "record measured reciprocal calibrations for diffraction cameras",
+    ),
     "import-capture": (
         "nimbus.tools.import_capture",
         "replay an on-scope capture into an archive",

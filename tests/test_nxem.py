@@ -183,6 +183,52 @@ def test_the_image_signal_is_named_real():
     assert isinstance(image.children["real"], Field)
 
 
+def test_a_diffraction_pattern_gets_reciprocal_axes_not_metres():
+    """``_image_2d`` understood only ``pixel_size_m`` until ED was implemented.
+
+    A ``DiffractionFrame`` has ``pixel_to_inv_nm`` instead, so a pattern
+    archived through the old path got **bare index axes labelled "HAADF
+    intensity"** — wrong twice, and it validated both times.
+    """
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, diffraction=mic.acquire_ed(0.5))
+
+    data = tree.get("/entry/measurement/event/diffraction/image_2d")
+    axis = data.children["axis_i"]
+    assert axis.units == "1/nm"
+    assert data.children["real"].attrs["long_name"] == "diffracted intensity"
+    assert axis.attrs["long_name"] == "column spatial frequency"
+
+
+def test_an_unmeasured_reciprocal_axis_is_indices_not_a_derived_scale():
+    """The JEOL case, and the reason ``pixel_to_inv_nm`` is optional.
+
+    Nothing on that instrument measures the reciprocal scale, and deriving it
+    from a *nominal* camera length would put a plausible, wrong axis on every
+    pattern. Bare indices say so; a derived number would not.
+    """
+    from nimbus.microscopes.mock import MockMicroscope
+
+    snap, _ = _snapshot()
+    mic = MockMicroscope(ed_calibrated=False)
+    tree = build_nxem_tree(snap, diffraction=mic.acquire_ed(0.5))
+
+    data = tree.get("/entry/measurement/event/diffraction/image_2d")
+    axis = data.children["axis_i"]
+    assert axis.units is None
+    assert axis.attrs["long_name"] == "column index (uncalibrated)"
+    assert data.children["real"].attrs["long_name"] == "diffracted intensity"
+
+
+def test_a_haadf_frame_still_gets_metres():
+    """The reciprocal branch must not have captured the real-space one."""
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, haadf=mic.acquire_haadf(3e-6, (16, 16)))
+    data = tree.get("/entry/measurement/event/image/image_2d")
+    assert data.children["axis_i"].units == "m"
+    assert data.children["real"].attrs["long_name"] == "HAADF intensity"
+
+
 def test_an_uncalibrated_energy_axis_is_channels_not_fabricated_eV():
     """On JEOL there is no calibration to be had, so a spectrum gets channel
     numbers and no units rather than an invented energy scale. A wrong energy
@@ -283,7 +329,17 @@ def test_validates_apart_from_known_validator_artifacts(tmp_path):
 
 @pytest.mark.parametrize(
     "modality",
-    ["haadf", "eds_point", "eds_map", "diffraction"],
+    [
+        "haadf",
+        "eds_point",
+        "eds_map",
+        "diffraction",
+        # The JEOL shape, and the one the F200 actually produces: no reciprocal
+        # calibration, so the axes are bare indices. A validator sweep that
+        # only covered the calibrated pattern would not exercise the branch
+        # every real JEOL archive takes.
+        "diffraction_uncalibrated",
+    ],
 )
 def test_all_four_modalities_validate(tmp_path, modality):
     """The Phase 2B sweep: every modality, against the real validator.
@@ -292,8 +348,13 @@ def test_all_four_modalities_validate(tmp_path, modality):
     give: the eds branch belongs under a region of interest rather than at
     entry level, a spectrum image needs *per-axis* units because it mixes
     length and energy, and preparation_date must be timezone-aware.
+
+    **Run it against the working tree, not an installed copy.** The validator
+    env has nimbus in site-packages; without ``PYTHONPATH=src`` this passes
+    while testing code from a previous install. See ``two-local-conda-envs``.
     """
     pytest.importorskip("pynxtools", reason="optional extra; not installed here")
+    from nimbus.microscopes.mock import MockMicroscope
     from nimbus.nxem import validate, validation_findings, write_nxs
 
     snap, mic = _snapshot()
@@ -302,6 +363,9 @@ def test_all_four_modalities_validate(tmp_path, modality):
         "eds_point": {"eds_spectrum": mic.acquire_eds((0.0, 0.0), 1.0)},
         "eds_map": {"eds_cube": mic.acquire_eds_map((4, 4), 1.0, 3e-6, (16, 16))},
         "diffraction": {"diffraction": mic.acquire_ed(0.5)},
+        "diffraction_uncalibrated": {
+            "diffraction": MockMicroscope(ed_calibrated=False).acquire_ed(0.5)
+        },
     }
     tree = build_nxem_tree(snap, **payloads[modality])
     path = write_nxs(tree, tmp_path / f"{modality}.nxs")
@@ -422,3 +486,70 @@ def test_events_sit_where_nxem_expects_them():
         "event_00002",
         "event_00010",
     ]
+
+
+# --- a diffraction pattern records what it was taken under ----------------
+#
+# pixel_to_inv_nm is None on JEOL, and DiffractionFrame justifies that by
+# promising the inputs are recorded "so a calibration measured later applies to
+# archives taken today". Until this existed the promise was false in the
+# archive: the frame carried them and packaging wrote only the image, so a
+# pattern could never be calibrated afterwards by anyone.
+
+
+def _pattern(**kw):
+    import numpy as np
+
+    from nimbus.microscopes.types import DiffractionFrame
+
+    kw.setdefault("image", np.zeros((8, 8), dtype=np.uint16))
+    return DiffractionFrame(**kw)
+
+
+_ACQUISITION = "/entry/measurement/event/diffraction/acquisition"
+
+
+def _built(frame):
+    snap, _ = _snapshot()
+    group = build_nxem_tree(snap, diffraction=frame).get(_ACQUISITION)
+    return {} if group is None else {k: v.value for k, v in group.children.items()}
+
+
+def test_an_uncalibrated_pattern_still_records_its_camera_length():
+    """The case the whole design rests on: no axis now, calibratable later."""
+    fields = _built(_pattern(camera_length_m=1.5, sensor_pitch_m=4.6155e-6,
+                             high_tension_v=200000.0, camera_name="TVCAM_B"))
+    assert fields["camera_length_m"] == 1.5
+    assert fields["sensor_pitch_m"] == pytest.approx(4.6155e-6)
+    assert fields["high_tension_v"] == 200000.0
+    assert fields["camera_name"] == "TVCAM_B"
+
+
+def test_binning_is_written_as_a_string():
+    """A pair, and a reader should not have to know which number is width."""
+    assert _built(_pattern(binning=(2, 2)))["binning"] == "2x2"
+
+
+def test_calibration_source_says_how_the_axis_was_arrived_at():
+    """A reader must tell a measured axis from a derived one without knowing
+    which vendor wrote the file."""
+    fields = _built(_pattern(pixel_to_inv_nm=0.00614,
+                             calibration_source="calibration_file"))
+    assert fields["calibration_source"] == "calibration_file"
+
+
+def test_absent_inputs_are_omitted_rather_than_written_as_null():
+    """An absent field is 'nobody recorded this'. A null one is a claim."""
+    fields = _built(_pattern(camera_length_m=1.5))
+    assert "camera_length_m" in fields
+    for absent in ("sensor_pitch_m", "binning", "camera_name",
+                   "calibration_source", "exposure_s"):
+        assert absent not in fields
+
+
+def test_a_pattern_with_no_inputs_at_all_writes_no_collection():
+    """An empty collection would claim the conditions were looked for and found
+    to be nothing, which is not the same as never having them."""
+    snap, _ = _snapshot()
+    tree = build_nxem_tree(snap, diffraction=_pattern())
+    assert tree.get(_ACQUISITION) is None

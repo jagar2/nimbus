@@ -56,6 +56,13 @@ except ImportError:  # pragma: no cover
     detectorext = None
     _HAS_DETECTOREXT = False
 
+# The cameras are on detectorext too, which is why there is no third detector
+# module here. Measured on the F200, 2026-09-01: ``Detector('TVCAM_B')`` opens
+# and ``livestart()`` runs the camera **with SightX closed**, through the same
+# module already imported above for the MDP. An earlier version reached the
+# camera through ``PyJEM.sightx``; that worked, but it needed a GUI running and
+# a second module for a surface this one already exposes.
+
 # Offline stubs, for development without an instrument. Same API surface,
 # canned values. Selected with --offline.
 try:  # pragma: no cover
@@ -104,7 +111,7 @@ _INSTRUMENT_STATE_FIELDS = (
 class JEOLControl:
     """Thin wrapper over PyJEM. One instance per server process."""
 
-    def __init__(self, model, offline=False):
+    def __init__(self, model, offline=False, ed_camera=None):
         if offline:
             if not _HAS_PYJEM_OFFLINE:
                 raise RuntimeError(
@@ -122,6 +129,12 @@ class JEOLControl:
 
         self.model = model
         self.offline = offline
+        #: The diffraction camera's name on THIS instrument, declared at
+        #: startup with ``--ed-camera``. It is not a model constant: the
+        #: Detector Service names its kinds per installation, so the machine
+        #: the server runs on is the only place that knows. Reported in
+        #: ``identify()`` so the client never holds one.
+        self.ed_camera_name = ed_camera
         self._tem3 = tem3
         self._detector_mod = det
         self._detectorext_mod = None if offline else detectorext
@@ -155,6 +168,11 @@ class JEOLControl:
             "gun_type": gun_type,
             "gun_type_error": error,
             "offline": self.offline,
+            # Declared here so the client never carries a camera name of its
+            # own. The Detector Service names its kinds per installation, so a
+            # constant in the client would be right on one microscope and
+            # quietly wrong on the next.
+            "ed_camera_name": self.ed_camera_name,
             "capabilities": self.capabilities(),
         }
 
@@ -201,6 +219,11 @@ class JEOLControl:
         # an acquisition mid-flight.
         probe("eds_inserted", self._probe_eds_inserted)
         probe("detector_mechanics", self._probe_detector_mechanics)
+        # A diffraction camera. **This one can only ever answer True or None**,
+        # never False — see _probe_ed_camera. ``probe`` records a raising
+        # callable as None with its reason, which is exactly the behaviour
+        # wanted, so it is registered the same way as the rest.
+        probe("ed_camera", self._probe_ed_camera)
 
         if reasons:
             print("[INFO] capabilities not determined: %r" % (reasons,))
@@ -210,6 +233,38 @@ class JEOLControl:
         from PyJEM import eds
 
         return bool(eds.acquisition.check_communication())
+
+    def _probe_ed_camera(self):
+        """Whether the declared diffraction camera answers. **True or None.**
+
+        There is nothing to enumerate: ``get_attached_detector()`` returns ADF1
+        detectors and can never list a camera (see ``_ed_camera``). So the
+        probe asks the camera itself for its settings — read-only, and unlike
+        ``livestart()`` it does not start a camera at connect time on an
+        instrument nobody is standing at.
+
+        **It must not answer False.** A raise here could mean the name is
+        wrong, the camera is off, or the service is unreachable, and those are
+        indistinguishable from this side. Raising lets ``probe`` record it as
+        ``None`` with the reason attached, which is the discipline
+        ``capabilities`` already states: an operator can act on "unknown" in a
+        way they cannot act on a wrong ``False``.
+
+        A reply that is not camera-shaped is treated the same way. ``ADF1``
+        would answer this call happily, and reporting a scan detector as a
+        diffraction camera is the kind of plausible wrong answer that survives
+        all the way into an archive.
+        """
+        det, name = self._ed_camera()
+        settings = det.get_detectorsetting() or {}
+        if "OutputImageInformation" not in settings:
+            raise RuntimeError(
+                "%r answered get_detectorsetting() without "
+                "OutputImageInformation, so it is not a camera: %r"
+                % (name, sorted(settings))
+            )
+        print("[INFO] ED camera %r answers as a camera" % (name,))
+        return True
 
     #: ``get_detector_status()['Position']`` codes, from the PyJEM reference.
     #: Four elements, one per detector slot.
@@ -603,6 +658,14 @@ class JEOLControl:
         By name from its own attached list, never by index: index 0 is whatever
         happens to be first and differs between installations — the same reason
         ``_haadf`` does this on the TEM side.
+
+        **Trusting ``get_attached_detector()`` is correct here and wrong in
+        ``_ed_camera``, and the difference is not obvious.** PyJEM documents
+        that call as returning "the list of available *ADF1* detectors in
+        TEMCenter". Annular-field detectors are exactly what it enumerates, so
+        this is the right question to ask it. A camera is not, and can never
+        appear in the answer — which is why the diffraction path does not check
+        against it. Do not "fix" one of these to match the other.
         """
         attached = list(ext.get_attached_detector())
         for wanted in self._MDP_DETECTOR_NAMES:
@@ -709,9 +772,11 @@ class JEOLControl:
         """
         if self._detectorext_mod is None:
             raise RuntimeError(
-                "PyJEM.detectorext is unavailable, so the MDP scan controller "
-                "cannot be reached. EDS and any beam-positioned acquisition "
-                "run through the MDP, not the TEM raster."
+                "PyJEM.detectorext is unavailable, so neither the MDP scan "
+                "controller nor the diffraction camera can be reached. EDS and "
+                "any beam-positioned acquisition run through the MDP, not the "
+                "TEM raster; diffraction opens its camera on this module too, "
+                "though without an MDP session."
             )
         return self._detectorext_mod
 
@@ -1352,6 +1417,333 @@ class JEOLControl:
     #: Set at the ceiling: a point spectrum wants as much dwell per sweep as
     #: the instrument allows.
     _EDS_DWELL_PER_POINT_RAW = 90
+
+    # --- diffraction ----------------------------------------------------
+    #
+    # ED does NOT go through FEMTUS. Established on the instrument 2026-08-31:
+    # femtus.acquisition.get_detectors() answers ['EDS', 'Image'], and 'Image'
+    # is a STEM channel — FEMTUS refused it with "Image: No STEM detectors
+    # assigned." The cameras are on the detectorext surface instead, reached
+    # with no MDP session: the camera runs without set_mdp_enable(1), and
+    # opening one would hijack the scan from TEM Center for no reason.
+
+    #: Camera names to try when none was declared. **A convenience, not a
+    #: portability claim.**
+    #:
+    #: ``TVCAM_B`` and ``DFI_U`` are what the Detector Service GUI calls the
+    #: kinds on the F200, and the operator confirms they are configured
+    #: **per instrument** — exactly as ``bottomCCD`` was on the SightX surface.
+    #: So this is a starting guess for a machine nobody has declared one for,
+    #: and ``--ed-camera`` is the real answer. Do not read this list as
+    #: evidence that another JEOL will work unchanged; no second JEOL has been
+    #: tried.
+    _ED_CAMERA_CANDIDATES = ("TVCAM_B", "DFI_U")
+
+    def _ed_camera(self, camera_name=None):
+        """The diffraction camera handle and the name it was opened under.
+
+        **This deliberately does not consult ``get_attached_detector()``**, and
+        that is the whole correction. PyJEM documents that call as returning
+        "the list of available *ADF1* detectors in TEMCenter" — scan detectors
+        — and on the F200 it answers ``['ADF1', 'EXT1', 'EXT2']`` while the
+        Detector Service GUI lists ``TVCAM_B`` and ``DFI_U``. **A camera cannot
+        appear in it.** ``Detector('TVCAM_B')`` nevertheless opens and
+        ``livestart()`` runs the camera, with SightX closed.
+
+        An earlier version checked the name against that list and refused when
+        it was missing, which would have rejected every camera on every JEOL
+        while confidently naming the wrong cause. The method name promises a
+        general enumeration and delivers a category-specific one, with nothing
+        in the return value to say so.
+
+        So there is nothing to verify a name against, and the acquisition is
+        the test: an unusable name surfaces as FEMTUS's own error rather than
+        as a guess made here. See ``_mdp_detector_name``, which reads the same
+        call and is right to trust it — it wants ADF1 detectors, which is what
+        it returns.
+        """
+        ext = self._detectorext()
+        wanted = camera_name or self.ed_camera_name
+        if wanted:
+            return ext.Detector(wanted), wanted
+        # Nothing declared. Open the first candidate rather than probing each:
+        # opening is not a test — only using it is — so trying them in turn
+        # would just move the same failure later while looking thorough.
+        first = self._ED_CAMERA_CANDIDATES[0]
+        print(
+            "[WARN] no --ed-camera declared for this instrument; trying %r. "
+            "The name is per-instrument (the Detector Service GUI lists the "
+            "kinds), so declare it at startup rather than relying on this."
+            % (first,)
+        )
+        return ext.Detector(first), first
+
+    @contextlib.contextmanager
+    def _camera_live(self, det, name):
+        """Activate the camera for the duration, and stop it on every path.
+
+        **``livestart()`` is the activation gate, not a convenience.** Without
+        it ``snapshot_rawdata()`` answers ``{'status': 'Select Detector is not
+        Active!'}`` **in band**, without raising — the same envelope that made
+        a HAADF acquisition look like a numpy TypeError on 2026-08-11.
+
+        ``livestart()`` also starts the camera in FEMTUS, so the two subsystems
+        share this state and leaving it on is not a private mistake. A camera
+        left live is left exposed and held against the next user, so the stop
+        runs on every path including the failure one — same discipline as
+        ``_mdp_session``.
+        """
+        det.livestart()
+        try:
+            yield det
+        finally:
+            try:
+                det.livestop()
+            except Exception as exc:
+                print(
+                    "[ERROR] livestop() failed for %r: %s: %s — the camera may "
+                    "still be live and exposed" % (name, type(exc).__name__, exc)
+                )
+
+    @staticmethod
+    def _decode_camera_frame(raw, width, height):
+        """Camera bytes -> array. **Not ``_decode_frame``**, deliberately.
+
+        That one is ``<i2`` and takes its shape from the STEM imaging area.
+        Both are wrong here, and both fail quietly:
+
+        * **dtype.** Measured 2026-08-31: ``DataBits: 16`` and counts cannot be
+          negative, so the camera is **unsigned**. A beam-off frame cannot tell
+          ``<i2`` from ``<u2`` — its max was 598 — but a saturating direct beam
+          exceeds 32767 and wraps *negative* under ``<i2``. The dark frame that
+          would pass this test is exactly the one that proves nothing.
+        * **shape.** The camera has its own sensor (5688x3336 on the F200) and
+          its own binning, and reports the read-out size in
+          ``OutputImageInformation.ImageSize`` — 2048x2048, a centred crop. The
+          STEM imaging area describes a different detector entirely.
+        """
+        import numpy as np
+
+        # Reported in band rather than raised, so it is caught before numpy
+        # sees it — a dict reaching frombuffer raises a TypeError naming
+        # nothing relevant. Same trap as _decode_frame's.
+        if isinstance(raw, dict):
+            raise RuntimeError(
+                "the camera returned a status instead of image data: %r. The "
+                "most likely cause is that livestart() did not take, or the "
+                "camera is not inserted." % (raw.get("status", raw),)
+            )
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise RuntimeError(
+                "snapshot_rawdata returned %s, expected bytes: %r"
+                % (type(raw).__name__, raw)
+            )
+
+        expected = int(width) * int(height) * 2
+        if len(raw) != expected:
+            raise RuntimeError(
+                "camera returned %d bytes; %dx%d at 16 bits is %d. Refusing to "
+                "reshape rather than archive a frame whose geometry is not the "
+                "one the detector reported."
+                % (len(raw), width, height, expected)
+            )
+        return np.frombuffer(raw, dtype=np.dtype("<u2")).reshape(
+            (int(height), int(width))
+        )
+
+    #: ``CalibrationCoefficients`` units that describe a reciprocal axis, and
+    #: their factor to 1/nm. Sits beside ``_EDS_ENERGY_UNITS``, which does the
+    #: same job for the energy axis.
+    #:
+    #: Whether FEMTUS carries a calibration for a frame acquired through
+    #: SightX is **unverified** — the worksheet demonstrably carries one for
+    #: EDS. So this is tried and allowed to find nothing; it never invents.
+    _RECIPROCAL_UNITS = {
+        "1/nanometer": 1.0,
+        "1/nm": 1.0,
+        "per nanometer": 1.0,
+        "1/angstrom": 10.0,
+        "1/a": 10.0,
+        "1/micrometer": 1e-3,
+    }
+
+    def _reciprocal_calibration(self, payload):
+        """A 1/nm-per-pixel scale from a FEMTUS entity, or ``None``.
+
+        Reuses ``_find_calibration``, which already walks structurally for
+        ``CalibrationCoefficients`` — written for the EDS energy axis and not
+        specific to it. Returns ``None`` rather than guessing: a reciprocal
+        axis nobody measured is worse than no axis, because it looks usable.
+        """
+        for path, coefficients in self._find_calibration(payload):
+            for entry in coefficients or ():
+                if not isinstance(entry, dict):
+                    continue
+                unit = str(entry.get("Unit", "")).strip().lower()
+                factor = self._RECIPROCAL_UNITS.get(unit)
+                if factor is None:
+                    continue
+                scale = entry.get("Scale")
+                if scale is None or float(scale) <= 0:
+                    continue
+                print("[INFO] ED reciprocal axis from %s: %r" % (path, entry))
+                return float(scale) * factor
+        return None
+
+    def acquire_ed(self, exposure_s, image_size=None, binning=None,
+                   camera_name=None):
+        """One diffraction pattern off the camera.
+
+        **Nothing is inserted or retracted here.** Sequencing modalities is a
+        workflow concern, and a focused diffraction spot on a bottom-mounted
+        CCD is a damage risk that belongs to the operator at the console. The
+        HAADF-in-the-beam check is the client's, for the same reason.
+
+        Returns the frame plus the inputs a later calibration needs, and the
+        **read-back** exposure rather than the requested one — see below.
+        """
+        det, name = self._ed_camera(camera_name)
+        print("[INFO] ED camera %r" % (name,))
+
+        with self._camera_live(det, name):
+            if binning is not None:
+                det.set_binningindex(int(binning))
+            if image_size is not None:
+                det.set_imaging_area(Width=int(image_size), Height=int(image_size))
+
+            # **THE SETTER'S REPLY IS NOT THE VALUE.** Measured 2026-08-31:
+            # set_exposuretime_value(200000.0) returns {'ExposureTimeValue': 12}
+            # where 12 is the *index*. Under the same key name, the getter's
+            # ExposureTimeValue is microseconds. Believing the reply would
+            # archive 12 us for a 206,656 us exposure — a 17,000x error in a
+            # field that is present, correctly typed and plausible.
+            #
+            # And exposure is quantised: 1740 rungs of ~17.221 ms, so 200 ms
+            # became 206.656 ms and 100 ms became 103.328 ms, both +3.3%. The
+            # request is not a record of the experiment. Only the read-back is.
+            requested_us = float(exposure_s) * 1e6
+            det.set_exposuretime_value(requested_us)
+
+            settings = det.get_detectorsetting() or {}
+            actual_us = settings.get("ExposureTimeValue")
+            if actual_us is None:
+                raise RuntimeError(
+                    "ExposureTimeValue absent from get_detectorsetting(): %r. "
+                    "Without the read-back the archive could only claim the "
+                    "requested exposure, which this camera does not honour."
+                    % (settings,)
+                )
+            if abs(float(actual_us) - requested_us) > 0.01 * requested_us:
+                print(
+                    "[INFO] exposure quantised: asked %.0f us, got %.0f us "
+                    "(index %r). The read-back is what is archived."
+                    % (requested_us, float(actual_us),
+                       settings.get("ExposureTimeIndex"))
+                )
+
+            output = settings.get("OutputImageInformation") or {}
+            size = output.get("ImageSize") or {}
+            width, height = size.get("Width"), size.get("Height")
+            if not width or not height:
+                raise RuntimeError(
+                    "OutputImageInformation.ImageSize absent from "
+                    "get_detectorsetting(): %r. The frame cannot be reshaped "
+                    "from the STEM imaging area — that is a different detector."
+                    % (settings,)
+                )
+
+            raw = det.snapshot_rawdata()
+
+        image = self._decode_camera_frame(raw, width, height)
+
+        # Sensor pixel pitch, real space on the detector. NOT a reciprocal
+        # quantity, and recorded as an input to a calibration rather than as
+        # one. PixelsPerMeter is the same field name that read as a specimen
+        # scale on the MDP and was wrong by the raster width, so it is reported
+        # under its own name and never silently promoted.
+        ppm = (output.get("PixelsPerMeter") or {}).get("Horizontal")
+        sensor_pitch_m = 1.0 / float(ppm) if ppm else None
+
+        # **Read back, not the request.** Binning doubles the effective pixel
+        # pitch and therefore doubles the reciprocal scale, so a calibration
+        # measured at one binning is wrong at another. The request cannot stand
+        # in for it: a pattern taken with binning=None inherits whatever the
+        # camera was left on, which is exactly the case an operator changing it
+        # in the GUI produces.
+        #
+        # It was here all along -- `get_detectorsetting()` returns BinningSize
+        # and BinningIndex, and this function already fetched the whole dict for
+        # ExposureTimeValue. Same lesson as the exposure ladder, where the
+        # setter's reply was the index and only the read-back was the value.
+        binning = self._binning_of(settings)
+
+        return {
+            "image": image,
+            "exposure_s": float(actual_us) / 1e6,
+            "sensor_pitch_m": sensor_pitch_m,
+            "binning": binning,
+            "camera_length_m": self._nominal_camera_length_m(),
+            "high_tension_v": self._read_or_none(self._ht.GetHtValue),
+            "pixel_to_inv_nm": None,
+            "calibration_source": None,
+            "camera_name": name,
+            "detector_settings": settings,
+        }
+
+    @staticmethod
+    def _binning_of(settings):
+        """``(width, height)`` from a detector setting, or ``None``.
+
+        ``BinningSize`` is the pair; ``BinningIndex`` is an index into a list
+        this cannot see, so it is not a substitute. ``None`` when the camera
+        reports neither, and that is carried through as "unknown" rather than
+        defaulted to 1x1 -- a calibration silently matched against an assumed
+        binning is the failure this whole field exists to prevent.
+        """
+        size = (settings or {}).get("BinningSize") or {}
+        width, height = size.get("Width"), size.get("Height")
+        if not width or not height:
+            return None
+        return (int(width), int(height))
+
+    @staticmethod
+    def _read_or_none(getter):
+        try:
+            return float(getter())
+        except Exception:
+            return None
+
+    def _nominal_camera_length_m(self):
+        """Camera length in metres, **nominal**, or ``None``.
+
+        In DIFF mode ``GetMagValue`` returns the camera length rather than a
+        magnification — measured 2026-08-31: mode ``[4, 'DIFF']`` with
+        ``[1500, 'mm', '1500 mm']``. In STEM it is ``GetStemCamValue``. The
+        mode is what makes the number interpretable, so it is what selects the
+        accessor rather than trying both and taking whichever answers.
+
+        **Nominal, and labelled so.** The true camera length differs from the
+        displayed one until somebody calibrates against a standard, which is
+        why nothing here derives a reciprocal axis from it.
+        """
+        try:
+            mode = self._eos.GetFunctionMode()
+        except Exception:
+            return None
+        name = str(mode[1]).upper() if isinstance(mode, (list, tuple)) and len(mode) > 1 else ""
+        getter = self._eos.GetMagValue if "DIFF" in name else self._eos.GetStemCamValue
+        try:
+            value = getter()
+        except Exception:
+            return None
+        if not isinstance(value, (list, tuple)) or not value:
+            return None
+        unit = str(value[1]).strip().lower() if len(value) > 1 else ""
+        if unit != "mm":
+            # Not a length, so this is a magnification and the mode was read
+            # wrong. Better absent than a magnification archived as metres.
+            return None
+        return float(value[0]) / 1000.0
 
     def acquire_eds(self, beam_fraction, dwell_s, dispersion_index=None,
                     spot_size=None, survey_shape=(512, 512), survey_dwell_us=7.0,
@@ -3150,6 +3542,19 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("dwell_time_raw"),
         )
         return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_ed":
+        # A dict rather than a tuple, unlike the other acquisitions. ED carries
+        # the inputs a later calibration needs — sensor pitch, nominal camera
+        # length, high tension — and a positional tuple that has to grow every
+        # time one is added is how a client and a server start disagreeing
+        # about which slot means what.
+        data = microscope.acquire_ed(
+            msg["exposure_s"],
+            msg.get("image_size"),
+            msg.get("binning"),
+            msg.get("camera_name"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
     elif instruction == "start_live_scan":
         microscope.start_live_scan(
             msg["dwell_us"], msg["shape"], msg.get("offset", (0.0, 0.0))
@@ -3165,7 +3570,7 @@ def _dispatch(microscope, msg, lock=None):
         }
 
 
-def main(model, port=7002, offline=False, bind="*"):
+def main(model, port=7002, offline=False, bind="*", ed_camera=None):
     """Serve one instrument.
 
     ``bind`` is the interface to listen on. It defaults to ``*`` (every
@@ -3181,7 +3586,7 @@ def main(model, port=7002, offline=False, bind="*"):
             "unknown --model %r; declared models: %s" % (model, ", ".join(_MODELS))
         )
 
-    microscope = JEOLControl(model, offline=offline)
+    microscope = JEOLControl(model, offline=offline, ed_camera=ed_camera)
 
     # Clear a stranded MDP before serving anything. If a previous run exited
     # without releasing it, the scan still belongs to the MDP and the first
@@ -3268,5 +3673,23 @@ if __name__ == "__main__":
         action="store_true",
         help="use PyJEM.offline stubs instead of the instrument",
     )
+    parser.add_argument(
+        "--ed-camera",
+        default=None,
+        help=(
+            "the diffraction camera's name on THIS instrument, as the Detector "
+            "Service GUI lists its kinds (e.g. TVCAM_B). Per-installation, not "
+            "per model, which is why it is declared here rather than held as a "
+            "constant in the client. get_attached_detector() cannot be used to "
+            "discover it: that call returns ADF1 scan detectors and never "
+            "lists a camera."
+        ),
+    )
     args = parser.parse_args()
-    main(args.model, port=args.port, offline=args.offline, bind=args.bind)
+    main(
+        args.model,
+        port=args.port,
+        offline=args.offline,
+        bind=args.bind,
+        ed_camera=args.ed_camera,
+    )

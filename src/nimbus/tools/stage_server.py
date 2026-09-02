@@ -100,7 +100,7 @@ python -c "import nimbus.servers.jeol.server; print('server module ok')" || (
 
 echo.
 echo --- starting server (add --offline to rehearse with the beam off) ---
-python -m nimbus.servers.jeol.server --model {model} --port {port} %*
+python -m nimbus.servers.jeol.server --model {model} --port {port}{ed_camera} %*
 pause
 """
 
@@ -134,6 +134,24 @@ so closing it leaves the machine exactly as it was.
 """
 
 
+def _ed_camera_flag(camera: str | None) -> str:
+    """The ``--ed-camera`` fragment baked into the launcher, or nothing.
+
+    **Declared once at staging rather than typed at every start.** The camera's
+    name is per-installation — the Detector Service GUI names the kinds, and
+    ``get_attached_detector()`` cannot list a camera to discover it — so
+    somebody has to say it. Making that somebody the person who builds the
+    bundle, once, is better than making it the operator every morning, because
+    the one who forgets gets a server that falls back to a guess.
+
+    ``%*`` still follows it in the launcher, so a one-off override on the
+    command line wins: later arguments beat earlier ones in argparse.
+    """
+    if not camera:
+        return ""
+    return f" --ed-camera {camera}"
+
+
 def stage(
     dest: Path,
     *,
@@ -141,6 +159,7 @@ def stage(
     port: int = 7002,
     env: str = "vjem312",
     root: str = r"D:\nimbus",
+    ed_camera: str | None = None,
 ) -> list[Path]:
     """Write the bundle under ``dest/nimbus``. Returns the files written."""
     package_root = Path(__file__).resolve().parent.parent
@@ -178,7 +197,10 @@ def stage(
 
     launcher = bundle / LAUNCHER_NAME
     launcher.write_text(
-        LAUNCHER_TEMPLATE.format(env=env, root=root, model=model, port=port),
+        LAUNCHER_TEMPLATE.format(
+            env=env, root=root, model=model, port=port,
+            ed_camera=_ed_camera_flag(ed_camera),
+        ),
         encoding="utf-8",
         newline="\r\n",
     )
@@ -203,6 +225,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=7002)
     parser.add_argument("--env", default="vjem312", help="conda env holding PyJEM")
     parser.add_argument(
+        "--ed-camera",
+        default=None,
+        help=(
+            "the diffraction camera's name on THIS instrument (TVCAM_B on the "
+            "F200), baked into the launcher so it need not be typed at every "
+            "start. Per-installation: the Detector Service GUI names the kinds "
+            "and no PyJEM call can enumerate them. Omit it and the server falls "
+            "back to a candidate and warns."
+        ),
+    )
+    parser.add_argument(
         "--root",
         default=r"D:\nimbus",
         help="where the bundle will live ON THE MICROSCOPE PC",
@@ -215,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         env=args.env,
         root=args.root,
+        ed_camera=args.ed_camera,
     )
     bundle = Path(args.dest).expanduser() / "nimbus"
     print(f"staged {len(written)} files in {bundle}")

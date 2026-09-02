@@ -312,7 +312,46 @@ def build_nxem_tree(
 
     if diffraction is not None:
         pattern = event.group("diffraction", "NXimage")
-        pattern.children["image_2d"] = _image_2d(diffraction)
+        pattern.children["image_2d"] = _image_2d(
+            diffraction, signal_name="diffracted intensity"
+        )
+        # WHAT THE PATTERN WAS TAKEN UNDER, and the reason it is not optional.
+        #
+        # ``pixel_to_inv_nm`` is None on JEOL: the instrument reports no
+        # reciprocal calibration and nimbus refuses to derive one from a nominal
+        # camera length. ``DiffractionFrame`` justifies that by promising the
+        # inputs are recorded, "so a calibration measured later applies to
+        # archives taken today" -- and until this existed that promise was false
+        # in the archive. The frame carried them; packaging wrote only the image.
+        # A pattern with no camera length can never be calibrated afterwards by
+        # anyone, which turns an honest missing axis into a permanent one.
+        #
+        # Per event, not per entry: camera length is a lens setting an operator
+        # can change between patterns in one run.
+        #
+        # Units are in the field names, as ``beam_position`` above does with
+        # ``row_pixel``. A bare number is the defect this package spends most of
+        # its comments on.
+        conditions = {
+            "camera_length_m": getattr(diffraction, "camera_length_m", None),
+            "sensor_pitch_m": getattr(diffraction, "sensor_pitch_m", None),
+            "high_tension_v": getattr(diffraction, "high_tension_v", None),
+            "exposure_s": getattr(diffraction, "exposure_s", None),
+            "camera_name": getattr(diffraction, "camera_name", None),
+            # Says how the axis was arrived at, or that it was not. A reader
+            # must be able to tell a measured axis from a derived one without
+            # knowing which vendor wrote the file.
+            "calibration_source": getattr(diffraction, "calibration_source", None),
+        }
+        binning = getattr(diffraction, "binning", None)
+        if binning:
+            # As a string, because it is a pair and a reader should not have to
+            # know whether the first number is width or height.
+            conditions["binning"] = f"{int(binning[0])}x{int(binning[1])}"
+
+        conditions = {k: v for k, v in conditions.items() if v is not None}
+        if conditions:
+            pattern.children["acquisition"] = collection(**conditions)
 
     if eds_spectrum is not None:
         spectrum = event.group("spectrum", "NXspectrum")
@@ -385,26 +424,50 @@ def build_nxem_tree(
     return root
 
 
-def _image_2d(frame: Any) -> Group:
-    """An NXdata for a 2D image.
+def _image_2d(frame: Any, *, signal_name: str = "HAADF intensity") -> Group:
+    """An NXdata for a 2D image, real-space or reciprocal.
 
     The signal is named ``real`` because the validator asks for it by that
     name — a hand-built NXdata calling it ``intensity`` draws
-    "The required field .../image_2d/real hasn't been supplied".
+    "The required field .../image_2d/real hasn't been supplied". That is the
+    NeXus field name and says nothing about real *space*; a diffraction pattern
+    uses it too.
+
+    **Two calibrations, and a frame carries at most one.** A HAADF frame has
+    ``pixel_size_m`` and its axes are lengths; a diffraction pattern has
+    ``pixel_to_inv_nm`` and its axes are spatial frequencies. Writing a
+    reciprocal axis in metres — which is what this function did before
+    diffraction was handled, since it only ever looked for ``pixel_size_m`` —
+    produced a pattern with bare index axes labelled "HAADF intensity". It
+    validated, and it was wrong in two ways at once.
     """
     image = np.asarray(getattr(frame, "image", frame))
     rows, cols = image.shape[:2]
 
-    # No pixel size means no spatial axis, exactly as _energy_axis does below
-    # for an uncalibrated spectrum: bare indices and no units, rather than a
-    # fabricated scale that looks usable.
-    #
-    # This is not hypothetical. A survey rastered by the MDP scan controller
-    # has no measured pixel calibration — the MDP's is a separate quantity from
-    # the TEM raster's — and the previous default of 1.0 would have labelled
-    # those axes as **one-metre pixels** while the file still validated.
-    pixel_size = getattr(frame, "pixel_size_m", None)
-    if pixel_size is None:
+    # Reciprocal first: a DiffractionFrame has no pixel_size_m at all, so the
+    # order only matters for a hypothetical frame carrying both, where the
+    # explicit reciprocal calibration is the more specific claim.
+    scale = getattr(frame, "pixel_to_inv_nm", None)
+    unit = "1/nm"
+    axis_long = ("row spatial frequency", "column spatial frequency")
+    if scale is None:
+        # No pixel size means no spatial axis, exactly as _energy_axis does
+        # below for an uncalibrated spectrum: bare indices and no units, rather
+        # than a fabricated scale that looks usable.
+        #
+        # This is not hypothetical. A survey rastered by the MDP scan
+        # controller has no measured pixel calibration — the MDP's is a
+        # separate quantity from the TEM raster's — and the previous default of
+        # 1.0 would have labelled those axes as **one-metre pixels** while the
+        # file still validated. On JEOL a diffraction pattern lands here too:
+        # the reciprocal calibration is not measurable on that instrument yet,
+        # and an axis derived from a nominal camera length would be plausible
+        # and wrong. See ``microscopes.types.DiffractionFrame``.
+        scale = getattr(frame, "pixel_size_m", None)
+        unit = "m"
+        axis_long = ("row position", "column position")
+
+    if scale is None:
         return nxdata(
             "real",
             image,
@@ -414,25 +477,25 @@ def _image_2d(frame: Any) -> Group:
             },
             axis_units=None,
             long_names={
-                "real": "HAADF intensity",
+                "real": signal_name,
                 "axis_j": "row index (uncalibrated)",
                 "axis_i": "column index (uncalibrated)",
             },
         )
 
-    pixel_size = float(pixel_size)
+    scale = float(scale)
     return nxdata(
         "real",
         image,
         {
-            "axis_j": np.arange(rows, dtype=float) * pixel_size,
-            "axis_i": np.arange(cols, dtype=float) * pixel_size,
+            "axis_j": np.arange(rows, dtype=float) * scale,
+            "axis_i": np.arange(cols, dtype=float) * scale,
         },
-        axis_units="m",
+        axis_units=unit,
         long_names={
-            "real": "HAADF intensity",
-            "axis_j": "row position",
-            "axis_i": "column position",
+            "real": signal_name,
+            "axis_j": axis_long[0],
+            "axis_i": axis_long[1],
         },
     )
 

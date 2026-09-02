@@ -47,7 +47,12 @@ class MockMicroscope:
     FOCUS_SIGMA: float = 2e-7
     NOISE_LEVEL: float = 0.01
 
-    def __init__(self, rng: np.random.Generator | None = None):
+    def __init__(
+        self,
+        rng: np.random.Generator | None = None,
+        *,
+        ed_calibrated: bool = True,
+    ):
         self._stage = StagePosition(0.0, 0.0, 0.0, 0.0, 0.0)
         self._defocus = 5e-7
         self._mag = 10_000.0
@@ -55,6 +60,11 @@ class MockMicroscope:
         self._blanked = False
         self._rng = rng or np.random.default_rng(0)
         self.calls: list[tuple[str, dict]] = []
+        #: Whether ``acquire_ed`` returns a reciprocal calibration. ``True``
+        #: mimics TFS, which reads one from TIA; ``False`` mimics JEOL, where
+        #: nothing measures it and the frame carries the inputs instead.
+        #: Default ``True`` keeps every existing test's expectations.
+        self.ed_calibrated = ed_calibrated
 
     def _record(self, name: str, **kwargs):
         self.calls.append((name, kwargs))
@@ -282,7 +292,28 @@ class MockMicroscope:
         sizes = {0: 2048, 1: 1024, 2: 512, 3: 256}
         n = sizes.get(image_size, 512) // max(binning, 1)
         image = self._rng.poisson(10, size=(n, n)).astype(np.float32)
-        return DiffractionFrame(image=image, pixel_to_inv_nm=0.1, unit="1/nm")
+        if self.ed_calibrated:
+            return DiffractionFrame(
+                image=image,
+                pixel_to_inv_nm=0.1,
+                unit="1/nm",
+                calibration_source="vendor",
+                exposure_s=float(exposure),
+            )
+        # The JEOL shape: inputs recorded, reciprocal axis absent because
+        # nothing measured it. Both branches exist here so the archiving path
+        # is exercised for a calibrated *and* an uncalibrated pattern — the
+        # uncalibrated one is what the F200 produces today.
+        return DiffractionFrame(
+            image=image,
+            pixel_to_inv_nm=None,
+            unit=None,
+            sensor_pitch_m=4.6155e-6,
+            camera_length_m=1.5,
+            high_tension_v=200000.0,
+            exposure_s=float(exposure),
+            calibration_source=None,
+        )
 
     def get_rotation_center(self) -> dict[str, float]:
         self._record("get_rotation_center")

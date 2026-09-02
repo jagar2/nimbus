@@ -24,6 +24,12 @@ open energy-axis question is what lets this close first.
 This module is the arithmetic, kept free of any instrument so it can be tested
 against a synthetic field. The tool that drives a microscope is
 ``tools/verify_targeting.py``.
+
+**Why it sits here.** It answers a question about the *instrument* rather than
+about a specimen, so it is not an ``experiments`` module — its output is a
+verdict, not a dataset. And it is not in ``tools``, which holds only argument
+parsing and the microscope connection, because the arithmetic below must stay
+testable with no instrument attached.
 """
 
 from __future__ import annotations
