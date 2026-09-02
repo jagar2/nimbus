@@ -508,3 +508,157 @@ def test_the_model_reaches_the_archive_end_to_end():
     snapshot = acquisition_snapshot(MockMicroscope(), sample_id="fkf-test-20260817-01")
     assert snapshot["instrument_model"] == "mock"
     assert snapshot["vendor"] == "tfs"
+
+
+# --- what people actually type --------------------------------------------
+#
+# "I can imagine people naming AuTeTorpedos or Au_Te_Torpedos." Both were
+# refused, and one of them exposed a real inconsistency: `nimbus materials add
+# au_te` succeeded and wrote the token to the vocabulary file, while
+# `lbl-au_te-...` was refused — the material list could register a token no
+# sample id could ever use.
+
+
+def test_underscores_are_allowed_in_a_material(tmp_path, monkeypatch):
+    """The materials CLI already accepted them, so refusing them here made the
+    two layers disagree about the same string."""
+    from nimbus.metadata.conventions import reload_materials, validate_sample_id
+    from nimbus.tools.materials import main
+
+    monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
+    assert main(["add", "au_te"]) == 0
+    reload_materials()
+
+    validate_sample_id("lbl-au_te-20260902-01")  # must not raise
+
+
+def test_a_hyphen_is_still_refused_in_a_material(tmp_path, monkeypatch):
+    """It is the field separator; allowing it would make the id ambiguous."""
+    from nimbus.tools.materials import main
+
+    monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
+    assert main(["add", "au-te"]) == 1
+
+
+def test_capitals_are_normalised_not_refused(tmp_path, monkeypatch):
+    from nimbus.metadata.conventions import canonical_sample_id, reload_materials
+    from nimbus.tools.materials import main
+
+    monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
+    main(["add", "autetorpedos", "au_te"])
+    reload_materials()
+
+    assert (canonical_sample_id("lbl-AuTeTorpedos-20260902-01")
+            == "lbl-autetorpedos-20260902-01")
+    assert (canonical_sample_id("lbl-Au_Te-20260902-01")
+            == "lbl-au_te-20260902-01")
+
+
+def test_the_canonical_form_is_idempotent(tmp_path, monkeypatch):
+    """Normalising twice must not differ from normalising once, or an id that
+    round-trips through the archive could drift."""
+    from nimbus.metadata.conventions import canonical_sample_id, reload_materials
+    from nimbus.tools.materials import main
+
+    monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
+    main(["add", "autetorpedos"])
+    reload_materials()
+
+    once = canonical_sample_id("lbl-AuTeTorpedos-20260902-01")
+    assert canonical_sample_id(once) == once
+
+
+def test_validate_still_refuses_a_non_canonical_id(tmp_path, monkeypatch):
+    """Deeper layers keep the strict check. A capital that slipped past an
+    entry point is caught rather than quietly creating a second identity."""
+    import pytest
+
+    from nimbus.metadata.conventions import reload_materials, validate_sample_id
+    from nimbus.tools.materials import main
+
+    monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
+    main(["add", "autetorpedos"])
+    reload_materials()
+
+    with pytest.raises(ValueError):
+        validate_sample_id("lbl-AuTeTorpedos-20260902-01")
+
+
+def test_every_experiment_normalises_its_sample_id():
+    """A new experiment that called validate_sample_id instead would accept a
+    capitalised id at the boundary and then fail deeper, or worse, create a
+    second run directory for one specimen."""
+    import pathlib
+
+    import nimbus.experiments as experiments
+
+    root = pathlib.Path(experiments.__file__).parent
+    offenders = []
+    for path in root.rglob("*.py"):
+        source = path.read_text()
+        if "sample_id: str" not in source and "sample_id=" not in source:
+            continue
+        if "validate_sample_id(sample_id)" in source:
+            offenders.append(path.name)
+    assert not offenders, (
+        f"{offenders} validate the sample id without normalising it; call "
+        "canonical_sample_id at the entry point and pass the result down"
+    )
+
+
+def test_anything_materials_add_accepts_works_in_an_acquisition(tmp_path, monkeypatch):
+    """The invariant, stated by the operator: "anything that can be added to
+    the material list shouldn't throw an error during acquisition."
+
+    The vocabulary is the gate. A refusal at `nimbus materials add` costs a
+    moment at a keyboard; the same refusal at the instrument costs a session —
+    and `au_te` did exactly that, registering successfully and then failing.
+
+    Checked as a property over both outcomes rather than a fixed list, so a
+    future loosening of one rule and not the other is caught.
+    """
+    from nimbus.metadata.conventions import reload_materials, validate_sample_id
+    from nimbus.tools.materials import main
+
+    candidates = [
+        "au", "tio2", "au_te", "au_te_torpedos", "a1", "x_1",   # expected to pass
+        "au-te", "au te", "Au", "AuTe", "au.te", "", "au/te",    # expected to fail
+    ]
+
+    monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
+    for token in candidates:
+        accepted = main(["add", token]) == 0
+        reload_materials()
+
+        # `materials add` lower-cases and says so, so compare against the token
+        # it would actually have written.
+        stored = token.strip().lower()
+        try:
+            validate_sample_id(f"lbl-{stored}-20260902-01")
+            usable = True
+        except ValueError:
+            usable = False
+
+        assert accepted == usable, (
+            f"{token!r}: materials add {'accepted' if accepted else 'refused'} it "
+            f"but a sample id {'accepts' if usable else 'refuses'} it. The "
+            "vocabulary and the archive must agree about the same string."
+        )
+
+
+def test_the_material_rule_has_exactly_one_definition():
+    """`_check_token` used to rebuild the rule as "catalog identifier, minus
+    hyphens". That is a second expression, and it drifted."""
+    import pathlib
+
+    import nimbus.tools.materials as materials_module
+    from nimbus.metadata.conventions import MATERIAL_TOKEN, _SAMPLE_ID_RE
+
+    assert MATERIAL_TOKEN in _SAMPLE_ID_RE.pattern, (
+        "the sample id no longer builds its material group from MATERIAL_TOKEN"
+    )
+    source = pathlib.Path(materials_module.__file__).read_text()
+    assert "MATERIAL_TOKEN_RE" in source
+    assert "_CATALOG_IDENTIFIER_RE" not in source, (
+        "materials validation must not reconstruct the rule from a different one"
+    )

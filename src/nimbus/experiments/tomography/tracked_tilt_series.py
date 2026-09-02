@@ -33,7 +33,7 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from ...metadata.conventions import validate_sample_id
+from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import (
@@ -237,7 +237,10 @@ def run_tracked_tilt_series(
     """
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
-    validate_sample_id(sample_id)
+    # Normalised here, at the boundary, so everything downstream -- the run
+    # directory, the catalog identifier, the archive -- sees one identity.
+    # `AuTeTorpedos` and `autetorpedos` would otherwise be two specimens.
+    sample_id = canonical_sample_id(sample_id)
 
     _require(microscope, use_live_scan, autofocus)
     align_dwell = float(align_dwell) if align_dwell is not None else float(dwell)

@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from ...metadata.conventions import validate_sample_id
+from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
 from ...microscopes.capabilities import (
@@ -103,7 +103,10 @@ def run_point_eds(
     """
     # Fail before the instrument is touched: a malformed join key found
     # after an hour-long acquisition is an hour wasted.
-    validate_sample_id(sample_id)
+    # Normalised here, at the boundary, so everything downstream -- the run
+    # directory, the catalog identifier, the archive -- sees one identity.
+    # `AuTeTorpedos` and `autetorpedos` would otherwise be two specimens.
+    sample_id = canonical_sample_id(sample_id)
 
     # Resolved FROM THE INSTRUMENT, not from a constant here. Passing None
     # down would let each client apply its own default, but then the archive
