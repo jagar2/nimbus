@@ -241,16 +241,17 @@ The reference deployment is a **control PC** bridging an air-gapped microscope
 PC to the institute network:
 
 ```
-  JEOL PC  (Windows)                       control PC  (Linux)
+  microscope PC  (Windows)                 control PC  (Linux)
   ┌────────────────────────┐               ┌─────────────────────────────┐
-  │ PyJEM, TEM Center      │               │ nimbus (full install)       │
-  │ FEMTUS  :49326         │   private     │ experiments, NXem, catalog  │
-  │                        │   ethernet    │                             │
-  │ server.py + runlock.py │◄──────────────┤ NIC 1  static, no gateway   │
-  │ pyzmq, numpy           │   :7002       │                             │
-  │                        │               │ NIC 2 ──► institute network │
-  │ NO route to the        │               │          Kadi, MinIO        │
-  │ institute network      │               └─────────────────────────────┘
+  │ vendor stack:          │               │ nimbus (full install)       │
+  │   JEOL   PyJEM, FEMTUS │   private     │ experiments, NXem, catalog  │
+  │   TFS    TIA via COM   │   ethernet    │                             │
+  │                        │◄──────────────┤ NIC 1  static, no gateway   │
+  │ server.py + runlock.py │  :7002 JEOL   │                             │
+  │ pyzmq, numpy           │  :7001 TFS    │ NIC 2 ──► institute network │
+  │                        │               │          Kadi, MinIO        │
+  │ NO route to the        │               └─────────────────────────────┘
+  │ institute network      │
   └────────────────────────┘
 ```
 
@@ -261,15 +262,40 @@ Only the control PC needs a full nimbus install.
 
 #### Installing on the microscope PC
 
-Nothing is installed there — not nimbus, not into the conda environment. The
-server travels as files and runs off `PYTHONPATH`, so the machine is left
-exactly as it was and there is nothing to roll back.
+Nothing is installed there — not nimbus, and nothing into the vendor's Python.
+The server travels as files and runs off `PYTHONPATH`, so the machine is left
+exactly as it was and there is nothing to roll back. That matters more than it
+sounds: these are machines running an unpatched, vendor-supported stack that
+nobody is allowed to disturb.
+
+**The two instruments differ in six details and nothing else.** `stage-server`
+knows them; you declare the machine.
+
+| | JEOL (JEM-F200) | TFS (Themis) |
+|---|---|---|
+| vendor stack | PyJEM, FEMTUS | TIA over COM (`comtypes`) |
+| Python | Miniconda env | portable **WinPython** |
+| launcher checks | `zmq`, `PyJEM` | `zmq`, `comtypes` |
+| launcher | `start-jeol-server.cmd` | `start-themis-server.cmd` |
+| port | 7002 | 7001 |
+| `--model` | required | not accepted |
 
 **1. Build the bundle** (on any machine with nimbus):
 
 ```bash
-nimbus stage-server --dest /media/usb --model f200
+# JEOL: Miniconda environment holding PyJEM
+nimbus stage-server --dest /media/usb --model f200 --ed-camera TVCAM_B
+
+# TFS: portable WinPython, no conda anywhere on that machine
+nimbus stage-server --dest /media/usb --vendor tfs \
+  --python-dir 'C:\WPy64-3890\python-3.8.9.amd64'
 ```
+
+`--python-dir` puts that interpreter first on `PATH` for the launcher's window
+instead of activating conda. Omit it and the launcher assumes you are already
+in the WinPython Command Prompt. `--ed-camera` is JEOL-only: the Detector
+Service names the diffraction camera per installation and no PyJEM call can
+enumerate it, while TFS declares its camera as a class constant.
 
 It copies from the **installed package**, so the bundle can never be older than
 the code. A checked-in `deploy/` copy would be a second source of truth and go
@@ -283,20 +309,25 @@ nimbus/
 │       ├── __init__.py
 │       ├── servers/
 │       │   ├── __init__.py
-│       │   ├── runlock.py             <- stdlib only
-│       │   ├── lutscan.py             <- beam positions for the MDP scan
-│       │   └── jeol/
-│       │       ├── __init__.py
-│       │       └── server.py          <- the instrument shim
-├── start-jeol-server.cmd
+│       │   ├── runlock.py             <- stdlib only, both vendors
+│       │   ├── lutscan.py             <- JEOL only: MDP scan positions
+│       │   ├── jeol/server.py         <- with --vendor jeol
+│       │   └── tfs/themis_server.py   <- with --vendor tfs
+├── start-<instrument>-server.cmd
 └── README.txt
 ```
 
-Six Python files; three are code and three are package markers that import
-nothing. `server.py`'s internal imports are checked against `SERVER_FILES`, so
-an import and the bundle cannot drift apart — importing something unstaged
-breaks the deployment, and staging a file for nothing is dead weight nobody
-removes.
+A handful of Python files; the rest are package markers that import nothing.
+**Each server imports exactly one internal module** (`servers.runlock`), which
+is what makes a copied bundle work at all — and a test asserts it stays that
+way, because a second internal import would break the deployment silently.
+`lutscan` travels with JEOL only: it carries MDP beam positions and the TFS
+server has no MDP.
+
+A test also parses every staged file at **Python 3.8**, the oldest interpreter
+on either microscope PC. `requires-python = ">=3.10"` governs the pip install
+and never applies to a bundle, so nothing else would catch a `match` statement
+until it failed on the instrument.
 
 **Copying a single file is enough when only that file changed.** `server.py`
 alone is the common case, and the bundle is only needed when `SERVER_FILES`
@@ -304,43 +335,79 @@ gains a module or a machine is being set up from scratch. Either way, **restart
 the server afterwards** — Python will not pick up the new file otherwise, and
 that is the easy mistake here.
 
-**2. Fetch the pyzmq wheel** matching the microscope PC's interpreter. It has
-no internet, so download elsewhere and carry it:
+**2. Fetch the pyzmq wheel matching *that machine's* interpreter.** The
+microscope PC has no internet, so download elsewhere and carry it. **The ABI tag
+is the part people get wrong** — an `abi3` wheel built for 3.12 will not load on
+WinPython 3.8, and the failure is an import error with nothing pointing at the
+tag as the cause. Check first:
+
+```cmd
+python -c "import sys; print(sys.version)"
+```
 
 ```bash
+# JEOL PC, CPython 3.12 (abi3 is also correct: stable ABI, 3.12 and later)
 pip download pyzmq --only-binary=:all: \
   --implementation cp --python-version 312 --abi cp312 \
   --platform win_amd64 --dest ./wheels
+
+# Themis PC, WinPython WPy64-3890 — that is Python 3.8, so cp38
+pip download pyzmq --only-binary=:all: \
+  --implementation cp --python-version 38 --abi cp38 \
+  --platform win_amd64 --dest ./wheels
 ```
 
-For CPython 3.12 on 64-bit Windows you want `cp312` — an `abi3` wheel is also
-correct and is built against the stable ABI for 3.12 and later. pyzmq has no
-runtime dependencies on CPython, so this is a single file.
+pyzmq has no runtime dependencies on CPython, so it is a single file either way.
 
-**3. Copy the `nimbus` folder to `D:\nimbus`** and extract the wheel:
+**3. Copy the `nimbus` folder onto the microscope PC** and extract the wheel
+into its `deps`:
 
 ```cmd
+:: JEOL — inside the conda environment
 conda activate vjem312
 python -m zipfile -e D:\wheels\pyzmq-...-cp312-abi3-win_amd64.whl D:\nimbus\deps\
+
+:: TFS — WinPython, nothing to activate
+python -m zipfile -e D:\wheels\pyzmq-...-cp38-cp38-win_amd64.whl N:\...\nimbus\deps\
 ```
 
-**4. Start it from the Miniconda Prompt** — not plain `cmd.exe`, and not by
-double-clicking, since `conda activate` only works in a shell conda has
-initialised:
+**4. Start it from the right prompt** — not plain `cmd.exe`, and not by
+double-clicking, since an environment is only set up in a shell that
+initialised it:
 
 ```cmd
+:: JEOL, from the Miniconda Prompt. --offline rehearses against PyJEM's stubs
 D:\nimbus\start-jeol-server.cmd --offline
+
+:: TFS, from the WinPython Command Prompt. No stub mode: this talks to the scope
+N:\...\nimbus\start-themis-server.cmd
 ```
 
-The launcher activates the environment, sets `PYTHONPATH` for that window only,
-and runs three import checks — `zmq`, `PyJEM`, the server module — separately
-before starting anything. One traceback from the server could be any of the
-three, and each is fixed by a different person. Drop `--offline` once they pass.
+The launcher puts the right Python on `PATH`, sets `PYTHONPATH` for that window
+only, and runs three import checks — `zmq`, the vendor module (`PyJEM` or
+`comtypes`), then the server — **separately**, before starting anything. One
+traceback from the server could be any of the three and each is fixed by a
+different person.
+
+Nothing is installed and nothing on the machine is modified, so closing the
+window undoes everything.
+
+**If you have to skip the launcher**, set the path yourself — but use `-m`, not
+the file. Running `python themis_server.py` fails on its relative import of
+`runlock`:
+
+```cmd
+set PYTHONPATH=N:\...\nimbus\deps;N:\...\nimbus\server
+python -m nimbus.servers.tfs.themis_server --port 7001
+```
+
+`PYTHONPATH` points at the directory *containing* `nimbus\`, never at `nimbus\`
+itself.
 
 **Network.** An isolated segment has no DHCP and no DNS, so give both ends
 static addresses on the same subnet and use the **IP address**, not a name.
-Windows Firewall blocks inbound 7002 by default; add a rule scoped to the
-private adapter. Leave the private NIC without a default gateway so the
+Windows Firewall blocks the inbound port by default (7002 JEOL, 7001 TFS); add
+a rule scoped to the private adapter. Leave the private NIC without a default gateway so the
 control PC's default route stays on the institute side.
 
 **Do not enable IP forwarding on the control PC.** With forwarding off it is a
@@ -351,8 +418,13 @@ institute network — which is the entire reason for the arrangement.
 
 ```bash
 export NIMBUS_MICROSCOPE_HOST=<microscope PC address on the private link>
-nimbus check-link
+nimbus check-link --port 7002        # JEOL
+nimbus check-link --port 7001        # TFS
 ```
+
+**The port is the easiest thing to get wrong once two instruments are in play**,
+and the wrong one fails as a connection timeout — which reads exactly like the
+server being down.
 
 It walks resolve → TCP → RPC ping → identify → run lock → state sweep and
 stops at the first failure, naming which layer broke and who fixes it. Five
