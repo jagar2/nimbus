@@ -985,22 +985,47 @@ class JEOLMicroscopeBase:
             binning=None if binning is None else int(binning),
             camera_name=camera_name,
         )
+        image = data["image"]
+        camera = data.get("camera_name")
+
+        # The instrument reports no reciprocal calibration and this does not
+        # derive one. FEMTUS draws a scalebar but does not persist the number:
+        # measured 2026-09-02, its worksheet gives {Scale: 216663, Unit:
+        # Nanometer} in both MAG and DIFF — the sensor's pixels-per-metre, real
+        # space, identical in either mode. So the scale comes from the lab's own
+        # measurement against a standard, or it stays absent.
+        #
+        # Resolved on the client rather than the server because the calibration
+        # is site data: the file lives with the material list, on a machine
+        # nimbus is installed on, and the instrument PC has neither.
+        scale = data.get("pixel_to_inv_nm")
+        source = data.get("calibration_source")
+        if scale is None:
+            from ...metadata.ed_calibration import lookup
+
+            shape = getattr(image, "shape", None)
+            scale, source = lookup(
+                camera,
+                data.get("camera_length_m"),
+                sensor_pitch_m=data.get("sensor_pitch_m"),
+                image_shape=tuple(shape[:2]) if shape is not None else None,
+            )
+
         return DiffractionFrame(
-            image=data["image"],
-            # Absent on JEOL today; the server never invents one.
-            pixel_to_inv_nm=data.get("pixel_to_inv_nm"),
-            unit=None if data.get("pixel_to_inv_nm") is None else "1/nm",
+            image=image,
+            pixel_to_inv_nm=scale,
+            unit=None if scale is None else "1/nm",
             sensor_pitch_m=data.get("sensor_pitch_m"),
             camera_length_m=data.get("camera_length_m"),
             high_tension_v=data.get("high_tension_v"),
             # The read-back, never the request: this camera quantises exposure
             # to ~17.221 ms rungs, so asking for 200 ms yields 206.656 ms.
             exposure_s=data.get("exposure_s"),
-            calibration_source=data.get("calibration_source"),
+            calibration_source=source,
             # The server resolves the name — it is per-installation and only
             # the instrument PC knows it — and it travels with the pattern so
             # the archive records which camera took it.
-            camera_name=data.get("camera_name"),
+            camera_name=camera,
         )
 
     def _refuse_unsettable_ed(self, spot_size) -> None:
