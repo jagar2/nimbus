@@ -156,13 +156,21 @@ def run_eds_map(
     # `AuTeTorpedos` and `autetorpedos` would otherwise be two specimens.
     sample_id = canonical_sample_id(sample_id)
 
-    # Resolved FROM THE INSTRUMENT, not from a constant here. Passing None
-    # down would let each client apply its own default, but then the archive
-    # would record None where a number was used — and what was actually
-    # applied is the thing a reader needs. Asking the microscope keeps the
-    # vendor as the source and the record honest.
-    if dispersion_index is None:
-        dispersion_index = getattr(microscope, "DEFAULT_DISPERSION_INDEX", None)
+    # **dispersion_index stays None unless the caller chose one.** This used to
+    # resolve it from the client's DEFAULT_DISPERSION_INDEX so the archive would
+    # record a number rather than None -- but the number recorded was one nobody
+    # asked for, and applying it replaced the operator's detector setting. On
+    # 2026-09-02, 2 eV/ch selected in TIA became index 14 ("5 eV/ch, 10.0 us")
+    # and every peak landed at 2.5x its energy.
+    #
+    # The archive is no worse for it: dispersion_ev is READ BACK from the
+    # detector after the acquisition, so it records what was actually used
+    # whether or not anything was set. That is a better record than echoing a
+    # requested index, which is the distinction the exposure ladder taught.
+    #
+    # spot_size keeps resolving a default: it is saved and restored around the
+    # acquisition, so it does not outlive the run, and beam current is part of
+    # what makes an EDS dwell mean anything.
     if spot_size is None:
         spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
 

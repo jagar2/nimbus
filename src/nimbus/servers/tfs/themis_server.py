@@ -655,7 +655,25 @@ class TIAControl:
         self._acq_manager.SelectSetup("EDX Window")
         self._xray.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
         self._xray.DwellTime = float(eds_dwell)
-        self._xray.Dispersion = self._xray.DispersionNames[int(dispersion_number)]
+        # **Only when asked, and put back afterwards.**
+        #
+        # This used to run unconditionally with a default index, so an
+        # acquisition silently replaced whatever the operator had selected in
+        # TIA -- and never restored it, unlike SpotsizeIndex two lines above.
+        # Measured 2026-09-02: the operator set 2 eV/ch, index 14 was applied,
+        # and the archive honestly recorded 5 eV/ch for a spectrum nobody meant
+        # to take at 5. Every peak sits at 2.5x its energy and the spectrum
+        # still looks entirely plausible.
+        #
+        # The index selects a PAIR -- eV/ch and shaping time, e.g. [14] is
+        # "5 eV/ch, 10.0 us" -- so overriding it changed the detector's
+        # resolution and throughput as well as the axis.
+        prev_dispersion = None
+        if dispersion_number is not None:
+            prev_dispersion = self._xray.Dispersion
+            self._xray.Dispersion = self._xray.DispersionNames[
+                int(dispersion_number)
+            ]
         self._acq_manager.LinkSignal("EDX", self._pr1)
         self._acq_manager.Stop()
         if not self._acq_manager.CanStart:
@@ -668,8 +686,13 @@ class TIAControl:
             while self._acq_manager.IsAcquiring:
                 pass
         edx = np.array(self._pr1.Data.Array)
+        # Read back after the acquisition, so it describes what was collected
+        # rather than what was requested -- and read BEFORE the restore below,
+        # or it would report the setting we are handing back.
         dispersion = self._pr1.Calibration.Delta
         self._ill.SpotsizeIndex = prev_spotnumber
+        if prev_dispersion is not None:
+            self._xray.Dispersion = prev_dispersion
         # Release the EDX signal and clear the accumulated spectrum series so
         # TIA frees the temporary series file
         # (C:\ProgramData\FEI\TIA\Temporary Files\EDXSeries*.ser). Without this,
@@ -725,7 +748,25 @@ class TIAControl:
         self._acq_manager.SelectSetup("EDX Window")
         self._xray.AcquireMode = TIA_ACQUIRE_MODE_SINGLE
         self._xray.DwellTime = float(eds_dwell)
-        self._xray.Dispersion = self._xray.DispersionNames[int(dispersion_number)]
+        # **Only when asked, and put back afterwards.**
+        #
+        # This used to run unconditionally with a default index, so an
+        # acquisition silently replaced whatever the operator had selected in
+        # TIA -- and never restored it, unlike SpotsizeIndex two lines above.
+        # Measured 2026-09-02: the operator set 2 eV/ch, index 14 was applied,
+        # and the archive honestly recorded 5 eV/ch for a spectrum nobody meant
+        # to take at 5. Every peak sits at 2.5x its energy and the spectrum
+        # still looks entirely plausible.
+        #
+        # The index selects a PAIR -- eV/ch and shaping time, e.g. [14] is
+        # "5 eV/ch, 10.0 us" -- so overriding it changed the detector's
+        # resolution and throughput as well as the axis.
+        prev_dispersion = None
+        if dispersion_number is not None:
+            prev_dispersion = self._xray.Dispersion
+            self._xray.Dispersion = self._xray.DispersionNames[
+                int(dispersion_number)
+            ]
         self._acq_manager.LinkSignal("EDX", self._pr1)
         self._acq_manager.Stop()
         if not self._acq_manager.CanStart:
@@ -794,6 +835,8 @@ class TIAControl:
             cube[:] = raw
 
         self._ill.SpotsizeIndex = prev_spotnumber
+        if prev_dispersion is not None:
+            self._xray.Dispersion = prev_dispersion
         self._acq_manager.unlinkAllSignals()
         return cube, dispersion, haadf_image, calX, unit_name, beam_positions
 

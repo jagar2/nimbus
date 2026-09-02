@@ -336,8 +336,21 @@ class TFSMicroscopeBase:
         dispersion_index: int | None = None,
         spot_size: int | None = None,
     ) -> EDSSpectrum:
-        if dispersion_index is None:
-            dispersion_index = self.DEFAULT_DISPERSION_INDEX
+        # **``None`` means "leave the detector as the operator set it".**
+        #
+        # It used to mean ``DEFAULT_DISPERSION_INDEX``, so the one value that
+        # ought to defer to the instrument was the one that overrode it. On
+        # 2026-09-02 an operator selected 2 eV/ch in TIA, index 14 was applied,
+        # and every peak in the archive sits at 2.5x its energy.
+        #
+        # The index selects eV/ch AND shaping time together (index 14 is
+        # "5 eV/ch, 10.0 us"), so a default here silently chose the detector's
+        # resolution and throughput as well. Nobody can supply a sensible one
+        # for a specimen they have not seen.
+        #
+        # JEOL already behaved this way -- it refuses dispersion_index outright
+        # rather than applying a constant -- so this makes the two vendors
+        # agree as well as making TFS correct.
         if spot_size is None:
             spot_size = self.DEFAULT_STEM_SPOT_SIZE
         data = self._call(
@@ -406,8 +419,21 @@ class TFSMicroscopeBase:
             )
         if dwell_per_pixel is not None:
             eds_dwell = float(dwell_per_pixel)
-        if dispersion_index is None:
-            dispersion_index = self.DEFAULT_DISPERSION_INDEX
+        # **``None`` means "leave the detector as the operator set it".**
+        #
+        # It used to mean ``DEFAULT_DISPERSION_INDEX``, so the one value that
+        # ought to defer to the instrument was the one that overrode it. On
+        # 2026-09-02 an operator selected 2 eV/ch in TIA, index 14 was applied,
+        # and every peak in the archive sits at 2.5x its energy.
+        #
+        # The index selects eV/ch AND shaping time together (index 14 is
+        # "5 eV/ch, 10.0 us"), so a default here silently chose the detector's
+        # resolution and throughput as well. Nobody can supply a sensible one
+        # for a specimen they have not seen.
+        #
+        # JEOL already behaved this way -- it refuses dispersion_index outright
+        # rather than applying a constant -- so this makes the two vendors
+        # agree as well as making TFS correct.
         if spot_size is None:
             spot_size = self.DEFAULT_STEM_SPOT_SIZE
         data = self._call(

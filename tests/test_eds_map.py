@@ -108,7 +108,11 @@ def test_native_client_parses_wire_tuple_and_applies_rotation():
 
     def handler(msg):
         assert msg["scan_shape"] == (rows, cols)
-        assert msg["dispersion_number"] == _ThemisLike.DEFAULT_DISPERSION_INDEX
+        # None, not the client's DEFAULT_DISPERSION_INDEX: an unspecified
+        # dispersion leaves the detector as the operator set it. Substituting a
+        # constant here replaced 2 eV/ch with index 14 ("5 eV/ch, 10.0 us") on
+        # 2026-09-02 and put every peak at 2.5x its energy.
+        assert msg["dispersion_number"] is None
         return (fake_cube, 5.0, fake_haadf, 1e-9, "m", fake_beam)
 
     client = _ThemisLike(InProcessTransport({"eds_map": handler}))
@@ -631,3 +635,57 @@ def test_jeol_refuses_an_eds_setting_it_would_silently_drop():
         client.acquire_eds_with_survey(
             (0.0, 0.0), dwell=1.0, spot_size=7,
         )
+
+
+def test_an_unspecified_dispersion_leaves_the_detector_alone():
+    """Measured on the Themis 2026-09-02: the operator selected 2 eV/ch, nimbus
+    applied its DEFAULT_DISPERSION_INDEX of 14, and the archive honestly
+    recorded 5 eV/ch for a spectrum nobody meant to take at 5.
+
+    Worse than a wrong number in one file: the index was set and never
+    restored, unlike SpotsizeIndex, so it changed the instrument for whoever
+    used it next.
+
+    The index selects a PAIR — eV/ch and shaping time — so a default here also
+    chose the detector's resolution and throughput.
+    """
+    import numpy as np
+
+    from nimbus.microscopes.tfs.base import TFSMicroscopeBase
+
+    sent = {}
+
+    class _Fake(TFSMicroscopeBase):
+        DEFAULT_DISPERSION_INDEX = 14
+
+        def __init__(self):
+            pass
+
+        def _call(self, msg_type, **kw):
+            sent.update(kw)
+            return np.zeros(8), 2.0
+
+    _Fake().acquire_eds(beam_position=(0.0, 0.0), dwell=1.0)
+    assert sent["dispersion_number"] is None, (
+        "an unspecified dispersion must not become the client's constant"
+    )
+
+    sent.clear()
+    _Fake().acquire_eds(beam_position=(0.0, 0.0), dwell=1.0, dispersion_index=7)
+    assert sent["dispersion_number"] == 7, "an explicit index must still apply"
+
+
+def test_the_server_restores_any_dispersion_it_sets():
+    """SpotsizeIndex was saved and restored; Dispersion was set and left. So a
+    nimbus run changed the operator's TIA setting permanently."""
+    import pathlib
+
+    import nimbus.servers.tfs.themis_server as server
+
+    source = pathlib.Path(server.__file__).read_text()
+    sets = source.count("self._xray.Dispersion = self._xray.DispersionNames")
+    restores = source.count("self._xray.Dispersion = prev_dispersion")
+    assert sets == restores and sets > 0, (
+        f"{sets} route(s) set the dispersion but {restores} restore it; every "
+        "route that changes a shared instrument setting must put it back"
+    )
