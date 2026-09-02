@@ -141,11 +141,29 @@ def _run_point(
     # whether or not anything was set. That is a better record than echoing a
     # requested index, which is the distinction the exposure ladder taught.
     #
-    # spot_size keeps resolving a default: it is saved and restored around the
-    # acquisition, so it does not outlive the run, and beam current is part of
-    # what makes an EDS dwell mean anything.
-    if spot_size is None:
-        spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
+    # **spot_size stays None too, and this one had teeth.**
+    #
+    # It resolved DEFAULT_STEM_SPOT_SIZE and handed the result to BOTH
+    # modalities. TFS declares two: DEFAULT_STEM_SPOT_SIZE = 3 for imaging and
+    # spectroscopy, DEFAULT_ED_SPOT_SIZE = 9 for diffraction. So every
+    # diffraction acquisition ran at the STEM value and the ED one was
+    # unreachable through this path.
+    #
+    # On FEI a LOWER spot number is MORE probe current, so 3 puts considerably
+    # more beam on the camera than 9 -- and the ED default exists precisely to
+    # keep it off. A shared-layer default was removing a vendor's safety margin
+    # on the modality documented as needing a scientist beside the column.
+    #
+    # Resolved PER MODALITY here rather than passed down as None, so the
+    # archive still records the number that was applied. A parameters block
+    # saying None where 9 was used is honest about the request and useless
+    # about the experiment.
+    eds_spot_size = spot_size
+    if eds_spot_size is None:
+        eds_spot_size = getattr(microscope, "DEFAULT_STEM_SPOT_SIZE", None)
+    ed_spot_size = spot_size
+    if ed_spot_size is None:
+        ed_spot_size = getattr(microscope, "DEFAULT_ED_SPOT_SIZE", None)
 
     if run_eds and eds_dwell is None:
         if eds_dwell_time_raw is None:
@@ -207,7 +225,7 @@ def _run_point(
                     beam_fraction,
                     eds_dwell,
                     dispersion_index=dispersion_index,
-                    spot_size=spot_size,
+                    spot_size=eds_spot_size,
                     survey_shape=shape,
                     survey_dwell=haadf_dwell,
                     collection_mode=eds_collection_mode,
@@ -230,7 +248,7 @@ def _run_point(
                         beam_position=beam_position_m,
                         dwell=eds_dwell,
                         dispersion_index=dispersion_index,
-                        spot_size=spot_size,
+                        spot_size=eds_spot_size,
                     )
 
             # The survey, as a quick-look image. Without one, "is the frame
@@ -266,7 +284,7 @@ def _run_point(
                     exposure=ed_exposure,
                     image_size=ed_image_size,
                     binning=ed_binning,
-                    spot_size=spot_size,
+                    spot_size=ed_spot_size,
                 )
 
             metadata = acquisition_metadata(
@@ -294,7 +312,13 @@ def _run_point(
                     "ed_exposure_s": ed_exposure if run_ed else None,
                     "ed_binning": ed_binning if run_ed else None,
                     "ed_image_size": ed_image_size if run_ed else None,
-                    "spot_size": spot_size,
+                    # Per modality, because they differ: 3 for STEM/EDS and 9
+                    # for diffraction on TFS. One "spot_size" here recorded the
+                    # STEM value for a diffraction acquisition that did not use
+                    # it.
+                    "spot_size": eds_spot_size if run_eds else ed_spot_size,
+                    "eds_spot_size": eds_spot_size if run_eds else None,
+                    "ed_spot_size": ed_spot_size if run_ed else None,
                 },
             )
 

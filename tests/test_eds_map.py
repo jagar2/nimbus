@@ -689,3 +689,100 @@ def test_the_server_restores_any_dispersion_it_sets():
         f"{sets} route(s) set the dispersion but {restores} restore it; every "
         "route that changes a shared instrument setting must put it back"
     )
+
+
+def test_diffraction_gets_the_ED_spot_size_not_the_STEM_one():
+    """TFS declares two: DEFAULT_STEM_SPOT_SIZE = 3 and DEFAULT_ED_SPOT_SIZE = 9.
+
+    The experiment layer resolved the STEM one and handed it to both
+    modalities, so every diffraction acquisition ran at 3 and the ED default
+    was unreachable. On FEI a LOWER spot number is MORE probe current, so that
+    put considerably more beam on the camera than the vendor default intends —
+    a shared-layer constant removing a safety margin on the one modality
+    documented as needing a scientist beside the column.
+    """
+    import numpy as np
+
+    from nimbus.microscopes.tfs.base import TFSMicroscopeBase
+
+    sent = {}
+
+    class _Fake(TFSMicroscopeBase):
+        DEFAULT_STEM_SPOT_SIZE = 3
+        DEFAULT_ED_SPOT_SIZE = 9
+
+        def __init__(self):
+            pass
+
+        def _call(self, msg_type, **kw):
+            sent.clear()
+            sent.update(kw)
+            if msg_type == "point_ed_without_window":
+                return np.zeros((4, 4)), 0.01, "1/nm"
+            return np.zeros(8), 2.0
+
+    _Fake().acquire_ed(exposure=0.1)
+    assert sent["spotnumber"] == 9, "diffraction must use the ED spot size"
+
+    _Fake().acquire_eds(beam_position=(0.0, 0.0), dwell=1.0)
+    assert sent["spotnumber"] == 3, "EDS must use the STEM spot size"
+
+
+def test_the_experiment_layer_resolves_the_right_default_per_modality(
+    tmp_path, monkeypatch
+):
+    """The client defaults above are only reachable if the experiment does not
+    substitute one of them for both, which is what it used to do.
+
+    Uses `au` from the BUILT-IN vocabulary rather than writing a materials
+    file. The first version set NIMBUS_MATERIALS_FILE with bare os.environ and
+    took 115 unrelated tests down; the second used monkeypatch and still took
+    17, because reload_materials() caches and the cache outlived the env var
+    that monkeypatch dutifully restored. Not needing the file at all is the
+    only version with no global state to leak.
+    """
+    from nimbus.experiments.point_eds import run_point_ed, run_point_eds
+    from nimbus.microscopes.mock import MockMicroscope
+
+    monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path / "data"))
+
+    seen = []
+
+    class _Watch(MockMicroscope):
+        DEFAULT_STEM_SPOT_SIZE = 3
+        DEFAULT_ED_SPOT_SIZE = 9
+
+        def acquire_ed(self, exposure, image_size=2, binning=2, spot_size=None):
+            seen.append(("ed", spot_size))
+            return super().acquire_ed(exposure)
+
+        def acquire_eds(self, beam_position, dwell, dispersion_index=None,
+                        spot_size=None):
+            seen.append(("eds", spot_size))
+            return super().acquire_eds(beam_position, dwell)
+
+    common = dict(sample_id="fkf-au-20260902-01", beam_position_m=(0.0, 0.0),
+                  shape=(16, 16))
+    ed_result = run_point_ed(_Watch(), **common)
+    eds_result = run_point_eds(_Watch(), eds_dwell=1.0, **common)
+
+    assert dict(seen) == {"ed": 9, "eds": 3}
+    # And the archive records what was applied, not a placeholder.
+    assert ed_result.metadata["parameters"]["ed_spot_size"] == 9
+    assert eds_result.metadata["parameters"]["eds_spot_size"] == 3
+
+
+def test_the_server_restores_any_spot_size_it_sets():
+    """point_edx saved and restored it; the ED route set it and left it. So a
+    diffraction run changed the column for whoever came next — and what it left
+    behind was the low-current value meant only to protect the camera."""
+    import pathlib
+
+    import nimbus.servers.tfs.themis_server as server
+
+    source = pathlib.Path(server.__file__).read_text()
+    sets = source.count("self._ill.SpotsizeIndex = int(spotnumber)")
+    restores = source.count("self._ill.SpotsizeIndex = prev_spotnumber")
+    assert sets == restores and sets > 0, (
+        f"{sets} route(s) set the spot size but {restores} restore it"
+    )
