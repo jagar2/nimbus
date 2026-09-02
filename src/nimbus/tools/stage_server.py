@@ -18,15 +18,21 @@ What lands on the stick::
         nimbus/__init__.py
         nimbus/servers/__init__.py
         nimbus/servers/runlock.py
-        nimbus/servers/jeol/__init__.py
-        nimbus/servers/jeol/server.py
-      start-jeol-server.cmd
+        nimbus/servers/<vendor>/__init__.py
+        nimbus/servers/<vendor>/server.py
+      start-<instrument>-server.cmd
 
-Five Python files, two of which are real code — ``server.py`` imports exactly
-one internal module, and a test asserts it stays that way. The other three are
-package markers, and none of them imports anything.
+A handful of Python files, two of which are real code — each server imports
+exactly one internal module (``servers.runlock``), and a test asserts it stays
+that way. The rest are package markers that import nothing.
 
-    nimbus stage-server --dest ~/usb --model f200
+**Two vendors, one bundle shape.** What differs is small enough to be a table
+(``VENDORS``): which files travel, which dependency the launcher checks before
+starting, and what the server is called. Nothing else about the mechanism
+changes, because both servers were written to be copyable.
+
+    nimbus stage-server --dest ~/usb --model f200          # JEOL, port 7002
+    nimbus stage-server --dest ~/usb --vendor tfs          # Themis, port 7001
 """
 
 from __future__ import annotations
@@ -35,19 +41,97 @@ import argparse
 import shutil
 from pathlib import Path
 
-#: Package-relative paths that must travel, in import order.
-SERVER_FILES = (
+#: What every bundle carries, whatever the vendor. Three of these are empty
+#: package markers; ``runlock`` is the one real module both servers import.
+COMMON_FILES = (
     "__init__.py",
     "servers/__init__.py",
     "servers/runlock.py",
-    # Beam positions for the MDP lookup-table scan. Ships with the bundle
-    # because the server uses it and imports nothing from the rest of nimbus.
-    "servers/lutscan.py",
-    "servers/jeol/__init__.py",
-    "servers/jeol/server.py",
 )
 
-LAUNCHER_NAME = "start-jeol-server.cmd"
+
+class Vendor:
+    """What differs between one instrument vendor's bundle and another's.
+
+    **The list is short on purpose, and that is the property worth protecting.**
+    Both servers import exactly one internal module (``servers.runlock``);
+    everything else they need is stdlib or lives in the microscope PC's own
+    environment. A server that grew a second internal import would silently
+    stop working as copied files, so the difference between vendors stays a
+    handful of names rather than a dependency graph.
+    """
+
+    def __init__(self, key, files, module, launcher, port, dep_import, dep_hint,
+                 label, supports_ed_camera=False, offline_note=None,
+                 offline_flag="", start_note=""):
+        self.key = key
+        #: Vendor-specific paths, appended to COMMON_FILES in import order.
+        self.files = files
+        #: The module the launcher runs with ``python -m``.
+        self.module = module
+        self.launcher = launcher
+        self.port = port
+        #: Checked in the launcher BEFORE the server starts. Each vendor needs a
+        #: different one, and a single traceback from the server could be any of
+        #: the checks — each fixed by a different person.
+        self.dep_import = dep_import
+        self.dep_hint = dep_hint
+        self.label = label
+        #: JEOL only: the diffraction camera's name is per-installation there.
+        #: TFS declares its camera as a class constant, so there is nothing to
+        #: bake in.
+        self.supports_ed_camera = supports_ed_camera
+        self.offline_note = offline_note
+        #: Appended to the README's suggested first run. JEOL rehearses against
+        #: PyJEM's stubs; TFS has no equivalent, so suggesting a flag it does
+        #: not take would fail at startup.
+        self.offline_flag = offline_flag
+        self.start_note = start_note
+
+
+VENDORS = {
+    "jeol": Vendor(
+        key="jeol",
+        # lutscan carries beam positions for the MDP lookup-table scan. JEOL
+        # only: the TFS server has no MDP and never imports it.
+        files=("servers/lutscan.py", "servers/jeol/__init__.py",
+               "servers/jeol/server.py"),
+        module="nimbus.servers.jeol.server",
+        launcher="start-jeol-server.cmd",
+        port=7002,
+        dep_import="PyJEM",
+        dep_hint="Wrong conda environment?",
+        label="JEOL",
+        supports_ed_camera=True,
+        offline_flag=" --offline",
+        offline_note=("`--offline` uses PyJEM's own stubs, so this rehearses\n"
+                      "   with the column untouched. Drop it once the checks "
+                      "pass."),
+        start_note="(add --offline to rehearse with the beam off)",
+    ),
+    "tfs": Vendor(
+        key="tfs",
+        files=("servers/tfs/__init__.py", "servers/tfs/themis_server.py"),
+        module="nimbus.servers.tfs.themis_server",
+        launcher="start-themis-server.cmd",
+        port=7001,
+        # COM, not a vendor Python package: the TFS server drives TIA and the
+        # instrument through comtypes.
+        dep_import="comtypes",
+        dep_hint="comtypes is missing from this environment.",
+        label="Themis",
+        offline_flag="",
+        offline_note=("The TFS server has no offline stub mode, so this talks\n"
+                      "   to the instrument. The import checks above run first "
+                      "and stop\n   before it does."),
+        start_note="",
+    ),
+}
+
+#: Kept for callers that predate --vendor. JEOL's, because that is what it
+#: always meant.
+SERVER_FILES = COMMON_FILES + VENDORS["jeol"].files
+LAUNCHER_NAME = VENDORS["jeol"].launcher
 
 #: Windows launcher. ``PYTHONPATH`` is set inside the window rather than
 #: system-wide on purpose: nothing about conda, the registry or the machine is
@@ -58,7 +142,7 @@ LAUNCHER_NAME = "start-jeol-server.cmd"
 #: a single traceback from the server could be any of them and each is fixed by
 #: a different person.
 LAUNCHER_TEMPLATE = """@echo off
-REM nimbus JEOL server launcher — generated by nimbus.tools.stage_server.
+REM nimbus {label} server launcher — generated by nimbus.tools.stage_server.
 REM
 REM RUN THIS FROM THE MINICONDA PROMPT, not plain cmd.exe and not by
 REM double-clicking: `conda activate` only works in a shell conda has
@@ -87,25 +171,25 @@ python -c "import zmq; print('pyzmq', zmq.__version__)" || (
   echo pyzmq did not import. Is the wheel extracted into {root}\\deps ?
   pause & exit /b 1
 )
-python -c "import PyJEM; print('PyJEM ok')" || (
+python -c "import {dep_import}; print('{dep_import} ok')" || (
   echo.
-  echo PyJEM did not import. Wrong conda environment?
+  echo {dep_import} did not import. {dep_hint}
   pause & exit /b 1
 )
-python -c "import nimbus.servers.jeol.server; print('server module ok')" || (
+python -c "import {module}; print('server module ok')" || (
   echo.
   echo The server module did not import. Is {root}\\server\\nimbus present?
   pause & exit /b 1
 )
 
 echo.
-echo --- starting server (add --offline to rehearse with the beam off) ---
-python -m nimbus.servers.jeol.server --model {model} --port {port}{ed_camera} %*
+echo --- starting server {start_note}---
+python -m {module} {model_flag}--port {port}{ed_camera} %*
 pause
 """
 
-README_TEMPLATE = """nimbus JEOL server bundle
-=========================
+README_TEMPLATE = """nimbus {label} server bundle
+{underline}
 
 Generated by `nimbus.tools.stage_server`. Copy the whole `nimbus` folder to
 `{root}` on the microscope PC.
@@ -119,15 +203,14 @@ Generated by `nimbus.tools.stage_server`. Copy the whole `nimbus` folder to
 
 2. From the **Miniconda Prompt** (not plain cmd, not by double-clicking):
 
-     {root}\\{launcher} --offline
+     {root}\\{launcher}{offline_flag}
 
-   `--offline` uses PyJEM's own stubs, so this rehearses with the column
-   untouched. Drop it once the checks pass.
+   {offline_note}
 
 3. From the control PC:
 
      export NIMBUS_MICROSCOPE_HOST=<this machine's address on the private link>
-     nimbus check-link
+     nimbus check-link --port {port}
 
 Nothing here installs anything. PYTHONPATH is set inside the launcher's window,
 so closing it leaves the machine exactly as it was.
@@ -155,13 +238,35 @@ def _ed_camera_flag(camera: str | None) -> str:
 def stage(
     dest: Path,
     *,
-    model: str = "f200",
-    port: int = 7002,
+    vendor: str = "jeol",
+    model: str | None = None,
+    port: int | None = None,
     env: str = "vjem312",
     root: str = r"D:\nimbus",
     ed_camera: str | None = None,
 ) -> list[Path]:
-    """Write the bundle under ``dest/nimbus``. Returns the files written."""
+    """Write the bundle under ``dest/nimbus``. Returns the files written.
+
+    ``port`` defaults to the vendor's own (7002 JEOL, 7001 TFS) rather than to
+    a constant, because a bundle staged on the wrong port fails as a connection
+    timeout on the control PC -- which reads like the server being down.
+    """
+    try:
+        spec = VENDORS[vendor]
+    except KeyError:
+        raise ValueError(
+            f"unknown vendor {vendor!r}. Known: {', '.join(sorted(VENDORS))}"
+        ) from None
+
+    if port is None:
+        port = spec.port
+    if ed_camera and not spec.supports_ed_camera:
+        raise ValueError(
+            f"--ed-camera is a JEOL setting and {vendor!r} does not take one: "
+            "TFS declares its diffraction camera as a class constant, so there "
+            "is nothing to bake into the launcher."
+        )
+
     package_root = Path(__file__).resolve().parent.parent
     bundle = Path(dest) / "nimbus"
     server_root = bundle / "server" / "nimbus"
@@ -170,7 +275,7 @@ def stage(
         shutil.rmtree(bundle)
 
     written: list[Path] = []
-    for relative in SERVER_FILES:
+    for relative in COMMON_FILES + spec.files:
         source = package_root / relative
         if not source.exists():
             raise FileNotFoundError(f"{source} is missing from the installed package")
@@ -195,10 +300,16 @@ def stage(
     )
     written.append(placeholder)
 
-    launcher = bundle / LAUNCHER_NAME
+    launcher = bundle / spec.launcher
     launcher.write_text(
         LAUNCHER_TEMPLATE.format(
-            env=env, root=root, model=model, port=port,
+            env=env, root=root, port=port, label=spec.label,
+            module=spec.module, dep_import=spec.dep_import,
+            dep_hint=spec.dep_hint,
+            # JEOL's server requires --model; the TFS server has no such flag,
+            # so passing one would make the launcher fail at startup.
+            model_flag=f"--model {model} " if model else "",
+            start_note=(spec.start_note + " ") if spec.start_note else "",
             ed_camera=_ed_camera_flag(ed_camera),
         ),
         encoding="utf-8",
@@ -208,7 +319,12 @@ def stage(
 
     readme = bundle / "README.txt"
     readme.write_text(
-        README_TEMPLATE.format(root=root, env=env, launcher=LAUNCHER_NAME),
+        README_TEMPLATE.format(
+            root=root, env=env, launcher=spec.launcher, label=spec.label,
+            underline="=" * len(f"nimbus {spec.label} server bundle"),
+            port=port, offline_note=spec.offline_note,
+            offline_flag=spec.offline_flag,
+        ),
         encoding="utf-8",
         newline="\r\n",
     )
@@ -221,8 +337,31 @@ def main(argv: list[str] | None = None) -> int:
         description="Stage the JEOL server files for copying to a microscope PC."
     )
     parser.add_argument("--dest", default=".", help="where to write the bundle")
-    parser.add_argument("--model", default="f200", help="declared instrument model")
-    parser.add_argument("--port", type=int, default=7002)
+    parser.add_argument(
+        "--vendor",
+        default="jeol",
+        choices=sorted(VENDORS),
+        help=(
+            "which instrument's server to stage. 'jeol' is the JEM-F200 server "
+            "(PyJEM, port 7002); 'tfs' is the Themis server (comtypes/COM, "
+            "port 7001)"
+        ),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "declared instrument model, passed to the server as --model. "
+            "Required by the JEOL server (default f200 when --vendor jeol); "
+            "the TFS server takes no such flag"
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="defaults to the vendor's own: 7002 for JEOL, 7001 for TFS",
+    )
     parser.add_argument("--env", default="vjem312", help="conda env holding PyJEM")
     parser.add_argument(
         "--ed-camera",
@@ -242,14 +381,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    written = stage(
-        Path(args.dest).expanduser(),
-        model=args.model,
-        port=args.port,
-        env=args.env,
-        root=args.root,
-        ed_camera=args.ed_camera,
-    )
+    # JEOL's server requires --model and has always defaulted to f200 here.
+    # Applied per vendor rather than as an argparse default so that `--vendor
+    # tfs` does not silently inherit a JEOL model name.
+    model = args.model
+    if model is None and args.vendor == "jeol":
+        model = "f200"
+
+    try:
+        written = stage(
+            Path(args.dest).expanduser(),
+            vendor=args.vendor,
+            model=model,
+            port=args.port,
+            env=args.env,
+            root=args.root,
+            ed_camera=args.ed_camera,
+        )
+    except ValueError as exc:
+        print(f"refused: {exc}")
+        return 2
+
+    spec = VENDORS[args.vendor]
     bundle = Path(args.dest).expanduser() / "nimbus"
     print(f"staged {len(written)} files in {bundle}")
     for path in written:
@@ -257,8 +410,10 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"Copy the 'nimbus' folder to {args.root} on the microscope PC,")
     print("extract the pyzmq wheel into its deps folder, then run")
-    print(f"  {args.root}\\{LAUNCHER_NAME} --offline")
+    print(f"  {args.root}\\{spec.launcher}")
     print("from the Miniconda Prompt.")
+    print(f"Then from the control PC: nimbus check-link --port "
+          f"{args.port or spec.port}")
     return 0
 
 

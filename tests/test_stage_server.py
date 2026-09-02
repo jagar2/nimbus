@@ -176,3 +176,90 @@ def test_omitting_ed_camera_leaves_the_launcher_as_it_was(tmp_path):
     launcher = (tmp_path / "nimbus" / LAUNCHER_NAME).read_text()
     assert "--ed-camera" not in launcher
     assert "--model f200 --port 7002 %*" in launcher
+
+
+# --- vendors -------------------------------------------------------------
+#
+# stage-server was JEOL-only: it staged servers/jeol, checked for PyJEM and ran
+# the wrong module. The Themis server has the same property that makes a copied
+# bundle work — exactly one internal import, servers.runlock — so the only real
+# differences are which files travel and what the launcher checks.
+
+
+def test_the_tfs_bundle_carries_the_themis_server_and_not_the_jeol_one(tmp_path):
+    from nimbus.tools.stage_server import stage
+
+    stage(tmp_path, vendor="tfs")
+    staged = {
+        str(p.relative_to(tmp_path / "nimbus" / "server" / "nimbus"))
+        for p in (tmp_path / "nimbus" / "server").rglob("*.py")
+    }
+    assert "servers/tfs/themis_server.py" in staged
+    assert "servers/runlock.py" in staged, "the one internal import both need"
+    assert not any("jeol" in p for p in staged)
+    # lutscan carries MDP beam positions. JEOL only — the TFS server has no MDP
+    # and never imports it, so shipping it would be cargo.
+    assert not any("lutscan" in p for p in staged)
+
+
+def test_the_tfs_launcher_checks_comtypes_not_pyjem(tmp_path):
+    """Each vendor's dependency check is fixed by a different person, which is
+    why they run separately and before the server starts."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    stage(tmp_path, vendor="tfs")
+    launcher = (tmp_path / "nimbus" / VENDORS["tfs"].launcher).read_text()
+    assert "import comtypes" in launcher
+    assert "PyJEM" not in launcher
+    assert "python -m nimbus.servers.tfs.themis_server" in launcher
+
+
+def test_the_tfs_launcher_passes_no_model_flag(tmp_path):
+    """The JEOL server requires --model; the TFS server has no such argument,
+    so passing one would make the launcher fail at startup."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    stage(tmp_path, vendor="tfs")
+    launcher = (tmp_path / "nimbus" / VENDORS["tfs"].launcher).read_text()
+    assert "--model" not in launcher
+
+
+def test_each_vendor_defaults_to_its_own_port(tmp_path):
+    """A bundle staged on the wrong port fails as a connection timeout on the
+    control PC, which reads like the server being down."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    for vendor, expected in (("jeol", 7002), ("tfs", 7001)):
+        target = tmp_path / vendor
+        stage(target, vendor=vendor, model="f200" if vendor == "jeol" else None)
+        launcher = (target / "nimbus" / VENDORS[vendor].launcher).read_text()
+        assert f"--port {expected}" in launcher
+
+
+def test_ed_camera_is_refused_for_tfs(tmp_path):
+    """It is a JEOL setting: TFS declares its camera as a class constant."""
+    import pytest
+
+    from nimbus.tools.stage_server import stage
+
+    with pytest.raises(ValueError, match="JEOL setting"):
+        stage(tmp_path, vendor="tfs", ed_camera="BM-Ceta")
+
+
+def test_an_unknown_vendor_is_refused(tmp_path):
+    import pytest
+
+    from nimbus.tools.stage_server import stage
+
+    with pytest.raises(ValueError, match="unknown vendor"):
+        stage(tmp_path, vendor="nikon")
+
+
+def test_every_vendor_stages_files_that_exist(tmp_path):
+    """The bundle copies from the installed package, so a renamed module shows
+    up here rather than as an ImportError on the microscope PC."""
+    from nimbus.tools.stage_server import VENDORS, stage
+
+    for vendor in VENDORS:
+        stage(tmp_path / vendor, vendor=vendor,
+              model="f200" if vendor == "jeol" else None)
