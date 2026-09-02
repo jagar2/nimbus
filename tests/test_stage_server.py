@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import nimbus.tools.stage_server
+
 from nimbus.tools.stage_server import LAUNCHER_NAME, SERVER_FILES, stage
 
 
@@ -263,3 +265,61 @@ def test_every_vendor_stages_files_that_exist(tmp_path):
     for vendor in VENDORS:
         stage(tmp_path / vendor, vendor=vendor,
               model="f200" if vendor == "jeol" else None)
+
+
+#: The oldest Python a staged bundle must run on.
+#:
+#: **The microscope PC is not the control PC.** The package declares
+#: ``requires-python = ">=3.10"``, but that governs the pip install, and a
+#: bundle is never pip-installed — it is copied files run off ``PYTHONPATH`` on
+#: a machine whose Python is whatever the vendor left there. The Themis control
+#: PC runs WinPython WPy64-3890, i.e. **3.8**, and the F200's is no newer.
+#:
+#: Nothing else enforces this. A ``match`` statement in a server would pass
+#: every test on the development machine and fail on the instrument, at the
+#: point where the cost of a failed import is a booked session.
+BUNDLE_PYTHON = (3, 8)
+
+
+def test_every_staged_file_parses_on_the_oldest_supported_python():
+    import ast
+
+    from nimbus.tools.stage_server import COMMON_FILES, VENDORS
+
+    package_root = Path(nimbus.tools.stage_server.__file__).resolve().parent.parent
+    for vendor, spec in VENDORS.items():
+        for relative in COMMON_FILES + spec.files:
+            source = (package_root / relative).read_text()
+            try:
+                ast.parse(source, feature_version=BUNDLE_PYTHON)
+            except SyntaxError as exc:  # pragma: no cover - the failure IS the point
+                raise AssertionError(
+                    f"{relative} ({vendor} bundle) needs Python newer than "
+                    f"{'.'.join(map(str, BUNDLE_PYTHON))}: line {exc.lineno}: "
+                    f"{exc.msg}. The microscope PC cannot be upgraded to suit "
+                    f"the code — the code has to suit it."
+                ) from None
+
+
+def test_the_servers_defer_their_annotations():
+    """``from __future__ import annotations`` is what makes modern typing
+    syntax safe on an old interpreter: annotations become strings and are never
+    evaluated. Without it, ``dict | None`` in a signature is a runtime
+    TypeError on 3.9 and earlier."""
+    from nimbus.tools.stage_server import COMMON_FILES, VENDORS
+
+    package_root = Path(nimbus.tools.stage_server.__file__).resolve().parent.parent
+    for vendor, spec in VENDORS.items():
+        for relative in COMMON_FILES + spec.files:
+            source = (package_root / relative).read_text()
+            if "->" not in source and ": " not in source:
+                continue  # a bare package marker annotates nothing
+            if "import" not in source:
+                continue
+            if "def " not in source:
+                continue
+            assert "from __future__ import annotations" in source, (
+                f"{relative} ({vendor} bundle) has annotated functions but does "
+                "not defer annotations, so it may fail on the microscope PC's "
+                "older Python"
+            )
