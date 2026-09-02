@@ -486,3 +486,70 @@ def test_events_sit_where_nxem_expects_them():
         "event_00002",
         "event_00010",
     ]
+
+
+# --- a diffraction pattern records what it was taken under ----------------
+#
+# pixel_to_inv_nm is None on JEOL, and DiffractionFrame justifies that by
+# promising the inputs are recorded "so a calibration measured later applies to
+# archives taken today". Until this existed the promise was false in the
+# archive: the frame carried them and packaging wrote only the image, so a
+# pattern could never be calibrated afterwards by anyone.
+
+
+def _pattern(**kw):
+    import numpy as np
+
+    from nimbus.microscopes.types import DiffractionFrame
+
+    kw.setdefault("image", np.zeros((8, 8), dtype=np.uint16))
+    return DiffractionFrame(**kw)
+
+
+_ACQUISITION = "/entry/measurement/event/diffraction/acquisition"
+
+
+def _built(frame):
+    snap, _ = _snapshot()
+    group = build_nxem_tree(snap, diffraction=frame).get(_ACQUISITION)
+    return {} if group is None else {k: v.value for k, v in group.children.items()}
+
+
+def test_an_uncalibrated_pattern_still_records_its_camera_length():
+    """The case the whole design rests on: no axis now, calibratable later."""
+    fields = _built(_pattern(camera_length_m=1.5, sensor_pitch_m=4.6155e-6,
+                             high_tension_v=200000.0, camera_name="TVCAM_B"))
+    assert fields["camera_length_m"] == 1.5
+    assert fields["sensor_pitch_m"] == pytest.approx(4.6155e-6)
+    assert fields["high_tension_v"] == 200000.0
+    assert fields["camera_name"] == "TVCAM_B"
+
+
+def test_binning_is_written_as_a_string():
+    """A pair, and a reader should not have to know which number is width."""
+    assert _built(_pattern(binning=(2, 2)))["binning"] == "2x2"
+
+
+def test_calibration_source_says_how_the_axis_was_arrived_at():
+    """A reader must tell a measured axis from a derived one without knowing
+    which vendor wrote the file."""
+    fields = _built(_pattern(pixel_to_inv_nm=0.00614,
+                             calibration_source="calibration_file"))
+    assert fields["calibration_source"] == "calibration_file"
+
+
+def test_absent_inputs_are_omitted_rather_than_written_as_null():
+    """An absent field is 'nobody recorded this'. A null one is a claim."""
+    fields = _built(_pattern(camera_length_m=1.5))
+    assert "camera_length_m" in fields
+    for absent in ("sensor_pitch_m", "binning", "camera_name",
+                   "calibration_source", "exposure_s"):
+        assert absent not in fields
+
+
+def test_a_pattern_with_no_inputs_at_all_writes_no_collection():
+    """An empty collection would claim the conditions were looked for and found
+    to be nothing, which is not the same as never having them."""
+    snap, _ = _snapshot()
+    tree = build_nxem_tree(snap, diffraction=_pattern())
+    assert tree.get(_ACQUISITION) is None

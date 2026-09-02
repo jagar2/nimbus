@@ -315,6 +315,43 @@ def build_nxem_tree(
         pattern.children["image_2d"] = _image_2d(
             diffraction, signal_name="diffracted intensity"
         )
+        # WHAT THE PATTERN WAS TAKEN UNDER, and the reason it is not optional.
+        #
+        # ``pixel_to_inv_nm`` is None on JEOL: the instrument reports no
+        # reciprocal calibration and nimbus refuses to derive one from a nominal
+        # camera length. ``DiffractionFrame`` justifies that by promising the
+        # inputs are recorded, "so a calibration measured later applies to
+        # archives taken today" -- and until this existed that promise was false
+        # in the archive. The frame carried them; packaging wrote only the image.
+        # A pattern with no camera length can never be calibrated afterwards by
+        # anyone, which turns an honest missing axis into a permanent one.
+        #
+        # Per event, not per entry: camera length is a lens setting an operator
+        # can change between patterns in one run.
+        #
+        # Units are in the field names, as ``beam_position`` above does with
+        # ``row_pixel``. A bare number is the defect this package spends most of
+        # its comments on.
+        conditions = {
+            "camera_length_m": getattr(diffraction, "camera_length_m", None),
+            "sensor_pitch_m": getattr(diffraction, "sensor_pitch_m", None),
+            "high_tension_v": getattr(diffraction, "high_tension_v", None),
+            "exposure_s": getattr(diffraction, "exposure_s", None),
+            "camera_name": getattr(diffraction, "camera_name", None),
+            # Says how the axis was arrived at, or that it was not. A reader
+            # must be able to tell a measured axis from a derived one without
+            # knowing which vendor wrote the file.
+            "calibration_source": getattr(diffraction, "calibration_source", None),
+        }
+        binning = getattr(diffraction, "binning", None)
+        if binning:
+            # As a string, because it is a pair and a reader should not have to
+            # know whether the first number is width or height.
+            conditions["binning"] = f"{int(binning[0])}x{int(binning[1])}"
+
+        conditions = {k: v for k, v in conditions.items() if v is not None}
+        if conditions:
+            pattern.children["acquisition"] = collection(**conditions)
 
     if eds_spectrum is not None:
         spectrum = event.group("spectrum", "NXspectrum")
