@@ -41,6 +41,9 @@ import argparse
 import shutil
 from pathlib import Path
 
+#: Distinguishes "caller said nothing" from "caller said no conda".
+_UNSET = object()
+
 #: What every bundle carries, whatever the vendor. Three of these are empty
 #: package markers; ``runlock`` is the one real module both servers import.
 COMMON_FILES = (
@@ -63,7 +66,8 @@ class Vendor:
 
     def __init__(self, key, files, module, launcher, port, dep_import, dep_hint,
                  label, supports_ed_camera=False, offline_note=None,
-                 offline_flag="", start_note=""):
+                 offline_flag="", start_note="", default_env=None,
+                 wheel_name="pyzmq-...-win_amd64.whl"):
         self.key = key
         #: Vendor-specific paths, appended to COMMON_FILES in import order.
         self.files = files
@@ -87,6 +91,14 @@ class Vendor:
         #: not take would fail at startup.
         self.offline_flag = offline_flag
         self.start_note = start_note
+        #: Conda environment to activate, or ``None`` when this vendor's PC does
+        #: not use conda. Per vendor because it is a property of the machine.
+        self.default_env = default_env
+        #: Example pyzmq wheel filename for this vendor's PC. The ABI tag is the
+        #: part people get wrong: an abi3 wheel built for 3.12 will not load on
+        #: WinPython 3.8, and the failure is an import error with no hint that
+        #: the tag is the cause.
+        self.wheel_name = wheel_name
 
 
 VENDORS = {
@@ -103,6 +115,9 @@ VENDORS = {
         dep_hint="Wrong conda environment?",
         label="JEOL",
         supports_ed_camera=True,
+        # The JEOL PC runs Miniconda with PyJEM in a named environment.
+        default_env="vjem312",
+        wheel_name="pyzmq-...-cp312-abi3-win_amd64.whl",
         offline_flag=" --offline",
         offline_note=("`--offline` uses PyJEM's own stubs, so this rehearses\n"
                       "   with the column untouched. Drop it once the checks "
@@ -120,6 +135,13 @@ VENDORS = {
         dep_import="comtypes",
         dep_hint="comtypes is missing from this environment.",
         label="Themis",
+        # The Themis PC runs a portable WinPython with wheels extracted into
+        # it. There is no conda, so defaulting to a conda env made the launcher
+        # fail at its first line -- before any check could say why.
+        default_env=None,
+        # WinPython WPy64-3890 is Python 3.8, so cp38 -- not the cp312 abi3
+        # wheel the JEOL PC uses.
+        wheel_name="pyzmq-...-cp38-cp38-win_amd64.whl",
         offline_flag="",
         offline_note=("The TFS server has no offline stub mode, so this talks\n"
                       "   to the instrument. The import checks above run first "
@@ -127,6 +149,56 @@ VENDORS = {
         start_note="",
     ),
 }
+
+def activation(env: str | None, python_dir: str | None) -> tuple[str, str, str]:
+    """``(launcher block, prompt name, wheel-extraction prefix)``.
+
+    **Not every microscope PC runs conda, and assuming one broke the Themis.**
+    The JEOL PC has Miniconda with PyJEM in a named environment; the Themis PC
+    has a portable WinPython with wheels extracted into it and no ``conda`` on
+    PATH at all, so ``call conda activate`` failed before any check could run.
+
+    Three cases, chosen by what the caller declares rather than guessed:
+
+    * ``env`` -> conda. Activation can fail, so it is checked.
+    * ``python_dir`` -> a portable interpreter (WinPython). Prepending to PATH
+      is the whole of it: nothing to activate and nothing that can fail, which
+      is why there is no error branch.
+    * neither -> nothing. The operator is expected to already be in a prompt
+      where ``python`` is the right one.
+    """
+    if env and python_dir:
+        raise ValueError(
+            "give --env or --python-dir, not both: they are two different ways "
+            "of putting a Python on PATH and running both would leave which one "
+            "wins up to ordering."
+        )
+
+    if env:
+        block = (
+            f"call conda activate {env}\n"
+            "if errorlevel 1 (\n"
+            "  echo.\n"
+            f"  echo Could not activate {env}.\n"
+            "  echo Are you in the Miniconda Prompt? Check with:  "
+            "conda info --envs\n"
+            "  pause & exit /b 1\n"
+            ")"
+        )
+        return block, "Miniconda Prompt", f"conda activate {env}\n     "
+
+    if python_dir:
+        block = f"""REM Portable interpreter (WinPython): put it first on PATH for this
+REM window only. There is nothing to activate and nothing to fail.
+set PATH={python_dir};{python_dir}\\Scripts;%PATH%"""
+        return block, "WinPython Command Prompt", ""
+
+    return (
+        "REM No interpreter declared: `python` must already be the right one.",
+        "WinPython Command Prompt",
+        "",
+    )
+
 
 #: Kept for callers that predate --vendor. JEOL's, because that is what it
 #: always meant.
@@ -144,9 +216,9 @@ LAUNCHER_NAME = VENDORS["jeol"].launcher
 LAUNCHER_TEMPLATE = """@echo off
 REM nimbus {label} server launcher — generated by nimbus.tools.stage_server.
 REM
-REM RUN THIS FROM THE MINICONDA PROMPT, not plain cmd.exe and not by
-REM double-clicking: `conda activate` only works in a shell conda has
-REM initialised, and Explorer launches a plain cmd.
+REM RUN THIS FROM THE {prompt}, not plain cmd.exe and not by
+REM double-clicking: an environment is only set up in a shell that
+REM initialised it, and Explorer launches a plain cmd.
 REM
 REM PYTHONPATH is set for this window only. Nothing on the machine is
 REM modified, so closing the window undoes everything.
@@ -155,13 +227,7 @@ REM The server is started with `python -m`, not the `nimbus` command: nimbus is
 REM not installed on this PC and never will be. These are copied files run off
 REM PYTHONPATH, so there is no console script to call.
 
-call conda activate {env}
-if errorlevel 1 (
-  echo.
-  echo Could not activate {env}.
-  echo Are you in the Miniconda Prompt? Check with:  conda info --envs
-  pause & exit /b 1
-)
+{activate}
 
 set PYTHONPATH={root}\\deps;{root}\\server
 
@@ -196,12 +262,15 @@ Generated by `nimbus.tools.stage_server`. Copy the whole `nimbus` folder to
 
 1. Extract the pyzmq wheel into `deps`:
 
-     conda activate {env}
-     python -m zipfile -e <path>\\pyzmq-...-cp312-abi3-win_amd64.whl {root}\\deps\\
+     {wheel_prefix}python -m zipfile -e <path>\\{wheel_name} {root}\\deps\\
 
    You should see `zmq\\` and `pyzmq-....dist-info\\` appear.
 
-2. From the **Miniconda Prompt** (not plain cmd, not by double-clicking):
+   The wheel must match THIS machine's interpreter. Check it with:
+
+     python -c "import sys; print(sys.version)"
+
+2. From the **{prompt}** (not plain cmd, not by double-clicking):
 
      {root}\\{launcher}{offline_flag}
 
@@ -241,7 +310,8 @@ def stage(
     vendor: str = "jeol",
     model: str | None = None,
     port: int | None = None,
-    env: str = "vjem312",
+    env: str | None = _UNSET,
+    python_dir: str | None = None,
     root: str = r"D:\nimbus",
     ed_camera: str | None = None,
 ) -> list[Path]:
@@ -260,6 +330,11 @@ def stage(
 
     if port is None:
         port = spec.port
+    # _UNSET, not None: None is a caller saying "no conda", which is exactly
+    # what the Themis needs and must not be overwritten by the JEOL default.
+    if env is _UNSET:
+        env = spec.default_env
+    activate_block, prompt, wheel_prefix = activation(env, python_dir)
     if ed_camera and not spec.supports_ed_camera:
         raise ValueError(
             f"--ed-camera is a JEOL setting and {vendor!r} does not take one: "
@@ -303,7 +378,8 @@ def stage(
     launcher = bundle / spec.launcher
     launcher.write_text(
         LAUNCHER_TEMPLATE.format(
-            env=env, root=root, port=port, label=spec.label,
+            root=root, port=port, label=spec.label,
+            activate=activate_block, prompt=prompt,
             module=spec.module, dep_import=spec.dep_import,
             dep_hint=spec.dep_hint,
             # JEOL's server requires --model; the TFS server has no such flag,
@@ -320,7 +396,9 @@ def stage(
     readme = bundle / "README.txt"
     readme.write_text(
         README_TEMPLATE.format(
-            root=root, env=env, launcher=spec.launcher, label=spec.label,
+            root=root, launcher=spec.launcher, label=spec.label,
+            prompt=prompt, wheel_prefix=wheel_prefix,
+            wheel_name=spec.wheel_name,
             underline="=" * len(f"nimbus {spec.label} server bundle"),
             port=port, offline_note=spec.offline_note,
             offline_flag=spec.offline_flag,
@@ -362,7 +440,24 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="defaults to the vendor's own: 7002 for JEOL, 7001 for TFS",
     )
-    parser.add_argument("--env", default="vjem312", help="conda env holding PyJEM")
+    parser.add_argument(
+        "--env",
+        default=None,
+        help=(
+            "conda environment to activate in the launcher. Defaults to "
+            "vjem312 for --vendor jeol and to nothing for --vendor tfs, whose "
+            "PC runs a portable WinPython with no conda at all"
+        ),
+    )
+    parser.add_argument(
+        "--python-dir",
+        default=None,
+        help=(
+            "directory of a portable interpreter (WinPython) to put first on "
+            "PATH instead of activating conda, e.g. "
+            r"C:\WPy64-3890\python-3.8.9.amd64. Mutually exclusive with --env"
+        ),
+    )
     parser.add_argument(
         "--ed-camera",
         default=None,
@@ -393,8 +488,11 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.dest).expanduser(),
             vendor=args.vendor,
             model=model,
+            # None means "the caller said nothing", so the vendor default
+            # applies; _UNSET is never reachable from the CLI.
+            env=args.env if args.env else VENDORS[args.vendor].default_env,
+            python_dir=args.python_dir,
             port=args.port,
-            env=args.env,
             root=args.root,
             ed_camera=args.ed_camera,
         )
