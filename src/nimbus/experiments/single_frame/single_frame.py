@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from ...metadata.conventions import validate_sample_id
+from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata, add_fluence
 from ...microscopes.capabilities import DetectorMechanics, STEMImager
@@ -84,7 +84,10 @@ def run_single_frame(
     # Before the instrument is touched: a malformed identifier found after an
     # acquisition is an acquisition wasted, and this one also has to be usable
     # as a directory name.
-    validate_sample_id(sample_id)
+    # Normalised here, at the boundary, so everything downstream -- the run
+    # directory, the catalog identifier, the archive -- sees one identity.
+    # `AuTeTorpedos` and `autetorpedos` would otherwise be two specimens.
+    sample_id = canonical_sample_id(sample_id)
 
     rows, cols = int(shape[0]), int(shape[1])
     if rows != cols:

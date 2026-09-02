@@ -116,21 +116,27 @@ def _cmd_add(names: list[str]) -> int:
 
 
 def _check_token(name: str) -> None:
-    """The same rule the archive enforces, applied before it reaches the file.
+    """The rule the sample id enforces, applied before it reaches the file.
 
-    Checked here so the file cannot acquire an entry that would later fail
-    ``validate_sample_id`` — a material that registers but cannot be used is a
-    worse outcome than a refusal at the point of typing.
+    **The same expression, not a copy of it.** ``MATERIAL_TOKEN`` is what
+    ``_SAMPLE_ID_RE`` is built from, so the vocabulary cannot accept a token
+    the archive will refuse. It used to reconstruct the rule as "the catalog
+    identifier policy, minus hyphens", and the two drifted: ``au_te``
+    registered and then failed at the instrument.
+
+    **This is the gate.** Anything `nimbus materials add` accepts must work in
+    an acquisition — a refusal here costs a moment at a keyboard, and a
+    refusal there costs a session.
     """
-    from ..metadata.conventions import _CATALOG_IDENTIFIER_RE
+    from ..metadata.conventions import MATERIAL_TOKEN_RE
 
     if not name:
         raise ValueError("empty material")
-    if not _CATALOG_IDENTIFIER_RE.match(name) or "-" in name:
+    if not MATERIAL_TOKEN_RE.match(name):
         raise ValueError(
-            f"{name!r} must be lower case alphanumeric with no hyphen. A "
-            "hyphen would be ambiguous with the field separator in "
-            "<institute>-<material>-<yyyymmdd>-<nn>."
+            f"{name!r} must be lower case alphanumeric, with underscores but "
+            "no hyphen. A hyphen would be ambiguous with the field separator "
+            "in <institute>-<material>-<yyyymmdd>-<nn>."
         )
 
 

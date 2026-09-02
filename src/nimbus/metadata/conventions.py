@@ -258,9 +258,25 @@ _CATALOG_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-_]+$")
 CATALOG_IDENTIFIER_MAX_LEN: Final[int] = 50
 
 #: Structural rule: institute-material-yyyymmdd-nn, plus optional suffixes.
+#: What a material token may contain, as ONE definition.
+#:
+#: **Both the vocabulary and the sample id are built from this string**, so
+#: they cannot disagree about the same token. They did: ``_check_token``
+#: reconstructed the rule as "the catalog identifier policy, minus hyphens",
+#: which let ``nimbus materials add au_te`` write a token to the vocabulary
+#: file that ``validate_sample_id`` then refused. A material that registers and
+#: cannot be used is the worst of both — the operator is told it worked, and
+#: finds out at the instrument.
+#:
+#: Underscores are in; the hyphen is not, because it is the field separator in
+#: ``<institute>-<material>-<yyyymmdd>-<nn>`` and would make the id ambiguous.
+MATERIAL_TOKEN: Final[str] = r"[a-z0-9_]+"
+
+MATERIAL_TOKEN_RE: Final[re.Pattern[str]] = re.compile(rf"^{MATERIAL_TOKEN}$")
+
 _SAMPLE_ID_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?P<institute>[a-z0-9]+)"
-    r"-(?P<material>[a-z0-9]+)"
+    rf"-(?P<material>{MATERIAL_TOKEN})"
     r"-(?P<date>\d{8})"
     r"-(?P<serial>\d{2})"
     r"(?P<suffix>(?:-[a-z]\d+)*)$"
@@ -303,6 +319,33 @@ def _near_materials(typed: str, known: frozenset[str]) -> list[str]:
         if name not in seen:
             seen.append(name)
     return seen[:3]
+
+
+def canonical_sample_id(sample_id: str) -> str:
+    """Normalise what somebody typed, validate it, and return the canonical id.
+
+    **Lower-casing is a boundary conversion, and belongs at the boundary.**
+    People write ``AuTeTorpedos``; the identifier that reaches a directory
+    name, a catalog record and an archive must be one string, because
+    ``lbl-AuTe-...`` and ``lbl-aute-...`` are two identities for one specimen —
+    two run directories and two catalog records, on any filesystem, and one
+    directory on a case-insensitive one.
+
+    Exactly what ``nimbus materials add`` already does, and for the reason its
+    comment gives: "registering TiO2 alongside tio2 would create exactly the
+    drift the vocabulary exists to prevent."
+
+    Call this at an entry point — an experiment, a CLI — and pass the result
+    down. Everything deeper keeps using :func:`validate_sample_id`, which
+    refuses a non-canonical id, so a capital that slipped past a boundary is
+    caught rather than quietly creating a second identity.
+    """
+    if not isinstance(sample_id, str) or not sample_id:
+        raise ValueError("sample_id must be a non-empty string")
+
+    canonical = sample_id.strip().lower()
+    validate_sample_id(canonical)
+    return canonical
 
 
 def validate_sample_id(sample_id: str) -> None:
