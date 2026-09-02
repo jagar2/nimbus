@@ -1664,10 +1664,24 @@ class JEOLControl:
         ppm = (output.get("PixelsPerMeter") or {}).get("Horizontal")
         sensor_pitch_m = 1.0 / float(ppm) if ppm else None
 
+        # **Read back, not the request.** Binning doubles the effective pixel
+        # pitch and therefore doubles the reciprocal scale, so a calibration
+        # measured at one binning is wrong at another. The request cannot stand
+        # in for it: a pattern taken with binning=None inherits whatever the
+        # camera was left on, which is exactly the case an operator changing it
+        # in the GUI produces.
+        #
+        # It was here all along -- `get_detectorsetting()` returns BinningSize
+        # and BinningIndex, and this function already fetched the whole dict for
+        # ExposureTimeValue. Same lesson as the exposure ladder, where the
+        # setter's reply was the index and only the read-back was the value.
+        binning = self._binning_of(settings)
+
         return {
             "image": image,
             "exposure_s": float(actual_us) / 1e6,
             "sensor_pitch_m": sensor_pitch_m,
+            "binning": binning,
             "camera_length_m": self._nominal_camera_length_m(),
             "high_tension_v": self._read_or_none(self._ht.GetHtValue),
             "pixel_to_inv_nm": None,
@@ -1675,6 +1689,22 @@ class JEOLControl:
             "camera_name": name,
             "detector_settings": settings,
         }
+
+    @staticmethod
+    def _binning_of(settings):
+        """``(width, height)`` from a detector setting, or ``None``.
+
+        ``BinningSize`` is the pair; ``BinningIndex`` is an index into a list
+        this cannot see, so it is not a substitute. ``None`` when the camera
+        reports neither, and that is carried through as "unknown" rather than
+        defaulted to 1x1 -- a calibration silently matched against an assumed
+        binning is the failure this whole field exists to prevent.
+        """
+        size = (settings or {}).get("BinningSize") or {}
+        width, height = size.get("Width"), size.get("Height")
+        if not width or not height:
+            return None
+        return (int(width), int(height))
 
     @staticmethod
     def _read_or_none(getter):

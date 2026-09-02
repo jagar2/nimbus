@@ -63,9 +63,10 @@ STORED_UNIT = "1/nm"
 
 _CAMERA_LENGTH_RE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(mm|cm|m)?\s*$", re.I)
 
-#: Camera lengths already warned about, so a tilt series of fifty patterns at an
-#: uncalibrated length warns once rather than fifty times.
-_WARNED: set[tuple[str, int]] = set()
+#: Camera, length and binning already warned about, so a series of fifty
+#: patterns at an uncalibrated setting warns once rather than fifty times.
+#: Binning is part of the key because changing it is a different miss.
+_WARNED: set[tuple[str, int, str]] = set()
 
 
 def reset_warning_state() -> None:
@@ -149,6 +150,20 @@ def to_inv_nm(value: float, unit: str) -> float:
     return scale * UNIT_TO_INV_NM[key]
 
 
+def binning_key(binning: tuple[int, int] | None) -> str:
+    """``(2, 2)`` -> ``"2x2"``; ``None`` -> ``"unknown"``.
+
+    **Unknown is its own key, not 1x1.** A camera that does not report binning
+    has not told us it is unbinned, and matching such a pattern against a 1x1
+    calibration would be assuming the one thing that cannot be assumed: binning
+    multiplies the effective pixel pitch, so it multiplies the reciprocal
+    scale.
+    """
+    if not binning:
+        return "unknown"
+    return f"{int(binning[0])}x{int(binning[1])}"
+
+
 def calibration_path() -> Path | None:
     """Where the calibrations live, or ``None`` when no site is configured."""
     explicit = (os.environ.get(CALIBRATION_FILE_ENV_VAR) or "").strip()
@@ -186,6 +201,7 @@ def write_calibration(
     camera: str,
     camera_length_mm: int,
     *,
+    binning: tuple[int, int] | None = None,
     scale_inv_nm: float,
     entered_value: float,
     entered_unit: str,
@@ -226,7 +242,9 @@ def write_calibration(
     if note:
         entry["note"] = str(note)
 
-    store.setdefault(str(camera), {})[str(int(camera_length_mm))] = entry
+    entry["binning"] = binning_key(binning)
+    (store.setdefault(str(camera), {})
+          .setdefault(str(int(camera_length_mm)), {})[binning_key(binning)]) = entry
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(store, indent=2, sort_keys=True), encoding="utf-8")
     return path
@@ -236,6 +254,7 @@ def lookup(
     camera: str | None,
     camera_length_m: float | None,
     *,
+    binning: tuple[int, int] | None = None,
     sensor_pitch_m: float | None = None,
     image_shape: tuple[int, int] | None = None,
     warn: bool = True,
@@ -258,17 +277,28 @@ def lookup(
     except (ValueError, TypeError):
         return None, None
 
-    entry = (read_calibrations().get(str(camera)) or {}).get(str(millimetres))
+    at_length = (read_calibrations().get(str(camera)) or {}).get(str(millimetres)) or {}
+    wanted = binning_key(binning)
+    entry = at_length.get(wanted)
     if entry is None:
-        if warn and (str(camera), millimetres) not in _WARNED:
-            _WARNED.add((str(camera), millimetres))
+        if warn and (str(camera), millimetres, wanted) not in _WARNED:
+            _WARNED.add((str(camera), millimetres, wanted))
+            # The binning is named because this is the miss an operator is
+            # most likely to be surprised by: a 300 mm entry exists, they
+            # changed the binning in the GUI, and a message saying only
+            # "no calibration at 300 mm" would look like the file was lost.
+            others = ", ".join(sorted(at_length)) or "none"
             warnings.warn(
-                f"no ED calibration for {camera} at {millimetres} mm, so this "
-                "pattern has no reciprocal axis. The inputs are archived, so "
-                "one measured later still applies to it. Add one with:\n\n"
+                f"no ED calibration for {camera} at {millimetres} mm, binning "
+                f"{wanted}, so this pattern has no reciprocal axis "
+                f"(calibrated binnings at this length: {others}). Binning "
+                "multiplies the pixel pitch, so another binning's scale does "
+                "not apply. The inputs are archived, so a calibration measured "
+                "later still applies to this pattern. Add one with:\n\n"
                 f"    nimbus ed-calibration add --camera {camera} "
-                f"--camera-length {millimetres}mm --scale <value> --unit 1/A"
-                "\n\nWarned once per camera and length, not per pattern.",
+                f"--camera-length {millimetres}mm --binning {wanted} "
+                "--scale <value> --unit 1/A"
+                "\n\nWarned once per camera, length and binning.",
                 RuntimeWarning,
                 stacklevel=3,
             )

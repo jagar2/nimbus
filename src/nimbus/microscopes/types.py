@@ -127,6 +127,14 @@ class DiffractionFrame:
     #: to a calibration rather than as a calibration.
     camera_length_m: float | None = None
 
+    #: ``(width, height)`` as the camera reports it, or ``None`` when it does
+    #: not. **Read back, never the request.** Binning multiplies the effective
+    #: pixel pitch and so multiplies the reciprocal scale, which makes a
+    #: calibration measured at one binning wrong at another — and a pattern
+    #: acquired without specifying binning inherits whatever the camera was
+    #: left on. ``None`` means unknown and is kept distinct from 1x1.
+    binning: tuple[int, int] | None = None
+
     #: Volts. With the camera length this determines the wavelength, so the two
     #: together are what a later calibration needs.
     high_tension_v: float | None = None

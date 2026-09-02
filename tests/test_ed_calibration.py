@@ -96,6 +96,7 @@ def test_an_implausible_length_is_refused():
 
 
 def _store(**kw):
+    kw.setdefault("binning", (1, 1))
     kw.setdefault("scale_inv_nm", 0.00614)
     kw.setdefault("entered_value", 0.000614)
     kw.setdefault("entered_unit", "1/A")
@@ -104,7 +105,7 @@ def _store(**kw):
 
 def test_a_calibration_round_trips(site_file):
     _store(sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
-    scale, source = C.lookup("TVCAM_B", 0.3)
+    scale, source = C.lookup("TVCAM_B", 0.3, binning=(1, 1))
     assert scale == pytest.approx(0.00614)
     assert source == "calibration_file"
 
@@ -112,7 +113,7 @@ def test_a_calibration_round_trips(site_file):
 def test_what_the_operator_actually_typed_is_kept(site_file):
     """If the conversion here is ever wrong, the measurement must survive it."""
     _store()
-    entry = json.loads(site_file.read_text())["TVCAM_B"]["300"]
+    entry = json.loads(site_file.read_text())["TVCAM_B"]["300"]["1x1"]
     assert entry["entered_value"] == pytest.approx(0.000614)
     assert entry["entered_unit"] == "1/A"
     assert entry["unit"] == "1/nm"
@@ -122,8 +123,8 @@ def test_an_uncalibrated_length_returns_none_and_warns_once():
     _store()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert C.lookup("TVCAM_B", 1.5) == (None, None)
-        assert C.lookup("TVCAM_B", 1.5) == (None, None)
+        assert C.lookup("TVCAM_B", 1.5, binning=(1, 1)) == (None, None)
+        assert C.lookup("TVCAM_B", 1.5, binning=(1, 1)) == (None, None)
     assert len(caught) == 1, "a tilt series would warn once per pattern"
     assert "1500 mm" in str(caught[0].message)
 
@@ -132,20 +133,20 @@ def test_a_nearby_camera_length_is_never_borrowed():
     """Two lens settings are two settings. Borrowing one for the other puts a
     wrong reciprocal axis on a pattern with nothing to mark it."""
     _store()
-    assert C.lookup("TVCAM_B", 0.25, warn=False) == (None, None)
-    assert C.lookup("TVCAM_B", 0.301, warn=False) == (None, None)
+    assert C.lookup("TVCAM_B", 0.25, binning=(1, 1), warn=False) == (None, None)
+    assert C.lookup("TVCAM_B", 0.301, binning=(1, 1), warn=False) == (None, None)
 
 
 def test_another_camera_does_not_match():
     """Cameras differ in pixel pitch; a name is part of the key."""
     _store()
-    assert C.lookup("DFI_U", 0.3, warn=False) == (None, None)
+    assert C.lookup("DFI_U", 0.3, binning=(1, 1), warn=False) == (None, None)
 
 
 def test_no_camera_or_no_length_is_simply_absent():
     _store()
-    assert C.lookup(None, 0.3, warn=False) == (None, None)
-    assert C.lookup("TVCAM_B", None, warn=False) == (None, None)
+    assert C.lookup(None, 0.3, binning=(1, 1), warn=False) == (None, None)
+    assert C.lookup("TVCAM_B", None, binning=(1, 1), warn=False) == (None, None)
 
 
 def test_a_damaged_file_is_refused_not_ignored(site_file):
@@ -164,12 +165,17 @@ def test_missing_file_is_not_an_error():
 
 
 def test_a_changed_sensor_pitch_warns_but_still_applies():
-    """Binning is set but never read back on this instrument, so it cannot be
-    part of the key. The pitch it produces can still be checked."""
+    """Binning is keyed on, but the pitch is a second, independent check.
+
+    The readout area can change without the binning doing so — the F200 camera
+    reports a centred crop of a 5688x3336 sensor — and that also moves the
+    effective pitch.
+    """
     _store(sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        scale, source = C.lookup("TVCAM_B", 0.3, sensor_pitch_m=9.231e-6)
+        scale, source = C.lookup("TVCAM_B", 0.3, binning=(1, 1),
+                                 sensor_pitch_m=9.231e-6)
     assert scale == pytest.approx(0.00614), "refusing would be worse than warning"
     assert any("pitch" in str(w.message) for w in caught)
 
@@ -178,7 +184,7 @@ def test_a_changed_readout_size_warns():
     _store(sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        C.lookup("TVCAM_B", 0.3, image_shape=(1024, 1024))
+        C.lookup("TVCAM_B", 0.3, binning=(1, 1), image_shape=(1024, 1024))
     assert any("readout" in str(w.message) for w in caught)
 
 
@@ -186,7 +192,8 @@ def test_matching_geometry_is_silent():
     _store(sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        C.lookup("TVCAM_B", 0.3, sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
+        C.lookup("TVCAM_B", 0.3, binning=(1, 1),
+                 sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
     assert not caught
 
 
@@ -233,11 +240,14 @@ class _FakeJEOL:
     def __init__(self, camera_length_m):
         self._len = camera_length_m
 
+    binning_reported = (1, 1)
+
     def _call(self, name, **kw):
         return {"image": np.zeros((2048, 2048), dtype=np.uint16),
                 "camera_name": "TVCAM_B", "camera_length_m": self._len,
                 "sensor_pitch_m": 4.6155e-6, "high_tension_v": 200000.0,
                 "exposure_s": 0.1033, "pixel_to_inv_nm": None,
+                "binning": self.binning_reported,
                 "calibration_source": None, "detector_settings": {}}
 
     def _refuse_unsettable_ed(self, spot_size):
@@ -247,12 +257,15 @@ class _FakeJEOL:
         return False
 
 
-def _microscope(camera_length_m):
+def _bind(fake):
     from nimbus.microscopes.jeol.base import JEOLMicroscopeBase
 
-    fake = _FakeJEOL(camera_length_m)
     fake.acquire_ed = JEOLMicroscopeBase.acquire_ed.__get__(fake)
     return fake
+
+
+def _microscope(camera_length_m):
+    return _bind(_FakeJEOL(camera_length_m))
 
 
 def test_acquire_ed_fills_the_calibration_when_one_exists():
@@ -276,3 +289,98 @@ def test_acquire_ed_leaves_it_absent_when_none_exists():
     assert ed.camera_length_m == 1.5
     assert ed.sensor_pitch_m == pytest.approx(4.6155e-6)
     assert ed.camera_name == "TVCAM_B"
+
+
+
+# --- binning -------------------------------------------------------------
+#
+# The question that prompted these: "when you read out the camera you have no
+# idea of the binning? So it will fail if a person changes the binning?"
+#
+# It would have. Binning was set and never read, so a calibration measured at
+# 1x1 would have been applied to a 2x2 pattern with a scale that is wrong by
+# exactly the binning factor. get_detectorsetting() carries BinningSize and the
+# server already fetched that dict for the exposure read-back.
+
+
+def test_binning_is_part_of_the_key():
+    """A 2x2 pattern must not get a 1x1 scale: binning multiplies the pixel
+    pitch, so it multiplies the reciprocal scale."""
+    C.write_calibration("TVCAM_B", 300, binning=(1, 1), scale_inv_nm=0.00614,
+                        entered_value=0.000614, entered_unit="1/A")
+    C.write_calibration("TVCAM_B", 300, binning=(2, 2), scale_inv_nm=0.01228,
+                        entered_value=0.001228, entered_unit="1/A")
+
+    assert C.lookup("TVCAM_B", 0.3, binning=(1, 1))[0] == pytest.approx(0.00614)
+    assert C.lookup("TVCAM_B", 0.3, binning=(2, 2))[0] == pytest.approx(0.01228)
+
+
+def test_an_uncalibrated_binning_does_not_borrow_another():
+    C.write_calibration("TVCAM_B", 300, binning=(1, 1), scale_inv_nm=0.00614,
+                        entered_value=0.00614, entered_unit="1/nm")
+    assert C.lookup("TVCAM_B", 0.3, binning=(4, 4), warn=False) == (None, None)
+
+
+def test_unknown_binning_is_not_treated_as_1x1():
+    """A camera that does not report binning has not said it is unbinned."""
+    C.write_calibration("TVCAM_B", 300, binning=(1, 1), scale_inv_nm=0.00614,
+                        entered_value=0.00614, entered_unit="1/nm")
+    assert C.lookup("TVCAM_B", 0.3, binning=None, warn=False) == (None, None)
+
+
+def test_the_warning_names_the_binning_and_what_is_calibrated():
+    """A 300 mm entry exists and the operator changed binning in the GUI. A
+    message saying only "no calibration at 300 mm" would look like data loss."""
+    C.write_calibration("TVCAM_B", 300, binning=(1, 1), scale_inv_nm=0.00614,
+                        entered_value=0.00614, entered_unit="1/nm")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        C.lookup("TVCAM_B", 0.3, binning=(4, 4))
+    message = str(caught[0].message)
+    assert "binning 4x4" in message
+    assert "1x1" in message, "must say which binnings ARE calibrated"
+
+
+def test_binning_key_spelling():
+    assert C.binning_key((2, 2)) == "2x2"
+    assert C.binning_key((1, 2)) == "1x2"
+    assert C.binning_key(None) == "unknown"
+
+
+def test_the_server_reads_binning_back_rather_than_echoing_the_request():
+    """It was in get_detectorsetting() all along, beside the exposure."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    read = JEOLControl._binning_of
+    assert read({"BinningSize": {"Width": 2, "Height": 2}}) == (2, 2)
+    assert read({"BinningSize": {"Width": 1, "Height": 1}}) == (1, 1)
+    # BinningIndex indexes a list this cannot see, so it is not a substitute.
+    assert read({"BinningIndex": 0}) is None
+    assert read({}) is None
+    assert read(None) is None
+
+
+def test_acquire_ed_uses_the_binning_the_camera_reports():
+    C.write_calibration("TVCAM_B", 300, binning=(2, 2), scale_inv_nm=0.01228,
+                        entered_value=0.01228, entered_unit="1/nm")
+
+    fake = _FakeJEOL(0.3)
+    fake.binning_reported = (2, 2)
+    ed = _bind(fake).acquire_ed(exposure=0.1)
+    assert ed.binning == (2, 2)
+    assert ed.pixel_to_inv_nm == pytest.approx(0.01228)
+
+
+def test_acquire_ed_refuses_to_apply_across_a_binning_change():
+    """The failure this was all for: calibrated at 1x1, acquired at 2x2."""
+    C.write_calibration("TVCAM_B", 300, binning=(1, 1), scale_inv_nm=0.00614,
+                        entered_value=0.00614, entered_unit="1/nm")
+
+    fake = _FakeJEOL(0.3)
+    fake.binning_reported = (2, 2)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ed = _bind(fake).acquire_ed(exposure=0.1)
+    assert ed.pixel_to_inv_nm is None, "a 1x1 scale must not reach a 2x2 pattern"
+    assert ed.binning == (2, 2), "but the archive still records what it was"
+    assert any("binning 2x2" in str(w.message) for w in caught)

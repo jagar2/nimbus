@@ -33,6 +33,7 @@ import sys
 
 from ..metadata.ed_calibration import (
     CALIBRATION_FILE_ENV_VAR,
+    binning_key,
     STORED_UNIT,
     UNIT_TO_INV_NM,
     calibration_path,
@@ -58,7 +59,9 @@ def _cmd_list(camera: str | None) -> int:
     if camera:
         store = {k: v for k, v in store.items() if k == camera}
 
-    total = sum(len(v) for v in store.values())
+    # Counted at the leaf: the store is camera -> length -> binning, so
+    # summing the middle level reports lengths and calls two binnings one.
+    total = sum(len(b) for lengths in store.values() for b in lengths.values())
     print(f"{total} calibration(s) in {path}")
     if not total:
         print("\n  Nothing measured yet. Every diffraction pattern will carry")
@@ -72,9 +75,11 @@ def _cmd_list(camera: str | None) -> int:
         # 1500 between 100 and 250, which is where an operator looks for a
         # missing entry and does not find it.
         for length in sorted(store[name], key=lambda v: int(v)):
-            entry = store[name][length]
+          for binning in sorted(store[name][length]):
+            entry = store[name][length][binning]
             scale = entry.get("scale_inv_nm")
-            line = f"    {length:>6} mm   {scale:.6g} {STORED_UNIT}"
+            line = (f"    {length:>6} mm  bin {binning:<8} "
+                    f"{scale:.6g} {STORED_UNIT}")
             entered = entry.get("entered_unit")
             if entered and entered.lower().replace(" ", "") not in ("1/nm", "nm-1"):
                 line += f"   (entered {entry.get('entered_value'):.6g} {entered})"
@@ -93,6 +98,24 @@ def _cmd_list(camera: str | None) -> int:
     return 0
 
 
+def _parse_binning(text):
+    """``"2x2"`` or ``"2"`` -> ``(2, 2)``. ``"unknown"`` -> ``None``."""
+    cleaned = str(text).strip().lower()
+    if cleaned in ("unknown", "none", ""):
+        return None
+    parts = cleaned.split("x") if "x" in cleaned else [cleaned, cleaned]
+    try:
+        width, height = (int(p) for p in parts)
+    except ValueError:
+        raise ValueError(
+            f"binning {text!r} is not WxH. Use 1x1, 2x2, or a single number "
+            "for square binning."
+        ) from None
+    if width < 1 or height < 1:
+        raise ValueError("binning must be at least 1x1")
+    return (width, height)
+
+
 def _cmd_add(args) -> int:
     if calibration_path() is None:
         print(
@@ -105,6 +128,7 @@ def _cmd_add(args) -> int:
     try:
         millimetres = parse_camera_length_mm(args.camera_length)
         scale_inv_nm = to_inv_nm(args.scale, args.unit)
+        binning = _parse_binning(args.binning)
     except ValueError as exc:
         print(f"refused: {exc}")
         return 1
@@ -121,6 +145,7 @@ def _cmd_add(args) -> int:
     where = write_calibration(
         args.camera,
         millimetres,
+        binning=binning,
         scale_inv_nm=scale_inv_nm,
         entered_value=args.scale,
         entered_unit=args.unit,
@@ -129,7 +154,8 @@ def _cmd_add(args) -> int:
         note=args.note,
     )
 
-    print(f"{args.camera} at {millimetres} mm: {scale_inv_nm:.6g} {STORED_UNIT}")
+    print(f"{args.camera} at {millimetres} mm, binning {binning_key(binning)}: "
+          f"{scale_inv_nm:.6g} {STORED_UNIT}")
     # Echoed whenever a conversion happened, so a factor-of-ten mistake is
     # visible at the moment it is made rather than in a d-spacing months later.
     if abs(scale_inv_nm - args.scale) > 1e-15:
@@ -175,6 +201,12 @@ def main(argv: list[str] | None = None) -> int:
                              "1/nm and 1/A, and confusing them is a factor of "
                              "100 in d-spacing. Accepted: "
                              + ", ".join(sorted(set(UNIT_TO_INV_NM))))
+    adding.add_argument("--binning", default="1x1",
+                        help="the binning this was measured at, as WxH "
+                             "(default 1x1). Binning multiplies the effective "
+                             "pixel pitch, so a calibration measured at one "
+                             "does not hold at another, and they are stored "
+                             "separately")
     adding.add_argument("--sensor-pitch", type=float, default=None,
                         help="metres per sensor pixel at the readout used "
                              "(4.6155e-6 on the F200 at full resolution)")

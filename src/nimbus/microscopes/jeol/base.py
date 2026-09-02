@@ -987,6 +987,8 @@ class JEOLMicroscopeBase:
         )
         image = data["image"]
         camera = data.get("camera_name")
+        raw_binning = data.get("binning")
+        binning = tuple(int(v) for v in raw_binning) if raw_binning else None
 
         # The instrument reports no reciprocal calibration and this does not
         # derive one. FEMTUS draws a scalebar but does not persist the number:
@@ -1007,6 +1009,7 @@ class JEOLMicroscopeBase:
             scale, source = lookup(
                 camera,
                 data.get("camera_length_m"),
+                binning=binning,
                 sensor_pitch_m=data.get("sensor_pitch_m"),
                 image_shape=tuple(shape[:2]) if shape is not None else None,
             )
@@ -1017,6 +1020,7 @@ class JEOLMicroscopeBase:
             unit=None if scale is None else "1/nm",
             sensor_pitch_m=data.get("sensor_pitch_m"),
             camera_length_m=data.get("camera_length_m"),
+            binning=binning,
             high_tension_v=data.get("high_tension_v"),
             # The read-back, never the request: this camera quantises exposure
             # to ~17.221 ms rungs, so asking for 200 ms yields 206.656 ms.
