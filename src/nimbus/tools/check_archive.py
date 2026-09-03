@@ -15,9 +15,13 @@ Three questions, in the order they bite:
    archive's own record of what the instrument could not supply. A file can be
    valid and still be thin, and that is invisible to a validator.
 
-**Written for the moment before a dataset becomes a paper's evidence**, where
-"I think they were all fine" is not good enough and opening thirty files by
-hand is not either.
+**Written for the moment a session's output stops being provisional** — before
+it is deposited, shared, analysed or relied on — where "I think they were all
+fine" is not good enough and opening thirty files by hand is not either.
+
+Nothing here knows what the archives are *for*. It reports what the file
+declares about itself and what the validator says, and any new modality gets
+checked by the same command without changing it.
 """
 
 from __future__ import annotations
