@@ -1044,8 +1044,14 @@ class JEOLMicroscopeBase:
     # `EOS3.SetSelector` is not on the JEOL exclusion list (`models.py`), which
     # covers high tension, gun and emission, apertures and `Detector3.SetScreen`.
 
-    def discover_camera_lengths(self) -> list[dict]:
-        """Walk the selector and return every ``(index, value, unit)`` it offers.
+    def discover_camera_lengths(self) -> dict:
+        """Walk the selector and report every ``(index, value, unit)`` it offers.
+
+        Returns the table **and** what the selector said at each end. The end of
+        the range is only detectable as a step that raises without moving --
+        PyJEM reports every EOS fault with the same string -- so a short table
+        and a broken one look alike, and the caller needs the messages to tell
+        them apart.
 
         **This drives the lens through every setting it has**, so it is a
         one-time measurement per instrument rather than something a script does
@@ -1055,7 +1061,11 @@ class JEOLMicroscopeBase:
         in MAG, and the server refuses rather than stepping the wrong quantity.
         """
         reply = self._call("discover_camera_lengths") or {}
-        return list(reply.get("table") or [])
+        return {
+            "table": list(reply.get("table") or []),
+            "notes": list(reply.get("selector_notes") or []),
+            "started_at_index": reply.get("started_at_index"),
+        }
 
     def set_camera_length_index(self, index: int, settle_s: float = 0.0) -> dict:
         """Select a camera length by selector index. Returns what was reached.

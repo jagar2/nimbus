@@ -91,17 +91,41 @@ def _cmd_discover(args) -> int:
         print("Walking the selector. This moves the lens through every camera")
         print("length it has; leave the instrument alone until it finishes.\n")
         try:
-            entries = microscope.discover_camera_lengths()
+            result = microscope.discover_camera_lengths()
         except RuntimeError as exc:
             # The mode guard is the likely one, and it is actionable.
             print(f"refused: {exc}")
             return 1
 
+        entries = result["table"]
+        for note in result["notes"]:
+            print(f"  selector: {note}")
+
         if not entries:
             print(
-                "The walk found no camera lengths. Either the selector did not "
-                "move, or GetCurrentMagSelectorID reported no index — neither "
-                "is something to guess past."
+                "\nThe walk found no camera lengths. Either the selector did "
+                "not move, or GetCurrentMagSelectorID reported no index — "
+                "neither is something to guess past."
+            )
+            return 1
+
+        if len(entries) == 1:
+            # The important failure to name. The end of the range is only
+            # visible as a step that raises without moving, and PyJEM gives
+            # every EOS fault the same message — so "already at the only
+            # setting" and "stepping does not work here" are indistinguishable
+            # except by the fact that a real instrument has more than one
+            # camera length.
+            print(
+                "\nOnly ONE camera length was found, which no instrument has. "
+                "Stepping the selector is not working: both directions refused "
+                "to move from index "
+                f"{result['started_at_index']}.\n\n"
+                "The messages above are all PyJEM passes through — the detail "
+                "(Kind, MethodName) appears only in TEM Center's own error "
+                "display, so check there and send what it says.\n\n"
+                "Not written to file: a one-entry table would make every "
+                "camera length except this one unreachable."
             )
             return 1
 

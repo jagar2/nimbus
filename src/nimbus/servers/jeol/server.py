@@ -1718,6 +1718,11 @@ class JEOLControl:
     #: itself when the index stops changing.
     _SELECTOR_WALK_LIMIT = 200
 
+    #: What the selector said at each end, verbatim. Reported with the table,
+    #: because a short table has to be distinguishable from a working one and
+    #: the exception text is all the evidence there is.
+    _selector_notes = ()
+
     def _diffraction_mode_or_raise(self, what):
         """The mode guard for every camera-length call.
 
@@ -1743,29 +1748,31 @@ class JEOLControl:
             )
         return mode
 
-    #: Substrings marking "you have reached the end of the selector range".
+    #: How the end of the selector range announces itself.
     #:
-    #: **The instrument raises rather than declining to move.** Measured
-    #: 2026-09-03 on the F200: stepping past the bottom gives
-    #: ``TEMExceptionInfo Kind=65538, MethodName=SetMagCamLenghtRel,
-    #: Message=Limit and Rounded`` -- which is TEM Center's name for the
-    #: relative mag/camera-length move that Up/DownSelector perform.
+    #: **Not by a message.** Measured on the F200, 2026-09-03: TEM Center's GUI
+    #: shows ``Kind=65538, MethodName=SetMagCamLenghtRel, Message=Limit and
+    #: Rounded``, but the exception PyJEM raises into Python is only
     #:
-    #: That is a *better* end-of-range signal than the index refusing to change,
-    #: because it is unambiguous. The walk was written expecting silence and
-    #: died on the first limit it reached, which is the one place it was
-    #: designed to stop.
-    _SELECTOR_LIMIT_MARKERS = ("limit", "rounded")
+    #:     TEMError: [EOS] An error was returned from the equipment.
+    #:
+    #: -- the same string for every EOS fault there is. Matching on the text was
+    #: tried and could never have worked; the detail does not cross the PyJEM
+    #: boundary.
+    #:
+    #: So the evidence is the INDEX. A step that raises and leaves the index
+    #: where it was could not move. That is a fact about the instrument rather
+    #: than a string, and it is what the walk now uses.
+    #:
+    #: "Rounded" also means a step may move AND raise, so raising alone cannot
+    #: end the walk either.
 
     def _eos_call(self, name):
         """Call an EOS3 method by name, or raise saying which one failed.
 
-        The walk makes five different EOS3 calls. Twice now a failure has come
-        back as a bare ``TEMError: [EOS] An error was returned from the
-        equipment`` -- identical whichever call raised it -- and the only way to
-        find the culprit was to read TEM Center's GUI, or to bisect by hand
-        against a live instrument. That is not a diagnostic anybody should have
-        to perform.
+        The walk makes five different EOS3 calls, and PyJEM gives every EOS
+        fault the same message -- ``[EOS] An error was returned from the
+        equipment.`` -- so without the name there is nothing to go on.
         """
         try:
             return getattr(self._eos, name)()
@@ -1775,29 +1782,31 @@ class JEOLControl:
                 % (name, type(exc).__name__, exc)
             ) from exc
 
-    def _is_selector_limit(self, exc):
-        text = str(exc).lower()
-        return any(marker in text for marker in self._SELECTOR_LIMIT_MARKERS)
-
     def _step_selector(self, step, direction):
-        """One selector step. ``True`` if it moved, ``False`` at the limit.
+        """One selector step. ``True`` if it moved, ``False`` if it could not.
 
-        Anything that is not a limit is re-raised **naming the call**, because
-        this walk makes five different EOS3 calls and a bare ``TEMError`` sends
-        the reader to bisect them by hand -- which is what happened the first
-        time this ran.
+        Reads the index before and after, because that is the only reliable
+        signal available (see above).
         """
+        before, _ = self._selector_now()
         try:
             step()
-            return True
         except Exception as exc:
-            if self._is_selector_limit(exc):
-                print("[INFO] selector %s limit: %s" % (direction, exc))
-                return False
-            raise RuntimeError(
-                "%sSelector() failed on the instrument, and not with a range "
-                "limit: %s: %s" % (direction.capitalize(), type(exc).__name__, exc)
-            ) from exc
+            after, _ = self._selector_now()
+            if after != before:
+                # Raised but moved -- "Limit and Rounded" rounds to a real
+                # setting. Keep going; the next step decides the end.
+                self._selector_notes.append(
+                    "%s step %d->%d raised but moved: %s"
+                    % (direction, before, after, exc)
+                )
+                return True
+            self._selector_notes.append(
+                "%s stopped at index %d: %s" % (direction, before, exc)
+            )
+            print("[INFO] selector cannot go %s past index %d" % (direction, before))
+            return False
+        return True
 
     def _selector_now(self):
         """``(index, value)`` for the current selector position."""
@@ -1828,11 +1837,12 @@ class JEOLControl:
         import time
 
         self._diffraction_mode_or_raise("discovering camera lengths")
+        self._selector_notes = []
         started, _ = self._selector_now()
 
-        # Down to the bottom. The instrument announces the floor by raising
-        # "Limit and Rounded"; an unchanging index is kept as a second stop
-        # condition in case another column declines silently instead.
+        # Down to the bottom. The floor is a step that raises without moving;
+        # on the F200 that happened on the very first step, because the
+        # instrument was already at index 0.
         previous = None
         for _ in range(self._SELECTOR_WALK_LIMIT):
             index, _value = self._selector_now()
@@ -1867,7 +1877,8 @@ class JEOLControl:
 
         print("[INFO] camera length table: %d entries, started at index %d"
               % (len(table), started))
-        return {"table": table, "started_at_index": started}
+        return {"table": table, "started_at_index": started,
+                "selector_notes": list(self._selector_notes)}
 
     def set_camera_length_index(self, index, settle_s=0.0):
         """Select a camera length by index, wait, and report what was reached.
