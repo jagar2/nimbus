@@ -1420,7 +1420,8 @@ class TestKernelToken:
         token = generate_kernel_token()
         assert write_kernel_token(token) == target
         assert read_kernel_token() == token
-        assert os.stat(target).st_mode & 0o777 == 0o600
+        if os.name != "nt":  # POSIX mode bits are not a Windows concept
+            assert os.stat(target).st_mode & 0o777 == 0o600
 
     def test_attend_reads_the_token_file_by_itself(self, tmp_path, monkeypatch):
         """Zero-config on the workstation: the companion writes the token, the
@@ -1535,17 +1536,18 @@ class TestBurstCatchUp:
                 # …and then, unprompted, the same world again: the window this
                 # closes is a transition shed from the bounded outbox while the
                 # burst was still being written.
-                resync = [_next_any(ws) for _ in range(10)]
+                resync = [_next_any(ws) for _ in range(11)]
                 kinds = [m["type"] for m in resync]
                 assert kinds == [
-                    "pen", "kernel", "dose", "capabilities", "live", "busy",
-                    "sample", "disk", "command", "bookmarks",
+                    "pen", "kernel", "dose", "capabilities", "state", "live",
+                    "busy", "sample", "disk", "command", "bookmarks",
                 ]
+                assert resync[4]["kind"] == "calibration"
                 assert resync[0]["pen"]["session"] == "tab-a"
                 assert resync[0]["rev"] == 1
                 assert resync[1]["attached"] is True
-                assert resync[5]["busy"] is None
-                assert resync[8]["row"]["clientRef"] == "click-1"
+                assert resync[6]["busy"] is None
+                assert resync[9]["row"]["clientRef"] == "click-1"
 
     def test_the_resync_is_bounded_to_the_last_rows(self):
         plane = _plane()
@@ -2845,7 +2847,7 @@ class TestEDSMapCommand:
         assert running == {
             "kind": "eds_map", "status": "running",
             "scan_w": 4, "scan_h": 5, "eta_s": pytest.approx(0.02),
-            "drift_correct": False,
+            "drift_correct": False, "frames": 1,
         }
         assert done["status"] == "done" and done["run_id"] == run.name
         assert (done["scan_w"], done["scan_h"]) == (4, 5)

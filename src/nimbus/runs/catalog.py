@@ -640,6 +640,7 @@ def read_map(
             ),
         },
         "elements": _elements_of(store),
+        "haadf": _haadf_summary(group),
         "total_counts": _flat(cube.sum(axis=2)),
         "spectrum": {
             "energies": None if energies is None else energies.tolist(),
@@ -647,6 +648,115 @@ def read_map(
             "counts": cube.sum(axis=(0, 1)).astype(float).tolist(),
         },
     }
+
+
+HAADF_PERCENTILES = (0.5, 99.5)
+
+
+def _haadf_image(group: Any) -> tuple[Any, Any]:
+    data = _get(group, "image/image_2d")
+    if data is None:
+        return None, None
+    image = _get(data, "real")
+    if image is None or len(image.shape) != 2:
+        return None, None
+    return data, image
+
+
+def _haadf_summary(group: Any) -> Optional[dict[str, Any]]:
+    """Shape and pixel pitch of the event's survey frame, or ``None``.
+
+    Enough for the browser to decide whether to ask for the picture at all;
+    the picture itself is a separate request, because it is a PNG and this
+    payload is JSON.
+    """
+    data, image = _haadf_image(group)
+    if data is None or image is None:
+        return None
+    return {
+        "shape": [int(image.shape[0]), int(image.shape[1])],
+        "pixel_size_m": _axis_summary(data, "axis_j").get("step"),
+    }
+
+
+def _window_uint8(image: Any) -> Any:
+    """Grayscale ``uint8``, windowed at :data:`HAADF_PERCENTILES`.
+
+    Over the raw range instead, a handful of hot pixels set the scale and the
+    sample renders as black. A frame with no range at all comes back mid grey,
+    which says "nothing here" more honestly than black does.
+    """
+    import numpy as np
+
+    data = np.asarray(image, dtype=np.float64)
+    finite = data[np.isfinite(data)]
+    if finite.size == 0:
+        return np.zeros(data.shape, dtype=np.uint8)
+    lo, hi = (float(v) for v in np.percentile(finite, HAADF_PERCENTILES))
+    if not lo < hi:
+        lo, hi = float(finite.min()), float(finite.max())
+    if not lo < hi:
+        return np.full(data.shape, 128, dtype=np.uint8)
+    scaled = (np.nan_to_num(data, nan=lo, posinf=hi, neginf=lo) - lo) / (hi - lo)
+    return (np.clip(scaled, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+
+
+def _encode_png(grey: Any) -> bytes:
+    """8-bit grayscale PNG at the frame's own resolution.
+
+    Pillow first, OpenCV second — the same order the companion's thumbnails
+    use, so a machine that can write a preview can serve this too. No resize:
+    the browser lays element maps over these pixels and a resampled frame
+    would move them.
+    """
+    import io
+
+    import numpy as np
+
+    grey = np.ascontiguousarray(grey)
+    try:
+        from PIL import Image
+    except ImportError:
+        pass
+    else:
+        buffer = io.BytesIO()
+        Image.fromarray(grey, mode="L").save(buffer, format="PNG", optimize=True)
+        return buffer.getvalue()
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RunUnreadable(
+            "this companion has neither Pillow nor OpenCV, so it cannot encode "
+            "the survey frame as a PNG — install either one to open maps over "
+            "their HAADF"
+        ) from exc
+    ok, buffer = cv2.imencode(".png", grey)
+    if not ok:
+        raise RunUnreadable("OpenCV refused to encode the survey frame as a PNG")
+    return bytes(buffer)
+
+
+def read_map_haadf(
+    run_id: str, *, root: str | Path | None = None, event: int | None = None
+) -> tuple[bytes, list[int], Optional[float]]:
+    """The survey frame a map was acquired over, as a PNG, with its geometry.
+
+    The map covers the same field as this frame — the cube was rotated into
+    its frame when the run was written — so the browser can lay the element
+    maps straight over it and interpolate between grid points.
+    """
+    entry = find_run(run_id, root=root)
+    store = _open_store(entry)
+    _index, name, group = _map_event(store, event)
+    data, image = _haadf_image(group)
+    if data is None or image is None:
+        raise RunNotFound(
+            f"{name} holds no survey image — a map is laid over the HAADF its "
+            "own event carries, and this event has none"
+        )
+    shape = [int(image.shape[0]), int(image.shape[1])]
+    pixel_size_m = _axis_summary(data, "axis_j").get("step")
+    return _encode_png(_window_uint8(image[:])), shape, pixel_size_m
 
 
 def read_net_map(

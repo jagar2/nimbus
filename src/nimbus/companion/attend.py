@@ -70,23 +70,35 @@ from ..microscopes.geometry import (
 )
 from ..microscopes.tfs.transport import InstrumentBusyError
 from .control import (
+    CALIBRATE_NOTHING_ASKED_REASON,
     DEFAULT_BLOB_MAX_SIGMA,
     DEFAULT_BLOB_MIN_SIGMA,
     DEFAULT_BLOB_THRESHOLD,
+    DRIFT_METHODS_EXCLUSIVE_REASON,
     DRIFT_NEEDS_BANDS_REASON,
     DRIFT_NEEDS_CALIBRATION_REASON,
+    DRIFT_REGION_NEEDS_COMPENSATION_REASON,
     DRIFT_UNVALIDATED_NOTE,
     EDS_MAP_DWELL_RANGE,
+    FRAMES_WITH_BANDS_REASON,
     MAX_STUDY_POINTS,
+    ROI_CENTRE_MODE_BEAM,
+    ROI_CENTRE_MODE_STAGE,
+    ROI_CENTRE_NEEDS_BEAM_SHIFT_REASON,
+    ROI_CENTRE_NEEDS_CALIBRATION_REASON,
+    ROI_FRAMES_RANGE,
     ROI_MAG_MODES_IMPLEMENTED,
     ROI_MAG_RANGE,
     SURVEY_NEEDS_DWELL_REASON,
     SURVEY_NEEDS_PASSES_REASON,
     SURVEY_VERDICTS,
+    TARGETING_NEEDS_BEAM_REASON,
+    TARGETING_NEEDS_STAGE_REASON,
     TEACH_REVIEW_DRIVE_KINDS,
     TEACH_VERDICTS,
     is_number,
     normalize_roi,
+    roi_centre_mode_error,
     roi_mag_mode_error,
     roi_point_mag_error,
     scan_shape_for,
@@ -149,7 +161,33 @@ LIVE_PERIOD = 0.2
 # metres and are passed through unscaled. Revisit if a calibration lands.
 BEAM_SHIFT_UNITS_PER_M = 1.0
 
+SCAN_ROTATION_CACHE_S = 2.0
+
+CALIBRATE_BEAM_STEP_FRACTION = 0.15
+CALIBRATE_BEAM_STEP_RAMP = 10.0
+CALIBRATE_BEAM_STEP_CEILING = 0.5
+CALIBRATE_BEAM_ATTEMPTS = 6
+CALIBRATE_BEAM_SETTLE_S = 0.3
+CALIBRATE_STAGE_STEP_FRACTION = 0.10
+CALIBRATE_MIN_RESPONSE_FRACTION = 0.05
+CALIBRATE_EXPECTED_S = 40.0
+
 _BUSY_HOLDER = re.compile(r"(?:in use|held) by '([^']+)'")
+
+SCAN_ROTATION_UNREAD_NOTE = (
+    "the scan rotation could not be read, so the matrices are being used at "
+    "the rotation they were measured at"
+)
+
+CALIBRATE_NEEDS_FOV_REASON = (
+    "the field of view could not be read, and it is what sets the step size "
+    "the calibration starts from"
+)
+
+CALIBRATE_BEAM_FAILED_REASON = (
+    "no beam-shift step between {low:.3g} and {high:.3g} m moved the two axes "
+    "apart — check the shift units by hand"
+)
 
 NOT_ARCHIVED_REASON = (
     "not archived — attend() was started without a sample_id"
@@ -292,6 +330,18 @@ ROI_PASS_DOING = {
 }
 
 ROI_CENTRE_MAX_FIELDS = 2.0
+
+# Below this the acquire pass does not command a stage move at all: in beam
+# mode the setup pass never moved the stage, so the restore delta is zero
+# unless a human drove it, and a zero-length move costs ~3 s of blocking
+# travel and a fresh helping of backlash for nothing.
+ROI_RESTORE_STAGE_TOL_M = 1e-9
+
+ROI_CENTRE_NO_BASELINE_REASON = (
+    "the beam shift will not read back, so the study has no baseline to "
+    "centre this region from — the deflection would be applied on top of an "
+    "unknown one"
+)
 
 ROI_ALIGN_ITERS = 2
 
@@ -534,7 +584,10 @@ def probe_capabilities(microscope: Any) -> dict[str, bool]:
         # correction is made of. Shape check only, as everywhere here: a
         # deployed server too old to honour row bands surfaces one command
         # later, as a refusal from the client that counted the rows it got.
-        "eds_map_bands": isinstance(microscope, BandedEDSMapper),
+        "eds_map_bands": (
+            isinstance(microscope, BandedEDSMapper)
+            and bool(getattr(microscope, "EDS_MAP_BANDS", True))
+        ),
         "detect_blobs": images and analysis_available(),
         "point_study": images and spectra,
         "roi_study": (
@@ -584,7 +637,8 @@ class _LoopState:
 
     __slots__ = (
         "live", "blanked", "busy", "frame", "scan_dwell", "scan_shape", "teach",
-        "study", "commanded",
+        "study", "commanded", "calibration", "calibrated_at", "scan_rotation",
+        "scan_rotation_at", "rotation_note",
     )
 
     def __init__(
@@ -603,6 +657,11 @@ class _LoopState:
         self.teach: Optional[dict[str, Any]] = None
         self.study: Optional[dict[str, Any]] = None
         self.commanded = 0.0
+        self.calibration: Any = None
+        self.calibrated_at: Optional[float] = None
+        self.scan_rotation: Optional[float] = None
+        self.scan_rotation_at: Optional[float] = None
+        self.rotation_note: Optional[str] = None
 
 
 def attend(
@@ -675,7 +734,9 @@ def attend(
     harmless; two kernels executing the same operator's clicks is not.
     """
     caps = probe_capabilities(microscope)
-    caps["beam_calibrated"] = calibration is not None
+    targeting = _initial_calibration(microscope, calibration)
+    caps["beam_calibrated"] = targeting is not None and targeting.beam is not None
+    caps["stage_calibrated"] = targeting is not None and targeting.stage is not None
     if capabilities:
         caps.update({str(k): bool(v) for k, v in dict(capabilities).items()})
     kernel_id = uuid.uuid4().hex
@@ -706,6 +767,8 @@ def attend(
     n = 0
     ticks = 0
     state = _LoopState(live=True, dwell=dwell, shape=shape)
+    state.calibration = targeting
+    state.calibrated_at = None if targeting is None else float(targeting.measured_at)
     # What the browser was last told the live flag is, so a change made by a
     # command is announced the moment it happens rather than at the next
     # periodic re-announce.
@@ -790,6 +853,8 @@ def attend(
                 _publish_live(view, state.live)
                 _publish_scan(view, state)
                 _publish_teach_model(view, state)
+                if ticks == 1:
+                    _publish_calibration(view, state)
                 announced_live = state.live
             elif state.live != announced_live:
                 _publish_live(view, state.live)
@@ -803,7 +868,7 @@ def attend(
                     t0=t0, tick=tick, poll_wait=poll_wait,
                     caps_unheard=caps_unheard,
                     sample_id=sample_id, data_root=data_root, frame=frame,
-                    calibration=calibration,
+                    calibration=_beam_calibration_now(microscope, state),
                 )
                 t0 += state.commanded - billed
                 if state.frame is not None:
@@ -879,6 +944,7 @@ def _relay_once(
     elif caps_unheard and not getattr(link, "displaced", False):
         view.publish_capabilities(caps)
         _publish_live(view, state.live)
+        _publish_calibration(view, state)
         caps_unheard = False
     if getattr(link, "displaced", False):
         log.warning(
@@ -958,6 +1024,125 @@ def _publish_teach_model(view: CompanionView, state: "_LoopState") -> None:
     )
 
 
+def _initial_calibration(microscope: Any, calibration: Any) -> Any:
+    """The targeting calibration this session starts with, or ``None``: a
+    legacy ``calibration=`` wrapped at the rotation the scope reads now, else
+    whatever this instrument last saved."""
+    from ..workflows.targeting import TargetingCalibration, instrument_id
+
+    if calibration is not None:
+        rotation = _read_scan_rotation(microscope)
+        return TargetingCalibration(
+            beam=calibration,
+            stage=None,
+            scan_rotation_rad=0.0 if rotation is None else rotation,
+            measured_at=time.time(),
+            instrument=instrument_id(microscope),
+        )
+    return _load_calibration(microscope)
+
+
+def _load_calibration(microscope: Any) -> Any:
+    """The persisted calibration for this instrument, or ``None`` — never
+    raises, because an unusable file just means an uncalibrated session."""
+    from ..workflows.targeting import (
+        TargetingCalibration,
+        instrument_id,
+        targeting_path,
+    )
+
+    try:
+        path = targeting_path(instrument_id(microscope))
+        if not path.exists():
+            return None
+        loaded = TargetingCalibration.load(path)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("companion could not load a targeting calibration: %s", exc)
+        return None
+    log.info("companion loaded the targeting calibration from %s", path)
+    return loaded
+
+
+def _read_scan_rotation(microscope: Any) -> Optional[float]:
+    """The STEM scan rotation in radians, or ``None`` if it cannot be read."""
+    reader = getattr(microscope, "get_scan_rotation", None)
+    if not callable(reader):
+        return None
+    try:
+        value = float(reader())
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _calibration_now(state: "_LoopState", microscope: Any) -> Any:
+    """The session's calibration expressed at the current scan rotation, which
+    is re-read at most every :data:`SCAN_ROTATION_CACHE_S`; an unreadable one
+    leaves the matrices as measured and sets ``state.rotation_note``."""
+    from ..workflows.targeting import rotated_for
+
+    state.rotation_note = None
+    calibration = state.calibration
+    if calibration is None:
+        return None
+    now = time.monotonic()
+    if (
+        state.scan_rotation_at is None
+        or now - state.scan_rotation_at >= SCAN_ROTATION_CACHE_S
+    ):
+        state.scan_rotation = _read_scan_rotation(microscope)
+        state.scan_rotation_at = now
+    if state.scan_rotation is None:
+        state.rotation_note = SCAN_ROTATION_UNREAD_NOTE
+        return calibration
+    return rotated_for(calibration, state.scan_rotation)
+
+
+def _beam_calibration_now(microscope: Any, state: "_LoopState") -> Any:
+    """The beam half of :func:`_calibration_now`, which is what the drift
+    correction, the ROI beam centring and the residual nuller all take."""
+    calibration = _calibration_now(state, microscope)
+    return None if calibration is None else calibration.beam
+
+
+def _publish_calibration(
+    view: CompanionView,
+    state: "_LoopState",
+    status: str = "done",
+    stage: Optional[str] = None,
+    reason: Optional[str] = None,
+    summaries: bool = True,
+) -> None:
+    """One ``calibration`` state message: a run status, and by default the
+    summaries of whatever the session currently holds."""
+    from ..workflows.targeting import summary as _summary
+
+    fields: dict[str, Any] = {"status": status}
+    if stage is not None:
+        fields["stage"] = stage
+    if reason is not None:
+        fields["reason"] = reason
+    if summaries:
+        calibration = state.calibration
+        at = float(state.calibrated_at or 0.0)
+        rotation = (
+            0.0 if calibration is None else float(calibration.scan_rotation_rad)
+        )
+        fields["beam"] = (
+            None if calibration is None
+            else _summary(calibration.beam, rotation, at)
+        )
+        fields["stage_matrix"] = (
+            None if calibration is None
+            else _summary(calibration.stage, rotation, at)
+        )
+    view.publish_state("calibration", **fields)
+
+
 def _busy_reason(exc: BaseException) -> str:
     found = _BUSY_HOLDER.search(str(exc))
     if found:
@@ -1031,6 +1216,8 @@ def _expected_seconds(kind: str, params: dict[str, Any]) -> Optional[float]:
     means "no idea" — the companion then grants the bare margin.
     """
     try:
+        if kind == "calibrate_targeting":
+            return CALIBRATE_EXPECTED_S
         if kind == "point_eds":
             dwell = params.get("eds_dwell_s")
             return float(DEFAULT_POINT_EDS_DWELL_S if dwell is None else dwell)
@@ -1212,7 +1399,9 @@ def _dispatch(
     if not isinstance(params, dict):
         params = {}
     if kind not in ("move_stage_by", "move_stage_z", "change_defocus",
-                    "add_beam_shift", "acquire_frame", "point_eds", "eds_map",
+                    "add_beam_shift", "move_view_by", "shift_view_by",
+                    "calibrate_targeting",
+                    "acquire_frame", "point_eds", "eds_map",
                     "detect_blobs", "point_study", "roi_study",
                     "roi_study_continue", "roi_study_skip",
                     "set_blank", "set_live", "set_scan", "restore_bookmark",
@@ -1241,6 +1430,15 @@ def _dispatch(
         microscope.add_beam_shift(
             float(params["dx_m"]) * BEAM_SHIFT_UNITS_PER_M,
             float(params["dy_m"]) * BEAM_SHIFT_UNITS_PER_M,
+        )
+    elif kind == "move_view_by":
+        return _move_view_by(microscope, params, state=state)
+    elif kind == "shift_view_by":
+        return _shift_view_by(microscope, params, state=state)
+    elif kind == "calibrate_targeting":
+        return _calibrate_targeting_on_request(
+            microscope, view, params, dwell=dwell, shape=shape, offset=offset,
+            caps=caps, state=state,
         )
     elif kind == "acquire_frame":
         _acquired, archived = _acquire_on_request(
@@ -1341,6 +1539,251 @@ def _dispatch(
     elif kind == "restore_bookmark":
         return _restore_bookmark(microscope, params)
     return "done", None
+
+
+def _move_view_by(
+    microscope: Any, params: dict[str, Any], *, state: "_LoopState"
+) -> tuple[str, Optional[str]]:
+    """Drive the stage so the content moves by ``(dx_m, dy_m)`` screen metres
+    of the displayed frame, ``+x`` right and ``+y`` down."""
+    from ..workflows.targeting import content_move_to_stage
+
+    calibration = _calibration_now(state, microscope)
+    if calibration is None or calibration.stage is None:
+        return "rejected", TARGETING_NEEDS_STAGE_REASON
+    dx_m, dy_m = float(params["dx_m"]), float(params["dy_m"])
+    sx, sy = content_move_to_stage(calibration.stage, dx_m, dy_m)
+    microscope.move_stage_by(dx=sx, dy=sy)
+    return "done", _view_move_reason(
+        state, f"stage {sx * 1e9:+.0f} nm, {sy * 1e9:+.0f} nm", dx_m, dy_m
+    )
+
+
+def _shift_view_by(
+    microscope: Any, params: dict[str, Any], *, state: "_LoopState"
+) -> tuple[str, Optional[str]]:
+    """Deflect the probe so the content moves by ``(dx_m, dy_m)`` screen
+    metres; the delta reaches ``add_beam_shift`` in native shift units."""
+    from ..workflows.targeting import content_move_to_beam_shift
+
+    calibration = _calibration_now(state, microscope)
+    if calibration is None or calibration.beam is None:
+        return "rejected", TARGETING_NEEDS_BEAM_REASON
+    dx_m, dy_m = float(params["dx_m"]), float(params["dy_m"])
+    sx, sy = content_move_to_beam_shift(calibration.beam, dx_m, dy_m)
+    microscope.add_beam_shift(sx, sy)
+    return "done", _view_move_reason(
+        state, f"beam shift {sx:+.3g}, {sy:+.3g}", dx_m, dy_m
+    )
+
+
+def _view_move_reason(
+    state: "_LoopState", applied: str, dx_m: float, dy_m: float
+) -> str:
+    text = (
+        f"{applied} to walk the view {dx_m * 1e9:+.0f} nm, {dy_m * 1e9:+.0f} nm "
+        "across the screen"
+    )
+    if state.rotation_note is not None:
+        text = f"{text} — {state.rotation_note}"
+    return text
+
+
+def _field_of_view_m(microscope: Any) -> Optional[float]:
+    """The frame's width in metres, or ``None`` if the client cannot say."""
+    try:
+        value = float(microscope.get_instrument_state()["field_of_view"])
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    return value if math.isfinite(value) and value > 0.0 else None
+
+
+def _calibrate_beam_part(
+    microscope: Any,
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    fov: float,
+) -> Any:
+    """Measure the beam-shift matrix, ramping the step from
+    ``CALIBRATE_BEAM_STEP_FRACTION`` of the field by ten until the field moves
+    at least ``CALIBRATE_MIN_RESPONSE_FRACTION`` of itself, giving up past
+    ``CALIBRATE_BEAM_STEP_CEILING`` native units (an absolute, not a
+    fraction)."""
+    from ..workflows.beam_shift import calibrate_beam_shift
+
+    first = CALIBRATE_BEAM_STEP_FRACTION * float(fov)
+    floor = CALIBRATE_MIN_RESPONSE_FRACTION * float(fov)
+    step = first
+    last: Optional[str] = None
+    for _attempt in range(CALIBRATE_BEAM_ATTEMPTS):
+        try:
+            calibration = calibrate_beam_shift(
+                microscope,
+                dwell=dwell,
+                shape=shape,
+                offset=offset,
+                x_step=step,
+                y_step=step,
+                settle_s=CALIBRATE_BEAM_SETTLE_S,
+            )
+        except ValueError as exc:
+            last = str(exc)
+        else:
+            moved = min(
+                math.hypot(*calibration.x_response_m),
+                math.hypot(*calibration.y_response_m),
+            )
+            if moved >= floor:
+                return calibration
+            last = (
+                f"a step of {step:.3g} moved the field {moved:.3g} m, under "
+                f"the {floor:.3g} m a believable matrix needs"
+            )
+        step *= CALIBRATE_BEAM_STEP_RAMP
+        if step > CALIBRATE_BEAM_STEP_CEILING:
+            break
+    raise ValueError(
+        CALIBRATE_BEAM_FAILED_REASON.format(
+            low=first, high=step / CALIBRATE_BEAM_STEP_RAMP
+        )
+        + (f" ({last})" if last is not None else "")
+    )
+
+
+def _calibrate_targeting_on_request(
+    microscope: Any,
+    view: CompanionView,
+    params: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+) -> tuple[str, Optional[str]]:
+    """Measure how the beam shift and the stage move the picture, at the scan
+    rotation the scope reports now and stored beside it.
+
+    A half that was not asked for is carried over from the session's existing
+    calibration, rotated into the new reference first so the pair cannot
+    describe two different screens; a half that fails costs its own summary and
+    a note in the reason, not the other one's measurement.
+    """
+    from ..workflows.targeting import (
+        TargetingCalibration,
+        calibrate_stage,
+        instrument_id,
+        rotated_for,
+    )
+
+    if state.study is not None:
+        return "rejected", ROI_STUDY_RUNNING_REASON
+    want_beam = params.get("beam")
+    want_beam = True if want_beam is None else bool(want_beam)
+    want_stage = params.get("stage")
+    want_stage = True if want_stage is None else bool(want_stage)
+    if not (want_beam or want_stage):
+        return "rejected", CALIBRATE_NOTHING_ASKED_REASON
+    fov = _field_of_view_m(microscope)
+    if fov is None:
+        return "rejected", CALIBRATE_NEEDS_FOV_REASON
+
+    rotation = _read_scan_rotation(microscope)
+    unread = rotation is None
+    if rotation is None:
+        rotation = (
+            0.0 if state.calibration is None
+            else float(state.calibration.scan_rotation_rad)
+        )
+    carried = (
+        None if state.calibration is None
+        else rotated_for(state.calibration, rotation)
+    )
+    beam_part = None if carried is None else carried.beam
+    stage_part = None if carried is None else carried.stage
+
+    measured: list[str] = []
+    notes: list[str] = []
+    if want_beam:
+        _publish_calibration(
+            view, state, "running", stage="beam", summaries=False
+        )
+        try:
+            beam_part = _calibrate_beam_part(
+                microscope, dwell=dwell, shape=shape, offset=offset, fov=fov
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"beam shift not measured: {exc}")
+        else:
+            measured.append("beam shift")
+    if want_stage:
+        _publish_calibration(
+            view, state, "running", stage="stage", summaries=False
+        )
+        try:
+            stage_part = calibrate_stage(
+                microscope,
+                dwell=dwell,
+                shape=shape,
+                offset=offset,
+                x_step_m=CALIBRATE_STAGE_STEP_FRACTION * fov,
+                y_step_m=CALIBRATE_STAGE_STEP_FRACTION * fov,
+                settle_s=CALIBRATE_BEAM_SETTLE_S,
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"stage not measured: {exc}")
+        else:
+            measured.append("stage")
+            if stage_part.note:
+                notes.append(stage_part.note)
+
+    if not measured:
+        reason = "nothing was measured — " + "; ".join(notes)
+        _publish_calibration(view, state, "error", reason=reason)
+        return "error", reason
+
+    result = TargetingCalibration(
+        beam=beam_part,
+        stage=stage_part,
+        scan_rotation_rad=float(rotation),
+        measured_at=time.time(),
+        instrument=instrument_id(microscope),
+    )
+    state.calibration = result
+    state.calibrated_at = result.measured_at
+    state.scan_rotation = None if unread else float(rotation)
+    state.scan_rotation_at = time.monotonic()
+    caps["beam_calibrated"] = result.beam is not None
+    caps["stage_calibrated"] = result.stage is not None
+    view.publish_capabilities(caps)
+    if unread:
+        notes.append(SCAN_ROTATION_UNREAD_NOTE)
+
+    saved: Optional[Path] = None
+    try:
+        saved = result.save()
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"not saved: {exc}")
+    reason = (
+        f"measured {' and '.join(measured)} at scan rotation "
+        f"{math.degrees(float(rotation)):.1f} deg"
+    )
+    if saved is not None:
+        reason = f"{reason}, saved to {saved}"
+    if notes:
+        reason = f"{reason} — {'; '.join(notes)}"
+    _publish_calibration(view, state, "done", reason=reason)
+    return "done", reason
 
 
 def _acquire_on_request(
@@ -1566,6 +2009,20 @@ def _eds_map_on_request(
             return "rejected", DRIFT_NEEDS_CALIBRATION_REASON
     band_rows = params.get("band_rows")
     band_rows = None if band_rows is None else int(band_rows)
+    drift_compensation = bool(params.get("drift_compensation"))
+    if drift_compensation and drift_correct:
+        return "rejected", DRIFT_METHODS_EXCLUSIVE_REASON
+    frames = _roi_frames(params.get("frames"))
+    if frames is None:
+        return "rejected", _roi_frames_reason(params.get("frames"))
+    if drift_correct and frames > 1:
+        return "rejected", FRAMES_WITH_BANDS_REASON
+    drift_region_rel = _roi_region(params.get("drift_region"))
+    if drift_region_rel is not None and not drift_compensation:
+        return "rejected", DRIFT_REGION_NEEDS_COMPENSATION_REASON
+    native = isinstance(microscope, EDSMapper)
+    if (frames > 1 or drift_compensation) and not native:
+        return "rejected", FRAMES_NEED_NATIVE_MAP_REASON
     state.live = False
     state.busy = None
     x0_px, y0_px, x1_px, y1_px = normalize_roi(params)
@@ -1610,6 +2067,25 @@ def _eds_map_on_request(
         except ValueError as exc:
             return "rejected", str(exc)
 
+    # The drawn box as a fraction of the frame, for a server that can crop
+    # the raster to it (the AutoScript backend on the Talos, 2026-09-03).
+    # JEOL keeps its pixel ``region`` above; a box that is the whole frame
+    # sends nothing, so an older server sees the request it always saw.
+    region_rel = None
+    if (
+        region is None
+        and not drift_correct
+        and getattr(microscope, "EDS_MAP_CROPS_TO_BOX", False)
+    ):
+        region_rel = _frame_box_fraction(frame, (x0_px, y0_px, x1_px, y1_px))
+    native_kwargs: dict[str, Any] = {}
+    if region_rel is not None:
+        native_kwargs["region_rel"] = region_rel
+    if drift_region_rel is not None:
+        native_kwargs["drift_region_rel"] = drift_region_rel
+    if frames != 1:
+        native_kwargs["frames"] = frames
+
     from ..runs.sink import new_run_id
 
     run_id = new_run_id()
@@ -1620,7 +2096,7 @@ def _eds_map_on_request(
         run_id=run_id, sample_id=sample_id, data_root=data_root,
         budget=budget, t0=t0, drift_correct=drift_correct,
         band_rows=band_rows, calibration=calibration, offset=offset,
-        client_ref=client_ref,
+        client_ref=client_ref, **native_kwargs,
     )
     return "done", f"archived as run {run_id}"
 
@@ -1654,16 +2130,21 @@ def _acquire_eds_map(
     origin: str = "acquire",
     client_ref: Optional[str] = None,
     region: Optional[tuple[int, int, int, int]] = None,
+    region_rel: Optional[tuple[float, float, float, float]] = None,
+    drift_region_rel: Optional[tuple[float, float, float, float]] = None,
+    frames: int = 1,
 ) -> None:
     method = "native" if isinstance(microscope, EDSMapper) else "rastered"
     x0_px, y0_px, x1_px, y1_px = corners
+    frames = int(frames)
     view.publish_state(
         "eds_map",
         status="running",
         scan_w=cols,
         scan_h=rows,
-        eta_s=cols * rows * eds_dwell,
+        eta_s=cols * rows * eds_dwell * frames,
         drift_correct=bool(drift_correct),
+        frames=frames,
     )
     last_published = [time.monotonic()]
     map_started = time.monotonic()
@@ -1685,6 +2166,7 @@ def _acquire_eds_map(
             scan_w=cols,
             scan_h=rows,
             eta_s=max(0, int(total) - int(completed)) * eds_dwell,
+            frames=frames,
         )
         _publish_dose(
             view, budget,
@@ -1745,6 +2227,9 @@ def _acquire_eds_map(
             haadf_shape=shape,
             offset=map_offset_m,
             eds_map_region=region,
+            region_rel=region_rel,
+            drift_region_rel=drift_region_rel,
+            frames=frames,
             data_root=data_root,
             run_id=run_id,
             on_progress=on_progress,
@@ -1764,12 +2249,13 @@ def _acquire_eds_map(
             eds_map.haadf, title="attend · EDS map survey", origin=origin,
             client_ref=client_ref,
         )
+    grid = tuple(int(n) for n in getattr(eds_map, "scan_shape", (rows, cols)))
     view.publish_state(
         "eds_map",
         status="done",
         run_id=run_id,
-        scan_w=cols,
-        scan_h=rows,
+        scan_w=grid[1],
+        scan_h=grid[0],
         total_counts=_total_counts(eds_map),
         x0_px=x0_px,
         y0_px=y0_px,
@@ -1785,6 +2271,7 @@ def _acquire_eds_map(
             else {"region_px": [int(v) for v in eds_map.region_px]}
         ),
         drift_correct=bool(drift_correct),
+        frames=frames,
         **(
             {}
             if not drift_correct
@@ -2213,6 +2700,110 @@ class _RoiAlignRefused(ValueError):
     pass
 
 
+FULL_FRAME_BOX_FRACTION = 0.98
+
+FRAMES_NEED_NATIVE_MAP_REASON = (
+    "frames above 1 and drift compensation need the instrument's own "
+    "spectrum imaging (the AutoScript backend on the Talos); this microscope "
+    "maps by rastering the beam itself, one pass over the field"
+)
+
+
+def _frame_box_fraction(
+    frame: Any, corners: tuple[float, float, float, float]
+) -> Optional[tuple[float, float, float, float]]:
+    """The box as ``(left, top, width, height)`` fractions of ``frame``, or
+    ``None`` when it covers (nearly) the whole frame and means full field."""
+    rows, cols = (int(n) for n in frame.image.shape[:2])
+    x0, y0, x1, y1 = (float(v) for v in corners)
+    left = max(0.0, min(x0, x1) / cols)
+    top = max(0.0, min(y0, y1) / rows)
+    right = min(1.0, (max(x0, x1) + 1.0) / cols)
+    bottom = min(1.0, (max(y0, y1) + 1.0) / rows)
+    width, height = right - left, bottom - top
+    if width <= 0.0 or height <= 0.0:
+        return None
+    if width >= FULL_FRAME_BOX_FRACTION and height >= FULL_FRAME_BOX_FRACTION:
+        return None
+    return (left, top, width, height)
+
+
+def _roi_frames(value: Any) -> Optional[int]:
+    """The frame count this parameter asks for, or ``None`` if it asks badly."""
+    if value is None:
+        return 1
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    low, high = ROI_FRAMES_RANGE
+    return value if low <= value <= high else None
+
+
+def _roi_frames_reason(value: Any) -> str:
+    low, high = ROI_FRAMES_RANGE
+    if not isinstance(value, int) or isinstance(value, bool):
+        return f"frames must be an integer, got {value!r}"
+    return f"frames must be between {low} and {high}, got {value!r}"
+
+
+def _roi_region(value: Any) -> Optional[tuple[float, float, float, float]]:
+    """A drawn box as four fractions, or ``None`` when none was drawn.
+
+    Shape and bounds are already settled by ``validate_params`` at intake;
+    this is the conversion from the browser's object to the tuple every
+    acquisition layer below speaks, and it raises rather than guesses if a
+    caller reached the loop without passing through that check.
+    """
+    if value is None:
+        return None
+    from ..microscopes.geometry import region_fraction
+
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"a drawn region must be an object with left, top, width and "
+            f"height, got {type(value).__name__}"
+        )
+    return region_fraction(
+        "region",
+        (value["left"], value["top"], value["width"], value["height"]),
+    )
+
+
+def _roi_region_field(
+    region: Optional[tuple[float, float, float, float]]
+) -> Optional[dict[str, float]]:
+    """A box as the object the browser draws, or ``None``."""
+    if region is None:
+        return None
+    left, top, width, height = region
+    return {
+        "left": float(left),
+        "top": float(top),
+        "width": float(width),
+        "height": float(height),
+    }
+
+
+def _roi_region_fields(
+    study: dict[str, Any], i: int
+) -> dict[str, Any]:
+    """What this region will be mapped over, for an event or a record.
+
+    Per-handoff first, study default second: a box drawn at the handoff is the
+    operator's most recent word about this region and outranks whatever the
+    wizard was fired with.
+    """
+    effective = study["effective"][i] or {}
+    return {
+        "map_region": _roi_region_field(
+            effective.get("map_region", study.get("map_region"))
+        ),
+        "drift_region": _roi_region_field(
+            effective.get("drift_region", study.get("drift_region"))
+        ),
+        "frames": int(effective.get("frames", study.get("frames", 1))),
+    }
+
+
 def _roi_study_on_request(
     microscope: Any,
     view: CompanionView,
@@ -2264,7 +2855,15 @@ def _roi_study_on_request(
     note = params.get("note")
     note = note if isinstance(note, str) and note.strip() else None
     drift_correct = bool(params.get("drift_correct"))
+    drift_compensation = bool(params.get("drift_compensation"))
+    if drift_correct and drift_compensation:
+        return "rejected", DRIFT_METHODS_EXCLUSIVE_REASON
+    frames = _roi_frames(params.get("frames"))
+    if frames is None:
+        return "rejected", _roi_frames_reason(params.get("frames"))
     if drift_correct:
+        if frames > 1:
+            return "rejected", FRAMES_WITH_BANDS_REASON
         if not caps.get("eds_map_bands"):
             return "rejected", DRIFT_NEEDS_BANDS_REASON
         if calibration is None:
@@ -2280,8 +2879,22 @@ def _roi_study_on_request(
     refusal = roi_mag_mode_error(params.get("mag_mode"))
     if refusal is None:
         refusal = roi_point_mag_error(params.get("point_mag"), total)
+    if refusal is None:
+        refusal = roi_centre_mode_error(params.get("centre_with"))
     if refusal is not None:
         return "rejected", refusal
+    gap = _roi_beam_centring_gap(
+        microscope, caps=caps, calibration=calibration
+    )
+    asked = params.get("centre_with")
+    if asked is None:
+        centre_mode = (
+            ROI_CENTRE_MODE_STAGE if gap is not None else ROI_CENTRE_MODE_BEAM
+        )
+    else:
+        centre_mode = str(asked)
+        if centre_mode == ROI_CENTRE_MODE_BEAM and gap is not None:
+            return "rejected", gap
     mag_mode = params.get("mag_mode")
     mag_mode = ROI_MAG_MODE_DEFAULT if mag_mode is None else str(mag_mode)
     remembered = params.get("point_mag")
@@ -2300,6 +2913,8 @@ def _roi_study_on_request(
         "targets": [
             _roi_stage_target(frame, x, y, origin) for x, y in zip(xs, ys)
         ],
+        "beam_targets": [None] * total,
+        "centre_mode": centre_mode,
         "i": 0,
         "n": total,
         "scan_w": cols,
@@ -2307,6 +2922,10 @@ def _roi_study_on_request(
         "eds_dwell_s": eds_dwell,
         "note": note,
         "drift_correct": drift_correct,
+        "drift_compensation": drift_compensation,
+        "frames": frames,
+        "map_region": None,
+        "drift_region": None,
         "band_rows": band_rows,
         "dwell_survey": dwell_survey,
         "survey_dwell_s": survey_dwell,
@@ -2364,6 +2983,23 @@ def _roi_stage_target(
     return float(origin.x) + beam_y_m, float(origin.y) + beam_x_m
 
 
+def _roi_beam_centring_gap(
+    microscope: Any, *, caps: dict[str, bool], calibration: Any
+) -> Optional[str]:
+    """The reason this session cannot centre with the beam, or None."""
+    if calibration is None or not caps.get("beam_calibrated"):
+        return ROI_CENTRE_NEEDS_CALIBRATION_REASON
+    missing = [
+        name for name in ("get_beam_shift", "set_beam_shift")
+        if not callable(getattr(microscope, name, None))
+    ]
+    if missing:
+        return ROI_CENTRE_NEEDS_BEAM_SHIFT_REASON.format(
+            missing=" or ".join(missing)
+        )
+    return None
+
+
 def _roi_points_outside(
     frame: Any, xs: list[float], ys: list[float]
 ) -> Optional[str]:
@@ -2419,14 +3055,19 @@ def _roi_centre(
     try:
         _roi_apply_beam_shift(microscope, study.get("beam_shift_baseline"))
         _roi_mag_out(microscope, study)
-        target_x, target_y = study["targets"][i]
-        current = microscope.get_stage_position()
-        dx = float(target_x - float(current.x))
-        dy = float(target_y - float(current.y))
-        refusal = _roi_delta_refusal(dx, dy, _roi_move_limit_m(study["survey"]))
-        if refusal is not None:
-            raise _RoiMoveRefused(refusal)
-        microscope.move_stage_by(dx=dx, dy=dy)
+        if study["centre_mode"] == ROI_CENTRE_MODE_BEAM:
+            _roi_beam_centre(microscope, study, i)
+        else:
+            target_x, target_y = study["targets"][i]
+            current = microscope.get_stage_position()
+            dx = float(target_x - float(current.x))
+            dy = float(target_y - float(current.y))
+            refusal = _roi_delta_refusal(
+                dx, dy, _roi_move_limit_m(study["survey"])
+            )
+            if refusal is not None:
+                raise _RoiMoveRefused(refusal)
+            microscope.move_stage_by(dx=dx, dy=dy)
         _set_live(microscope, {"on": True}, caps=caps, state=state)
         frame = microscope.acquire_haadf(
             state.scan_dwell, state.scan_shape, offset
@@ -2606,6 +3247,34 @@ def _roi_requested_offset_m(study: dict[str, Any], i: int) -> tuple[float, float
     )
 
 
+def _roi_beam_centre(
+    microscope: Any, study: dict[str, Any], i: int
+) -> tuple[float, float]:
+    """Put region ``i`` on the axis with the beam shift alone, no stage move.
+
+    The click's offset from the survey centre is the displacement
+    ``measure_actual_displacement`` must read once the region is centred — the
+    same target ``_roi_fine_centre`` converges on — so the shift is
+    ``baseline + M^-1 @ r`` and the two agree at a fixed point.
+    """
+    from ..workflows.beam_shift import beam_shift_for_measured_displacement
+
+    baseline = study.get("beam_shift_baseline")
+    if baseline is None:
+        raise _RoiMoveRefused(ROI_CENTRE_NO_BASELINE_REASON)
+    dx, dy = _roi_requested_offset_m(study, i)
+    refusal = _roi_delta_refusal(dx, dy, _roi_move_limit_m(study["survey"]))
+    if refusal is not None:
+        raise _RoiMoveRefused(refusal)
+    shift_x, shift_y = beam_shift_for_measured_displacement(
+        study["calibration"], dx, dy
+    )
+    target = (float(baseline[0]) + shift_x, float(baseline[1]) + shift_y)
+    study["beam_targets"][i] = target
+    microscope.set_beam_shift(target[0], target[1])
+    return target
+
+
 def _roi_fine_centre(
     microscope: Any,
     study: dict[str, Any],
@@ -2616,7 +3285,9 @@ def _roi_fine_centre(
     state: "_LoopState",
 ) -> Any:
     calibration = study.get("calibration")
-    study["fine_nulled"][i] = False
+    study["fine_nulled"][i] = (
+        study["centre_mode"] == ROI_CENTRE_MODE_BEAM
+    )
     if calibration is None:
         return frame
     from ..workflows.beam_shift import null_residual
@@ -2707,7 +3378,13 @@ def _publish_roi(view: CompanionView, state: "_LoopState", **fields: Any) -> Non
         return
     # ``pass`` is a keyword, hence the dict splat.
     view.publish_state(
-        "roi_study", study=study["id"], **{"pass": study["pass"]}, **fields
+        "roi_study",
+        study=study["id"],
+        **{
+            "pass": study["pass"],
+            "centre_mode": study["centre_mode"],
+        },
+        **fields,
     )
 
 
@@ -2736,6 +3413,7 @@ def _publish_roi_awaiting(view: CompanionView, state: "_LoopState") -> None:
         reference_mag=float(study["reference_mag"]),
         mag=_optional_float(study["requested_mag"][i]),
         mag_restores=True,
+        **_roi_region_fields(study, i),
     )
 
 
@@ -2867,6 +3545,24 @@ def _roi_study_continue_on_request(
     eds_dwell = (
         float(study["eds_dwell_s"]) if eds_dwell is None else float(eds_dwell)
     )
+    frames = study["frames"] if params.get("frames") is None else _roi_frames(
+        params.get("frames")
+    )
+    if frames is None:
+        return "rejected", _roi_frames_reason(params.get("frames"))
+    if study["drift_correct"] and frames > 1:
+        return "rejected", FRAMES_WITH_BANDS_REASON
+    try:
+        map_region = _roi_region(params.get("map_region"))
+        drift_region = _roi_region(params.get("drift_region"))
+    except (ValueError, KeyError, TypeError) as exc:
+        return "rejected", _exc_reason(exc)
+    if drift_region is not None and not study["drift_compensation"]:
+        return "rejected", DRIFT_REGION_NEEDS_COMPENSATION_REASON
+    if map_region is None:
+        map_region = study["map_region"]
+    if drift_region is None:
+        drift_region = study["drift_region"]
     try:
         position = microscope.get_stage_position()
         pose = {
@@ -2914,6 +3610,9 @@ def _roi_study_continue_on_request(
         "frame_rows": frame_rows,
         "frame_cols": frame_cols,
         "frame_pixel_size_m": float(getattr(here, "pixel_size_m", 0.0) or 0.0),
+        "map_region": map_region,
+        "drift_region": drift_region,
+        "frames": int(frames),
     }
     if _roi_replayable_mag(pose["mag"]):
         study["point_mag"][i] = float(pose["mag"])
@@ -2927,6 +3626,7 @@ def _roi_study_continue_on_request(
         view, state, status="confirmed", i=i + 1, n=total,
         mag=float(pose["mag"]), mag_mode=study["mag_mode"],
         asked=bool(study["mag_asked"][i]),
+        **_roi_region_fields(study, i),
     )
     confirmed = (
         f"roi {i + 1}/{total} confirmed at {float(pose['mag']) / 1000.0:g} kx"
@@ -3446,7 +4146,9 @@ def _roi_restore_pose(
 
     The move happens at the reference magnification so a landing error is a
     fraction of a wide field rather than a whole narrow one; the same
-    survey-derived delta cap that guards centring guards this move. The mag
+    survey-derived delta cap that guards centring guards this move; in beam
+    mode the setup pass never drove the stage, so the move is issued only
+    where a human moved it out from under the pose. The mag
     readback after mag-in is recorded beside the pose as what the scope
     landed on, never over it, because TFS snaps to its discrete series and a
     retry must still target the magnification the operator confirmed;
@@ -3462,7 +4164,12 @@ def _roi_restore_pose(
     refusal = _roi_delta_refusal(dx, dy, _roi_move_limit_m(study["survey"]))
     if refusal is not None:
         raise _RoiMoveRefused(refusal)
-    microscope.move_stage_by(dx=dx, dy=dy)
+    if not (
+        study["centre_mode"] == ROI_CENTRE_MODE_BEAM
+        and abs(dx) <= ROI_RESTORE_STAGE_TOL_M
+        and abs(dy) <= ROI_RESTORE_STAGE_TOL_M
+    ):
+        microscope.move_stage_by(dx=dx, dy=dy)
     microscope.set_stem_magnification(float(pose["mag"]))
     effective = study["effective"][i]
     if effective is not None:
@@ -3747,7 +4454,10 @@ def _roi_acquire_map(
     from ..runs.sink import new_run_id
 
     run_id = new_run_id()
-    _publish_roi(view, state, status="mapping", i=i + 1, n=total, run_id=run_id)
+    _publish_roi(
+        view, state, status="mapping", i=i + 1, n=total, run_id=run_id,
+        **_roi_region_fields(study, i),
+    )
     try:
         _roi_map_region(
             microscope, view, caps=caps, state=state, i=i,
@@ -3763,7 +4473,10 @@ def _roi_acquire_map(
         return
     study["run_ids"][i] = run_id
     _roi_drop_reference(study, i)
-    _publish_roi(view, state, status="mapped", i=i + 1, n=total, run_id=run_id)
+    _publish_roi(
+        view, state, status="mapped", i=i + 1, n=total, run_id=run_id,
+        **_roi_region_fields(study, i),
+    )
     study["i"] = i + 1
     study["acq_step"] = "restoring"
 
@@ -3809,12 +4522,15 @@ def _roi_map_region(
     # here because _roi_drop_reference runs after the map, not before it.
     reference = None if pose is None else pose.get("reference")
     drift_correct = bool(study.get("drift_correct")) and reference is not None
+    region_rel = effective.get("map_region", study.get("map_region"))
+    drift_region_rel = effective.get("drift_region", study.get("drift_region"))
+    frames = int(effective.get("frames", study.get("frames", 1)))
     state.live = False
     state.busy = None
     _declare_busy(
         view,
         "roi_study_map",
-        _expected_seconds(
+        frames * _expected_seconds(
             "eds_map",
             {"scan_w": cols, "scan_h": rows, "eds_dwell_s": eds_dwell},
         ),
@@ -3837,6 +4553,9 @@ def _roi_map_region(
             align_shape=None if pose is None else tuple(
                 int(n) for n in pose["shape"]
             ),
+            region_rel=region_rel,
+            drift_region_rel=drift_region_rel,
+            frames=frames,
             # Driven by the study pump, not by one click: no command owns it.
             origin="workflow",
         )
@@ -3930,6 +4649,7 @@ def _roi_records(study: dict[str, Any]) -> list[Any]:
                 align_status=str(effective.get("align_status", "skipped")),
                 pixel_position=(study["x_px"][index], study["y_px"][index]),
                 stage_target_m=study["targets"][index],
+                beam_target_m=study["beam_targets"][index],
                 run_id=study["run_ids"][index],
                 skipped=bool(study["skipped"][index]),
                 scan_shape=(
@@ -3946,6 +4666,11 @@ def _roi_records(study: dict[str, Any]) -> list[Any]:
                 frame_pixel_size_m=float(
                     effective.get("frame_pixel_size_m", survey_pixel_size)
                 ),
+                map_region=effective.get("map_region", study.get("map_region")),
+                drift_region=effective.get(
+                    "drift_region", study.get("drift_region")
+                ),
+                frames=int(effective.get("frames", study.get("frames", 1))),
             )
         )
     return records
@@ -4017,6 +4742,7 @@ def _roi_study_finish(
                 eds_dwell=float(study["eds_dwell_s"]),
                 reference_mag=study.get("reference_mag"),
                 mag_mode=str(study["mag_mode"]),
+                centre_mode=str(study["centre_mode"]),
                 beam_calibrated=study.get("calibration") is not None,
                 beam_calibration=_roi_calibration_record(
                     study.get("calibration")
@@ -4043,6 +4769,7 @@ def _roi_study_finish(
         manifest_run_id = manifest.run_id
     study_id = study["id"]
     study_pass = study["pass"]
+    centre_mode = str(study["centre_mode"])
     index = min(int(study["i"]), total - 1)
     skipped = sum(1 for flag in study["skipped"] if flag)
     run_ids = list(study["run_ids"])
@@ -4058,7 +4785,7 @@ def _roi_study_finish(
     if aborted:
         view.publish_state(
             "roi_study", study=study_id, status="aborted", i=index + 1,
-            n=total, **{"pass": study_pass},
+            n=total, **{"pass": study_pass, "centre_mode": centre_mode},
         )
     else:
         view.publish_state(
@@ -4068,7 +4795,7 @@ def _roi_study_finish(
             n=total,
             run_ids=run_ids,
             skipped=skipped,
-            **{"pass": study_pass},
+            **{"pass": study_pass, "centre_mode": centre_mode},
             **survey_fields,
         )
     if manifest_run_id is None:

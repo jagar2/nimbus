@@ -720,3 +720,164 @@ def test_jeol_refuses_an_eds_setting_it_would_silently_drop():
         client.acquire_eds_with_survey(
             (0.0, 0.0), dwell=1.0, spot_size=7,
         )
+
+
+class _Flat(TFSMicroscopeBase):
+    """A TFS client whose displayed HAADF is the server's own frame."""
+
+    HAADF_ROT90_K = 0
+
+
+def _map_server(cube, region_px=None, seen=None):
+    """A server that answers ``eds_map`` with ``cube`` and records the message."""
+
+    def handler(msg):
+        if seen is not None:
+            seen.update(msg)
+        rows, cols = cube.shape[0], cube.shape[1]
+        reply = (
+            cube, 5.0, np.zeros((16, 16)), 1e-9, "m",
+            np.zeros((rows, cols, 2)),
+        )
+        return reply if region_px is None else (*reply, region_px)
+
+    return InProcessTransport({"eds_map": handler})
+
+
+def test_a_plain_full_field_map_puts_nothing_new_on_the_wire():
+    """An older server must still answer the request it has always answered."""
+    seen: dict = {}
+    client = _Flat(_map_server(np.zeros((4, 4, 3)), seen=seen))
+    client.acquire_eds_map(
+        scan_shape=(4, 4), eds_dwell=1.0, haadf_dwell=1e-5, haadf_shape=(16, 16)
+    )
+    assert "region_rel" not in seen
+    assert "drift_region_rel" not in seen
+    assert "frames" not in seen
+
+
+def test_the_velox_model_goes_on_the_wire_only_when_it_is_asked_for():
+    seen: dict = {}
+    client = _Flat(_map_server(np.zeros((2, 2, 3)), seen=seen))
+    client.acquire_eds_map(
+        scan_shape=(4, 4), eds_dwell=1.0, haadf_dwell=1e-5,
+        haadf_shape=(16, 16), region_rel=(0.25, 0.25, 0.5, 0.5),
+        drift_region_rel=(0.0, 0.0, 0.2, 0.2), frames=4,
+    )
+    assert seen["region_rel"] == [0.25, 0.25, 0.5, 0.5]
+    assert seen["drift_region_rel"] == [0.0, 0.0, 0.2, 0.2]
+    assert seen["frames"] == 4
+
+
+def test_a_boxed_map_comes_back_as_the_boxs_share_of_the_grid():
+    client = _Flat(_map_server(np.zeros((2, 4, 3)), region_px=(4, 4, 8, 4)))
+    m = client.acquire_eds_map(
+        scan_shape=(8, 8), eds_dwell=1.0, haadf_dwell=1e-5,
+        haadf_shape=(16, 16), region_rel=(0.25, 0.25, 0.5, 0.25),
+    )
+    assert m.cube.shape == (2, 4, 3)
+    assert m.scan_shape == (2, 4)
+    assert m.region_px == (4, 4, 8, 4)
+
+
+def test_a_server_that_ignored_the_box_is_caught_by_the_shape_it_returned():
+    """The only evidence the client gets that a region was honoured, so it is
+    checked rather than trusted: a full-field cube archived as a boxed map
+    would say the spectra came from somewhere they did not."""
+    client = _Flat(_map_server(np.zeros((8, 8, 3))))
+    with pytest.raises(RuntimeError) as excinfo:
+        client.acquire_eds_map(
+            scan_shape=(8, 8), eds_dwell=1.0, haadf_dwell=1e-5,
+            haadf_shape=(16, 16), region_rel=(0.25, 0.25, 0.5, 0.5),
+        )
+    message = str(excinfo.value)
+    assert "4x4" in message and "8x8" in message
+    assert "does not honour the map region" in message
+
+
+def test_a_server_that_does_not_echo_a_region_says_unknown_not_full_field():
+    client = _Flat(_map_server(np.zeros((4, 4, 3))))
+    m = client.acquire_eds_map(
+        scan_shape=(4, 4), eds_dwell=1.0, haadf_dwell=1e-5, haadf_shape=(16, 16)
+    )
+    assert m.region_px is None
+
+
+@pytest.mark.parametrize(
+    "box", [(-0.1, 0.0, 0.5, 0.5), (0.0, 0.0, 0.0, 0.5), (0.6, 0.0, 0.5, 0.5)]
+)
+def test_a_box_outside_the_frame_never_reaches_the_instrument(box):
+    client = _Flat(InProcessTransport({}))
+    with pytest.raises(ValueError, match="region_rel"):
+        client.acquire_eds_map(
+            scan_shape=(4, 4), eds_dwell=1.0, haadf_dwell=1e-5,
+            haadf_shape=(16, 16), region_rel=box,
+        )
+
+
+@pytest.mark.parametrize("frames", [0, 65])
+def test_a_frame_count_outside_the_range_never_reaches_the_instrument(frames):
+    client = _Flat(InProcessTransport({}))
+    with pytest.raises(ValueError, match="frames must be between 1 and 64"):
+        client.acquire_eds_map(
+            scan_shape=(4, 4), eds_dwell=1.0, haadf_dwell=1e-5,
+            haadf_shape=(16, 16), frames=frames,
+        )
+
+
+def test_a_rotated_client_refuses_a_box_rather_than_sending_it_turned():
+    """The box is drawn on the displayed frame and the server thinks in the raw
+    one; nothing here has derived the transform between them."""
+
+    class _Turned(TFSMicroscopeBase):
+        HAADF_ROT90_K = 1
+
+    client = _Turned(InProcessTransport({}))
+    with pytest.raises(NotImplementedError, match="HAADF_ROT90_K=1"):
+        client.acquire_eds_map(
+            scan_shape=(4, 4), eds_dwell=1.0, haadf_dwell=1e-5,
+            haadf_shape=(16, 16), region_rel=(0.0, 0.0, 0.5, 0.5),
+        )
+
+
+def test_the_mock_crops_its_cube_to_the_box_and_says_where_it_sat():
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    m = mic.acquire_eds_map(
+        scan_shape=(16, 16), eds_dwell=1e-3, haadf_dwell=1e-5,
+        haadf_shape=(64, 64), region_rel=(0.25, 0.5, 0.5, 0.25), frames=3,
+    )
+    assert m.cube.shape == (4, 8, 4000)
+    assert m.scan_shape == (4, 8)
+    assert m.beam_positions_m.shape == (4, 8, 2)
+    assert m.region_px == (16, 32, 32, 16)
+    call = [c for c in mic.calls if c[0] == "acquire_eds_map"][-1][1]
+    assert call["region_rel"] == (0.25, 0.5, 0.5, 0.25)
+    assert call["frames"] == 3
+
+
+def test_a_full_field_mock_map_is_unchanged_and_reports_no_region():
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    m = mic.acquire_eds_map(
+        scan_shape=(4, 5), eds_dwell=1e-3, haadf_dwell=1e-5, haadf_shape=(32, 32)
+    )
+    assert m.cube.shape == (4, 5, 4000)
+    assert m.region_px is None
+
+
+def test_the_rastered_mechanism_refuses_the_velox_model_rather_than_dropping_it():
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    with pytest.raises(ValueError, match="native-mechanism parameters"):
+        run_eds_map(
+            mic, sample_id="fkf-au-20260823-01", method="rastered",
+            scan_shape=(4, 4), eds_dwell=1e-3, frames=4, data_root=None,
+        )
+
+
+def test_the_row_band_method_and_the_velox_model_refuse_each_other():
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    with pytest.raises(ValueError, match="cannot be combined with drift_correct"):
+        run_eds_map(
+            mic, sample_id="fkf-au-20260823-01", method="native",
+            scan_shape=(4, 4), eds_dwell_per_pixel=1e-3, drift_correct=True,
+            frames=4, data_root=None,
+        )

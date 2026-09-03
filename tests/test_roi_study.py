@@ -206,7 +206,7 @@ class _Session:
     """One attend loop's worth of state, commanded one row at a time."""
 
     def __init__(self, module, tmp_path, scope=None, sample_id=ARCHIVE_SAMPLE,
-                 frame=None, calibration=None):
+                 frame=None, calibration=None, caps=None):
         self.module = module
         self.tmp_path = tmp_path
         self.scope = RoiScope() if scope is None else scope
@@ -216,7 +216,13 @@ class _Session:
         self.frame = _frame() if frame is None else frame
         self.sample_id = sample_id
         self.calibration = calibration
+        self.extra_caps = dict(caps or {})
         self.n = 0
+
+    def caps(self):
+        probed = probe_capabilities(self.scope)
+        probed.update(self.extra_caps)
+        return probed
 
     def run(self, kind, pump=True, **params):
         self.n += 1
@@ -224,7 +230,7 @@ class _Session:
             self.scope, self.view, self.link,
             _cmd(self.n, kind, **params),
             dwell=1e-6, shape=(32, 32), offset=(0.0, 0.0),
-            caps=probe_capabilities(self.scope), state=self.state,
+            caps=self.caps(), state=self.state,
             data_root=self.tmp_path, frame=self.frame,
             sample_id=self.sample_id, calibration=self.calibration,
         )
@@ -235,7 +241,7 @@ class _Session:
     def pump(self):
         self.module._roi_study_pump(
             self.scope, self.view, offset=(0.0, 0.0),
-            caps=probe_capabilities(self.scope), state=self.state,
+            caps=self.caps(), state=self.state,
             sample_id=self.sample_id, data_root=self.tmp_path,
         )
 
@@ -560,9 +566,11 @@ class TestRoiStudyWalk:
             "kind": "roi_study", "study": study_id, "status": "awaiting",
             "i": 1, "n": 3, "scan_w": 4, "scan_h": 4, "eds_dwell_s": 0.001,
             "x_px": 20.0, "y_px": 4.0, "pass": "setup",
+            "centre_mode": "stage",
             "ask": "magnify_in", "mag_mode": "ask_every",
             "mag_modes": ["ask_every", "ask_once"], "reference_mag": 5000.0,
             "mag": None, "mag_restores": True,
+            "map_region": None, "drift_region": None, "frames": 1,
         }
         assert session.state.live is True
         assert all(s["study"] == study_id for s in _roi_states(session.view))
@@ -2393,6 +2401,313 @@ class TestRoiStudyReferenceResidency:
         assert poses[0]["reference"] is None
 
 
+# -- centring with the beam instead of the stage ----------------------------
+
+
+BEAM_CAPS = {"beam_calibrated": True}
+
+
+def _beam_session(module, tmp_path, *, baseline=(0.0, 0.0), scope=None,
+                  calibration=None, caps=None, centre_with=None,
+                  points=None, run=True):
+    scope = ShiftingScope() if scope is None else scope
+    scope.set_beam_shift(*baseline)
+    scope.calls.clear()
+    session = _Session(
+        module, tmp_path, scope=scope, frame=scope.render(),
+        calibration=(
+            _measured_calibration() if calibration is None else calibration
+        ),
+        caps=BEAM_CAPS if caps is None else caps,
+    )
+    if not run:
+        return session
+    points = {"x_px": [18.0], "y_px": [14.0]} if points is None else points
+    session.run(
+        "roi_study", scan_w=4, scan_h=4, eds_dwell_s=0.001, pump=False,
+        **({} if centre_with is None else {"centre_with": centre_with}),
+        **points,
+    )
+    return session
+
+
+class TestRoiCentreModeChoice:
+    @pytest.fixture(autouse=True)
+    def _needs_skimage(self):
+        pytest.importorskip("skimage", reason="the alignment needs skimage")
+
+    def test_the_control_plane_checks_the_mode_name(self):
+        assert validate_params(
+            "roi_study", {**POINTS, "centre_with": "beam"}) is None
+        assert validate_params(
+            "roi_study", {**POINTS, "centre_with": "stage"}) is None
+        bad = validate_params("roi_study", {**POINTS, "centre_with": "shift"})
+        assert bad is not None and "centre_with must be one of" in bad
+
+    def test_a_calibrated_session_reaches_its_regions_with_the_beam(
+        self, module, tmp_path
+    ):
+        session = _beam_session(module, tmp_path)
+
+        assert session.state.study["centre_mode"] == "beam"
+
+    def test_without_a_calibration_the_stage_is_the_default(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", x_px=[18.0], y_px=[14.0], scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, pump=False)
+
+        assert session.state.study["centre_mode"] == "stage"
+
+    def test_the_stage_can_still_be_asked_for_explicitly(
+        self, module, tmp_path
+    ):
+        session = _beam_session(module, tmp_path, centre_with="stage")
+
+        assert session.state.study["centre_mode"] == "stage"
+        assert "move_stage_by" in session.calls()
+
+    def test_beam_centring_without_a_calibration_is_refused_at_intake(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path)
+        _cmd_id, status, reason = session.run(
+            "roi_study", x_px=[18.0], y_px=[14.0], scan_w=4, scan_h=4,
+            eds_dwell_s=0.001, centre_with="beam", pump=False)
+
+        assert status == "rejected"
+        assert "beam-shift calibration" in reason
+        assert session.state.study is None
+
+    def test_beam_centring_without_the_deflector_is_refused_at_intake(
+        self, module, tmp_path
+    ):
+        session = _Session(
+            module, tmp_path, calibration=_measured_calibration(),
+            caps=BEAM_CAPS,
+        )
+        _cmd_id, status, reason = session.run(
+            "roi_study", x_px=[18.0], y_px=[14.0], scan_w=4, scan_h=4,
+            eds_dwell_s=0.001, centre_with="beam", pump=False)
+
+        assert status == "rejected"
+        assert "get_beam_shift" in reason and "set_beam_shift" in reason
+        assert session.state.study is None
+
+
+class TestRoiBeamCentring:
+    @pytest.fixture(autouse=True)
+    def _needs_skimage(self):
+        pytest.importorskip("skimage", reason="the alignment needs skimage")
+
+    def test_the_stage_never_moves_while_the_beam_centres(
+        self, module, tmp_path
+    ):
+        session = _beam_session(module, tmp_path)
+
+        assert _statuses(session.view)[-1] == "awaiting"
+        assert "move_stage_by" not in session.calls()
+        assert session.scope.position.x == 0.0
+        assert session.scope.position.y == 0.0
+
+    def test_the_shift_applied_is_the_baseline_plus_the_matrix_solve(
+        self, module, tmp_path
+    ):
+        baseline = (2e-7, -1e-7)
+        session = _beam_session(module, tmp_path, baseline=baseline)
+
+        calibration = _measured_calibration()
+        assert calibration.inv_unit_per_m[0, 1] != 0.0
+        wanted = module._roi_requested_offset_m(session.state.study, 0)
+        solved = calibration.inv_unit_per_m @ np.array(wanted, dtype=float)
+        expected = (baseline[0] + solved[0], baseline[1] + solved[1])
+
+        target = session.state.study["beam_targets"][0]
+        assert target[0] == pytest.approx(expected[0])
+        assert target[1] == pytest.approx(expected[1])
+
+        physical = np.linalg.inv(ALIGN_BEAM_MATRIX) @ np.array(wanted)
+        assert solved[0] == pytest.approx(physical[0], rel=1e-3)
+        assert solved[1] == pytest.approx(physical[1], rel=1e-3)
+
+        applied = [kw for n, kw in session.scope.calls
+                   if n == "set_beam_shift"]
+        assert applied[0] == {"x": baseline[0], "y": baseline[1]}
+        assert applied[1]["x"] == pytest.approx(expected[0])
+        assert applied[1]["y"] == pytest.approx(expected[1])
+
+    def test_the_region_lands_where_the_stage_would_have_put_it(
+        self, module, tmp_path
+    ):
+        session = _beam_session(module, tmp_path, baseline=(2e-7, -1e-7))
+
+        wanted = module._roi_requested_offset_m(session.state.study, 0)
+        moved = ALIGN_BEAM_MATRIX @ np.array([2e-7, -1e-7], dtype=float)
+        field = session.scope.field_m()
+        assert field[0] - moved[0] == pytest.approx(
+            wanted[0], abs=ALIGN_PIXEL_M)
+        assert field[1] - moved[1] == pytest.approx(
+            wanted[1], abs=ALIGN_PIXEL_M)
+
+    def test_a_beam_centred_region_must_read_its_shift_back_to_confirm(
+        self, module, tmp_path
+    ):
+        scope = DeafShiftScope()
+        session = _beam_session(module, tmp_path, scope=scope)
+
+        assert session.state.study["fine_nulled"][0] is True
+        scope.readback_dead = True
+        _cmd_id, status, reason = session.run("roi_study_continue", pump=False)
+
+        assert status == "error" and "fine-centred" in reason
+
+    def test_the_mode_rides_every_event_the_study_publishes(
+        self, module, tmp_path
+    ):
+        session = _beam_session(module, tmp_path)
+        session.run("roi_study_continue", pump=False)
+        session.drain()
+
+        states = _roi_states(session.view)
+        assert {s["status"] for s in states} >= {
+            "centering", "awaiting", "confirmed", "done"}
+        assert all(s["centre_mode"] == "beam" for s in states)
+
+    def test_a_stage_study_says_so_on_its_events(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        session.run("roi_study", x_px=[18.0], y_px=[14.0], scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001, pump=False)
+        session.run("roi_study_continue", pump=False)
+        session.drain()
+
+        states = _roi_states(session.view)
+        assert all(s["centre_mode"] == "stage" for s in states)
+
+
+class TestRoiBeamRestore:
+    @pytest.fixture(autouse=True)
+    def _archive_stack(self):
+        pytest.importorskip("zarr", reason="the working store needs zarr>=3")
+        pytest.importorskip("h5py")
+        pytest.importorskip("skimage", reason="the alignment needs skimage")
+
+    def _confirmed(self, module, tmp_path, scope=None):
+        session = _beam_session(module, tmp_path, scope=scope)
+        session.run("roi_study_continue", pump=False)
+        return session
+
+    def test_a_restore_onto_an_untouched_stage_commands_no_move(
+        self, module, tmp_path
+    ):
+        session = self._confirmed(module, tmp_path)
+        session.pump()
+        mark = len(session.scope.calls)
+        session.pump()
+
+        step = [n for n, _ in session.scope.calls[mark:]]
+        assert "move_stage_by" not in step
+        assert "set_beam_shift" in step
+        effective = session.state.study["effective"][0]
+        assert effective["align_status"] == "converged"
+
+    def test_a_stage_the_operator_drove_is_still_put_back(
+        self, module, tmp_path
+    ):
+        session = self._confirmed(module, tmp_path)
+        pose = session.state.study["poses"][0]
+        session.scope.position = StagePosition(
+            pose["x"] + 4e-8, pose["y"] - 4e-8, 0.0, 0.0, 0.0)
+        session.pump()
+        mark = len(session.scope.calls)
+        session.pump()
+
+        step = [n for n, _ in session.scope.calls[mark:]]
+        assert "move_stage_by" in step
+        assert session.scope.position.x == pytest.approx(pose["x"])
+        assert session.scope.position.y == pytest.approx(pose["y"])
+
+    def test_the_restore_residual_is_nulled_through_the_beam(
+        self, module, tmp_path
+    ):
+        session = self._confirmed(module, tmp_path)
+        session.pump()
+        session.scope.drift = [3e-7, -3e-7]
+        mark = len(session.scope.calls)
+        session.pump()
+
+        step = [n for n, _ in session.scope.calls[mark:]]
+        assert "add_beam_shift" in step
+        assert "move_stage_by" not in step
+        effective = session.state.study["effective"][0]
+        before = np.hypot(*effective["residual_before_m"])
+        after = np.hypot(*effective["residual_after_m"])
+        assert before == pytest.approx(np.hypot(3e-7, 3e-7), rel=0.05)
+        assert after < module.ROI_ALIGN_TOL_PX * ALIGN_PIXEL_M
+        assert effective["align_status"] == "converged"
+
+    def test_the_manifest_carries_the_mode_and_the_beam_target(
+        self, module, tmp_path
+    ):
+        import zarr
+
+        session = self._confirmed(module, tmp_path)
+        target = session.state.study["beam_targets"][0]
+        stage_target = session.state.study["targets"][0]
+        session.drain()
+
+        done = _roi_states(session.view)[-1]
+        study = [
+            name for name in _runs(tmp_path) if name not in done["run_ids"]
+        ][0]
+        store = zarr.open_group(
+            str(tmp_path / ARCHIVE_SAMPLE / study / "store.zarr"), mode="r")
+        events = sorted(
+            name for name in store["entry/measurement"].group_keys()
+            if name.startswith("event_")
+        )
+        survey = dict(
+            store[f"entry/measurement/{events[0]}/nimbus_point"].attrs)
+        record = dict(
+            store[f"entry/measurement/{events[1]}/nimbus_point"].attrs)
+
+        assert survey["_field_centre_mode"] == "beam"
+        assert record["_field_beam_target_read"] == 1
+        assert record["_field_beam_target_x"] == pytest.approx(target[0])
+        assert record["_field_beam_target_y"] == pytest.approx(target[1])
+        assert record["_field_stage_target_x_m"] == pytest.approx(
+            stage_target[0])
+        assert record["_field_stage_target_y_m"] == pytest.approx(
+            stage_target[1])
+
+    def test_a_stage_study_archives_a_zero_beside_the_flag(
+        self, module, tmp_path
+    ):
+        import zarr
+
+        session = _Session(module, tmp_path)
+        session.run("roi_study", x_px=[8.0], y_px=[8.0], scan_w=4, scan_h=4,
+                    eds_dwell_s=0.001)
+        session.run("roi_study_skip")
+
+        study = _runs(tmp_path)[0]
+        store = zarr.open_group(
+            str(tmp_path / ARCHIVE_SAMPLE / study / "store.zarr"), mode="r")
+        events = sorted(
+            name for name in store["entry/measurement"].group_keys()
+            if name.startswith("event_")
+        )
+        survey = dict(
+            store[f"entry/measurement/{events[0]}/nimbus_point"].attrs)
+        record = dict(
+            store[f"entry/measurement/{events[1]}/nimbus_point"].attrs)
+
+        assert survey["_field_centre_mode"] == "stage"
+        assert record["_field_beam_target_read"] == 0
+        assert record["_field_beam_target_x"] == 0.0
+        assert record["_field_beam_target_y"] == 0.0
+
+
 # -- the sign of the centring move ------------------------------------------
 
 
@@ -3219,7 +3534,8 @@ class TestDwellSurveyPhase:
         parked = _roi_states(session.view)[-1]
         assert parked == {
             "kind": "roi_study", "study": session.study_id(),
-            "pass": "setup", "status": "dwell_survey", "i": 1, "n": 2,
+            "pass": "setup", "centre_mode": "stage",
+            "status": "dwell_survey", "i": 1, "n": 2,
             "survey_dwell_s": 0.001, "passes": 1,
             "effective_dwell_s": 0.001, "next_dwell_s": 0.002,
             "max_passes": 60000,
@@ -3720,3 +4036,323 @@ class TestDwellSurveyLiveViewAndSkip:
         assert done["status"] == "done" and done["eds_dwell_s"] == 0.005
         # The survey pass, region 1 at the wizard dwell, region 2 at its own.
         assert _eds_dwells(session) == [0.001, 0.005, 0.05]
+
+
+MAP_BOX = {"left": 0.25, "top": 0.25, "width": 0.5, "height": 0.5}
+DRIFT_BOX = {"left": 0.0, "top": 0.0, "width": 0.2, "height": 0.2}
+
+
+class MappingRoiScope(RoiScope):
+    """A region scope whose maps go through the native mechanism.
+
+    ``RoiScope`` has no ``acquire_eds_map``, so its studies raster in software
+    and never see a region or a frame count. This one takes the same call the
+    TFS client does, crops its cube the way a honoured box does, and records
+    what it was asked for.
+    """
+
+    EDS_MAP_HONOURS_REGION = False
+
+    def acquire_eds_map(
+        self,
+        scan_shape,
+        eds_dwell,
+        haadf_dwell,
+        haadf_shape=(32, 32),
+        offset=(0.0, 0.0),
+        dispersion_index=None,
+        spot_size=None,
+        dwell_per_pixel=None,
+        sweep_count=1,
+        *,
+        region_rel=None,
+        drift_region_rel=None,
+        frames=1,
+    ):
+        from nimbus.microscopes.geometry import region_grid_shape, region_to_pixels
+        from nimbus.microscopes.types import EDSMap
+
+        self._record(
+            "acquire_eds_map",
+            scan_shape=tuple(int(n) for n in scan_shape),
+            eds_dwell=eds_dwell,
+            dwell_per_pixel=dwell_per_pixel,
+            region_rel=region_rel,
+            drift_region_rel=drift_region_rel,
+            frames=frames,
+        )
+        haadf = self.acquire_haadf(haadf_dwell, haadf_shape, offset)
+        grid = region_grid_shape(
+            region_rel, (int(scan_shape[0]), int(scan_shape[1]))
+        )
+        return EDSMap(
+            cube=np.ones((*grid, 8), dtype=np.float32),
+            dispersion_ev=10.0,
+            offset_ev=0.0,
+            haadf=haadf,
+            beam_positions_m=np.zeros((*grid, 2), dtype=float),
+            scan_shape=grid,
+            region_px=(
+                None if region_rel is None
+                else region_to_pixels(region_rel, haadf.image.shape[:2])
+            ),
+        )
+
+
+def _map_calls(session):
+    return [kw for name, kw in session.scope.calls if name == "acquire_eds_map"]
+
+
+def _mapping_session(module, tmp_path, **params):
+    """A two-region study on a native mapper, fired with ``params``."""
+    session = _Session(module, tmp_path, scope=MappingRoiScope())
+    points = {"x_px": [20.0, 4.0], "y_px": [4.0, 20.0]}
+    session.run("roi_study", **points, scan_w=8, scan_h=8,
+                eds_dwell_s=0.001, **params)
+    return session
+
+
+class TestRoiRegionParameters:
+    def test_the_frame_count_is_an_integer_between_one_and_sixty_four(self):
+        assert validate_params("roi_study", dict(POINTS, frames=1)) is None
+        assert validate_params("roi_study", dict(POINTS, frames=64)) is None
+        assert validate_params("roi_study_continue", {"frames": 8}) is None
+        reason = validate_params("roi_study", dict(POINTS, frames=0))
+        assert reason == "frames must be between 1 and 64, got 0"
+        reason = validate_params("roi_study_continue", {"frames": 65})
+        assert reason == "frames must be between 1 and 64, got 65"
+        reason = validate_params("roi_study_continue", {"frames": 2.5})
+        assert reason == "frames must be an integer, got 2.5"
+        reason = validate_params("roi_study_continue", {"frames": True})
+        assert reason == "frames must be a finite number, got True"
+
+    def test_drift_compensation_is_a_strict_boolean(self):
+        assert validate_params(
+            "roi_study", dict(POINTS, drift_compensation=True)) is None
+        reason = validate_params(
+            "roi_study", dict(POINTS, drift_compensation="yes"))
+        assert reason == "drift_compensation must be true or false, got 'yes'"
+
+    def test_the_two_drift_methods_are_mutually_exclusive(self):
+        reason = validate_params(
+            "roi_study",
+            dict(POINTS, drift_correct=True, drift_compensation=True),
+        )
+        assert reason is not None and "mutually exclusive" in reason
+
+    def test_frames_above_one_do_not_go_with_the_row_band_method(self):
+        reason = validate_params(
+            "roi_study", dict(POINTS, drift_correct=True, frames=4))
+        assert reason is not None and "row-band method" in reason
+        assert validate_params(
+            "roi_study", dict(POINTS, drift_correct=True, frames=1)) is None
+
+    def test_a_drawn_box_is_four_fractions_of_the_frame(self):
+        assert validate_params(
+            "roi_study_continue",
+            {"map_region": dict(MAP_BOX), "drift_region": dict(DRIFT_BOX)},
+        ) is None
+        assert validate_params("roi_study_continue", {"map_region": None}) is None
+
+    @pytest.mark.parametrize("field", ["map_region", "drift_region"])
+    def test_a_box_that_is_not_four_finite_fractions_is_refused_by_name(
+        self, field
+    ):
+        def reason(box):
+            return validate_params("roi_study_continue", {field: box})
+
+        assert reason([0.0, 0.0, 1.0, 1.0]) == (
+            f"{field} must be an object with left, top, width, height, got list"
+        )
+        assert reason({"left": 0.0, "top": 0.0, "width": 0.5}) == (
+            f"{field}.height is required"
+        )
+        assert reason(dict(MAP_BOX, width=float("nan"))) == (
+            f"{field}.width must be a finite number, got nan"
+        )
+
+    @pytest.mark.parametrize("field", ["map_region", "drift_region"])
+    def test_a_box_off_the_frame_or_with_no_area_is_refused_not_clamped(
+        self, field
+    ):
+        def reason(box):
+            return validate_params("roi_study_continue", {field: box})
+
+        assert "positive area" in reason(dict(MAP_BOX, width=0.0))
+        assert "positive area" in reason(dict(MAP_BOX, height=-0.5))
+        assert "fraction between 0 and 1" in reason(dict(MAP_BOX, left=-0.1))
+        assert "runs off the right" in reason(dict(MAP_BOX, left=0.8))
+        assert "runs off the bottom" in reason(dict(MAP_BOX, top=0.8))
+
+
+class TestRoiRegionIntake:
+    def test_a_study_cannot_ask_for_both_drift_methods(self, module, tmp_path):
+        session = _Session(module, tmp_path)
+        status, reason = session.run(
+            "roi_study", **POINTS, drift_correct=True, drift_compensation=True
+        )[1:]
+        assert status == "rejected"
+        assert reason is not None and "mutually exclusive" in reason
+        assert session.state.study is None
+
+    def test_a_drift_box_without_compensation_is_refused_at_the_handoff(
+        self, module, tmp_path
+    ):
+        session = _mapping_session(module, tmp_path)
+        status, reason = session.run(
+            "roi_study_continue", drift_region=dict(DRIFT_BOX)
+        )[1:]
+        assert status == "rejected"
+        assert reason is not None and "drift compensation on in the wizard" in reason
+        assert session.state.study["effective"][0] is None
+
+    def test_a_map_box_needs_no_compensation(self, module, tmp_path):
+        session = _mapping_session(module, tmp_path)
+        assert session.run(
+            "roi_study_continue", map_region=dict(MAP_BOX)
+        )[1] == "done"
+        effective = session.state.study["effective"][0]
+        assert effective["map_region"] == (0.25, 0.25, 0.5, 0.5)
+        assert effective["drift_region"] is None
+
+    def test_a_handoff_may_override_the_studys_frame_count(
+        self, module, tmp_path
+    ):
+        session = _mapping_session(module, tmp_path, frames=4)
+        session.run("roi_study_continue", frames=8)
+        assert session.state.study["effective"][0]["frames"] == 8
+        session.run("roi_study_continue", pump=False)
+        assert session.state.study["effective"][1]["frames"] == 4
+
+    def test_a_frame_count_the_row_bands_cannot_take_is_refused(
+        self, module, tmp_path
+    ):
+        session = _Session(module, tmp_path, scope=MappingRoiScope())
+        status, reason = session.run(
+            "roi_study", **POINTS, drift_correct=True, frames=4
+        )[1:]
+        assert status == "rejected"
+        assert reason is not None and "row-band method" in reason
+
+
+class TestRoiRegionEvents:
+    def test_every_region_event_says_what_it_will_be_mapped_over(
+        self, module, tmp_path
+    ):
+        session = _mapping_session(module, tmp_path, frames=2)
+        awaiting = _roi_states(session.view)[-1]
+        assert awaiting["status"] == "awaiting"
+        assert (awaiting["map_region"], awaiting["drift_region"]) == (None, None)
+        assert awaiting["frames"] == 2
+
+        session.run(
+            "roi_study_continue", map_region=dict(MAP_BOX), frames=3,
+            pump=False,
+        )
+        confirmed = [
+            s for s in _roi_states(session.view) if s["status"] == "confirmed"
+        ][-1]
+        assert confirmed["map_region"] == MAP_BOX
+        assert confirmed["drift_region"] is None
+        assert confirmed["frames"] == 3
+
+        session.drain()
+        session.run("roi_study_continue")
+        mapping = [
+            s for s in _roi_states(session.view) if s["status"] == "mapping"
+        ][0]
+        mapped = [
+            s for s in _roi_states(session.view) if s["status"] == "mapped"
+        ][0]
+        for state in (mapping, mapped):
+            assert state["map_region"] == MAP_BOX
+            assert state["frames"] == 3
+
+    def test_the_running_map_says_how_many_frames_it_is_taking(
+        self, module, tmp_path
+    ):
+        session = _mapping_session(module, tmp_path, frames=4)
+        session.run("roi_study_continue")
+        session.run("roi_study_continue")
+        maps = [s for s in session.view.states if s["kind"] == "eds_map"]
+        assert maps and all(state["frames"] == 4 for state in maps)
+        running = maps[0]
+        assert running["eta_s"] == pytest.approx(8 * 8 * 0.001 * 4)
+
+
+class TestRoiRegionAcquisition:
+    def test_the_map_call_carries_the_box_and_the_frame_count(
+        self, module, tmp_path
+    ):
+        session = _mapping_session(module, tmp_path, frames=2)
+        session.run(
+            "roi_study_continue", map_region=dict(MAP_BOX),
+            drift_region=None, frames=3,
+        )
+        session.run("roi_study_continue")
+        first, second = _map_calls(session)
+        assert first["region_rel"] == (0.25, 0.25, 0.5, 0.5)
+        assert first["drift_region_rel"] is None
+        assert first["frames"] == 3
+        assert second["region_rel"] is None
+        assert second["frames"] == 2
+
+    def test_a_drift_box_reaches_the_map_when_compensation_is_on(
+        self, module, tmp_path
+    ):
+        session = _mapping_session(module, tmp_path, drift_compensation=True)
+        session.run("roi_study_continue", drift_region=dict(DRIFT_BOX))
+        session.run("roi_study_continue")
+        assert _map_calls(session)[0]["drift_region_rel"] == (0.0, 0.0, 0.2, 0.2)
+
+    def test_a_boxed_map_is_the_boxs_share_of_the_grid(self, module, tmp_path):
+        session = _mapping_session(module, tmp_path)
+        session.run("roi_study_continue", map_region=dict(MAP_BOX))
+        session.run("roi_study_continue")
+        done = [
+            s for s in session.view.states
+            if s["kind"] == "eds_map" and s["status"] == "done"
+        ]
+        assert (done[0]["scan_w"], done[0]["scan_h"]) == (4, 4)
+        assert (done[1]["scan_w"], done[1]["scan_h"]) == (8, 8)
+
+
+class TestRoiRegionArchive:
+    def test_each_region_records_the_box_and_frames_it_was_mapped_with(
+        self, module, tmp_path
+    ):
+        import zarr
+
+        session = _mapping_session(module, tmp_path, drift_compensation=True)
+        session.run(
+            "roi_study_continue", map_region=dict(MAP_BOX),
+            drift_region=dict(DRIFT_BOX), frames=3,
+        )
+        session.run("roi_study_continue")
+
+        done = _roi_states(session.view)[-1]
+        study = [
+            name for name in _runs(tmp_path) if name not in done["run_ids"]
+        ][0]
+        store = zarr.open_group(
+            str(tmp_path / ARCHIVE_SAMPLE / study / "store.zarr"), mode="r")
+        events = sorted(
+            name for name in store["entry/measurement"].group_keys()
+            if name.startswith("event_")
+        )
+        first = dict(store[f"entry/measurement/{events[1]}/nimbus_point"].attrs)
+        second = dict(store[f"entry/measurement/{events[2]}/nimbus_point"].attrs)
+
+        assert first["_field_map_region_read"] == 1
+        assert first["_field_map_left"] == pytest.approx(0.25)
+        assert first["_field_map_top"] == pytest.approx(0.25)
+        assert first["_field_map_width"] == pytest.approx(0.5)
+        assert first["_field_map_height"] == pytest.approx(0.5)
+        assert first["_field_drift_region_read"] == 1
+        assert first["_field_drift_width"] == pytest.approx(0.2)
+        assert first["_field_frames"] == 3
+
+        assert second["_field_map_region_read"] == 0
+        assert second["_field_map_width"] == 0.0
+        assert second["_field_drift_region_read"] == 0
+        assert second["_field_frames"] == 1

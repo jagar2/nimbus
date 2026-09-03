@@ -889,11 +889,18 @@ class TestDriftRateHelpers:
 
         scope = ShiftingScope()
 
+        # The sleep is mocked, so the wall clock is too: on Windows the
+        # monotonic clock ticks every ~16 ms and two frames from a fake scope
+        # come back inside one tick, which the helper rightly refuses.
+        clock = [100.0]
+
         def _drift_while_waiting(seconds):
             scope.drift[0] += 4e-7
             scope.drift[1] -= 2e-7
+            clock[0] += float(seconds)
 
         monkeypatch.setattr(drift_module.time, "sleep", _drift_while_waiting)
+        monkeypatch.setattr(drift_module.time, "monotonic", lambda: clock[0])
         rate = drift_module.measure_drift_rate(
             scope, dwell=1e-6, shape=(32, 32), interval_s=5.0
         )

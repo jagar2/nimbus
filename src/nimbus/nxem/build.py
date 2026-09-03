@@ -489,9 +489,23 @@ def _spectrum_2d(eds_map: Any) -> Group:
     cube = np.asarray(getattr(eds_map, "cube", eds_map))
     rows, cols, channels = cube.shape
     energy, units = _energy_axis(eds_map, channels)
-    pixel_size = float(
-        getattr(getattr(eds_map, "haadf", None), "pixel_size_m", 1.0) or 1.0
-    )
+    haadf = getattr(eds_map, "haadf", None)
+    survey_pitch = float(getattr(haadf, "pixel_size_m", 1.0) or 1.0)
+    survey_shape = getattr(getattr(haadf, "image", None), "shape", None)
+    region = getattr(eds_map, "region_px", None)
+    # The cube's pitch is NOT the survey's: a 32x32 map over a 512-px field is
+    # 16 survey pixels per map pixel. Found 2026-09-03 when the REVIEW overlay
+    # read an 8x8 map as spanning 12 nm of a 750 nm field. The extent comes
+    # from the honoured box (region_px, survey pixels) when there is one and
+    # from the whole survey otherwise; a bare cube with no survey keeps 1.0.
+    if region is not None:
+        extent_rows, extent_cols = float(region[3]), float(region[2])
+    elif survey_shape is not None and len(survey_shape) >= 2:
+        extent_rows, extent_cols = float(survey_shape[0]), float(survey_shape[1])
+    else:
+        extent_rows, extent_cols = float(rows), float(cols)
+    pixel_size_j = survey_pitch * extent_rows / float(rows)
+    pixel_size_i = survey_pitch * extent_cols / float(cols)
     # Mixed units: two spatial axes and one energy axis. The validator checks
     # unit category per axis, so a single shared unit fails whichever axis it
     # does not describe.
@@ -499,8 +513,8 @@ def _spectrum_2d(eds_map: Any) -> Group:
         "intensity",
         cube,
         {
-            "axis_j": np.arange(rows, dtype=float) * pixel_size,
-            "axis_i": np.arange(cols, dtype=float) * pixel_size,
+            "axis_j": np.arange(rows, dtype=float) * pixel_size_j,
+            "axis_i": np.arange(cols, dtype=float) * pixel_size_i,
             "axis_energy": energy,
         },
         axis_units={

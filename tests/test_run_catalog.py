@@ -9,7 +9,9 @@ while the writers changed underneath it.
 
 from __future__ import annotations
 
+import io
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -292,6 +294,49 @@ def test_the_map_reads_back_as_total_counts_and_a_summed_spectrum(tmp_path):
     ), "both are the same cube summed on different axes"
 
 
+def test_the_map_carries_the_survey_it_was_laid_over(tmp_path):
+    _map_run(tmp_path)
+    run_id = catalog.list_runs(root=tmp_path)["runs"][0]["run_id"]
+
+    payload = catalog.read_map(run_id, root=tmp_path)
+    image, shape, pixel_size_m = catalog.read_map_haadf(run_id, root=tmp_path)
+
+    assert payload["haadf"]["shape"] == [16, 16], "the survey, not the 4x3 grid"
+    assert shape == payload["haadf"]["shape"]
+    assert pixel_size_m == payload["haadf"]["pixel_size_m"]
+    assert pixel_size_m > 0, "the overlay needs a pitch to put a length on"
+    assert image[:4] == b"\x89PNG"
+
+
+def test_the_survey_png_is_grey_at_the_frames_own_resolution(tmp_path):
+    Image = pytest.importorskip("PIL.Image", reason="Pillow is optional")
+    _map_run(tmp_path)
+    run_id = catalog.list_runs(root=tmp_path)["runs"][0]["run_id"]
+
+    image, shape, _pixel_size_m = catalog.read_map_haadf(run_id, root=tmp_path)
+
+    decoded = Image.open(io.BytesIO(image))
+    assert decoded.mode == "L"
+    assert decoded.size == (shape[1], shape[0]), "no resample: the maps sit on it"
+
+
+def test_a_map_whose_event_holds_no_survey_says_so(tmp_path):
+    import zarr
+
+    _map_run(tmp_path)
+    entry = catalog.list_runs(root=tmp_path)["runs"][0]
+    store = str(Path(entry["path"]) / "store.zarr")
+    del zarr.open_group(store, mode="r+")["entry/measurement/event_00000/image"]
+    zarr.consolidate_metadata(store)
+    catalog.clear_cache()
+
+    with pytest.raises(catalog.RunNotFound) as excinfo:
+        catalog.read_map_haadf(entry["run_id"], root=tmp_path)
+
+    assert "survey" in str(excinfo.value)
+    assert catalog.read_map(entry["run_id"], root=tmp_path)["haadf"] is None
+
+
 def test_a_run_with_no_map_says_so(tmp_path):
     _point_run(tmp_path)
     run_id = catalog.list_runs(root=tmp_path)["runs"][0]["run_id"]
@@ -467,6 +512,34 @@ class TestReviewEndpoints:
         assert len(net["elements"][0]["net"]["data"]) == 12
         assert no_elements.status_code == 400
         assert "elements=" in no_elements.json()["reason"]
+
+    def test_the_map_serves_the_survey_it_is_laid_over(self, tmp_path):
+        root = tmp_path / "data"
+        _map_run(root)
+
+        with self._client(tmp_path, root) as client:
+            run_id = client.get("/api/runs").json()["runs"][0]["run_id"]
+            map_body = client.get(f"/api/runs/{run_id}/map").json()
+            haadf = client.get(f"/api/runs/{run_id}/map/haadf")
+            bad_event = client.get(f"/api/runs/{run_id}/map/haadf?event=-2")
+
+        assert map_body["haadf"]["shape"] == [16, 16]
+        assert map_body["haadf"]["pixel_size_m"] > 0
+        assert haadf.status_code == 200
+        assert haadf.headers["content-type"] == "image/png"
+        assert haadf.content[:4] == b"\x89PNG"
+        assert bad_event.status_code == 400
+
+    def test_a_run_with_no_map_has_no_survey_to_serve(self, tmp_path):
+        root = tmp_path / "data"
+        _point_run(root)
+
+        with self._client(tmp_path, root) as client:
+            run_id = client.get("/api/runs").json()["runs"][0]["run_id"]
+            response = client.get(f"/api/runs/{run_id}/map/haadf")
+
+        assert response.status_code == 404
+        assert "spectrum image" in response.json()["reason"]
 
     def test_an_unknown_run_is_a_404_that_says_where_it_looked(self, tmp_path):
         root = tmp_path / "data"

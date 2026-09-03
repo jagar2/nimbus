@@ -808,7 +808,7 @@ class TestServer:
                 view._sock = None
                 view._closed = True
 
-                for _ in range(20):
+                for _ in range(40):
                     msg = ws.receive()
                     if msg.get("text"):
                         payload = json.loads(msg["text"])
@@ -841,7 +841,7 @@ def _free_address() -> str:
     return f"tcp://127.0.0.1:{reserved_port()}"
 
 
-def _first_binary(ws, tries: int = 20):
+def _first_binary(ws, tries: int = 40):
     """Skip the burst's text messages and return the first binary one."""
     for _ in range(tries):
         msg = ws.receive()

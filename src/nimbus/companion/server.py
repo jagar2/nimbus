@@ -118,7 +118,7 @@ MAX_NET_ELEMENTS = 8
 # the stage pose that stage_pose() and bookmark saves read back.
 UNCACHED_STATE_KINDS = (
     "eds_spectrum", "eds_map", "blobs", "point_study", "roi_study", "teach",
-    "teach_model", "scan",
+    "teach_model", "scan", "calibration",
 )
 
 log = logging.getLogger("nimbus.companion")
@@ -651,6 +651,8 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
             hub.last_study_kernel = hub.control.kernel_id
         if kind == "teach":
             hub.control.set_teach(state)
+        if kind == "calibration":
+            hub.control.set_calibration(state)
         if kind not in UNCACHED_STATE_KINDS:
             hub.last_state = state
             hub.last_state_mono = time.monotonic()
@@ -1286,6 +1288,43 @@ def create_app(
         return await _catalog_json(
             catalog.read_map, run_id, event=_optional_index(event)
         )
+
+    @app.get("/api/runs/{run_id}/map/haadf")
+    async def get_run_map_haadf(run_id: str, event: int = -1):  # noqa: ANN202
+        if event < -1:
+            return _bad_request(
+                f"event={event} is not an event index — omit it for the first "
+                "event holding a map"
+            )
+        status, payload = await asyncio.to_thread(
+            _read_map_haadf, run_id, _optional_index(event)
+        )
+        if status != 200:
+            return Response(
+                content=payload, media_type="application/json", status_code=status
+            )
+        return Response(content=payload, media_type="image/png")
+
+    def _read_map_haadf(run_id: str, event: int | None):
+        """The survey frame under a map, encoded in the worker thread.
+
+        Its own route rather than a field on ``/map``: a 512x512 frame is an
+        image, and base64 in the JSON would cost a third again in bytes and
+        put the encode on the event loop that feeds every live frame.
+        """
+        try:
+            root = resolve_data_root(app.state.data_root)
+        except RuntimeError as exc:
+            return 503, _error_bytes("no data root", str(exc))
+        try:
+            image, _shape, _pixel_size_m = catalog.read_map_haadf(
+                run_id, root=root, event=event
+            )
+        except catalog.RunNotFound as exc:
+            return 404, _error_bytes("unknown run", str(exc))
+        except catalog.RunUnreadable as exc:
+            return 409, _error_bytes("run unreadable", str(exc))
+        return 200, image
 
     @app.get("/api/runs/{run_id}/map/net")
     async def get_run_net_map(  # noqa: ANN202

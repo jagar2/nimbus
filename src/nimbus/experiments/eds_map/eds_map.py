@@ -147,6 +147,9 @@ def run_eds_map(
     #: applied to the MDP's own survey; nothing here can check that the two
     #: coincide. ``nimbus verify-targeting`` is the on-scope proof.
     eds_map_region: Optional[tuple[int, int, int, int]] = None,
+    region_rel: Optional[tuple[float, float, float, float]] = None,
+    drift_region_rel: Optional[tuple[float, float, float, float]] = None,
+    frames: int = 1,
     haadf_dwell: float = 3e-5,
     haadf_shape: tuple[int, int] = (512, 512),
     offset: tuple[float, float] = (0.0, 0.0),
@@ -312,6 +315,26 @@ def run_eds_map(
             raise ValueError(REGION_WITH_DRIFT_REASON)
         eds_map_region = (left, top, width, height)
 
+    frames = int(frames)
+    if frames < 1:
+        raise ValueError(f"frames must be at least 1, got {frames!r}")
+    if region_rel is not None or drift_region_rel is not None or frames != 1:
+        if method != "native":
+            raise ValueError(
+                "region_rel, drift_region_rel and frames are native-mechanism "
+                "parameters: the rastered loop places every point itself and "
+                "takes one pass, so passing them would silently map the whole "
+                "field once."
+            )
+        if drift_correct:
+            raise ValueError(
+                "a map area, a drift area or a frame count cannot be combined "
+                "with drift_correct: the row-band mechanism corrects inside "
+                "one long pass over the whole field and has no frames to "
+                "align, and the two corrections would each undo the other's "
+                "assumptions. Ask for one or the other."
+            )
+
     # Checked after the mechanism and the dwell, so a caller who asked for
     # drift correction on the wrong mechanism is told about the mechanism
     # rather than about an argument they did get right.
@@ -390,6 +413,12 @@ def run_eds_map(
                 # put in the middle regardless.
                 if eds_map_region is not None:
                     eds_kwargs["region"] = eds_map_region
+                if region_rel is not None:
+                    eds_kwargs["region_rel"] = region_rel
+                if drift_region_rel is not None:
+                    eds_kwargs["drift_region_rel"] = drift_region_rel
+                if frames != 1:
+                    eds_kwargs["frames"] = frames
                 # Seconds go down the wire and the server converts, because
                 # what FEMTUS counts DwellTime in is contested (vendor says
                 # microseconds, operator says milliseconds) and the constant
@@ -475,6 +504,9 @@ def run_eds_map(
                     # the only sign that the map is not where it was sent.
                     "eds_map_region_requested": eds_map_region,
                     "eds_map_region_px": getattr(eds_map, "region_px", None),
+                    "region_rel": region_rel,
+                    "drift_region_rel": drift_region_rel,
+                    "frames": frames,
                     "eds_dwell_s": eds_dwell,
                     "haadf_dwell_s": haadf_dwell,
                     "dispersion_index": dispersion_index,

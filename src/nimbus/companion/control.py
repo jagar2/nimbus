@@ -64,6 +64,9 @@ COMMAND_KINDS = (
     "move_stage_z",
     "change_defocus",
     "add_beam_shift",
+    "move_view_by",
+    "shift_view_by",
+    "calibrate_targeting",
     "acquire_frame",
     "point_eds",
     "eds_map",
@@ -122,11 +125,14 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "move_stage_z": (("dz_m",), ()),
     "change_defocus": (("delta_m",), ()),
     "add_beam_shift": (("dx_m", "dy_m"), ()),
+    "move_view_by": (("dx_m", "dy_m"), ()),
+    "shift_view_by": (("dx_m", "dy_m"), ()),
+    "calibrate_targeting": ((), ()),
     "acquire_frame": ((), ("dwell_us", "size")),
     "point_eds": (("x_px", "y_px"), ("eds_dwell_s",)),
     "eds_map": (
         ("x0_px", "y0_px", "x1_px", "y1_px"),
-        ("eds_dwell_s", "scan_w", "scan_h", "band_rows"),
+        ("eds_dwell_s", "scan_w", "scan_h", "band_rows", "frames"),
     ),
     "detect_blobs": (
         (),
@@ -135,10 +141,13 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "point_study": ((), ("eds_dwell_s",)),
     "roi_study": (
         (),
-        ("eds_dwell_s", "survey_dwell_s", "scan_w", "scan_h", "band_rows"),
+        (
+            "eds_dwell_s", "survey_dwell_s", "scan_w", "scan_h", "band_rows",
+            "frames",
+        ),
     ),
     "roi_study_continue": (
-        (), ("eds_dwell_s", "scan_w", "scan_h", "i", "passes")
+        (), ("eds_dwell_s", "scan_w", "scan_h", "i", "passes", "frames")
     ),
     "roi_study_skip": ((), ("i",)),
     "set_blank": ((), ()),
@@ -173,7 +182,10 @@ TEACH_VERDICTS = ("accept", "nudge", "refocus", "retake", "abort")
 # made here is exactly what gets taught. Focus is verdict-only (nudge or
 # refocus): a raw change_defocus would move the lens without entering the
 # taught model's defocus bookkeeping.
-TEACH_REVIEW_DRIVE_KINDS = ("move_stage_by", "move_stage_z", "add_beam_shift")
+TEACH_REVIEW_DRIVE_KINDS = (
+    "move_stage_by", "move_stage_z", "add_beam_shift",
+    "move_view_by", "shift_view_by",
+)
 
 # The pose ``restore_bookmark`` carries once the companion has resolved the id.
 # Bare axis names, in the microscope's own units (metres and radians) — the
@@ -206,6 +218,30 @@ BAND_ROWS_RANGE = (1, 256)
 # Kinds whose acquisition can be asked to correct drift between row bands.
 DRIFT_CORRECT_KINDS = ("eds_map", "roi_study")
 
+ROI_FRAMES_RANGE = (1, 64)
+
+ROI_REGION_PARAMS = ("map_region", "drift_region")
+ROI_REGION_FIELDS = ("left", "top", "width", "height")
+
+DRIFT_METHODS_EXCLUSIVE_REASON = (
+    "drift_correct and drift_compensation are the two drift methods and they "
+    "are mutually exclusive: the first corrects the beam between row bands of "
+    "one long pass, the second re-takes the map as frames and lets the vendor "
+    "align them. Ask for one of them"
+)
+
+DRIFT_REGION_NEEDS_COMPENSATION_REASON = (
+    "a drift box only means something to the vendor's frame-to-frame "
+    "compensation, and this study was not started with it — turn drift "
+    "compensation on in the wizard and fire the study again, or clear the box"
+)
+
+FRAMES_WITH_BANDS_REASON = (
+    "frames above 1 cannot be combined with drift_correct: the row-band "
+    "method takes one pass over the field and has no frames to align. Ask for "
+    "one frame, or start the study with drift compensation instead"
+)
+
 DRIFT_NEEDS_CALIBRATION_REASON = (
     "drift correction needs a beam-shift calibration and this session holds "
     "none — the drift could be measured but not corrected. Pass a calibration "
@@ -222,6 +258,20 @@ DRIFT_NEEDS_BANDS_REASON = (
 #: yet: the band cycling and the beam shift's effect on the next band's beam
 #: positions are reasoned from the single-set path, not measured.
 DRIFT_UNVALIDATED_NOTE = "first hardware validation pending"
+
+TARGETING_NEEDS_STAGE_REASON = (
+    "the stage is not calibrated, so a screen direction cannot be turned into "
+    "a stage move — run Calibrate targeting first"
+)
+
+TARGETING_NEEDS_BEAM_REASON = (
+    "the beam shift is not calibrated, so a screen direction cannot be turned "
+    "into a deflection — run Calibrate targeting first"
+)
+
+CALIBRATE_NOTHING_ASKED_REASON = (
+    "neither beam nor stage was asked for — there is nothing to measure"
+)
 
 ROI_PARAMS = ("x0_px", "y0_px", "x1_px", "y1_px")
 
@@ -247,6 +297,26 @@ ROI_MAG_MODE_UNIMPLEMENTED_REASON = (
 )
 
 ROI_MAG_RANGE = (1.0, 1e7)
+
+# How the reference loop puts a picked region on the beam axis: ``beam``
+# deflects the probe (backlash-free, and the stage never moves), ``stage``
+# drives the stage the way the study always did.
+ROI_CENTRE_MODES = ("beam", "stage")
+
+ROI_CENTRE_MODE_BEAM = "beam"
+
+ROI_CENTRE_MODE_STAGE = "stage"
+
+ROI_CENTRE_NEEDS_CALIBRATION_REASON = (
+    "centre_with beam needs a beam-shift calibration and this session holds "
+    "none — the deflection to put a region on the axis cannot be computed. "
+    "Pass a calibration to attend(), or ask for centre_with stage"
+)
+
+ROI_CENTRE_NEEDS_BEAM_SHIFT_REASON = (
+    "centre_with beam needs a microscope that can read and set the beam "
+    "shift, and this session's has no {missing} — ask for centre_with stage"
+)
 
 # The operator's answer to a parked dwell survey: ``pass`` maps the first
 # region again at the survey dwell and the counts accumulate, ``accept`` locks
@@ -350,6 +420,7 @@ KERNEL_LOST_REASON = (
 STALE_EXEMPT = (
     "acquire_frame", "detect_blobs", "set_blank", "set_live", "set_scan",
     "abort_workflow", "roi_study_continue", "roi_study_skip", "teach_review",
+    "calibrate_targeting",
 )
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
@@ -476,6 +547,42 @@ def is_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
+def cal_summary(value: Any) -> Optional[dict[str, Any]]:
+    """One calibration half off the wire, cleaned for replay, or ``None`` if
+    any field of it is missing or not a finite number."""
+    if not isinstance(value, dict):
+        return None
+    for field in ("at", "step", "scan_rotation_rad"):
+        if not is_number(value.get(field)):
+            return None
+    pairs: dict[str, list[float]] = {}
+    for field in ("x_response_m", "y_response_m"):
+        pair = value.get(field)
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return None
+        if not all(is_number(v) for v in pair):
+            return None
+        pairs[field] = [float(v) for v in pair]
+    rows = value.get("matrix")
+    if not isinstance(rows, (list, tuple)) or len(rows) != 2:
+        return None
+    matrix: list[list[float]] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            return None
+        if not all(is_number(v) for v in row):
+            return None
+        matrix.append([float(v) for v in row])
+    return {
+        "at": float(value["at"]),
+        "step": float(value["step"]),
+        "x_response_m": pairs["x_response_m"],
+        "y_response_m": pairs["y_response_m"],
+        "matrix": matrix,
+        "scan_rotation_rad": float(value["scan_rotation_rad"]),
+    }
+
+
 def dwell_us_error(params: dict[str, Any], field: str = "dwell_us") -> Optional[str]:
     if field not in params:
         return None
@@ -501,6 +608,54 @@ def scan_settings_error(params: dict[str, Any]) -> Optional[str]:
                 f"size must be one of {', '.join(str(n) for n in FRAME_SIZES)}, "
                 f"got {size!r}"
             )
+    return None
+
+
+def _region_error(field: str, region: Any) -> Optional[str]:
+    """Why this drawn box must not be sent to the instrument, or ``None``.
+
+    Fractions of the live frame the operator drew it on, origin top left. A
+    box that runs off the frame or has no area is refused rather than clamped:
+    a clamped box is a map of somewhere else, taken without anyone being told.
+    """
+    if region is None:
+        return None
+    if not isinstance(region, dict):
+        return (
+            f"{field} must be an object with "
+            f"{', '.join(ROI_REGION_FIELDS)}, got {type(region).__name__}"
+        )
+    for name in ROI_REGION_FIELDS:
+        if name not in region:
+            return f"{field}.{name} is required"
+        if not is_number(region[name]):
+            return (
+                f"{field}.{name} must be a finite number, got "
+                f"{region[name]!r}"
+            )
+    left, top = float(region["left"]), float(region["top"])
+    width, height = float(region["width"]), float(region["height"])
+    if width <= 0.0 or height <= 0.0:
+        return (
+            f"{field} must have a positive area, got width {width:g} and "
+            f"height {height:g}"
+        )
+    for name, value in (("left", left), ("top", top)):
+        if not (0.0 <= value <= 1.0):
+            return (
+                f"{field}.{name} must be a fraction between 0 and 1, got "
+                f"{value:g}"
+            )
+    if left + width > 1.0:
+        return (
+            f"{field} runs off the right of the frame: left {left:g} plus "
+            f"width {width:g} is {left + width:g}"
+        )
+    if top + height > 1.0:
+        return (
+            f"{field} runs off the bottom of the frame: top {top:g} plus "
+            f"height {height:g} is {top + height:g}"
+        )
     return None
 
 
@@ -544,6 +699,12 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             return "on is required"
         if not isinstance(params["on"], bool):
             return f"on must be true or false, got {params['on']!r}"
+    if kind == "calibrate_targeting":
+        for field in ("beam", "stage"):
+            if field in params and not isinstance(params[field], bool):
+                return f"{field} must be true or false, got {params[field]!r}"
+        if params.get("beam") is False and params.get("stage") is False:
+            return CALIBRATE_NOTHING_ASKED_REASON
     if kind in ("acquire_frame", "detect_blobs", "set_scan"):
         bad = scan_settings_error(params)
         if bad is not None:
@@ -638,7 +799,48 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             )
         if params.get("dwell_survey") and "survey_dwell_s" not in params:
             return SURVEY_NEEDS_DWELL_REASON
+        if "drift_compensation" in params and not isinstance(
+            params["drift_compensation"], bool
+        ):
+            return (
+                f"drift_compensation must be true or false, got "
+                f"{params['drift_compensation']!r}"
+            )
+        if params.get("drift_correct") and params.get("drift_compensation"):
+            return DRIFT_METHODS_EXCLUSIVE_REASON
+    if kind == "eds_map":
+        if "drift_compensation" in params and not isinstance(
+            params["drift_compensation"], bool
+        ):
+            return (
+                f"drift_compensation must be true or false, got "
+                f"{params['drift_compensation']!r}"
+            )
+        if params.get("drift_correct") and params.get("drift_compensation"):
+            return DRIFT_METHODS_EXCLUSIVE_REASON
+        if params.get("drift_correct") and int(params.get("frames", 1)) > 1:
+            return FRAMES_WITH_BANDS_REASON
+        bad = _region_error("drift_region", params.get("drift_region"))
+        if bad is not None:
+            return bad
+    if kind in ("roi_study", "roi_study_continue", "eds_map"):
+        if "frames" in params:
+            low, high = ROI_FRAMES_RANGE
+            frames = params["frames"]
+            if not isinstance(frames, int) or isinstance(frames, bool):
+                return f"frames must be an integer, got {frames!r}"
+            if not (low <= frames <= high):
+                return (
+                    f"frames must be between {low} and {high}, got {frames!r}"
+                )
+    if kind == "roi_study":
+        if params.get("drift_correct") and int(params.get("frames", 1)) > 1:
+            return FRAMES_WITH_BANDS_REASON
     if kind == "roi_study_continue":
+        for field in ROI_REGION_PARAMS:
+            bad = _region_error(field, params.get(field))
+            if bad is not None:
+                return bad
         if "passes" in params:
             passes = params["passes"]
             if not isinstance(passes, int) or isinstance(passes, bool):
@@ -680,6 +882,9 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
         bad = roi_point_mag_error(
             params.get("point_mag"), len(list(params["x_px"]))
         )
+        if bad is not None:
+            return bad
+        bad = roi_centre_mode_error(params.get("centre_with"))
         if bad is not None:
             return bad
     if kind in ("roi_study_continue", "roi_study_skip"):
@@ -854,6 +1059,18 @@ def roi_mag_mode_error(mode: Any) -> Optional[str]:
     return None
 
 
+def roi_centre_mode_error(mode: Any) -> Optional[str]:
+    """The reason a centring mode name is unusable, or None."""
+    if mode is None:
+        return None
+    if not isinstance(mode, str) or mode not in ROI_CENTRE_MODES:
+        return (
+            f"centre_with must be one of {', '.join(ROI_CENTRE_MODES)}, got "
+            f"{mode!r}"
+        )
+    return None
+
+
 def roi_point_mag_error(mags: Any, points: int) -> Optional[str]:
     """The reason a remembered-magnification list is unusable, or None.
 
@@ -961,6 +1178,7 @@ class ControlPlane:
         )
         self.pen: Optional[dict[str, Any]] = None
         self.capabilities: dict[str, bool] = {}
+        self.calibration: dict[str, Any] = {"beam": None, "stage": None}
         self.dose: dict[str, Any] = {"auto_stop_in_sec": None, "beam_on": False}
         # Whether the relay loop is currently acquiring. False until a kernel
         # says otherwise: with nothing attached there is no live view, and a
@@ -1015,6 +1233,16 @@ class ControlPlane:
 
     def capabilities_message(self) -> dict[str, Any]:
         return {"type": "capabilities", "capabilities": dict(self.capabilities)}
+
+    def calibration_message(self) -> dict[str, Any]:
+        """The stored summaries, shaped like the kernel's own state message so
+        the browser applies them through the same handler."""
+        return {
+            "type": "state",
+            "kind": "calibration",
+            "beam": self.calibration.get("beam"),
+            "stage_matrix": self.calibration.get("stage"),
+        }
 
     def dose_message(self) -> dict[str, Any]:
         return {"type": "dose", **self.dose}
@@ -1485,6 +1713,18 @@ class ControlPlane:
         if clean != self.capabilities:
             self.capabilities = clean
             self.broadcast(self.capabilities_message())
+
+    def set_calibration(self, state: Any) -> None:
+        """Adopt the summaries from a kernel's ``calibration`` state; a message
+        carrying neither half leaves the stored pair alone."""
+        if not isinstance(state, dict):
+            return
+        if "beam" not in state and "stage_matrix" not in state:
+            return
+        self.calibration = {
+            "beam": cal_summary(state.get("beam")),
+            "stage": cal_summary(state.get("stage_matrix")),
+        }
 
     def set_dose(self, state: Any) -> None:
         if not isinstance(state, dict):
@@ -1973,6 +2213,10 @@ class ControlPlane:
             "pen": self.pen,
             "penRev": self.pen_rev,
             "capabilities": dict(self.capabilities),
+            "calibration": {
+                "beam": self.calibration.get("beam"),
+                "stage": self.calibration.get("stage"),
+            },
             "dose": dict(self.dose),
             "busy": None if self.busy is None else dict(self.busy),
             "live": self.live,
@@ -1997,6 +2241,7 @@ class ControlPlane:
             self.kernel_message(),
             self.dose_message(),
             self.capabilities_message(),
+            self.calibration_message(),
             self.live_message(),
             self.busy_message(),
             self.sample_message(),

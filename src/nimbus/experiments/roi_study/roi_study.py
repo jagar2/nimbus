@@ -16,6 +16,7 @@ class RoiRecord:
     roi_index: int
     pixel_position: tuple[float, float]
     stage_target_m: tuple[float, float]
+    beam_target_m: Optional[tuple[float, float]] = None
     run_id: Optional[str] = None
     skipped: bool = False
     scan_shape: Optional[tuple[int, int]] = None
@@ -36,6 +37,26 @@ class RoiRecord:
     align_iters: int = 0
     align_frames: int = 0
     align_status: str = "skipped"
+    map_region: Optional[tuple[float, float, float, float]] = None
+    drift_region: Optional[tuple[float, float, float, float]] = None
+    frames: int = 1
+
+
+def _region_fields(
+    prefix: str, region: Optional[tuple[float, float, float, float]]
+) -> dict:
+    """One drawn box as the five scalars the store can hold."""
+    left, top, width, height = (
+        (0.0, 0.0, 0.0, 0.0) if region is None
+        else (float(v) for v in region)
+    )
+    return {
+        f"{prefix}_region_read": int(region is not None),
+        f"{prefix}_left": left,
+        f"{prefix}_top": top,
+        f"{prefix}_width": width,
+        f"{prefix}_height": height,
+    }
 
 
 @dataclass(slots=True)
@@ -58,6 +79,7 @@ def archive_roi_study(
     eds_dwell: float = 1.0,
     reference_mag: Optional[float] = None,
     mag_mode: str = "ask_every",
+    centre_mode: str = "stage",
     beam_calibrated: bool = False,
     beam_calibration: Optional[dict[str, float]] = None,
     survey_dwell_s: Optional[float] = None,
@@ -119,6 +141,7 @@ def archive_roi_study(
                     "roi_run_ids": [roi.run_id for roi in rois],
                     "roi_skipped": [bool(roi.skipped) for roi in rois],
                     "mag_mode": str(mag_mode),
+                    "centre_mode": str(centre_mode),
                     # What the batch dwell above actually is: a locked dwell is
                     # the survey's passes multiplied out, and the pass runs are
                     # named so the accumulated signal it was read off can be
@@ -164,6 +187,7 @@ def archive_roi_study(
                     0.0 if reference_mag is None else reference_mag
                 ),
                 "mag_mode": str(mag_mode),
+                "centre_mode": str(centre_mode),
                 "beam_calibrated": int(bool(beam_calibrated)),
                 "dwell_survey": int(survey_dwell_s is not None),
                 "survey_dwell_s": float(survey_dwell_s or 0.0),
@@ -203,6 +227,15 @@ def archive_roi_study(
                     "y_px": float(roi.pixel_position[1]),
                     "stage_target_x_m": float(roi.stage_target_m[0]),
                     "stage_target_y_m": float(roi.stage_target_m[1]),
+                    "beam_target_read": int(roi.beam_target_m is not None),
+                    "beam_target_x": float(
+                        0.0 if roi.beam_target_m is None
+                        else roi.beam_target_m[0]
+                    ),
+                    "beam_target_y": float(
+                        0.0 if roi.beam_target_m is None
+                        else roi.beam_target_m[1]
+                    ),
                     "run_id": roi.run_id or "",
                     # Flags plus 0.0 placeholders rather than None: the zarr
                     # field writer sends non-scalars through np.asarray and
@@ -281,6 +314,9 @@ def archive_roi_study(
                         if roi.frame_pixel_size_m is None
                         else roi.frame_pixel_size_m
                     ),
+                    "frames": int(roi.frames),
+                    **_region_fields("map", roi.map_region),
+                    **_region_fields("drift", roi.drift_region),
                 }
                 if sink is not None:
                     sink.append(
