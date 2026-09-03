@@ -39,6 +39,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.acquire",
         "acquire one frame and archive it as NXem",
     ),
+    "check-archive": (
+        "nimbus.tools.check_archive",
+        "check archives against NXem before they become evidence",
+    ),
     "check-catalog": (
         "nimbus.tools.check_catalog",
         "check a catalog instance behaves the way nimbus assumes",

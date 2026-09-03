@@ -1,0 +1,220 @@
+"""Is this archive fit to publish?
+
+    nimbus check-archive run-20260903T101500-ab12cd/acquisition.nxs
+    nimbus check-archive /data/lbl-au-20260903-01          # a whole session
+    nimbus check-archive /data/session --strict            # no known findings either
+
+Three questions, in the order they bite:
+
+1. **Does it validate against NXem?** Via ``pynx``, whose exit code is unusable
+   -- it returns 0 while printing "is NOT valid" -- so the output is parsed.
+2. **Which findings are already understood?** One is a bug in pynxtools 0.15.0
+   rather than a defect in the file, and reporting it identically to a real
+   problem trains the reader to ignore both.
+3. **What does the file itself say is missing?** ``unavailable_fields`` is the
+   archive's own record of what the instrument could not supply. A file can be
+   valid and still be thin, and that is invisible to a validator.
+
+**Written for the moment before a dataset becomes a paper's evidence**, where
+"I think they were all fine" is not good enough and opening thirty files by
+hand is not either.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+#: Findings that are understood, and why. Matched as substrings against the
+#: validator's own wording.
+#:
+#: **Deliberately short.** Every entry here is a finding a reader will stop
+#: looking at, so each one has to be a decision somebody made, not a nuisance
+#: somebody silenced.
+KNOWN_FINDINGS: dict[str, str] = {
+    "AXISNAME_indices": (
+        "pynxtools 0.15.0 bug, not a defect in the file: an exhausted "
+        "generator in validation.py means concrete axis names never reach "
+        "ignore_names. Confirmed by the fact that a literally-named "
+        "`AXISNAME_indices` attribute makes it validate — which we are "
+        "deliberately not writing."
+    ),
+}
+
+
+#: The validator's closing verdict. A consequence of the findings above it, not
+#: a finding of its own -- counting it as one reports every problem twice and
+#: makes a single defect look like two.
+_VERDICT_MARKER = "is NOT valid according to"
+
+
+def classify(findings: list[str]) -> tuple[list[str], dict[str, int]]:
+    """Split into ``(new, {known_marker: count})``.
+
+    Known findings are COUNTED rather than listed. The pynxtools bug fires once
+    per axis per event, so a three-event run reports it six times with six
+    identical explanations -- which buries the one line that matters.
+    """
+    new: list[str] = []
+    known: dict[str, int] = {}
+    for finding in findings:
+        if _VERDICT_MARKER in finding:
+            continue
+        for marker in KNOWN_FINDINGS:
+            if marker in finding:
+                known[marker] = known.get(marker, 0) + 1
+                break
+        else:
+            new.append(finding)
+    return new, known
+
+
+def describe_file(path: Path) -> dict:
+    """What the archive says about itself. Never raises on a readable file."""
+    import h5py
+
+    facts: dict = {"program": None, "version": None, "revision": None,
+                   "unavailable": [], "sample": None, "events": 0}
+    with h5py.File(path, "r") as handle:
+        entry = handle.get("entry")
+        if entry is None:
+            return facts
+
+        def text(node, key):
+            value = node.get(key)
+            if value is None:
+                return None
+            raw = value[()]
+            return raw.decode() if isinstance(raw, bytes) else str(raw)
+
+        facts["program"] = text(entry, "program_name")
+        program = entry.get("program_name")
+        if program is not None:
+            version = program.attrs.get("version")
+            facts["version"] = (
+                version.decode() if isinstance(version, bytes) else version
+            )
+        collection = entry.get("nimbus")
+        if collection is not None:
+            facts["revision"] = text(collection, "source_revision")
+            missing = collection.get("unavailable_fields")
+            if missing is not None:
+                facts["unavailable"] = [
+                    m.decode() if isinstance(m, bytes) else str(m)
+                    for m in missing[()]
+                ]
+        sample = entry.get("sample")
+        if sample is not None:
+            facts["sample"] = text(sample, "identifier_sample")
+        measurement = entry.get("measurement")
+        if measurement is not None:
+            facts["events"] = sum(
+                1 for k in measurement if k.startswith("event")
+            )
+    return facts
+
+
+def check_one(path: Path, *, strict: bool, verbose: bool) -> int:
+    from ..nxem import validate, validation_findings
+
+    print(f"\n{path}")
+
+    try:
+        facts = describe_file(path)
+    except OSError as exc:
+        print(f"  UNREADABLE: {exc}")
+        return 1
+
+    # Provenance first: a file that does not say which nimbus wrote it cannot
+    # be tied to a version of the code, whatever else is true of it.
+    if facts["version"]:
+        revision = facts["revision"] or "revision unrecorded"
+        print(f"  {facts['program']} {facts['version']} ({revision})")
+        if facts["revision"] and facts["revision"].endswith("-dirty"):
+            print("    NOTE: written from a MODIFIED source tree. The named "
+                  "commit is not exactly what ran.")
+    else:
+        print("  no program_name: predates provenance recording, and cannot "
+              "be tied to a version of the code")
+
+    print(f"  sample {facts['sample']}, {facts['events']} event(s)")
+
+    try:
+        valid, report = validate(path)
+    except FileNotFoundError as exc:
+        print(f"  NOT CHECKED: {exc}")
+        return 1
+
+    new, known = classify(validation_findings(report))
+
+    for marker, count in sorted(known.items()):
+        times = f" ({count}\u00d7)" if count > 1 else ""
+        print(f"  known: {marker}{times} — {KNOWN_FINDINGS[marker]}")
+    for finding in new:
+        print(f"  FINDING: {finding}")
+
+    if facts["unavailable"]:
+        # A count by default. The full list is the interesting thing only when
+        # it CHANGES between runs, and thirty lines per file hides everything
+        # else on the screen.
+        print(f"  {len(facts['unavailable'])} field(s) declared unavailable"
+              + (":" if verbose else " (--verbose to list)"))
+        if verbose:
+            for name in facts["unavailable"]:
+                print(f"    {name}")
+
+    if new:
+        return 1
+    if strict and known:
+        return 1
+    if not valid and not new:
+        # Invalid with only understood findings. True today because of the
+        # pynxtools bug, and it must not read as a clean pass.
+        print("  invalid, but only from findings listed above as understood")
+    else:
+        print("  OK")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check archives against NXem before they become evidence."
+    )
+    parser.add_argument("paths", nargs="+", type=Path,
+                        help=".nxs files, or directories to search")
+    parser.add_argument(
+        "--strict", action="store_true",
+        help="fail on understood findings too — for a final dataset, where "
+             "even a known validator bug is worth restating deliberately",
+    )
+    parser.add_argument(
+        "--verbose", action="store_true",
+        help="list every unavailable field, not just how many",
+    )
+    args = parser.parse_args(argv)
+
+    targets: list[Path] = []
+    for path in args.paths:
+        if path.is_dir():
+            targets.extend(sorted(path.rglob("*.nxs")))
+        else:
+            targets.append(path)
+
+    if not targets:
+        print("No .nxs files found.")
+        return 2
+
+    worst = 0
+    for target in targets:
+        worst = max(worst, check_one(target, strict=args.strict,
+                                     verbose=args.verbose))
+
+    print(f"\n{len(targets)} archive(s) checked.")
+    if worst:
+        print("Not all are clean — see FINDING lines above.")
+    return worst
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
