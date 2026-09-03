@@ -1731,7 +1731,7 @@ class JEOLControl:
         which is measured on this instrument: ``GetFunctionMode()`` returns
         ``[4, 'DIFF']``.
         """
-        mode = self._eos.GetFunctionMode()
+        mode = self._eos_call("GetFunctionMode")
         name = ""
         if isinstance(mode, (list, tuple)) and len(mode) > 1:
             name = str(mode[1]).upper()
@@ -1756,6 +1756,24 @@ class JEOLControl:
     #: died on the first limit it reached, which is the one place it was
     #: designed to stop.
     _SELECTOR_LIMIT_MARKERS = ("limit", "rounded")
+
+    def _eos_call(self, name):
+        """Call an EOS3 method by name, or raise saying which one failed.
+
+        The walk makes five different EOS3 calls. Twice now a failure has come
+        back as a bare ``TEMError: [EOS] An error was returned from the
+        equipment`` -- identical whichever call raised it -- and the only way to
+        find the culprit was to read TEM Center's GUI, or to bisect by hand
+        against a live instrument. That is not a diagnostic anybody should have
+        to perform.
+        """
+        try:
+            return getattr(self._eos, name)()
+        except Exception as exc:
+            raise RuntimeError(
+                "%s() failed on the instrument: %s: %s"
+                % (name, type(exc).__name__, exc)
+            ) from exc
 
     def _is_selector_limit(self, exc):
         text = str(exc).lower()
@@ -1783,14 +1801,7 @@ class JEOLControl:
 
     def _selector_now(self):
         """``(index, value)`` for the current selector position."""
-        try:
-            got = self._eos.GetCurrentMagSelectorID()
-        except Exception as exc:
-            raise RuntimeError(
-                "GetCurrentMagSelectorID() failed on the instrument: %s: %s. "
-                "The walk cannot tell where the selector is without it."
-                % (type(exc).__name__, exc)
-            ) from exc
+        got = self._eos_call("GetCurrentMagSelectorID")
         if not isinstance(got, (list, tuple)) or len(got) < 1:
             raise RuntimeError(
                 "GetCurrentMagSelectorID() returned %r, which carries no index. "
@@ -1840,7 +1851,7 @@ class JEOLControl:
             if index == previous:
                 break
             previous = index
-            raw = self._eos.GetMagValue()
+            raw = self._eos_call("GetMagValue")
             value = unit = None
             if isinstance(raw, (list, tuple)) and raw:
                 value = raw[0]
@@ -1908,7 +1919,7 @@ class JEOLControl:
         why nothing here derives a reciprocal axis from it.
         """
         try:
-            mode = self._eos.GetFunctionMode()
+            mode = self._eos_call("GetFunctionMode")
         except Exception:
             return None
         name = str(mode[1]).upper() if isinstance(mode, (list, tuple)) and len(mode) > 1 else ""

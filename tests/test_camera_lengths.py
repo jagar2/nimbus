@@ -299,3 +299,28 @@ def test_a_failing_selector_read_names_itself():
     eos.GetCurrentMagSelectorID = broken
     with pytest.raises(RuntimeError, match="GetCurrentMagSelectorID"):
         _server(eos).discover_camera_lengths()
+
+
+def test_the_mode_read_names_itself_when_the_equipment_refuses():
+    """`GetFunctionMode` and `GetMagValue` were the two calls left unwrapped,
+    and between them they account for every bare TEMError the walk can still
+    produce. Both cost a session to identify by hand."""
+    eos = _LimitingEOS([250, 300])
+
+    def broken():
+        raise RuntimeError("[EOS] An error was returned from the equipment.")
+
+    eos.GetFunctionMode = broken
+    with pytest.raises(RuntimeError, match="GetFunctionMode.. failed"):
+        _server(eos).discover_camera_lengths()
+
+
+def test_the_value_read_names_itself_when_the_equipment_refuses():
+    eos = _LimitingEOS([250, 300])
+
+    def broken():
+        raise RuntimeError("[EOS] An error was returned from the equipment.")
+
+    eos.GetMagValue = broken
+    with pytest.raises(RuntimeError, match="GetMagValue.. failed"):
+        _server(eos).discover_camera_lengths()
