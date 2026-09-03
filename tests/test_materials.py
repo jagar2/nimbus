@@ -130,8 +130,8 @@ def test_add_creates_the_file_and_is_idempotent(tmp_path, monkeypatch, capsys):
     target = tmp_path / "sub" / "m.txt"
     monkeypatch.setenv(MATERIALS_FILE_ENV_VAR, str(target))
 
-    assert main(["add", "perovskite"]) == 0
-    assert main(["add", "perovskite"]) == 0
+    assert main(["add", "perovskite", "--no-elements"]) == 0
+    assert main(["add", "perovskite", "--no-elements"]) == 0
     assert target.read_text().count("perovskite") == 1
     assert "already registered" in capsys.readouterr().out
 
@@ -141,7 +141,7 @@ def test_add_normalises_case_and_says_so(tmp_path, monkeypatch, capsys):
     prevent, so it is lower-cased — but silently changing what somebody typed
     would leave them believing they registered something else."""
     monkeypatch.setenv(MATERIALS_FILE_ENV_VAR, str(tmp_path / "m.txt"))
-    assert main(["add", "TiO2"]) == 0
+    assert main(["add", "TiO2", "--no-elements"]) == 0
 
     out = capsys.readouterr().out
     assert "normalised 'TiO2' -> 'tio2'" in out
@@ -167,12 +167,12 @@ def test_add_then_validate_works_in_one_process(tmp_path, monkeypatch):
     """The cache is invalidated on add — otherwise a caller who registers a
     material and then uses it would still be refused."""
     monkeypatch.setenv(MATERIALS_FILE_ENV_VAR, str(tmp_path / "m.txt"))
-    main(["add", "perovskite"])
+    main(["add", "perovskite", "--no-elements"])
     validate_sample_id("fkf-perovskite-20260828-01")
 
 
 def test_add_without_a_file_configured_says_where_to_put_one(monkeypatch, capsys):
-    assert main(["add", "perovskite"]) == 2
+    assert main(["add", "perovskite", "--no-elements"]) == 2
     assert MATERIALS_FILE_ENV_VAR in capsys.readouterr().out
 
 

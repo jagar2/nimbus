@@ -167,6 +167,29 @@ def read_materials_file(path: str | Path) -> list[str]:
     deliberately, so a typo in the path would otherwise look like a lab with no
     materials and refuse every sample id with a confusing message.
     """
+    return [token for token, _elements in read_material_entries(path)]
+
+
+def read_material_entries(
+    path: str | Path,
+) -> list[tuple[str, tuple[str, ...] | None]]:
+    """``(token, elements)`` per line, in file order.
+
+    Three line shapes, and the difference between the last two matters:
+
+    ==================  ====================================================
+    ``au: Au``          elements declared
+    ``steel:``          declared to have none -- an alloy of varying grade,
+                        a test specimen. The colon is the operator saying so.
+    ``au``              **undeclared**, from before elements existed
+    ==================  ====================================================
+
+    The last two both yield no ``atom_types``, but only the middle one records
+    that the omission was a decision. NXem requires ``sample/atom_types``, so an
+    undeclared material silently produces archives that fail validation --
+    which is what happened to the LBL run of 2026-09-02, three files deep,
+    days after the material was added.
+    """
     target = Path(path).expanduser()
     if not target.exists():
         raise FileNotFoundError(
@@ -175,22 +198,40 @@ def read_materials_file(path: str | Path) -> list[str]:
             "to fall back to the built-in list."
         )
 
-    tokens: list[str] = []
+    entries: list[tuple[str, tuple[str, ...] | None]] = []
     for number, raw in enumerate(
         target.read_text(encoding="utf-8").splitlines(), start=1
     ):
         line = raw.split("#")[0].strip()
         if not line:
             continue
-        if not _CATALOG_IDENTIFIER_RE.match(line) or "-" in line:
+
+        token, colon, rest = line.partition(":")
+        token = token.strip()
+        if not _CATALOG_IDENTIFIER_RE.match(token) or "-" in token:
             raise ValueError(
-                f"{target}:{number}: material {line!r} must be lower case "
+                f"{target}:{number}: material {token!r} must be lower case "
                 "alphanumeric with no hyphen. A hyphen would be ambiguous "
                 "with the field separator in "
                 "<institute>-<material>-<yyyymmdd>-<nn>."
             )
-        tokens.append(line)
-    return tokens
+
+        if not colon:
+            entries.append((token, None))       # undeclared, pre-elements
+            continue
+
+        elements = tuple(rest.replace(",", " ").split())
+        for symbol in elements:
+            # Element symbols, not free text. A composition nothing downstream
+            # can tell is wrong is worse than an absent one.
+            if not _ELEMENT_SYMBOL_RE.match(symbol):
+                raise ValueError(
+                    f"{target}:{number}: {symbol!r} is not an element symbol. "
+                    "Expected one capital and up to two lower case letters, "
+                    f"e.g. 'Au Te'. Line reads: {line!r}"
+                )
+        entries.append((token, elements))
+    return entries
 
 
 # ================== end of site configuration ============================
@@ -253,6 +294,11 @@ RUN_SUFFIX_BUDGET: Final[int] = 18
 #: very likely valid in whatever the lab migrates to; the reverse would not
 #: hold if this had been loosened to suit one system.
 _CATALOG_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-_]+$")
+
+#: An element symbol: one capital, up to two lower case. Deliberately a shape
+#: check and not a periodic table -- the point is to reject free text like
+#: "gold" or "AuTe alloy", not to adjudicate whether Uus exists.
+_ELEMENT_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][a-z]{0,2}$")
 
 #: Cap on a full record identifier. Ours, plus RUN_SUFFIX_BUDGET, must fit.
 CATALOG_IDENTIFIER_MAX_LEN: Final[int] = 50
@@ -396,7 +442,7 @@ def validate_sample_id(sample_id: str) -> None:
         raise ValueError(
             f"material {material!r} is not registered.{hint} If it is new, "
             f"add it deliberately rather than passing a free-form token:\n\n"
-            f"    nimbus materials add {material}\n\n"
+            f"    nimbus materials add {material} --elements <symbols>\n\n"
             f"({len(known)} materials registered; "
             f"nimbus materials list <pattern> to search.)"
         )
@@ -444,23 +490,51 @@ def make_sample_id(
 MATERIAL_ATOM_TYPES: Final[dict[str, tuple[str, ...]]] = {
     "tio2": ("Ti", "O"),
     "au": ("Au",),
+    # Carbon support films. Unambiguous, and the vocabulary already treats them
+    # as real data rather than as "test" — so leaving them without a formula
+    # made every calibration run fail validation on a field the token answers.
+    "c": ("C",),
     "aupd": ("Au", "Pd"),
     "si": ("Si",),
     "sio2": ("Si", "O"),
 }
 
 
+def site_material_elements() -> dict[str, tuple[str, ...]]:
+    """Material -> elements, from the configured file. Empty when none is set.
+
+    Read fresh rather than cached with the token list, because it is consulted
+    once per archive rather than once per sample-id validation.
+    """
+    path = os.environ.get(MATERIALS_FILE_ENV_VAR)
+    if not path:
+        return {}
+    return {
+        token: elements
+        for token, elements in read_material_entries(path)
+        if elements
+    }
+
+
 def atom_types_for_sample_id(sample_id: str) -> list[str] | None:
     """Element symbols implied by the material token, or ``None``.
 
-    ``None`` where the token is not an unambiguous formula — see
-    ``MATERIAL_ATOM_TYPES``. The caller then has to supply it or leave the
+    **The site file wins over the built-in table.** The built-ins are a seed for
+    a lab with no file configured; a site that has declared its own materials
+    has said something more specific, and a five-entry constant in the source
+    tree cannot know about ``autetorpedos``.
+
+    ``None`` where the token has no declared formula — an alloy of varying
+    grade, a test specimen. The caller then has to supply it or leave the
     required field empty, which is the honest pair of options.
     """
     match = _SAMPLE_ID_RE.match(sample_id)
     if not match:
         return None
-    symbols = MATERIAL_ATOM_TYPES.get(match.group("material"))
+    material = match.group("material")
+    symbols = site_material_elements().get(material) or MATERIAL_ATOM_TYPES.get(
+        material
+    )
     return list(symbols) if symbols else None
 
 
