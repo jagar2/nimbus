@@ -52,7 +52,34 @@ def _cmd_list(pattern: str | None) -> int:
     return 0
 
 
-def _cmd_add(names: list[str]) -> int:
+def _check_elements(symbols: list[str]) -> list[str]:
+    """Validate element symbols, or raise saying what is wrong.
+
+    A shape check, not a periodic table: the point is to reject "gold" and
+    "AuTe alloy", not to adjudicate whether Uus exists.
+    """
+    from ..metadata.conventions import _ELEMENT_SYMBOL_RE
+
+    cleaned = []
+    for raw in symbols:
+        for symbol in raw.replace(",", " ").split():
+            if not _ELEMENT_SYMBOL_RE.match(symbol):
+                raise ValueError(
+                    f"{symbol!r} is not an element symbol. Expected one "
+                    "capital and up to two lower case letters, e.g. Au Te. "
+                    "Chemical symbols, not names: 'Au', not 'gold'."
+                )
+            cleaned.append(symbol)
+    if not cleaned:
+        raise ValueError("--elements was given nothing")
+    return cleaned
+
+
+def _cmd_add(
+    names: list[str],
+    elements: list[str] | None,
+    no_elements: bool,
+) -> int:
     target = _target()
     if target is None:
         print(
@@ -66,10 +93,20 @@ def _cmd_add(names: list[str]) -> int:
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            "# nimbus material vocabulary, one token per line.\n"
-            "# Lower case alphanumeric, no hyphen — a hyphen would be\n"
-            "# ambiguous with the separator in "
-            "<institute>-<material>-<yyyymmdd>-<nn>.\n",
+            "# nimbus material vocabulary, one material per line, as\n"
+            "#     <token>: <element symbols>\n"
+            "#\n"
+            "# e.g.  autetorpedos: Au Te\n"
+            "#\n"
+            "# The elements become sample/atom_types, which NXem requires. A\n"
+            "# trailing colon with nothing after it means the material has no\n"
+            "# honest formula (an alloy of varying grade, a test specimen) and\n"
+            "# records that as a decision. A bare token with no colon is an\n"
+            "# older entry from before elements were declared.\n"
+            "#\n"
+            "# Tokens are lower case alphanumeric, no hyphen — a hyphen would\n"
+            "# be ambiguous with the separator in\n"
+            "# <institute>-<material>-<yyyymmdd>-<nn>.\n",
             encoding="utf-8",
         )
         print(f"created {target}")
@@ -96,6 +133,39 @@ def _cmd_add(names: list[str]) -> int:
             return 1
         cleaned.append(name)
 
+    if len(names) > 1 and elements:
+        # One --elements cannot describe two materials, and quietly applying
+        # the same formula to both would put a wrong composition in an archive.
+        print(
+            "refused: --elements applies to ONE material, and "
+            f"{len(names)} were given. Add them one at a time."
+        )
+        return 1
+
+    if not elements and not no_elements:
+        # THE POINT OF THIS COMMAND'S EXISTENCE, as of 2026-09-03. NXem
+        # requires sample/atom_types and the material token is the only thing
+        # that can supply it. A material registered without elements produces
+        # archives that fail validation days later, three files deep -- which
+        # is exactly what happened to the LBL run of 2026-09-02.
+        print(
+            "refused: NXem requires sample/atom_types, and nothing else can "
+            "supply it for a new material.\n\n"
+            f"    nimbus materials add {names[0]} --elements Au Te\n\n"
+            "If it has no honest formula -- an alloy of varying grade, a test "
+            "specimen -- say so explicitly:\n\n"
+            f"    nimbus materials add {names[0]} --no-elements\n\n"
+            "A wrong composition in an archive is worse than an absent one, "
+            "because nothing downstream can tell it is wrong."
+        )
+        return 1
+
+    try:
+        symbols = _check_elements(elements) if elements else []
+    except ValueError as exc:
+        print(f"refused: {exc}")
+        return 1
+
     added = [n for n in cleaned if n not in existing]
     already = [n for n in cleaned if n in existing]
 
@@ -105,8 +175,16 @@ def _cmd_add(names: list[str]) -> int:
     if added:
         with target.open("a", encoding="utf-8") as handle:
             for name in added:
-                handle.write(f"{name}\n")
-        print(f"added to {target}: {', '.join(added)}")
+                # The colon is the record that elements were CONSIDERED. A bare
+                # token means undeclared -- from before this was required -- and
+                # the two must stay distinguishable.
+                handle.write(f"{name}: {' '.join(symbols)}\n".replace(": \n", ":\n"))
+        shown = ", ".join(added)
+        if symbols:
+            print(f"added to {target}: {shown} ({', '.join(symbols)})")
+        else:
+            print(f"added to {target}: {shown}, with NO elements declared. "
+                  "Archives of it will have an empty sample/atom_types.")
 
     # The file was just appended to in this process, so the cached list is
     # stale — a caller that adds and then validates in one session would
@@ -153,11 +231,23 @@ def main(argv: list[str] | None = None) -> int:
 
     adding = sub.add_parser("add", help="register one or more materials")
     adding.add_argument("names", nargs="+")
+    adding.add_argument(
+        "--elements", nargs="+", default=None, metavar="SYM",
+        help="element symbols, e.g. --elements Au Te. Required, because NXem "
+             "requires sample/atom_types and the material token is the only "
+             "thing that can supply it.",
+    )
+    adding.add_argument(
+        "--no-elements", action="store_true",
+        help="register with no formula, deliberately: an alloy of varying "
+             "grade, a test specimen. Recorded as a decision rather than an "
+             "omission.",
+    )
 
     args = parser.parse_args(argv)
     if args.action == "list":
         return _cmd_list(args.pattern)
-    return _cmd_add(args.names)
+    return _cmd_add(args.names, args.elements, args.no_elements)
 
 
 if __name__ == "__main__":  # pragma: no cover

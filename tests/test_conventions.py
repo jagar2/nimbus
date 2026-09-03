@@ -526,7 +526,7 @@ def test_underscores_are_allowed_in_a_material(tmp_path, monkeypatch):
     from nimbus.tools.materials import main
 
     monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
-    assert main(["add", "au_te"]) == 0
+    assert main(["add", "au_te", "--no-elements"]) == 0
     reload_materials()
 
     validate_sample_id("lbl-au_te-20260902-01")  # must not raise
@@ -545,7 +545,7 @@ def test_capitals_are_normalised_not_refused(tmp_path, monkeypatch):
     from nimbus.tools.materials import main
 
     monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
-    main(["add", "autetorpedos", "au_te"])
+    main(["add", "autetorpedos", "au_te", "--no-elements"])
     reload_materials()
 
     assert (canonical_sample_id("lbl-AuTeTorpedos-20260902-01")
@@ -561,7 +561,7 @@ def test_the_canonical_form_is_idempotent(tmp_path, monkeypatch):
     from nimbus.tools.materials import main
 
     monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
-    main(["add", "autetorpedos"])
+    main(["add", "autetorpedos", "--no-elements"])
     reload_materials()
 
     once = canonical_sample_id("lbl-AuTeTorpedos-20260902-01")
@@ -577,7 +577,7 @@ def test_validate_still_refuses_a_non_canonical_id(tmp_path, monkeypatch):
     from nimbus.tools.materials import main
 
     monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
-    main(["add", "autetorpedos"])
+    main(["add", "autetorpedos", "--no-elements"])
     reload_materials()
 
     with pytest.raises(ValueError):
@@ -627,7 +627,7 @@ def test_anything_materials_add_accepts_works_in_an_acquisition(tmp_path, monkey
 
     monkeypatch.setenv("NIMBUS_MATERIALS_FILE", str(tmp_path / "m.txt"))
     for token in candidates:
-        accepted = main(["add", token]) == 0
+        accepted = main(["add", token, "--no-elements"]) == 0
         reload_materials()
 
         # `materials add` lower-cases and says so, so compare against the token
