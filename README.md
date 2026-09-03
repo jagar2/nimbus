@@ -176,51 +176,145 @@ Tests import it optionally and skip when it is absent.
 
 ### Configure the site (once per installation)
 
-Two values in `src/nimbus/metadata/conventions.py`, under the
-`SITE CONFIGURATION` banner at the top of the file:
+**Nothing is edited in the source tree.** Every site value comes from the
+environment or from a file the lab owns. Three institutions run this package
+from one `main`, so a site setting committed here is a setting imposed on
+everyone else — and a site setting left uncommitted is a working tree that
+conflicts on every `git pull`.
 
-| Value | What it is |
-|---|---|
-| `INSTITUTE_CODE` | Short code for the facility, e.g. `"fkf"`. Becomes the first field of every sample identifier. |
-| `MATERIAL_VOCABULARY` | The materials this lab works on. Validated at acquisition time, so a typo fails fast instead of silently minting a new material. |
-
-Both are checked when the module is imported, so a malformed edit raises
-immediately rather than after a run has produced identifiers the catalog will
-later refuse.
-
-Everything else in that module describes how the *code* behaves and is
-identical at every site. **Installing a new microscope changes neither** — that
-is a new client subclass (see `microscopes/tfs/themis.py` for the pattern),
-not an edit here.
-
-Sample identifiers are `<institute>-<material>-<yyyymmdd>-<nn>`, e.g.
-`fkf-tio2-20260808-01`, where the date is the sample's *preparation* date.
-Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
-
-#### Environment
-
-Three site facts come from the environment, never from source:
+#### Required
 
 | Variable | What it is |
 |---|---|
-| `NIMBUS_DATA_ROOT` | Where runs are written. **Required** — experiments refuse to start without it |
+| `NIMBUS_DATA_ROOT` | Where runs are written. Experiments **refuse to start** without it |
 | `NIMBUS_MICROSCOPE_HOST` | The microscope PC's address. `--host` overrides it |
-| `NIMBUS_CATALOG_PAT` | Catalog token, when deposition is configured |
+| `NIMBUS_MATERIALS_FILE` | The lab's material vocabulary. See below |
+
+#### Who and where
+
+| Variable | What it is |
+|---|---|
+| `NIMBUS_INSTITUTE_CODE` | Short code for the organisation, e.g. `lbl`. Becomes the first field of every sample identifier it mints. Defaults to `fkf` |
+| `NIMBUS_INSTRUMENT_LOCATION` | Where the microscope physically stands, free text. Written to NXem's `NXem_instrument/location` |
+| `NIMBUS_OPERATOR` | The person at the microscope, as they would write their name |
+| `NIMBUS_OPERATOR_ORCID` | Their ORCID. Preferred over a local id, which no one outside the institute can resolve |
+| `NIMBUS_OPERATOR_ID` | A local short id. Setting it groups runs per person under the data root; unset keeps the flat layout |
+
+On a shared control PC the operator is usually set per session rather than in a
+profile — `nimbus login` records who is at the microscope, `nimbus logout` ends
+it — so the three variables above are the fallback for a single-user machine.
+| `NIMBUS_USERS_FILE` | The lab's user list. Defaults beside the material list |
+
+#### Measured site files
+
+Written by `nimbus` commands, not by hand. All default to sitting beside the
+material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
+
+| Variable | Written by |
+|---|---|
+| `NIMBUS_ED_CALIBRATION_FILE` | `nimbus ed-calibration` — measured reciprocal calibrations |
+| `NIMBUS_CAMERA_LENGTHS_FILE` | `nimbus camera-lengths discover` — the instrument's camera-length table (JEOL) |
+
+#### Catalog, when deposition is configured
+
+| Variable | What it is |
+|---|---|
+| `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive |
+| `NIMBUS_CATALOG_PAT` | Access token |
+| `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog |
+| `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
 
 ```bash
 export NIMBUS_DATA_ROOT=/scratch/nimbus_data
 export NIMBUS_MICROSCOPE_HOST=<the microscope PC on the private link>
+export NIMBUS_MATERIALS_FILE=/srv/nimbus/materials.txt
+export NIMBUS_INSTITUTE_CODE=lbl
+export NIMBUS_INSTRUMENT_LOCATION="Molecular Foundry, LBNL, Berkeley CA"
 ```
 
-**There is deliberately no default for any of them.** No address or path is
-correct at more than one installation, so a baked-in one is wrong everywhere
-except the machine it was written on — and it publishes the network layout of
-whichever lab shipped it.
+**There is deliberately no default for the data root or the microscope host.**
+No address or path is correct at more than one installation, so a baked-in one
+is wrong everywhere except the machine it was written on — and it publishes the
+network layout of whichever lab shipped it.
 
 The data root refuses rather than falling back for a sharper reason: a wrong
 microscope address fails immediately, whereas a wrong or absent data root
 *succeeds*. The run completes, the files are written, and the mistake surfaces
 when somebody cannot find their data. Refusing is the cheaper failure.
+
+`NIMBUS_INSTITUTE_CODE` does have a default, `fkf`, only so an existing
+installation keeps working. Set it. It is validated at import, so a malformed
+one fails immediately rather than after a run has minted identifiers the
+catalog will refuse.
+
+**Installing a new microscope changes none of this** — that is a new client
+subclass (see `microscopes/tfs/themis.py` for the pattern), not configuration.
+
+#### Where a sample was prepared, and where it was measured
+
+These are different facts and the archive records both.
+
+| | |
+|---|---|
+| **Prepared** | the sample id's first field, e.g. `fkf-au-20260903-01` |
+| **Measured** | `NIMBUS_INSTITUTE_CODE` at the machine that ran the acquisition |
+
+A specimen prepared at one institute and measured at another is ordinary, so a
+sample id whose prefix differs from this site's code is **accepted** — it is
+correct, and refusing it would be wrong. nimbus says so once per run:
+
+```
+[NOTE] sample id says 'fkf'; this site is 'lbl'. Correct if the specimen was
+prepared elsewhere — otherwise the archive will name the wrong institute.
+```
+
+which is there to catch the other case: a typo or a copy-pasted identifier
+attributing an archive to an institute that does not exist.
+
+In the archive:
+
+```
+entry/sample/identifier_sample          fkf-au-20260903-01
+entry/nimbus/measured_at_institute      lbl
+entry/measurement/instrument/location   Molecular Foundry, LBNL, Berkeley CA
+```
+
+Identifiers already minted keep their original code. They were prepared at that
+institute; do not retrofit them.
+
+#### The material vocabulary
+
+One material per line, as `<token>: <element symbols>`:
+
+```
+# nimbus material vocabulary
+au: Au
+autetorpedos: Au Te
+steel:
+```
+
+The elements become `sample/atom_types`, which **NXem requires** — nothing else
+can supply it, so registering a material without them produces archives that
+fail validation days later. Managed with:
+
+```bash
+nimbus materials add autetorpedos --elements Au Te
+nimbus materials list
+```
+
+`--elements` is required. A material with no honest formula — an alloy of
+varying grade, a test specimen — takes `--no-elements`, which writes a bare
+trailing colon: the record that somebody considered it and decided, as opposed
+to an older entry that predates the requirement.
+
+The list lives in a file rather than in this repository because it is
+effectively unbounded and belongs to the lab. It used to be a constant here,
+and adding a material meant either a dirty working tree that conflicted on
+every `git pull` or a commit that made one lab's materials everyone's.
+
+Sample identifiers are `<institute>-<material>-<yyyymmdd>-<nn>`, e.g.
+`fkf-tio2-20260808-01`, where the date is the sample's *preparation* date.
+Sub-samples append a suffix — `-l3` for a lamella, `-g2` for a grid.
 
 Each run lands at `<NIMBUS_DATA_ROOT>/<sample_id>/<run_id>/`:
 
@@ -565,6 +659,39 @@ Packaging is idempotent, so a run can be repackaged after a schema fix without
 producing a second copy. Resuming an interrupted run writes a discontinuity
 record into the file rather than pretending the gap did not happen.
 
+A stranded working store — a run whose process died before packaging — is
+recovered with `nimbus package`, and an archived run is deposited into the
+catalog with `nimbus deposit`.
+
+### Check archives before relying on them
+
+```bash
+nimbus check-archive run-20260903T101500-ab12cd/acquisition.nxs
+nimbus check-archive /data/fkf-au-20260903-01        # a whole session
+nimbus check-archive /data/session --strict
+```
+
+Reports three things per file: whether it validates against NXem, which
+findings are already understood, and what the file itself declares it could not
+supply.
+
+The middle one matters. One current finding is a **bug in pynxtools 0.15.0**
+rather than a defect in the file, and reporting it identically to a real problem
+trains the reader to ignore both. Known findings are named, counted and
+explained; a test holds that list to three entries, because a growing
+suppression list is how a validator stops meaning anything.
+
+The third has no validator equivalent: `unavailable_fields` is the archive's own
+record of what the instrument could not supply, so **a file can be valid and
+still be thin**. `--verbose` lists them.
+
+`--strict` fails on understood findings too — for a dataset that is about to be
+deposited or published, where inheriting a known bug is worth restating
+deliberately rather than assuming.
+
+An empty directory exits non-zero. "No files found" must never read as "all
+clean".
+
 ### On-scope discovery (first contact with a new instrument)
 
 Before the JEOL path is trusted on hardware, a read-only checklist establishes
@@ -581,6 +708,14 @@ are gated separately behind `NIMBUS_ONSCOPE_ACTIVE=1` and are skipped by
 default, so first contact cannot disturb a live session. Without
 `NIMBUS_ONSCOPE=1` the whole module skips, so a stray `pytest` on the
 microscope PC does nothing.
+
+Three further tools belong to this stage:
+
+| Command | What it is for |
+|---|---|
+| `nimbus import-capture` | Replay a capture taken on the microscope PC through the real client, snapshot, sink and writer. **The only archiving path where nimbus cannot be installed on the microscope PC**, which is the case on the JEOL |
+| `nimbus verify-targeting` | Check the beam lands where the image says it does, by parking it at known points and reading a detector. Establishes the beam↔image mapping rather than assuming it |
+| `nimbus probe-currents` | Report which current readings the vendor API actually exposes on this instrument |
 
 ### Tests (no hardware needed)
 

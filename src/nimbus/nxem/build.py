@@ -61,6 +61,15 @@ def _instrument_group(parent: Group, snapshot: dict[str, Any]) -> Group:
     this phase is to find out what else fails.
     """
     instrument = parent.group("instrument", "NXem_instrument")
+
+    # WHERE THIS WAS MEASURED. The sample id carries where the specimen was
+    # PREPARED, and until 2026-09-03 that was the only institute in the file —
+    # so a sample that travelled between sites was indistinguishable from one
+    # that did not. NXem_instrument/location is the standard slot; the short
+    # code goes in the nimbus collection, where it can be compared with the
+    # sample id's prefix by a machine.
+    instrument.field("location", snapshot.get("instrument_location"))
+
     fabrication = instrument.group("fabrication", "NXfabrication")
     fabrication.field("vendor", snapshot.get("vendor", "unknown"))
     fabrication.field("model", snapshot.get("instrument_model", "unknown"))
@@ -411,6 +420,10 @@ def build_nxem_tree(
     # unlike the same fields loose in a group.
     entry.children["nimbus"] = collection(
         conventions_version=snapshot.get("conventions_version"),
+        # The short code of the site that ran the acquisition, to be read
+        # against the sample id's own prefix. Equal for a specimen measured
+        # where it was prepared; different, legitimately, when it travelled.
+        measured_at_institute=snapshot.get("measured_at_institute"),
         # The exact source, with a dirty flag. nimbus runs from an editable
         # install on both control PCs, so uncommitted changes are normal while
         # developing — and a bare hash from a dirty tree names code that is not

@@ -362,8 +362,32 @@ def test_a_misconfigured_institute_code_fails_at_import(monkeypatch, bad_code, w
     """
     from nimbus.metadata import conventions as conv
 
-    monkeypatch.setattr(conv, "INSTITUTE_CODE", bad_code)
+    # The built-in default. Since 2026-09-03 a site sets NIMBUS_INSTITUTE_CODE
+    # instead of editing this, but a malformed default must still fail loudly —
+    # it is what every unconfigured install gets.
+    monkeypatch.delenv(conv.INSTITUTE_CODE_ENV_VAR, raising=False)
+    monkeypatch.setattr(conv, "DEFAULT_INSTITUTE_CODE", bad_code)
     with pytest.raises(ValueError, match="INSTITUTE_CODE"):
+        conv._check_site_configuration()
+
+
+@pytest.mark.parametrize(
+    "bad_code, why",
+    [
+        ("mpi fkf", "spaces are not a valid Kadi identifier"),
+        ("mpi-fkf", "hyphen collides with the field separator"),
+    ],
+)
+def test_a_misconfigured_institute_variable_fails_at_import(
+    monkeypatch, bad_code, why
+):
+    """The case that actually happens now: a typo in the deployment's
+    environment, not in this file. Caught at import so a new site finds out
+    before a run mints identifiers the catalog will refuse."""
+    from nimbus.metadata import conventions as conv
+
+    monkeypatch.setenv(conv.INSTITUTE_CODE_ENV_VAR, bad_code)
+    with pytest.raises(ValueError, match="NIMBUS_INSTITUTE_CODE"):
         conv._check_site_configuration()
 
 
