@@ -21,9 +21,7 @@ from .tree import Field, Group
 
 
 def _read_group(zgroup: Any) -> Group:
-    """Rebuild an IR group from a Zarr group, arrays and all."""
-    import numpy as np
-
+    """Rebuild an IR group from a Zarr group, arrays referenced not read."""
     attrs = dict(zgroup.attrs)
     nx_class = attrs.pop("NX_class", "NXcollection")
 
@@ -59,10 +57,20 @@ def _read_group(zgroup: Any) -> Group:
     for name, array in zgroup.arrays():
         field_attrs = dict(array.attrs)
         units = field_attrs.pop("units", None)
-        # Copied, not referenced: np.asarray materialises the chunks now so the
-        # .nxs does not depend on the store still existing.
+        # **The Zarr array itself, not its contents.** Reading it here made peak
+        # memory the sum of every array in the run -- the whole tree is built
+        # before write_nxs is called -- which put a hard ceiling on any large
+        # modality: a 256x256 scan of 512x512 uint16 patterns is 34 GB before a
+        # byte is written.
+        #
+        # The .nxs is still a COPY and still survives deletion of the store: the
+        # writer reads through this handle block by block on its way to HDF5.
+        # What it no longer does is hold the run in memory to do it. The tree is
+        # therefore valid only while the store exists, which is true of every
+        # caller -- nothing in nimbus deletes a store, and the catalog deposit
+        # path reads it in place.
         group.children[name] = Field(
-            value=np.asarray(array[...]), units=units, attrs=field_attrs
+            value=array, units=units, attrs=field_attrs
         )
 
     return group
