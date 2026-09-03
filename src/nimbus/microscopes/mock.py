@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..metadata.fields import empty_state
+from .geometry import region_fraction, region_grid_shape, region_to_pixels
 from .types import (
     EDSMapBand,
     DiffractionFrame,
@@ -239,7 +240,19 @@ class MockMicroscope:
         dwell_per_pixel: float | None = None,
         sweep_count: int = 1,
         collection_mode: str = "Sweep",
+        *,
+        region_rel: tuple[float, float, float, float] | None = None,
+        drift_region_rel: tuple[float, float, float, float] | None = None,
+        frames: int = 1,
     ) -> EDSMap:
+        region = (
+            None if region_rel is None
+            else region_fraction("region_rel", region_rel)
+        )
+        drift_region = (
+            None if drift_region_rel is None
+            else region_fraction("drift_region_rel", drift_region_rel)
+        )
         self._record(
             "acquire_eds_map",
             scan_shape=scan_shape,
@@ -252,18 +265,26 @@ class MockMicroscope:
             dwell_per_pixel=dwell_per_pixel,
             sweep_count=sweep_count,
             collection_mode=collection_mode,
+            region_rel=region,
+            drift_region_rel=drift_region,
+            frames=int(frames),
         )
         rows, cols = int(scan_shape[0]), int(scan_shape[1])
         haadf = self.acquire_haadf(haadf_dwell, haadf_shape, offset)
-        cube = self._rng.poisson(50, size=(rows, cols, 4000)).astype(np.float32)
-        beam_positions = np.zeros((rows, cols, 2), dtype=float)
+        grid = region_grid_shape(region, (rows, cols))
+        cube = self._rng.poisson(50, size=(*grid, 4000)).astype(np.float32)
+        beam_positions = np.zeros((*grid, 2), dtype=float)
         return EDSMap(
             cube=cube,
             dispersion_ev=5.0,
             offset_ev=0.0,
             haadf=haadf,
             beam_positions_m=beam_positions,
-            scan_shape=(rows, cols),
+            scan_shape=grid,
+            region_px=(
+                None if region is None
+                else region_to_pixels(region, haadf.image.shape[:2])
+            ),
         )
 
     def acquire_eds_map_band(
@@ -336,6 +357,11 @@ class MockMicroscope:
         n = sizes.get(image_size, 512) // max(binning, 1)
         image = self._rng.poisson(10, size=(n, n)).astype(np.float32)
         return DiffractionFrame(image=image, pixel_to_inv_nm=0.1, unit="1/nm")
+
+    def get_scan_rotation(self) -> float:
+        """The STEM scan rotation in radians — the mock never turns its scan."""
+        self._record("get_scan_rotation")
+        return 0.0
 
     def get_rotation_center(self) -> dict[str, float]:
         self._record("get_rotation_center")

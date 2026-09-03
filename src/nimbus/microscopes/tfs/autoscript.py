@@ -147,6 +147,7 @@ ROUTES: dict[str, str] = {
     "point_edx": "_point_edx",
     "set_drift_rate": "_no_drift_rate",
     "get_drift_rate": "_no_drift_rate",
+    "get_scan_rotation": "_get_scan_rotation",
     "eds_map": "_not_implemented",
     "point_ed_without_window": "_not_implemented",
     "RotationCenter": "_not_implemented",
@@ -328,6 +329,12 @@ class AutoScriptTransport:
         )
 
     # ----- drift compensation ---------------------------------------------
+
+    def _get_scan_rotation(self, message: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "reply_message": "ok",
+            "reply_data": float(self._client.optics.scan_rotation),
+        }
 
     def _no_drift_rate(self, message: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError(

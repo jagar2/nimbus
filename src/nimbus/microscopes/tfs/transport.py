@@ -18,13 +18,27 @@ class InstrumentBusyError(RuntimeError):
     """
 
 
+# A *static* identity, when set: the run lock treats re-acquisition by the
+# same client_id as a lease renewal, so a restarted kernel carrying the same
+# NIMBUS_CLIENT_ID walks back into its own lock instead of being refused by
+# its dead predecessor for the rest of the lease. The cost is deliberate and
+# on the operator: two live processes sharing the id share the lock, so set
+# it per session (the on-scope notebook does), not machine-wide.
+CLIENT_ID_ENV_VAR = "NIMBUS_CLIENT_ID"
+
+
 def _default_client_id() -> str:
     """Identify this process to the instrument server.
 
     Carries who and where as well as a unique token, because the useful part
     of a refusal message is not "client a3f9 holds it" but "tara on
-    analysis-pc holds it".
+    analysis-pc holds it". ``NIMBUS_CLIENT_ID`` overrides all of it (see
+    above); stripped rather than verbatim, because an invisible trailing
+    space would mint what looks like the same id but never matches the lock.
     """
+    override = os.environ.get(CLIENT_ID_ENV_VAR, "").strip()
+    if override:
+        return override
     try:
         user = getpass.getuser()
     except Exception:  # pragma: no cover - unusual environments

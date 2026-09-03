@@ -351,7 +351,7 @@ class TIAControl:
         read("probe_current", lambda: float(self._ill.BeamCurrent))
         read("high_tension", lambda: float(self._scope.Gun.HTValue))
         read("screen_current", lambda: float(self._cam.ScreenCurrent))
-        read("rotation", lambda: float(self._scan.ScanRotation))
+        read("rotation", self.get_scan_rotation)
 
         # Imaging mode. NXem has no term for this, so it is written into our
         # own collection — but it is what makes magnification and camera_length
@@ -888,6 +888,10 @@ class TIAControl:
         self._scan.SetDriftRate(float(x), float(y))
         return self.get_drift_rate()
 
+    def get_scan_rotation(self) -> float:
+        """The STEM scan rotation in radians, from TIA's ScanningServer."""
+        return float(self._scan.ScanRotation)
+
     def get_drift_rate(self):
         try:
             return (float(self._scan.DriftRateX), float(self._scan.DriftRateY))
@@ -975,6 +979,7 @@ _READ_ONLY = frozenset(
         "get_beam_blank",
         "get_stem_magnification",
         "get_drift_rate",
+        "get_scan_rotation",
         "probe_spec",
         "lock_status",
     }
@@ -1043,6 +1048,8 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "get_drift_rate":
         return {"reply_message": "ok", "reply_data": microscope.get_drift_rate()}
+    elif instruction == "get_scan_rotation":
+        return {"reply_message": "ok", "reply_data": microscope.get_scan_rotation()}
     elif instruction == "point_ed_without_window":
         data = microscope.acquire_point_ed_without_window(
             msg["ExposureTime"],

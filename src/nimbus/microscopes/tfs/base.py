@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 
 from ...metadata.fields import empty_state
+from ..geometry import region_fraction, region_grid_shape
 from ..transport import Transport
 from ..types import (
     DiffractionFrame,
@@ -16,6 +17,8 @@ from ..types import (
     StagePosition,
 )
 
+
+EDS_FRAMES_RANGE = (1, 64)
 
 BANDED_EDS_MAP_NO_DATA = (
     "Banded EDS map (server 'eds_map' route with row bounds) returned no "
@@ -390,6 +393,10 @@ class TFSMicroscopeBase:
         spot_size: int | None = None,
         dwell_per_pixel: float | None = None,
         sweep_count: int = 1,
+        *,
+        region_rel: tuple[float, float, float, float] | None = None,
+        drift_region_rel: tuple[float, float, float, float] | None = None,
+        frames: int = 1,
     ) -> EDSMap:
         """Native (server-driven) EDS map — one TIA ``AcquireSet`` over a full
         grid of beam positions, plus a companion HAADF survey.
@@ -410,6 +417,15 @@ class TFSMicroscopeBase:
         collected a single pass when several were asked for would be wrong in
         exactly the way that is hardest to notice — a plausible cube with the
         wrong statistics.
+
+        ``region_rel`` and ``drift_region_rel`` are ``(left, top, width,
+        height)`` fractions of the **displayed** HAADF, origin top left, and
+        ``frames`` is Velox's number of passes over the map area. They reach
+        the instrument only on the AutoScript EDS backend, and are put on the
+        wire only when they are not the defaults so a server that predates
+        them still answers a plain full-field request. A server that ignored
+        a region would return a full-field cube, so the shape is checked
+        rather than trusted.
         """
         if sweep_count != 1:
             raise NotImplementedError(
@@ -425,6 +441,35 @@ class TFSMicroscopeBase:
             dispersion_index = self.DEFAULT_DISPERSION_INDEX
         if spot_size is None:
             spot_size = self.DEFAULT_STEM_SPOT_SIZE
+        frames = int(frames)
+        low, high = EDS_FRAMES_RANGE
+        if not (low <= frames <= high):
+            raise ValueError(
+                f"frames must be between {low} and {high}, got {frames!r}"
+            )
+        region = (
+            None if region_rel is None
+            else region_fraction("region_rel", region_rel)
+        )
+        drift_region = (
+            None if drift_region_rel is None
+            else region_fraction("drift_region_rel", drift_region_rel)
+        )
+        if (region is not None or drift_region is not None) and self.HAADF_ROT90_K:
+            raise NotImplementedError(
+                f"{type(self).__name__} rotates its HAADF by "
+                f"HAADF_ROT90_K={self.HAADF_ROT90_K}, and the map region is "
+                "expressed on the displayed frame — the transform between the "
+                "two has not been derived for this client, so a box would be "
+                "sent to the wrong part of the field"
+            )
+        extra: dict[str, Any] = {}
+        if region is not None:
+            extra["region_rel"] = list(region)
+        if drift_region is not None:
+            extra["drift_region_rel"] = list(drift_region)
+        if frames != 1:
+            extra["frames"] = frames
         data = self._call(
             "eds_map",
             scan_shape=scan_shape,
@@ -434,6 +479,7 @@ class TFSMicroscopeBase:
             offset=offset,
             dispersion_number=dispersion_index,
             spotnumber=spot_size,
+            **extra,
         )
         if data is None:
             # The server returned no payload. Most often this means the
@@ -449,19 +495,44 @@ class TFSMicroscopeBase:
                 "mechanism (eds_map_scan) instead. Check the server console "
                 "for an 'Unknown instruction' or 'error:' line."
             )
-        cube, dispersion, haadf_image, cal_x, unit, beam_positions = data
+        region_px = data[6] if len(data) >= 7 else None
+        cube, dispersion, haadf_image, cal_x, unit, beam_positions = data[:6]
+        cube = np.asarray(cube, dtype=np.float32)
+        want = region_grid_shape(
+            region, (int(scan_shape[0]), int(scan_shape[1]))
+        )
+        if tuple(int(n) for n in cube.shape[:2]) != want:
+            where = (
+                "over the full field" if region is None
+                else f"inside the box {region!r}"
+            )
+            cure = (
+                "the server and this client disagree about the grid a map has"
+                if region is None
+                else "the deployed spectra_server.py does not honour the map "
+                "region; deploy this branch's server and restart it, or map "
+                "the full field"
+            )
+            raise RuntimeError(
+                f"asked for a {want[0]}x{want[1]} spectrum image {where} and "
+                f"got {cube.shape[0]}x{cube.shape[1]} back — {cure}"
+            )
         if self.HAADF_ROT90_K:
             haadf_image = np.rot90(haadf_image, k=self.HAADF_ROT90_K)
         haadf = HAADFFrame(
             image=haadf_image, pixel_size_m=float(cal_x), unit=str(unit)
         )
         return EDSMap(
-            cube=np.asarray(cube, dtype=np.float32),
+            cube=cube,
             dispersion_ev=float(dispersion),
             offset_ev=0.0,
             haadf=haadf,
             beam_positions_m=np.asarray(beam_positions, dtype=float),
-            scan_shape=(int(scan_shape[0]), int(scan_shape[1])),
+            scan_shape=want,
+            region_px=(
+                None if region_px is None
+                else tuple(int(v) for v in region_px)
+            ),
         )
 
     def acquire_eds_map_band(
@@ -514,7 +585,11 @@ class TFSMicroscopeBase:
         )
         if data is None:
             raise RuntimeError(BANDED_EDS_MAP_NO_DATA)
-        cube, dispersion, haadf_image, cal_x, unit, beam_positions = data
+        # A server that ignores the row bounds answers with its ordinary map
+        # reply, which since 2026-09-03 carries a seventh element (region_px).
+        # Take the first six so the shape guard below can say what happened
+        # instead of a bare unpack error (seen live on the Talos that day).
+        cube, dispersion, haadf_image, cal_x, unit, beam_positions = data[:6]
         cube = np.asarray(cube, dtype=np.float32)
         # A server that predates the band arguments ignores them and acquires
         # the whole grid, which would stitch band 2 over band 1 and archive a
@@ -555,6 +630,10 @@ class TFSMicroscopeBase:
 
     def get_drift_rate(self) -> Any:
         return self._call("get_drift_rate")
+
+    def get_scan_rotation(self) -> float:
+        """The STEM scan rotation in radians, as the scan engine reports it."""
+        return float(self._call("get_scan_rotation"))
 
     def acquire_ed(
         self,

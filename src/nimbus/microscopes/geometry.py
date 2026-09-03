@@ -7,6 +7,81 @@ deps like scikit-image.
 
 from __future__ import annotations
 
+import math
+
+
+def region_fraction(
+    name: str, region: object
+) -> tuple[float, float, float, float]:
+    """A ``(left, top, width, height)`` box as four fractions inside 0..1.
+
+    The shape every drawn box travels in: fractions of the *displayed* frame,
+    origin top left, so the same numbers survive a change of frame size and
+    can be handed to a vendor's own relative region without a pixel pitch.
+    """
+    try:
+        values = tuple(float(v) for v in region)  # type: ignore[union-attr]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must be four numbers (left, top, width, height), got "
+            f"{region!r}"
+        ) from exc
+    if len(values) != 4:
+        raise ValueError(
+            f"{name} must be four numbers (left, top, width, height), got "
+            f"{region!r}"
+        )
+    left, top, width, height = values
+    for label, value in zip(("left", "top", "width", "height"), values):
+        if not math.isfinite(value):
+            raise ValueError(f"{name}.{label} must be finite, got {value!r}")
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError(
+            f"{name} must have a positive area, got width {width!r} and "
+            f"height {height!r}"
+        )
+    if left < 0.0 or top < 0.0 or left + width > 1.0 or top + height > 1.0:
+        raise ValueError(
+            f"{name} must lie inside the frame as fractions of it, got "
+            f"{values!r}"
+        )
+    return left, top, width, height
+
+
+def region_grid_shape(
+    region: tuple[float, float, float, float] | None,
+    scan_shape: tuple[int, int],
+) -> tuple[int, int]:
+    """The ``(rows, cols)`` a full-field ``scan_shape`` raster leaves in a box.
+
+    A region crops rather than resizes: the raster keeps the full field's
+    pixel pitch and only the box's share of it is collected, which is the
+    arithmetic the console's grid readout does too.
+    """
+    rows, cols = int(scan_shape[0]), int(scan_shape[1])
+    if region is None:
+        return rows, cols
+    _left, _top, width, height = region
+    return (
+        max(1, int(round(rows * float(height)))),
+        max(1, int(round(cols * float(width)))),
+    )
+
+
+def region_to_pixels(
+    region: tuple[float, float, float, float],
+    shape: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """A fractional box as ``(left, top, width, height)`` pixels of ``shape``."""
+    left, top, width, height = region
+    rows, cols = int(shape[0]), int(shape[1])
+    return (
+        int(round(float(left) * cols)),
+        int(round(float(top) * rows)),
+        max(1, int(round(float(width) * cols))),
+        max(1, int(round(float(height) * rows))),
+    )
+
 
 def pixel_to_beam_position_m(
     pixel: tuple[int, int],

@@ -38,9 +38,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
+import math
+import os
 import pickle
+import re
 import signal
 import sys
+import tempfile
+import time
 
 import numpy as np
 
@@ -152,6 +158,484 @@ SCREEN_UP = 2
 SCREEN_DOWN = 3
 
 
+EDS_BACKEND_TIA = "tia"
+EDS_BACKEND_AUTOSCRIPT = "autoscript"
+EDS_BACKENDS = (EDS_BACKEND_TIA, EDS_BACKEND_AUTOSCRIPT)
+
+AUTOSCRIPT_HOST = "localhost"
+AUTOSCRIPT_EDS_LIVE_TIME = "LiveTime"
+AUTOSCRIPT_SCANNING_DETECTOR = "HAADF"
+
+EDS_STREAM_PIXEL_MARKER = 0xFFFF
+
+EDS_FRAMES_RANGE = (1, 64)
+
+EDS_DRIFT_SYMBOL_MISSING = (
+    "this AutoScript build does not expose Velox drift compensation: {name} is "
+    "missing from {where}. Multi-frame and drift-compensated spectrum imaging "
+    "need it; ask for one frame with no drift box, or take the map in Velox."
+)
+
+
+def check_region_rel(name, region):
+    """A ``(left, top, width, height)`` fraction of a frame, as four floats."""
+    values = tuple(float(v) for v in region)
+    if len(values) != 4:
+        raise ValueError(f"{name} must have four numbers, got {region!r}")
+    left, top, width, height = values
+    for label, value in zip(("left", "top", "width", "height"), values):
+        if not math.isfinite(value):
+            raise ValueError(f"{name}.{label} must be finite, got {value!r}")
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError(
+            f"{name} must have a positive area, got width {width!r} and height "
+            f"{height!r}"
+        )
+    if left < 0.0 or top < 0.0 or left + width > 1.0 or top + height > 1.0:
+        raise ValueError(
+            f"{name} must lie inside the frame as fractions 0..1, got {values!r}"
+        )
+    return values
+
+
+def tia_box_to_autoscript(region):
+    """A box on the TIA frame, expressed on the AutoScript raster frame.
+
+    ``acquire_eds_map`` turns an AutoScript cube into a TIA one with
+    ``np.rot90(cube, -1)``, which for a source of shape ``(H, W)`` satisfies
+    ``tia[i, j] == autoscript[H - 1 - j, i]``. Read as fractions that is
+    ``x_autoscript = y_tia`` and ``y_autoscript = 1 - x_tia``, so a box drawn
+    on the displayed HAADF turns a quarter turn the other way before it is
+    handed to ``EdsSpectrumImageSettings.region``. Getting this wrong is not
+    loud: the acquisition succeeds and maps a different part of the specimen.
+    """
+    left, top, width, height = check_region_rel("region", region)
+    return (top, 1.0 - left - width, height, width)
+
+
+def autoscript_box_to_tia(region):
+    """The inverse of :func:`tia_box_to_autoscript`."""
+    left, top, width, height = check_region_rel("region", region)
+    return (1.0 - top - height, left, height, width)
+
+
+def region_to_pixels(region, shape):
+    """A fractional box as ``(left, top, width, height)`` pixels of ``shape``."""
+    left, top, width, height = check_region_rel("region", region)
+    rows, cols = int(shape[0]), int(shape[1])
+    return (
+        int(round(left * cols)),
+        int(round(top * rows)),
+        max(1, int(round(width * cols))),
+        max(1, int(round(height * rows))),
+    )
+
+
+def region_grid(region, size):
+    """The ``(rows, cols)`` a ``size``-square raster leaves inside ``region``."""
+    _left, _top, width, height = check_region_rel("region", region)
+    size = int(size)
+    return (
+        max(1, int(round(size * height))),
+        max(1, int(round(size * width))),
+    )
+
+
+_TIA_DISPERSION_RE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)?)\s*eV\s*/\s*ch\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*us"
+)
+
+
+def parse_tia_dispersion(name: str) -> tuple[float, float]:
+    """A TIA dispersion label such as ``5 eV/ch, 6.0 us`` as ``(eV, seconds)``."""
+    match = _TIA_DISPERSION_RE.fullmatch(str(name).strip())
+    if match is None:
+        raise ValueError(
+            f"{name!r} is not a TIA dispersion name; the XrayServer spells them "
+            f"as '<dispersion> eV/ch, <shaping time> us'."
+        )
+    return float(match.group(1)), float(match.group(2)) * 1e-6
+
+
+def autoscript_eds_choice(
+    tia_names, index, detector_dispersions, detector_shaping_times
+) -> tuple[float, float]:
+    """A TIA dispersion index as AutoScript's ``(dispersion eV, shaping time s)``."""
+    names = [str(name) for name in tia_names]
+    position = int(index)
+    if not 0 <= position < len(names):
+        raise IndexError(
+            f"dispersion index {position} is out of range for the TIA dispersion "
+            f"list {names!r}."
+        )
+    dispersion_ev, shaping_seconds = parse_tia_dispersion(names[position])
+    dispersions = [float(value) for value in detector_dispersions]
+    shaping_times = [float(value) for value in detector_shaping_times]
+    if not shaping_times:
+        raise ValueError("the AutoScript EDS detector reports no shaping times.")
+    for candidate in dispersions:
+        if candidate == dispersion_ev:
+            nearest = min(shaping_times, key=lambda value: abs(value - shaping_seconds))
+            return candidate, nearest
+    raise ValueError(
+        f"TIA dispersion {names[position]!r} asks for {dispersion_ev} eV/channel, "
+        f"which the AutoScript detector does not offer; it has {dispersions!r}."
+    )
+
+
+def _require_h5py():
+    """The h5py module, or a RuntimeError naming it."""
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError(
+            "h5py is not installed in this Python. The AutoScript EDS backend "
+            "reads its results out of the Velox EMD (HDF5) file the vendor API "
+            "writes, so h5py is required in the AutoScript environment."
+        ) from exc
+    return h5py
+
+
+def _emd_json(dataset) -> dict:
+    """One null-terminated JSON column of an EMD metadata or settings dataset."""
+    raw = np.asarray(dataset)
+    if raw.dtype == np.uint8:
+        blob = raw[:, 0].tobytes() if raw.ndim == 2 else raw.tobytes()
+    else:
+        value = raw.ravel()[0]
+        blob = value if isinstance(value, bytes) else str(value).encode("utf-8")
+    return json.loads(blob.split(b"\x00", 1)[0].decode("utf-8"))
+
+
+def _emd_only_group(handle, path: str):
+    """The single child group under ``path``, or a ValueError naming what is there."""
+    if path not in handle:
+        raise ValueError(f"the EMD file has no {path} group.")
+    group = handle[path]
+    names = sorted(group.keys())
+    if len(names) != 1:
+        raise ValueError(
+            f"{path} holds {len(names)} entries ({names!r}); the AutoScript EDS "
+            f"reader expects exactly one."
+        )
+    return group[names[0]]
+
+
+def _emd_eds_calibration(metadata: dict) -> tuple[float, float]:
+    """``(dispersion eV/channel, offset eV)`` out of an EMD metadata block."""
+    for detector in (metadata.get("Detectors") or {}).values():
+        if detector.get("DetectorType") != "AnalyticalDetector":
+            continue
+        dispersion = detector.get("Dispersion")
+        offset = detector.get("OffsetEnergy")
+        if dispersion is None or offset is None:
+            continue
+        return float(dispersion), float(offset)
+    raise ValueError(
+        "the EMD metadata names no AnalyticalDetector carrying Dispersion and "
+        "OffsetEnergy, so the energy calibration of the spectra is unknown."
+    )
+
+
+def _emd_scan_grid(metadata: dict):
+    """``(rows, cols)`` the EMD says were scanned, or None when it does not say."""
+    scan = metadata.get("Scan") or {}
+    area = scan.get("ScanArea") or {}
+    size = scan.get("ScanSize") or {}
+    try:
+        cols = int(
+            round((float(area["right"]) - float(area["left"])) * float(size["width"]))
+        )
+        rows = int(
+            round((float(area["bottom"]) - float(area["top"])) * float(size["height"]))
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if rows < 1 or cols < 1:
+        return None
+    return rows, cols
+
+
+def read_spectrum_image_emd(path, rows: int, cols: int):
+    """A ``(rows, cols, channels)`` cube, dispersion and offset from an EMD stream."""
+    h5py = _require_h5py()
+    rows, cols = int(rows), int(cols)
+    with h5py.File(str(path), "r") as handle:
+        stream = _emd_only_group(handle, "Data/SpectrumStream")
+        channels = int(_emd_json(stream["AcquisitionSettings"])["bincount"])
+        metadata = _emd_json(stream["Metadata"])
+        dispersion_ev, offset_ev = _emd_eds_calibration(metadata)
+        grid = _emd_scan_grid(metadata)
+        events = np.asarray(stream["Data"]).ravel()
+        summed = np.asarray(_emd_only_group(handle, "Data/Spectrum")["Data"]).ravel()
+
+    if grid is not None and grid != (rows, cols):
+        raise ValueError(
+            f"{path} was scanned on a {grid[0]}x{grid[1]} (rows x cols) grid, not "
+            f"the requested {rows}x{cols}."
+        )
+    # Velox stream semantics, verified on the 2026-08-24 files: 0xFFFF ENDS a
+    # pixel (the events before it belong to that pixel), the raster repeats
+    # once per frame, so pixel = markers-so-far mod rows*cols and all frames
+    # accumulate into one cube. The per-channel match against Data/Spectrum
+    # below is the proof the decode is right; never relax it to a total.
+    pixels = rows * cols
+    is_marker = events == EDS_STREAM_PIXEL_MARKER
+    marker_count = int(is_marker.sum())
+    if pixels <= 0 or marker_count == 0 or marker_count % pixels:
+        raise ValueError(
+            f"{path} carries {marker_count} pixel-advance markers, which is not a "
+            f"whole number of {rows}x{cols} = {pixels}-pixel frames."
+        )
+    pixel_index = np.cumsum(is_marker)[~is_marker].astype(np.int64) % pixels
+    channel_index = events[~is_marker].astype(np.int64)
+    if channel_index.size and int(channel_index.max()) >= channels:
+        raise ValueError(
+            f"{path} carries an event on channel {int(channel_index.max())} but "
+            f"declares only {channels} bins."
+        )
+    cube = np.zeros((pixels, channels), dtype=np.uint32)
+    np.add.at(cube, (pixel_index, channel_index), 1)
+    cube = cube.reshape(rows, cols, channels)
+
+    if summed.size != channels:
+        raise ValueError(
+            f"{path} stores a {summed.size}-bin summed spectrum beside a "
+            f"{channels}-bin event stream."
+        )
+    if not np.array_equal(
+        cube.sum(axis=(0, 1), dtype=np.int64), summed.astype(np.int64)
+    ):
+        raise ValueError(
+            f"the cube rebuilt from the event stream in {path} does not match the "
+            f"summed spectrum stored beside it."
+        )
+    return cube, dispersion_ev, offset_ev
+
+
+def read_spectrum_emd(path):
+    """Counts, dispersion and offset of a single-spectrum EMD file."""
+    h5py = _require_h5py()
+    with h5py.File(str(path), "r") as handle:
+        spectrum = _emd_only_group(handle, "Data/Spectrum")
+        counts = np.asarray(spectrum["Data"]).ravel().astype(np.uint32)
+        dispersion_ev, offset_ev = _emd_eds_calibration(_emd_json(spectrum["Metadata"]))
+        events = None
+        if "Data/SpectrumStream" in handle:
+            raw = np.asarray(
+                _emd_only_group(handle, "Data/SpectrumStream")["Data"]
+            ).ravel()
+            events = int((raw != EDS_STREAM_PIXEL_MARKER).sum())
+    if events is not None and events != int(counts.sum()):
+        raise ValueError(
+            f"{path} stores {int(counts.sum())} counts in its spectrum but {events} "
+            f"events in the stream beside it."
+        )
+    return counts, dispersion_ev, offset_ev
+
+
+class AutoScriptEds:
+    """EDS acquisition through AutoScript, for a column whose TIA path counts zero."""
+
+    def __init__(self, host: str = AUTOSCRIPT_HOST) -> None:
+        self.host = host
+        self._client = None
+
+    def _connect(self):
+        if self._client is None:
+            try:
+                from autoscript_tem_microscope_client import TemMicroscopeClient
+            except ImportError as exc:
+                raise RuntimeError(
+                    "autoscript_tem_microscope_client is not installed in this "
+                    "Python, so the AutoScript EDS backend cannot be used. Run "
+                    "the server under C:\\FEI\\Python\\EDM\\envs\\AutoScript."
+                ) from exc
+            client = TemMicroscopeClient()
+            client.connect(self.host)
+            self._client = client
+        return self._client
+
+    def _detector(self, client):
+        names = list(client.detectors.eds_detectors)
+        if not names:
+            raise RuntimeError("AutoScript reports no EDS detector on this column.")
+        return names[0], client.detectors.get_eds_detector(names[0])
+
+    @staticmethod
+    def _scanning_detector(client) -> str:
+        names = [str(name) for name in client.detectors.scanning_detectors]
+        if AUTOSCRIPT_SCANNING_DETECTOR in names:
+            return AUTOSCRIPT_SCANNING_DETECTOR
+        if not names:
+            raise RuntimeError(
+                "AutoScript reports no scanning detector, and a spectrum image "
+                "must name one."
+            )
+        return names[0]
+
+    def scan_rotation(self) -> float:
+        """The STEM scan rotation in radians, read from AutoScript's optics."""
+        return float(self._connect().optics.scan_rotation)
+
+    def acquire_point(self, eds_dwell, dispersion_number, tia_dispersion_names):
+        """A point spectrum as ``(counts, dispersion eV/channel)``."""
+        client = self._connect()
+        name, detector = self._detector(client)
+        dispersion_ev, shaping_time = autoscript_eds_choice(
+            tia_dispersion_names,
+            dispersion_number,
+            detector.dispersions,
+            detector.shaping_times,
+        )
+        from autoscript_tem_microscope_client.structures import EdsAcquisitionSettings
+
+        settings = EdsAcquisitionSettings()
+        settings.eds_detector = name
+        settings.dispersion = dispersion_ev
+        settings.shaping_time = shaping_time
+        settings.exposure_time = float(eds_dwell)
+        settings.exposure_time_type = AUTOSCRIPT_EDS_LIVE_TIME
+        spectrum = client.analysis.eds.acquire_spectrum(settings)
+        return np.asarray(spectrum.data).ravel(), float(dispersion_ev)
+
+    def _vendor_modules(self):
+        """The AutoScript ``structures`` and ``enumerations`` modules."""
+        from autoscript_tem_microscope_client import enumerations, structures
+
+        return structures, enumerations
+
+    @staticmethod
+    def _vendor_symbol(modules, name):
+        """One vendor class or enum, or a RuntimeError that names what is absent."""
+        for module in modules:
+            value = getattr(module, name, None)
+            if value is not None:
+                return value
+        raise RuntimeError(
+            EDS_DRIFT_SYMBOL_MISSING.format(
+                name=name,
+                where="autoscript_tem_microscope_client.structures and "
+                ".enumerations",
+            )
+        )
+
+    def _relative_region(self, modules, region):
+        """A vendor ``Region`` over ``region``, already in the AutoScript frame."""
+        region_cls = self._vendor_symbol(modules, "Region")
+        rectangle_cls = self._vendor_symbol(modules, "Rectangle")
+        coordinates = self._vendor_symbol(modules, "RegionCoordinateSystem")
+        return region_cls(coordinates.RELATIVE, rectangle_cls(*region))
+
+    def acquire_map(
+        self,
+        rows,
+        cols,
+        eds_dwell,
+        dispersion_number,
+        tia_dispersion_names,
+        workdir,
+        region_rel=None,
+        drift_region_rel=None,
+        frames=1,
+    ):
+        """A spectrum image as ``(cube, dispersion, offset)``, in AutoScript's frame.
+
+        ``region_rel`` and ``drift_region_rel`` are ``(left, top, width,
+        height)`` fractions of the **TIA** frame — the one the companion draws
+        its boxes on — and are turned a quarter turn into the AutoScript raster
+        frame here, at the boundary that owns the vendor's coordinates.
+
+        ``rows``/``cols`` stay the full-field square raster: ``settings.size``
+        is that number whether or not a box is given, so a box keeps the
+        full-field pixel pitch and simply crops. The cube then comes back
+        covering the box only.
+        """
+        rows, cols = int(rows), int(cols)
+        frames = int(frames)
+        low, high = EDS_FRAMES_RANGE
+        if not (low <= frames <= high):
+            raise ValueError(
+                f"frames must be between {low} and {high}, got {frames!r}"
+            )
+        if rows != cols:
+            raise NotImplementedError(
+                f"AutoScript cannot acquire a {rows}x{cols} spectrum image over "
+                f"the whole scan field: EdsSpectrumImageSettings.size is a square "
+                f"raster in pixels and a Region only carves a rectangle out of "
+                f"it, so an exact {rows}x{cols} grid is reachable only over "
+                f"{cols}/{max(rows, cols)} by {rows}/{max(rows, cols)} of the "
+                f"field, which would not register with the full-field companion "
+                f"HAADF. Ask for a square grid, or use the TIA backend."
+            )
+        client = self._connect()
+        name, detector = self._detector(client)
+        dispersion_ev, shaping_time = autoscript_eds_choice(
+            tia_dispersion_names,
+            dispersion_number,
+            detector.dispersions,
+            detector.shaping_times,
+        )
+        modules = self._vendor_modules()
+        settings = modules[0].EdsSpectrumImageSettings()
+        settings.eds_detector = name
+        settings.dispersion = dispersion_ev
+        settings.shaping_time = shaping_time
+        settings.dwell_time = float(eds_dwell)
+        # ``size`` is typed int32 in the vendor docs and the presets are only a
+        # convenience, so a bare 32 is legal on paper, UNVERIFIED on the scope
+        # (7_run_si_smoke.bat settles it). How many frames the public call
+        # rasters is not documented either; the reader sums whatever comes
+        # back, so a multi-frame run costs dose and time, not correctness.
+        settings.size = rows
+        settings.scanning_detectors = [self._scanning_detector(client)]
+        settings.save_eds_event_stream = True
+        grid_rows, grid_cols = rows, cols
+        if region_rel is not None:
+            box = tia_box_to_autoscript(region_rel)
+            settings.region = self._relative_region(modules, box)
+            grid_rows, grid_cols = region_grid(box, rows)
+        if frames == 1 and drift_region_rel is None:
+            acquired = client.analysis.eds.acquire_spectrum_image(settings)
+        else:
+            acquired = self._acquire_internal(
+                client, modules, settings, frames, drift_region_rel
+            )
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(str(workdir), f"nimbus-eds-si-{stamp}-{os.getpid()}.emd")
+        acquired.save(path)
+        result = read_spectrum_image_emd(path, grid_rows, grid_cols)
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        return result
+
+    def _acquire_internal(self, client, modules, settings, frames, drift_region_rel):
+        """Velox's multi-frame path, through the undocumented internal method."""
+        internal_cls = self._vendor_symbol(
+            modules, "EdsSpectrumImageSettingsInternal"
+        )
+        method = getattr(
+            client.analysis.eds, "acquire_spectrum_image_internal", None
+        )
+        if method is None:
+            raise RuntimeError(
+                EDS_DRIFT_SYMBOL_MISSING.format(
+                    name="acquire_spectrum_image_internal",
+                    where="microscope.analysis.eds",
+                )
+            )
+        internal = internal_cls()
+        internal.number_of_frames = int(frames)
+        if drift_region_rel is not None:
+            compensation_cls = self._vendor_symbol(modules, "DriftCompensation")
+            compensation = compensation_cls()
+            compensation.measurement_area = self._relative_region(
+                modules, tia_box_to_autoscript(drift_region_rel)
+            )
+            internal.drift_compensation = compensation
+        return method(settings, internal)
+
+
 class TIAControl:
     """Thin Pythonic wrapper around the four FEI/TFS COM objects used by
     the Spectra acquisition stack: TEMScripting.Instrument + ESVision.Application
@@ -163,12 +647,23 @@ class TIAControl:
     into typed dataclasses.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, eds_backend: str = EDS_BACKEND_TIA) -> None:
         if not _HAS_COMTYPES:
             raise RuntimeError(
                 "comtypes is unavailable — TIAControl can only run on the "
                 "microscope PC."
             )
+        backend = str(eds_backend).lower()
+        if backend not in EDS_BACKENDS:
+            raise ValueError(
+                f"unknown EDS backend {eds_backend!r}; choose one of "
+                f"{list(EDS_BACKENDS)!r}."
+            )
+        self.eds_backend = backend
+        self._eds_workdir = tempfile.gettempdir()
+        self._autoscript_eds = (
+            AutoScriptEds() if backend == EDS_BACKEND_AUTOSCRIPT else None
+        )
         self._scope = CreateObject("TEMScripting.Instrument")
         self._tia = CreateObject("ESVision.Application")
         self._acq = self._scope.Acquisition
@@ -365,16 +860,7 @@ class TIAControl:
         read("high_tension", lambda: float(self._scope.Gun.HTValue))
         read("screen_current", lambda: float(self._cam.ScreenCurrent))
 
-        def _scan_rotation():
-            # This TIA build answered "Unknown name" for ScanRotation on the
-            # 2026-08-24 live run; Rotation is the other name the wrappers
-            # use. Whichever answers first wins; both missing is a finding.
-            try:
-                return float(self._scan.ScanRotation)
-            except Exception:
-                return float(self._scan.Rotation)
-
-        read("rotation", _scan_rotation)
+        read("rotation", self.get_scan_rotation)
 
         # Imaging mode. NXem has no term for this, so it is written into our
         # own collection — but it is what makes magnification and camera_length
@@ -685,6 +1171,126 @@ class TIAControl:
         self._acq_manager.unlinkAllSignals()
         self._acq.RemoveAllAcqDevices()
 
+    def get_scan_rotation(self) -> float:
+        """Scan rotation in radians: AutoScript when that backend is on, else TIA.
+
+        This TIA build answered "Unknown name" for ScanRotation on the
+        2026-08-24 live run and Rotation is the other name the wrappers use;
+        whichever answers first wins, both missing is a finding. AutoScript's
+        optics.scan_rotation is the read that is known to work on this scope.
+        """
+        if self._autoscript_eds is not None:
+            return self._autoscript_eds.scan_rotation()
+        try:
+            return float(self._scan.ScanRotation)
+        except Exception:
+            return float(self._scan.Rotation)
+
+    def _tia_dispersion_names(self) -> list:
+        """The TIA XrayServer dispersion labels as a plain list of strings."""
+        names = self._xray.DispersionNames
+        return [str(names[i]) for i in range(names.count)]
+
+    def _park_beam(self, beam_posX, beam_posY) -> bool:
+        """Park the TIA beam, declining a target outside the total scan range."""
+        scrange = self._scan.GetTotalScanRange
+        if (
+            beam_posX < scrange.StartX
+            or beam_posX > scrange.EndX
+            or beam_posY < scrange.StartY
+            or beam_posY > scrange.EndY
+        ):
+            print(
+                f"[WARN] Beam position ({beam_posX}, {beam_posY}) outside scan "
+                f"range X:[{scrange.StartX},{scrange.EndX}] "
+                f"Y:[{scrange.StartY},{scrange.EndY}]; not parking."
+            )
+            return False
+        self._scan.BeamPosition = self._tia.Position2D(beam_posX, beam_posY)
+        return True
+
+    def _beam_position_grid(self, rows: int, cols: int, region=None):
+        """The ``(rows, cols, 2)`` TIA-coordinate grid an EDS map is registered to.
+
+        ``region`` is a ``(left, top, width, height)`` fraction of the TIA
+        frame; the grid then spans that share of the total scan range instead
+        of the whole of it, because a cropped cube's positions are the box's.
+        """
+        left, top, width, height = (
+            (0.0, 0.0, 1.0, 1.0) if region is None
+            else check_region_rel("region", region)
+        )
+        scrange = self._scan.GetTotalScanRange
+        span_x = float(scrange.EndX) - float(scrange.StartX)
+        span_y = float(scrange.StartY) - float(scrange.EndY)
+        xs = np.linspace(
+            scrange.StartX + span_x * left,
+            scrange.StartX + span_x * (left + width),
+            cols,
+        )
+        ys = np.linspace(
+            scrange.EndY + span_y * top,
+            scrange.EndY + span_y * (top + height),
+            rows,
+        )
+        grid = np.zeros((rows, cols, 2), dtype=float)
+        for r in range(rows):
+            for c in range(cols):
+                grid[r, c] = (float(xs[c]), float(ys[r]))
+        return grid
+
+    def _autoscript_point_edx(
+        self, beamposition, eds_dwell, dispersion_number, spotnumber
+    ):
+        """A point spectrum from AutoScript, with the beam parked by TIA first."""
+        if not self._park_beam(float(beamposition[0]), float(beamposition[1])):
+            raise ValueError(
+                f"beam position {tuple(beamposition)!r} is outside the total "
+                f"scan range, so the beam was not parked; a spectrum acquired "
+                f"here would carry a position it was not taken at."
+            )
+        prev_spotnumber = self._ill.SpotsizeIndex
+        self._ill.SpotsizeIndex = int(spotnumber)
+        try:
+            with self._beam_unblanked():
+                return self._autoscript_eds.acquire_point(
+                    eds_dwell, dispersion_number, self._tia_dispersion_names()
+                )
+        finally:
+            self._ill.SpotsizeIndex = prev_spotnumber
+
+    def _autoscript_eds_map(
+        self,
+        rows,
+        cols,
+        eds_dwell,
+        dispersion_number,
+        spotnumber,
+        region_rel=None,
+        drift_region_rel=None,
+        frames=1,
+    ):
+        """An AutoScript spectrum image; its row 0 is the top, as the HAADF's is."""
+        # Returned in the AutoScript raster frame (row 0 = first scan line);
+        # acquire_eds_map rotates it into TIA's frame, see the note there.
+        prev_spotnumber = self._ill.SpotsizeIndex
+        self._ill.SpotsizeIndex = int(spotnumber)
+        try:
+            with self._beam_unblanked():
+                return self._autoscript_eds.acquire_map(
+                    rows,
+                    cols,
+                    eds_dwell,
+                    dispersion_number,
+                    self._tia_dispersion_names(),
+                    self._eds_workdir,
+                    region_rel,
+                    drift_region_rel,
+                    frames,
+                )
+        finally:
+            self._ill.SpotsizeIndex = prev_spotnumber
+
     # ----- EDS -----------------------------------------------------------
 
     # The Themis defaults were dispersion 14 and spot 3. Index 14 addresses a
@@ -696,6 +1302,10 @@ class TIAControl:
     def acquire_point_edx(
         self, beamposition, eds_dwell=0.1, dispersion_number=0, spotnumber=5
     ):
+        if self.eds_backend == EDS_BACKEND_AUTOSCRIPT:
+            return self._autoscript_point_edx(
+                beamposition, eds_dwell, dispersion_number, spotnumber
+            )
         self._acq_manager.Reset()
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
@@ -744,25 +1354,83 @@ class TIAControl:
         offset=(0, 0),
         dispersion_number=0,
         spotnumber=5,
+        region_rel=None,
+        drift_region_rel=None,
+        frames=1,
     ):
         """Native spectrum image: one ``AcquireSet`` over a full grid of beam
         positions, plus a companion HAADF survey acquired over the same field.
 
-        Returns ``(cube, dispersion, haadf_image, calX, unit, beam_positions)``
-        where ``cube`` is ``(rows, cols, channels)`` and ``beam_positions`` is
-        ``(rows, cols, 2)`` in TIA scan coordinates — both registered to the
-        companion HAADF.
+        Returns ``(cube, dispersion, haadf_image, calX, unit, beam_positions,
+        region_px)`` where ``cube`` is ``(rows, cols, channels)`` and
+        ``beam_positions`` is ``(rows, cols, 2)`` in TIA scan coordinates —
+        both registered to the companion HAADF. ``region_px`` is the box the
+        map was actually cropped to, in companion-HAADF pixels, or ``None``
+        when the map covers the whole field.
 
         The grid spans ``GetTotalScanRange`` (same range math as
         ``acquire_haadf``); each position's spectrum is read back from the
         linked EDX spectrum object after the set completes.
+
+        ``region_rel``, ``drift_region_rel`` and ``frames`` are Velox's
+        spectrum-imaging model and reach only the AutoScript backend: TIA's
+        ``AcquireSet`` takes a position collection and has no region, no frame
+        count and no drift compensation, so it refuses them rather than
+        mapping the whole field while the operator watches a box.
         """
         rows, cols = int(scan_shape[0]), int(scan_shape[1])
+        frames = 1 if frames is None else int(frames)
+        if self.eds_backend != EDS_BACKEND_AUTOSCRIPT and (
+            region_rel is not None or drift_region_rel is not None or frames != 1
+        ):
+            raise NotImplementedError(
+                f"the {EDS_BACKEND_TIA!r} EDS backend cannot honour a map "
+                f"region, a drift region or a frame count: TIA's AcquireSet "
+                f"maps the positions it is handed, one pass, and has no "
+                f"region, no number of frames and no drift compensation. Run "
+                f"the server with --eds-backend {EDS_BACKEND_AUTOSCRIPT}, or "
+                f"ask for one frame over the full field."
+            )
+        region_rel = (
+            None if region_rel is None
+            else check_region_rel("region_rel", region_rel)
+        )
+        drift_region_rel = (
+            None if drift_region_rel is None
+            else check_region_rel("drift_region_rel", drift_region_rel)
+        )
 
         # Companion HAADF first (same field of view, normal frame raster).
         haadf_image, calX, _calY, unit_name = self.acquire_haadf(
             haadf_dwell, haadf_shape, offset
         )
+
+        if self.eds_backend == EDS_BACKEND_AUTOSCRIPT:
+            cube, dispersion, _offset_ev = self._autoscript_eds_map(
+                rows, cols, eds_dwell, dispersion_number, spotnumber,
+                region_rel, drift_region_rel, frames,
+            )
+            # MEASURED 2026-09-03 (run-20260903T171019-e2ab2f, TiO2 particles):
+            # the AutoScript raster is a quarter turn off TIA's Data.Array
+            # frame. The cube's total-count image correlates r=+0.95 with the
+            # companion HAADF after this rotation and below 0.2 in the other
+            # seven orientations. Square grids only, so the shape survives.
+            cube = np.ascontiguousarray(np.rot90(cube, -1, axes=(0, 1)))
+            grid_rows, grid_cols = int(cube.shape[0]), int(cube.shape[1])
+            return (
+                cube,
+                dispersion,
+                haadf_image,
+                calX,
+                unit_name,
+                self._beam_position_grid(grid_rows, grid_cols, region_rel),
+                (
+                    None if region_rel is None
+                    else region_to_pixels(
+                        region_rel, np.asarray(haadf_image).shape[:2]
+                    )
+                ),
+            )
 
         # Configure the X-ray (EDS) acquisition exactly as point EDS does.
         self._acq_manager.Reset()
@@ -846,7 +1514,9 @@ class TIAControl:
 
         self._ill.SpotsizeIndex = prev_spotnumber
         self._acq_manager.unlinkAllSignals()
-        return cube, dispersion, haadf_image, calX, unit_name, beam_positions
+        return (
+            cube, dispersion, haadf_image, calX, unit_name, beam_positions, None
+        )
 
     # ----- drift compensation (option (b) scope experiment) ---------------
 
@@ -969,6 +1639,7 @@ _READ_ONLY = frozenset(
         "get_beam_blank",
         "get_stem_magnification",
         "get_drift_rate",
+        "get_scan_rotation",
         "probe_spec",
         "lock_status",
     }
@@ -1027,6 +1698,9 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
             msg["offset"],
             msg["dispersion_number"],
             msg["spotnumber"],
+            msg.get("region_rel"),
+            msg.get("drift_region_rel"),
+            msg.get("frames", 1),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "set_drift_rate":
@@ -1034,6 +1708,8 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "get_drift_rate":
         return {"reply_message": "ok", "reply_data": microscope.get_drift_rate()}
+    elif instruction == "get_scan_rotation":
+        return {"reply_message": "ok", "reply_data": microscope.get_scan_rotation()}
     elif instruction == "point_ed_without_window":
         data = microscope.acquire_point_ed_without_window(
             msg["ExposureTime"],
@@ -1112,8 +1788,9 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
         }
 
 
-def main(port: int = 7001) -> None:
-    microscope = TIAControl()
+def main(port: int = 7001, eds_backend: str = EDS_BACKEND_TIA) -> None:
+    microscope = TIAControl(eds_backend=eds_backend)
+    print(f"[INFO] EDS backend: {microscope.eds_backend}")
     lock = RunLock()
     ctx = zmq.Context()
     socket = ctx.socket(zmq.REP)
@@ -1159,5 +1836,15 @@ if __name__ == "__main__":
         description="TFS Spectra microscope server (ZMQ + COM)."
     )
     parser.add_argument("--port", type=int, default=7001, help="ZMQ REP port")
+    parser.add_argument(
+        "--eds-backend",
+        choices=EDS_BACKENDS,
+        default=EDS_BACKEND_TIA,
+        help=(
+            "Where EDS counts come from: 'tia' uses the TIA XrayServer, "
+            "'autoscript' uses AutoScript on this PC (port 7521) and reads the EMD "
+            "file it writes."
+        ),
+    )
     args = parser.parse_args()
-    main(args.port)
+    main(args.port, args.eds_backend)

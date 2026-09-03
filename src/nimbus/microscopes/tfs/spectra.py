@@ -51,6 +51,17 @@ class SpectraMicroscope(TFSMicroscopeBase):
     # 180-degree flip (0 vs 2) — the first live targeting test settles that.
     HAADF_ROT90_K: int = 0
 
+    # spectra_server.py has no row-band route (only themis_server.py does),
+    # and the AutoScript backend maps whole frames. Declared so the companion
+    # does not advertise `eds_map_bands` and the legacy banded drift toggle
+    # stays off; Velox-style frames + drift box are the drift path here.
+    EDS_MAP_BANDS: bool = False
+
+    # The AutoScript backend crops the raster to a drawn box (Region), so the
+    # companion sends the box as a fraction of the frame; the TIA backend
+    # refuses it by name rather than mapping the whole field under a box.
+    EDS_MAP_CROPS_TO_BOX: bool = True
+
     @classmethod
     def connect(
         cls,
