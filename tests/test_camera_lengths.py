@@ -277,17 +277,52 @@ def test_the_top_of_the_range_is_recorded_before_the_step_that_fails():
     assert table[-1]["value"] == 1500
 
 
-def test_a_failure_that_is_not_a_limit_is_re_raised_naming_the_call():
-    """The first run reported a bare TEMError across five different EOS3 calls,
-    leaving the reader to bisect them by hand."""
+def test_a_step_that_raises_without_moving_ends_the_walk_whatever_it_says():
+    """The message cannot be used, so it is not consulted.
+
+    Keying on the text was tried first and failed on the instrument: the walk
+    reported "DownSelector() failed ... and not with a range limit" for what was
+    unambiguously the bottom of the range.
+
+    Starting at index 0 mirrors the F200, which was already at its shortest
+    camera length (60 mm) when this was run — so the very first step was
+    downward into the floor.
+    """
+    eos = _LimitingEOS([250, 300], start=0)
+
+    def refuses_without_moving():
+        raise RuntimeError("[EOS] An error was returned from the equipment.")
+
+    eos.DownSelector = refuses_without_moving
+    result = _server(eos).discover_camera_lengths()
+    assert [e["value"] for e in result["table"]] == [250, 300]
+
+
+def test_a_step_that_raises_but_moves_does_not_end_the_walk():
+    """"Rounded" means the instrument may move you to a real setting AND
+    complain about it. Treating any raise as the end would truncate the table
+    at the first rounded step."""
+    eos = _LimitingEOS([250, 300, 1500])
+    moved = []
+
+    real_up = eos.UpSelector
+
+    def moves_and_complains():
+        real_up()
+        moved.append(1)
+        raise RuntimeError("[EOS] An error was returned from the equipment.")
+
+    eos.UpSelector = moves_and_complains
+    result = _server(eos).discover_camera_lengths()
+    assert len(result["table"]) > 1, "a rounded step must not end the walk"
+
+
+def test_what_the_selector_said_is_reported_with_the_table():
+    """A short table and a broken selector look identical otherwise."""
     eos = _LimitingEOS([250, 300])
-
-    def broken():
-        raise RuntimeError("[EOS] some other equipment fault")
-
-    eos.DownSelector = broken
-    with pytest.raises(RuntimeError, match="DownSelector.*not with a range limit"):
-        _server(eos).discover_camera_lengths()
+    notes = _server(eos).discover_camera_lengths()["selector_notes"]
+    assert notes, "the end-of-range messages are the only evidence there is"
+    assert any("stopped at index" in n for n in notes)
 
 
 def test_a_failing_selector_read_names_itself():
