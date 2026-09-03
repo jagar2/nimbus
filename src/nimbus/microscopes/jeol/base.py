@@ -1032,6 +1032,73 @@ class JEOLMicroscopeBase:
             camera_name=camera,
         )
 
+    # --- camera length ---------------------------------------------------
+    #
+    # The first optics SETTER in this client. Everything else on EOS3 is a
+    # getter, deliberately: nimbus reads the column and refuses rather than
+    # driving it. This is the exception, and it is one because a camera-length
+    # calibration is an experiment whose independent variable IS the camera
+    # length -- there is no way to do it by asking an operator to turn a knob
+    # between every acquisition.
+    #
+    # `EOS3.SetSelector` is not on the JEOL exclusion list (`models.py`), which
+    # covers high tension, gun and emission, apertures and `Detector3.SetScreen`.
+
+    def discover_camera_lengths(self) -> list[dict]:
+        """Walk the selector and return every ``(index, value, unit)`` it offers.
+
+        **This drives the lens through every setting it has**, so it is a
+        one-time measurement per instrument rather than something a script does
+        each run. Store the result with ``nimbus camera-lengths discover``.
+
+        Requires a diffraction mode: ``SetSelector`` changes the magnification
+        in MAG, and the server refuses rather than stepping the wrong quantity.
+        """
+        reply = self._call("discover_camera_lengths") or {}
+        return list(reply.get("table") or [])
+
+    def set_camera_length_index(self, index: int, settle_s: float = 0.0) -> dict:
+        """Select a camera length by selector index. Returns what was reached.
+
+        ``settle_s`` is waited **before** the value is read back, so the number
+        returned is the one an acquisition will see. Whether the lens needs it
+        at all is unmeasured on this instrument, which is why it is a parameter
+        with no default rather than a constant somebody would have to discover.
+
+        **Not restored afterwards.** Spot size and dispersion are changed
+        incidentally by an acquisition and handed back; the camera length here
+        is the experiment's variable, and resetting it after each step would
+        undo the sweep.
+        """
+        return self._call(
+            "set_camera_length_index",
+            index=int(index),
+            settle_s=float(settle_s),
+        ) or {}
+
+    def set_camera_length_mm(self, millimetres: float,
+                             settle_s: float = 0.0) -> dict:
+        """Select a camera length by millimetres, via the measured table.
+
+        The index comes from the site table, which is measured once per
+        instrument — nothing on the API reports the mapping. A length the
+        instrument does not offer is refused with the list of what it does,
+        rather than rounded to a neighbour: they are discrete lens
+        configurations and a substituted one would put the pattern at the wrong
+        scale with nothing in the archive to say so.
+        """
+        from ...metadata.camera_lengths import index_for_mm
+
+        model = getattr(self.MODEL, "name", None)
+        if not model:
+            raise RuntimeError(
+                "this client declares no model, so the camera-length table "
+                "cannot be looked up. The table is per column."
+            )
+        return self.set_camera_length_index(
+            index_for_mm(model, millimetres), settle_s=settle_s
+        )
+
     def _refuse_unsettable_ed(self, spot_size) -> None:
         """Refuse an ED setting this server does not apply.
 

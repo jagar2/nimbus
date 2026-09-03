@@ -75,6 +75,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.materials",
         "list or extend the lab's material vocabulary",
     ),
+    "camera-lengths": (
+        "nimbus.tools.camera_lengths",
+        "measure or show the instrument's camera-length table (JEOL)",
+    ),
     "ed-calibration": (
         "nimbus.tools.ed_calibration",
         "record measured reciprocal calibrations for diffraction cameras",

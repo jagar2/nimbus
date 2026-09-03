@@ -1713,6 +1713,136 @@ class JEOLControl:
         except Exception:
             return None
 
+    #: How far the walk will step before giving up. A selector range is a
+    #: couple of dozen entries; this only bounds a runaway, and the walk stops
+    #: itself when the index stops changing.
+    _SELECTOR_WALK_LIMIT = 200
+
+    def _diffraction_mode_or_raise(self, what):
+        """The mode guard for every camera-length call.
+
+        **``SetSelector`` sets a different quantity depending on function
+        mode** — PyJEM documents it as "Mag or camera length or rocking angle
+        number value". In DIFF it is the camera length; in MAG it is the
+        magnification. So a sweep run in the wrong mode would step the
+        magnification and archive images that are not diffraction patterns.
+
+        Matched on the name the way ``_nominal_camera_length_m`` already does,
+        which is measured on this instrument: ``GetFunctionMode()`` returns
+        ``[4, 'DIFF']``.
+        """
+        mode = self._eos.GetFunctionMode()
+        name = ""
+        if isinstance(mode, (list, tuple)) and len(mode) > 1:
+            name = str(mode[1]).upper()
+        if "DIFF" not in name:
+            raise RuntimeError(
+                "%s requires a diffraction mode: GetFunctionMode() reports %r. "
+                "SetSelector would change the magnification instead. Put the "
+                "microscope in DIFF first." % (what, mode)
+            )
+        return mode
+
+    def _selector_now(self):
+        """``(index, value)`` for the current selector position."""
+        got = self._eos.GetCurrentMagSelectorID()
+        if not isinstance(got, (list, tuple)) or len(got) < 1:
+            raise RuntimeError(
+                "GetCurrentMagSelectorID() returned %r, which carries no index. "
+                "The walk cannot tell where it is." % (got,)
+            )
+        return int(got[0]), (got[1] if len(got) > 1 else None)
+
+    def discover_camera_lengths(self):
+        """Walk the selector and report every (index, camera length) it offers.
+
+        **Stepped rather than indexed.** ``UpSelector``/``DownSelector`` move
+        within whatever range the instrument has, so no out-of-range index is
+        ever sent and the instrument defines its own limits. ``SetSelector(i)``
+        for increasing ``i`` would need a range nothing reports.
+
+        Walks down to the bottom, then up one stop at a time, reading the index
+        and the value at each. Stops when the index stops changing, which is
+        how the end announces itself.
+
+        **This drives the lens through every setting**, which is why it is a
+        one-time discovery whose result is stored, not something a script does
+        each run.
+        """
+        import time
+
+        self._diffraction_mode_or_raise("discovering camera lengths")
+        started, _ = self._selector_now()
+
+        # Down to the bottom. The index not changing is the floor.
+        previous = None
+        for _ in range(self._SELECTOR_WALK_LIMIT):
+            index, _value = self._selector_now()
+            if index == previous:
+                break
+            previous = index
+            self._eos.DownSelector()
+            time.sleep(0.05)
+
+        # Up, recording each stop.
+        table = []
+        previous = None
+        for _ in range(self._SELECTOR_WALK_LIMIT):
+            index, _value = self._selector_now()
+            if index == previous:
+                break
+            previous = index
+            raw = self._eos.GetMagValue()
+            value = unit = None
+            if isinstance(raw, (list, tuple)) and raw:
+                value = raw[0]
+                unit = str(raw[1]) if len(raw) > 1 else None
+            table.append({"index": index, "value": value, "unit": unit,
+                          "label": str(raw[2]) if isinstance(raw, (list, tuple))
+                          and len(raw) > 2 else None})
+            self._eos.UpSelector()
+            time.sleep(0.05)
+
+        print("[INFO] camera length table: %d entries, started at index %d"
+              % (len(table), started))
+        return {"table": table, "started_at_index": started}
+
+    def set_camera_length_index(self, index, settle_s=0.0):
+        """Select a camera length by index, wait, and report what was reached.
+
+        **The read-back is the record, not the request.** ``SetSelector`` takes
+        an index and the archive wants millimetres, so the value is read from
+        the instrument afterwards -- the same discipline the exposure ladder
+        forced, where the setter's reply was an index and only the read-back
+        was the value.
+
+        **Not restored.** Unlike spot size and dispersion, which nimbus changes
+        incidentally and hands back, the camera length here IS the experiment.
+        A sweep that reset it after every step would fight its own purpose.
+        """
+        import time
+
+        self._diffraction_mode_or_raise("setting the camera length")
+        self._eos.SetSelector(int(index))
+
+        # Waited before reading, so the value reported is the one that will be
+        # acquired at. Whether the lens needs this at all is unmeasured, which
+        # is why it is a parameter rather than a constant.
+        if settle_s:
+            time.sleep(float(settle_s))
+
+        reached, _ = self._selector_now()
+        raw = self._eos.GetMagValue()
+        value = unit = None
+        if isinstance(raw, (list, tuple)) and raw:
+            value = raw[0]
+            unit = str(raw[1]) if len(raw) > 1 else None
+        if reached != int(index):
+            print("[WARN] asked for selector index %d, instrument reports %d"
+                  % (int(index), reached))
+        return {"index": reached, "requested_index": int(index),
+                "value": value, "unit": unit, "settle_s": float(settle_s)}
+
     def _nominal_camera_length_m(self):
         """Camera length in metres, **nominal**, or ``None``.
 
@@ -3555,6 +3685,20 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("camera_name"),
         )
         return {"reply_message": "ok", "reply_data": data}
+    # Both drive the optics, so neither is in _READ_ONLY and both require the
+    # run lock. discover_camera_lengths steps the lens through its whole range.
+    elif instruction == "discover_camera_lengths":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.discover_camera_lengths(),
+        }
+    elif instruction == "set_camera_length_index":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.set_camera_length_index(
+                msg["index"], msg.get("settle_s", 0.0)
+            ),
+        }
     elif instruction == "start_live_scan":
         microscope.start_live_scan(
             msg["dwell_us"], msg["shape"], msg.get("offset", (0.0, 0.0))
