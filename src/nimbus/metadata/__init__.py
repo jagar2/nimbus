@@ -1,6 +1,9 @@
 from .conventions import (
     CONVENTIONS_VERSION,
+    DEFAULT_INSTITUTE_CODE,
     INSTITUTE_CODE,
+    INSTITUTE_CODE_ENV_VAR,
+    institute_code,
     MATERIAL_VOCABULARY,
     NO_PARENT,
     SAMPLE_ID_TYPE,
@@ -14,7 +17,10 @@ from .conventions import (
 
 __all__ = [
     "CONVENTIONS_VERSION",
+    "DEFAULT_INSTITUTE_CODE",
     "INSTITUTE_CODE",
+    "INSTITUTE_CODE_ENV_VAR",
+    "institute_code",
     "MATERIAL_VOCABULARY",
     "NO_PARENT",
     "SAMPLE_ID_TYPE",

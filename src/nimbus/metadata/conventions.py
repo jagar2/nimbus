@@ -55,21 +55,30 @@ from pathlib import Path
 from typing import Final
 
 # =========================================================================
-#  SITE CONFIGURATION — the only two values to change at a new installation
+#  SITE CONFIGURATION — set by ENVIRONMENT, not by editing this file
 # =========================================================================
 #
 #  Everything else in this module describes how the *code* behaves and is the
 #  same at every site. These two describe the *lab*.
 #
-#  Deploying nimbus at another institute or microscopy facility:
+#  Deploying nimbus at another institute or microscopy facility — NOTHING here
+#  is edited:
 #
-#    1. Set INSTITUTE_CODE to that facility's short code.
-#    2. Replace MATERIAL_VOCABULARY with the materials that lab actually works
-#       on. Do not simply extend this list — it is ours, and inheriting it
-#       would make another lab's archives claim materials nobody there studies.
+#    export NIMBUS_INSTITUTE_CODE=lbl
+#    export NIMBUS_MATERIALS_FILE=/srv/nimbus/materials.txt
 #
-#  Both are validated at import (see _check_site_configuration below), so a
-#  malformed edit fails immediately rather than at the first acquisition.
+#  Both used to be constants in this file. Three sites now run this package
+#  from one `main`, and a git-tracked site value means each of them either
+#  keeps a permanently dirty tree that conflicts on every pull, or commits its
+#  own setting and imposes it on everyone else. The material list moved first;
+#  the institute code followed on 2026-09-03, for the identical reason.
+#
+#  The constants below are DEFAULTS, kept so an existing MPI install needs no
+#  change. Read through institute_code() and materials(); never read the
+#  constants directly to decide what to write.
+#
+#  Validated at import (see _check_site_configuration below), so a malformed
+#  variable fails immediately rather than at the first acquisition.
 #
 #  Changing INSTITUTE_CODE does NOT rewrite existing sample ids: identifiers
 #  already minted keep the old code, which is correct — they were prepared at
@@ -78,10 +87,73 @@ from typing import Final
 #  Installing a new *microscope* changes neither of these. That is a new
 #  client subclass; see the lifetime note in the module docstring above.
 
-#: Short, stable code for the institute or facility operating this instance.
-#: Institute-level rather than group or project: those get renamed and
-#: reorganised, institutes do not. Must satisfy the identifier policy below.
-INSTITUTE_CODE: Final[str] = "fkf"  # Max Planck Institute for Solid State Research
+#: Environment variable naming the institute or facility operating this
+#: instance.
+#:
+#: **The site code lives in the environment, not in this module** — the same
+#: move, for the same reason, that the material list already made. This file is
+#: git-tracked: a second institute setting it here either keeps a permanently
+#: dirty working tree that conflicts on every ``git pull``, or commits it and
+#: makes every other site claim the wrong institute. Three sites run this
+#: package from one ``main``.
+INSTITUTE_CODE_ENV_VAR: Final[str] = "NIMBUS_INSTITUTE_CODE"
+
+#: Fallback when the variable is unset. Short, stable, institute-level rather
+#: than group or project: those get renamed and reorganised, institutes do not.
+#:
+#: A seed, not an authority — read through ``institute_code()``.
+DEFAULT_INSTITUTE_CODE: Final[str] = "fkf"  # MPI for Solid State Research
+
+#: Kept as the historical name so existing imports do not break. It is the
+#: DEFAULT, not necessarily this site — anything deciding what to write must
+#: call ``institute_code()``.
+INSTITUTE_CODE: Final[str] = DEFAULT_INSTITUTE_CODE
+
+
+#: Environment variable naming where the instrument physically is.
+#:
+#: **A different thing from the institute code, and deliberately separate.**
+#: The institute code identifies the organisation that PREPARED a specimen and
+#: is part of the sample id; this says where the microscope stands. A specimen
+#: prepared at one site and measured at another is ordinary, and until
+#: 2026-09-03 the archive recorded only the first — so a sample from one
+#: institute measured at another was indistinguishable from one that never
+#: travelled.
+#:
+#: Free text. NXem's ``NXem_instrument/location`` is "Location of the lab or
+#: place where the instrument is installed", and prefers GEOREF.
+INSTRUMENT_LOCATION_ENV_VAR: Final[str] = "NIMBUS_INSTRUMENT_LOCATION"
+
+
+def instrument_location() -> str | None:
+    """Where the instrument is installed, or ``None`` if the site has not said.
+
+    ``None`` rather than a guess: the institute code is an organisation, not a
+    place, and writing ``'fkf'`` into a field documented as a geographic
+    location would be a plausible-looking wrong answer.
+    """
+    value = (os.environ.get(INSTRUMENT_LOCATION_ENV_VAR) or "").strip()
+    return value or None
+
+
+def institute_code() -> str:
+    """The institute code in force at this installation.
+
+    Not cached: unlike the material list this is a single cheap read, and a
+    cache would mean a test or a long-running companion process could not
+    change it.
+    """
+    value = (os.environ.get(INSTITUTE_CODE_ENV_VAR) or "").strip().lower()
+    if not value:
+        return DEFAULT_INSTITUTE_CODE
+    if not _CATALOG_IDENTIFIER_RE.match(value) or "-" in value:
+        raise ValueError(
+            f"{INSTITUTE_CODE_ENV_VAR} is {value!r}, which is not a valid "
+            "institute code: lower case alphanumeric, no hyphen. A hyphen "
+            "would be ambiguous with the field separator in "
+            "<institute>-<material>-<yyyymmdd>-<nn>."
+        )
+    return value
 
 #: Environment variable naming the lab's material list.
 #:
@@ -394,6 +466,25 @@ def canonical_sample_id(sample_id: str) -> str:
     return canonical
 
 
+def foreign_institute(sample_id: str) -> str | None:
+    """The sample id's institute code when it is not this site's, else ``None``.
+
+    **Not an error.** The institute code records where the specimen was
+    PREPARED, not where it is being measured, so a sample prepared at one site
+    and studied at another legitimately keeps its origin's code — and refusing
+    that would be wrong. But an unguarded prefix also means a typo produces an
+    archive attributed to an institute that does not exist, silently, forever.
+
+    So it is surfaced and not enforced: the caller says something once and
+    carries on.
+    """
+    match = _SAMPLE_ID_RE.match(sample_id)
+    if match is None:
+        return None
+    theirs = match.group("institute")
+    return None if theirs == institute_code() else theirs
+
+
 def validate_sample_id(sample_id: str) -> None:
     """Raise ``ValueError`` unless *sample_id* satisfies every constraint.
 
@@ -461,7 +552,7 @@ def make_sample_id(
     preparation_date: date,
     serial: int,
     *,
-    institute: str = INSTITUTE_CODE,
+    institute: str | None = None,
     suffix: str = "",
 ) -> str:
     """Build and validate a sample id.
@@ -469,6 +560,10 @@ def make_sample_id(
     ``suffix`` carries the sub-sample part without its leading hyphen, e.g.
     ``"l3"`` for lamella 3 cut from this sample.
     """
+    # Resolved at CALL time. A module-level default is evaluated once at
+    # import and frozen into the signature, so no environment variable could
+    # ever have reached it.
+    institute = institute or institute_code()
     parts = f"{institute}-{material}-{preparation_date:%Y%m%d}-{serial:02d}"
     if suffix:
         parts = f"{parts}-{suffix}"
@@ -742,20 +837,21 @@ def _check_site_configuration() -> None:
     Runs at import rather than at first acquisition on purpose: someone
     deploying at a new institute finds out immediately, not after a run has
     produced identifiers the catalog will later refuse.
+
+    Checks the code IN FORCE, not the built-in default — a bad
+    ``NIMBUS_INSTITUTE_CODE`` is the failure this is for, and validating only
+    the constant would let a typo'd variable through to the first acquisition.
     """
-    if not _CATALOG_IDENTIFIER_RE.match(INSTITUTE_CODE):
+    institute_code()  # raises, naming the variable, if it is malformed
+
+    if not _CATALOG_IDENTIFIER_RE.match(DEFAULT_INSTITUTE_CODE) or (
+        "-" in DEFAULT_INSTITUTE_CODE
+    ):
         raise ValueError(
-            f"INSTITUTE_CODE {INSTITUTE_CODE!r} is not a valid catalog "
-            "identifier: "
-            "valid are lower case alphanumeric characters, hyphens and "
-            "underscores. See the SITE CONFIGURATION block in "
-            f"{__name__}."
-        )
-    if "-" in INSTITUTE_CODE:
-        raise ValueError(
-            f"INSTITUTE_CODE {INSTITUTE_CODE!r} must not contain a hyphen: it "
+            f"DEFAULT_INSTITUTE_CODE {DEFAULT_INSTITUTE_CODE!r} is not a valid "
+            "catalog identifier: lower case alphanumeric, no hyphen (a hyphen "
             "would be ambiguous with the field separator in "
-            "<institute>-<material>-<yyyymmdd>-<nn>."
+            "<institute>-<material>-<yyyymmdd>-<nn>)."
         )
     # The SEED is checked here, at import. The file is checked when it is
     # read, by ``read_materials_file`` — it can change between runs, so

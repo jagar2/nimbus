@@ -40,6 +40,9 @@ from .conventions import (
     rot90_k_for,
     vendor_for,
     unverified_fields,
+    foreign_institute,
+    institute_code,
+    instrument_location,
     validate_sample_id,
 )
 from .fields import INSTRUMENT_STATE_FIELDS, empty_state
@@ -261,6 +264,20 @@ def acquisition_snapshot(
     step.
     """
     validate_sample_id(sample_id)
+
+    # Said once, at the single point every run passes through, and never
+    # enforced: the institute code records where the specimen was PREPARED, so
+    # a sample from a collaborating site legitimately keeps its own code. But
+    # an unguarded prefix also means a typo attributes an archive to an
+    # institute that does not exist, silently and permanently.
+    foreign = foreign_institute(sample_id)
+    if foreign:
+        print(
+            f"[NOTE] sample id says {foreign!r}; this site is "
+            f"{institute_code()!r}. Correct if the specimen was prepared "
+            "elsewhere — otherwise the archive will name the wrong institute."
+        )
+
     vendor = vendor if vendor is not None else vendor_for(microscope)
     source = sample_source if sample_source is not None else NullSampleSource()
 
@@ -293,6 +310,12 @@ def acquisition_snapshot(
     snapshot: dict[str, Any] = {
         "timestamp_utc": timestamp,
         "conventions_version": CONVENTIONS_VERSION,
+        # Where the measurement happened, as distinct from where the specimen
+        # was prepared (which the sample id carries). Both are needed: a
+        # specimen that travelled between sites was previously indistinguishable
+        # from one that did not.
+        "measured_at_institute": institute_code(),
+        "instrument_location": instrument_location(),
         "vendor": vendor,
         # NXem requires fabrication/model. Nothing set this before, so every
         # archive declared its instrument "unknown".
