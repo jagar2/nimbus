@@ -273,6 +273,17 @@ def build_nxem_tree(
     entry = root.group("entry", "NXentry")
 
     entry.field("definition", "NXem")
+
+    # WHICH nimbus wrote this. `program_name` with a @version attribute is
+    # where NXentry already puts it; NXem inherits the field rather than
+    # requiring it, which is why nothing ever complained that it was absent.
+    #
+    # Until 2026-09-03 no archive named the software that produced it — only
+    # `conventions_version`, which is the schema and does not move when the
+    # code does. So "produced by nimbus 2.0.0" was unprovable from the dataset.
+    from ..metadata.provenance import program_version, source_revision
+
+    entry.field("program_name", "nimbus", version=program_version())
     entry.field("start_time", snapshot.get("timestamp_utc"))
 
     # The operator's own words, in the NXentry slot NeXus already defines for
@@ -400,6 +411,11 @@ def build_nxem_tree(
     # unlike the same fields loose in a group.
     entry.children["nimbus"] = collection(
         conventions_version=snapshot.get("conventions_version"),
+        # The exact source, with a dirty flag. nimbus runs from an editable
+        # install on both control PCs, so uncommitted changes are normal while
+        # developing — and a bare hash from a dirty tree names code that is not
+        # what ran, which is a false statement nothing downstream can detect.
+        source_revision=source_revision(),
         vendor=snapshot.get("vendor"),
         rot90_k=snapshot.get("rot90_k"),
         run_id=snapshot.get("run_id"),
