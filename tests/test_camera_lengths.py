@@ -225,3 +225,77 @@ def test_the_camera_length_is_not_restored_afterwards():
     eos = _FakeEOS([250, 300, 1500], start=0)
     _server(eos).set_camera_length_index(2)
     assert eos.GetCurrentMagSelectorID()[0] == 2
+
+
+# --- the limit, as the instrument actually signals it ----------------------
+#
+# Measured 2026-09-03 on the F200. The first walk died with a bare
+# `TEMError: [EOS] An error was returned from the equipment`; TEM Center's GUI
+# showed the real thing:
+#
+#   Kind=65538, MethodName=SetMagCamLenghtRel, Message=Limit and Rounded
+#
+# SetMagCamLenghtRel is the relative move Up/DownSelector perform, so the
+# instrument RAISES at the end of the range rather than declining to move. That
+# is a better signal than an unchanging index — it is unambiguous — but the walk
+# was written expecting silence and died at the one place it was meant to stop.
+
+
+class _LimitingEOS(_FakeEOS):
+    """Raises at the ends, the way the F200 does."""
+
+    def UpSelector(self):
+        if self._index >= len(self._values) - 1:
+            raise RuntimeError(
+                "[EOS] [TEMExceptionInfo]Kind=65538, "
+                "MethodName=SetMagCamLenghtRel, Message=Limit and Rounded"
+            )
+        self._index += 1
+
+    def DownSelector(self):
+        if self._index <= 0:
+            raise RuntimeError(
+                "[EOS] [TEMExceptionInfo]Kind=65538, "
+                "MethodName=SetMagCamLenghtRel, Message=Limit and Rounded"
+            )
+        self._index -= 1
+
+
+def test_the_walk_completes_when_the_limit_raises():
+    eos = _LimitingEOS([150, 200, 250, 300, 400, 600, 1000, 1500])
+    table = _server(eos).discover_camera_lengths()["table"]
+    assert [e["value"] for e in table] == [
+        150, 200, 250, 300, 400, 600, 1000, 1500
+    ]
+
+
+def test_the_top_of_the_range_is_recorded_before_the_step_that_fails():
+    """The entry is appended before stepping, or the longest camera length —
+    the one a calibration most wants — would be missing from the table."""
+    eos = _LimitingEOS([250, 300, 1500])
+    table = _server(eos).discover_camera_lengths()["table"]
+    assert table[-1]["value"] == 1500
+
+
+def test_a_failure_that_is_not_a_limit_is_re_raised_naming_the_call():
+    """The first run reported a bare TEMError across five different EOS3 calls,
+    leaving the reader to bisect them by hand."""
+    eos = _LimitingEOS([250, 300])
+
+    def broken():
+        raise RuntimeError("[EOS] some other equipment fault")
+
+    eos.DownSelector = broken
+    with pytest.raises(RuntimeError, match="DownSelector.*not with a range limit"):
+        _server(eos).discover_camera_lengths()
+
+
+def test_a_failing_selector_read_names_itself():
+    eos = _LimitingEOS([250, 300])
+
+    def broken():
+        raise RuntimeError("[EOS] equipment fault")
+
+    eos.GetCurrentMagSelectorID = broken
+    with pytest.raises(RuntimeError, match="GetCurrentMagSelectorID"):
+        _server(eos).discover_camera_lengths()

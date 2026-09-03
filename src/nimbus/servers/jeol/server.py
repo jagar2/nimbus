@@ -1743,9 +1743,54 @@ class JEOLControl:
             )
         return mode
 
+    #: Substrings marking "you have reached the end of the selector range".
+    #:
+    #: **The instrument raises rather than declining to move.** Measured
+    #: 2026-09-03 on the F200: stepping past the bottom gives
+    #: ``TEMExceptionInfo Kind=65538, MethodName=SetMagCamLenghtRel,
+    #: Message=Limit and Rounded`` -- which is TEM Center's name for the
+    #: relative mag/camera-length move that Up/DownSelector perform.
+    #:
+    #: That is a *better* end-of-range signal than the index refusing to change,
+    #: because it is unambiguous. The walk was written expecting silence and
+    #: died on the first limit it reached, which is the one place it was
+    #: designed to stop.
+    _SELECTOR_LIMIT_MARKERS = ("limit", "rounded")
+
+    def _is_selector_limit(self, exc):
+        text = str(exc).lower()
+        return any(marker in text for marker in self._SELECTOR_LIMIT_MARKERS)
+
+    def _step_selector(self, step, direction):
+        """One selector step. ``True`` if it moved, ``False`` at the limit.
+
+        Anything that is not a limit is re-raised **naming the call**, because
+        this walk makes five different EOS3 calls and a bare ``TEMError`` sends
+        the reader to bisect them by hand -- which is what happened the first
+        time this ran.
+        """
+        try:
+            step()
+            return True
+        except Exception as exc:
+            if self._is_selector_limit(exc):
+                print("[INFO] selector %s limit: %s" % (direction, exc))
+                return False
+            raise RuntimeError(
+                "%sSelector() failed on the instrument, and not with a range "
+                "limit: %s: %s" % (direction.capitalize(), type(exc).__name__, exc)
+            ) from exc
+
     def _selector_now(self):
         """``(index, value)`` for the current selector position."""
-        got = self._eos.GetCurrentMagSelectorID()
+        try:
+            got = self._eos.GetCurrentMagSelectorID()
+        except Exception as exc:
+            raise RuntimeError(
+                "GetCurrentMagSelectorID() failed on the instrument: %s: %s. "
+                "The walk cannot tell where the selector is without it."
+                % (type(exc).__name__, exc)
+            ) from exc
         if not isinstance(got, (list, tuple)) or len(got) < 1:
             raise RuntimeError(
                 "GetCurrentMagSelectorID() returned %r, which carries no index. "
@@ -1774,14 +1819,17 @@ class JEOLControl:
         self._diffraction_mode_or_raise("discovering camera lengths")
         started, _ = self._selector_now()
 
-        # Down to the bottom. The index not changing is the floor.
+        # Down to the bottom. The instrument announces the floor by raising
+        # "Limit and Rounded"; an unchanging index is kept as a second stop
+        # condition in case another column declines silently instead.
         previous = None
         for _ in range(self._SELECTOR_WALK_LIMIT):
             index, _value = self._selector_now()
             if index == previous:
                 break
             previous = index
-            self._eos.DownSelector()
+            if not self._step_selector(self._eos.DownSelector, "down"):
+                break
             time.sleep(0.05)
 
         # Up, recording each stop.
@@ -1800,7 +1848,10 @@ class JEOLControl:
             table.append({"index": index, "value": value, "unit": unit,
                           "label": str(raw[2]) if isinstance(raw, (list, tuple))
                           and len(raw) > 2 else None})
-            self._eos.UpSelector()
+            # The entry is recorded BEFORE stepping, so the top of the range is
+            # in the table even though the step off it fails.
+            if not self._step_selector(self._eos.UpSelector, "up"):
+                break
             time.sleep(0.05)
 
         print("[INFO] camera length table: %d entries, started at index %d"
