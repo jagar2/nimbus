@@ -101,6 +101,11 @@ export interface MapSpectrum {
   counts: number[];
 }
 
+export interface MapHaadf {
+  shape: number[];
+  pixel_size_m: number | null;
+}
+
 export interface MapPayload {
   run_id: string;
   sample_id: string;
@@ -111,6 +116,7 @@ export interface MapPayload {
   pixel_size_m: number | null;
   energy: MapEnergy;
   elements: string[];
+  haadf: MapHaadf | null;
   total_counts: FlatArray;
   spectrum: MapSpectrum;
 }

@@ -203,10 +203,12 @@
   image-rendering: pixelated;
 }
 
-/* The segmentation layer rides in the same panned box as the image, at the
-   detector's own resolution, and never intercepts the pointer: prompt clicks
-   are handled on the stage so they work the same whether or not a mask is
-   already drawn under the cursor. */
+/* The overlay layers cover the same box as the image but sit outside `.vp-pan`,
+   so the browser never rasterises them at the detector's resolution and scales
+   the result up — the pan and zoom are applied inside the 2D context instead,
+   and the backing store is sized in device pixels. They never intercept the
+   pointer: prompt clicks are handled on the stage so they work the same whether
+   or not a mask is already drawn under the cursor. */
 .vp-overlay-canvas {
   position: absolute;
   inset: 0;
@@ -442,39 +444,44 @@
   color: var(--amber-text);
 }
 
+/* Top of the frame, where the eye already is when the pointer is about to go
+   down — and far enough below the aging badge that the two never collide. */
 .vp-hint {
   position: absolute;
   left: 50%;
-  bottom: 80px;
+  top: 40px;
   transform: translateX(-50%);
   pointer-events: none;
   z-index: 2;
+  gap: var(--space-sm);
+}
+
+.vp-hint[data-box='drift'] {
+  border-color: var(--amber-line-2);
+  color: var(--amber-text);
+}
+
+/* Same silhouette as the swatch on the draw button that armed this drag —
+   solid marker square for the acquisition area, dashed amber square for the
+   drift reference. The card's copy of it is `.box-swatch` in run.css. */
+.vp-hint__swatch {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 auto;
+  border-radius: var(--radius-xs);
+}
+
+.vp-hint__swatch[data-box='map'] {
+  background: var(--marker);
+  border: 1px solid var(--marker);
+}
+
+.vp-hint__swatch[data-box='drift'] {
+  background: transparent;
+  border: 1px dashed var(--amber);
 }
 
 /* --------------------------------------------------------- warning states */
-
-.vp-blank {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  background: var(--scrim-blank);
-}
-
-.vp-blank__card {
-  display: flex;
-  align-items: center;
-  gap: var(--space-lg);
-  padding: var(--space-lg) var(--space-3xl);
-  border-radius: var(--radius-card);
-  background: var(--scrim-heavy);
-  border: 1px solid var(--amber-line-2);
-  font-size: var(--fs-xl);
-  color: var(--amber-text-2);
-}
 
 .vp-aging-badge {
   position: absolute;

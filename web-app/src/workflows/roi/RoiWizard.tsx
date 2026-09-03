@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
+  CENTRE_BEAM_NOTE,
+  CENTRE_STAGE_NOTE,
   DRIFT_BAND_TARGET_S,
   DRIFT_UNVALIDATED_NOTE,
   MAP_DWELL_MAX_S,
@@ -10,6 +12,8 @@ import {
   MIN_SIGMA_MAX,
   MIN_SIGMA_MIN,
   NOTE_MAX,
+  ROI_FRAMES_MAX,
+  ROI_FRAMES_MIN,
   ROI_MAG_AUTO_ABSENT,
   ROI_MAG_MODE_DEFAULT,
   SCAN_MAX,
@@ -20,6 +24,7 @@ import {
   THRESHOLD_MIN,
   addManualPoint,
   blobsGateReason,
+  centreBeamGateReason,
   cleanRoiMag,
   clearBlobs,
   driftGateReason,
@@ -30,8 +35,11 @@ import {
   requestDetectBlobs,
   roiGateReason,
   selectedBlobs,
+  setCentreWith,
+  setDriftCompensation,
   setDriftCorrect,
   setDwellSurvey,
+  setFrames,
   setMapDwellS,
   setMaxSigma,
   setMinSigma,
@@ -43,9 +51,12 @@ import {
   startRoiStudy,
   surveyMaxPasses,
   useEds,
+  type RoiCentreMode,
   type RoiMagMode,
 } from '../../eds';
+import { CALIBRATE_EXPLAINER } from '../../drive';
 import { NumberField } from '../../panels/EdsControls';
+import { CalibrateTargetingButton } from '../../rail/CalibrateTargeting';
 import { useAppState } from '../../store';
 import {
   EstimateCard,
@@ -65,6 +76,7 @@ import { SurveyPicker } from '../shared/SurveyPicker';
 import { formatShiftUm, useSurveyCapture } from '../shared/useSurveyCapture';
 import {
   DWELL_LADDER_S,
+  FRAMES_LADDER,
   SCAN_LADDER,
   estimateRoi,
   formatPointMag,
@@ -79,8 +91,10 @@ function pointKey(p: { x: number; y: number }): string {
   return `${p.x},${p.y}`;
 }
 
-const FRAMES_ABSENT =
-  'the companion takes one map per region and carries no frames-per-map parameter, so this cannot be set from here — repeat maps are separate runs';
+const DRIFT_EXCLUSIVE =
+  'The two corrections are mutually exclusive — the row-band method corrects inside one long map, the Velox method re-takes the map as frames and aligns them. Turning one on turns the other off.';
+const DRIFT_COMPENSATION_NOTE =
+  'Velox’s method: the map is acquired as N frames and each is cross-correlated onto the first before they are summed. With a drift box drawn at a handoff that box is what gets re-scanned and correlated; with none, the frames themselves are the reference — the kernel’s default.';
 const DRIFT_PRE_MAP_ONLY =
   'Off: the acquire pass still cross-correlates onto the confirmed view before each map whenever the session holds a beam-shift calibration — what this adds is correction inside the map, between bands.';
 const REFERENCE_DWELL_ABSENT =
@@ -161,6 +175,13 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
   const calibrated = app.capabilities.beam_calibrated === true;
   const driftGate = driftGateReason(app);
   const driftOn = eds.driftCorrect && driftGate === null;
+  const compensationOn = eds.driftCompensation && !driftOn;
+  const frames = eds.frames;
+
+  const centreBeamGate = centreBeamGateReason(app);
+  const centreWith: RoiCentreMode =
+    eds.centreWith === 'beam' && centreBeamGate === null ? 'beam' : 'stage';
+  const centreWord = centreWith === 'beam' ? 'beam shift' : 'stage';
 
   const surveyOn = eds.dwellSurvey;
   const surveyDwell = eds.surveyDwellS;
@@ -174,6 +195,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     scanH: eds.scanH,
     dwellS: eds.mapDwellS,
     driftCorrect: driftOn,
+    frames,
     surveyDwellS: surveyOn ? surveyDwell : null,
   });
   const driftMapBands = estimate.bandsPerMap;
@@ -434,6 +456,39 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
                 : `${n} stop${n === 1 ? '' : 's'} — one per point.`}
             </SettingsNote>
           </SettingsGroup>
+          <SettingsGroup title="How each region is reached">
+            <RadioCardGroup<RoiCentreMode>
+              name="roi-centre-with"
+              legend="Centre each region with"
+              value={centreWith}
+              onChange={setCentreWith}
+              options={[
+                {
+                  value: 'beam',
+                  label: 'Beam shift',
+                  disabled: centreBeamGate !== null,
+                  description: centreBeamGate ?? CENTRE_BEAM_NOTE,
+                },
+                {
+                  value: 'stage',
+                  label: 'Stage',
+                  description: CENTRE_STAGE_NOTE,
+                },
+              ]}
+            />
+            <SettingsNote tone={centreBeamGate === null ? undefined : 'warn'}>
+              {centreBeamGate ??
+                'Sent as centre_with — the kernel refuses beam without a calibration, so the choice is made here where the session can be asked.'}
+            </SettingsNote>
+            {centreBeamGate !== null && (
+              <>
+                <SettingsRow label="Targeting calibration">
+                  <CalibrateTargetingButton />
+                </SettingsRow>
+                <SettingsNote>{CALIBRATE_EXPLAINER}</SettingsNote>
+              </>
+            )}
+          </SettingsGroup>
           <SettingsGroup title="Reference image">
             <AbsentRow
               label="Reference dwell"
@@ -487,12 +542,23 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
               incrementDisabled={eds.mapDwellS >= MAP_DWELL_MAX_S}
             />
             <SettingsNote>
-              {`${estimate.spectraPerMap} spectra a map, ${formatSeconds(estimate.perMapSeconds)} each including the setup the companion prices per map.`}
+              {`${estimate.spectraPerMap} spectra a map, ${formatSeconds(estimate.perFrameSeconds)} a frame including the setup the companion prices per map${frames === 1 ? '' : `, ${formatSeconds(estimate.perMapSeconds)} for all ${frames}`}.`}
             </SettingsNote>
-            <AbsentRow label="Frames per map" value="1" why={FRAMES_ABSENT} />
-            <SettingsNote tone="warn">{FRAMES_ABSENT}</SettingsNote>
+            <StepperRow
+              label="Frames"
+              value={frames === 1 ? '1 frame' : `${frames} frames`}
+              onDecrement={() => setFrames(ladderMove(FRAMES_LADDER, frames, -1))}
+              onIncrement={() => setFrames(ladderMove(FRAMES_LADDER, frames, 1))}
+              decrementDisabled={frames <= ROI_FRAMES_MIN}
+              incrementDisabled={frames >= ROI_FRAMES_MAX}
+            />
+            <SettingsNote>
+              {frames === 1
+                ? `One pass over the map area. ${ROI_FRAMES_MIN}–${ROI_FRAMES_MAX} frames may be asked for; each is a whole pass, so both the time and the dose are multiplied by the count. A handoff can override this for its own region.`
+                : `${frames} passes over the map area, summed. Dose is pixels × dwell × frames, so this region costs ${frames}× what one frame does — ${formatSeconds(estimate.perMapSeconds)} a map. A handoff can override this for its own region.`}
+            </SettingsNote>
             <ToggleRow
-              label="Drift correction inside each map"
+              label="Row-band drift correction (legacy)"
               checked={driftOn}
               disabled={driftGate !== null}
               onChange={setDriftCorrect}
@@ -503,8 +569,19 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             </SettingsNote>
             <SettingsNote>
               {driftOn
-                ? `An estimated ${formatSeconds(driftOverheadSeconds(driftMapBands))} of the ${formatSeconds(estimate.perMapSeconds)} a map above is the realigning between bands.`
+                ? `An estimated ${formatSeconds(driftOverheadSeconds(driftMapBands))} of every frame above is the realigning between bands.`
                 : DRIFT_PRE_MAP_ONLY}
+            </SettingsNote>
+            <ToggleRow
+              label={`Drift compensation (Velox method: ${frames} frame${frames === 1 ? '' : 's'}, cross-correlated)`}
+              checked={compensationOn}
+              onChange={setDriftCompensation}
+            />
+            <SettingsNote>{DRIFT_COMPENSATION_NOTE}</SettingsNote>
+            <SettingsNote tone="warn">
+              {compensationOn && frames === 1
+                ? `${DRIFT_EXCLUSIVE} At one frame there is nothing to correlate — raise the frame count above for this to do anything.`
+                : DRIFT_EXCLUSIVE}
             </SettingsNote>
           </SettingsGroup>
           <SettingsGroup title="Dwell survey">
@@ -570,7 +647,7 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             {`1 · The study aims at the frame the companion holds when it starts, and reads the survey magnification from the column at that moment. ${n} point${n === 1 ? '' : 's'} are sent as pixel positions in it.`}
           </SettingsNote>
           <SettingsNote>
-            {`2 · Setup pass, one region at a time: the stage centres on the point at survey magnification, ${
+            {`2 · Setup pass, one region at a time: ${centreWith === 'beam' ? 'the beam shift centres' : 'the stage centres'} on the point at survey magnification, ${
               magMode === 'ask_once'
                 ? estimate.stops === 0
                   ? 'and — every point carrying a remembered magnification — it never stops for you'
@@ -584,16 +661,16 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
             </SettingsNote>
           )}
           <SettingsNote>
-            {`3 · Acquire pass, unattended, only after the last region is confirmed: each recorded pose is restored — magnify out, move, magnify back in, beam shift restored${calibrated ? ', then a cross-correlation onto the confirmed view' : ' (no correlation: this session has no beam-shift calibration)'} — and one ${gridLabel} map is collected at ${eds.mapDwellS} s a pixel${driftOn ? `, in about ${driftMapBands} band${driftMapBands === 1 ? '' : 's'} with a drift correction between each — ${DRIFT_UNVALIDATED_NOTE}` : ''}.`}
+            {`3 · Acquire pass, unattended, only after the last region is confirmed: each recorded pose is restored — magnify out, move, magnify back in, beam shift restored${calibrated ? ', then a cross-correlation onto the confirmed view' : ' (no correlation: this session has no beam-shift calibration)'} — and ${frames === 1 ? `one ${gridLabel} map is` : `${frames} ${gridLabel} frames are`} collected at ${eds.mapDwellS} s a pixel${frames === 1 ? '' : `, cross-correlated onto the first and summed${compensationOn ? '' : ' only if drift compensation is on'}`}${driftOn ? `, in about ${driftMapBands} band${driftMapBands === 1 ? '' : 's'} with a drift correction between each — ${DRIFT_UNVALIDATED_NOTE}` : ''}. At a handoff you may draw a smaller map area and a drift box on the live view; a region with no box drawn is mapped over the full field.`}
           </SettingsNote>
           <SettingsNote>
-            {`4 · ${formatSeconds(estimate.perMapSeconds)} a map × ${n} = ${formatSeconds(estimate.mapsSeconds)} of mapping. The pose restore before each map is not priced — nothing measures how long a magnify-out, move and correlation take, so the estimate below counts the maps only and will run long.`}
+            {`4 · ${formatSeconds(estimate.perFrameSeconds)} a frame × ${frames} frame${frames === 1 ? '' : 's'} = ${formatSeconds(estimate.perMapSeconds)} a map, × ${n} = ${formatSeconds(estimate.mapsSeconds)} of mapping. A handoff that draws a smaller map area or overrides the frame count moves its own region off this figure. The pose restore before each map is not priced — nothing measures how long a magnify-out, move and correlation take, so the estimate below counts the maps only and will run long.`}
           </SettingsNote>
           <SettingsNote>
             {`5 · Each region's map is archived as its own run, and the study keeps the survey, the point list, the confirmed poses and the magnification of each${elements.length > 0 ? `. The ${elements.length} element${elements.length === 1 ? '' : 's'} you picked are not among them — they stay in this browser` : ''}.`}
           </SettingsNote>
           <SettingsNote>
-            {`Sent as mag_mode ${magMode === 'target_auto' ? ROI_MAG_MODE_DEFAULT : magMode}${sendPointMag === null ? ' with no point_mag — every region is asked fresh' : `, with point_mag for ${remembered} of ${n} region${n === 1 ? '' : 's'}`}${driftOn ? ', and drift_correct true' : ''}${surveyOn ? `, and dwell_survey true with survey_dwell_s ${surveyDwell}` : ''}.`}
+            {`Sent as mag_mode ${magMode === 'target_auto' ? ROI_MAG_MODE_DEFAULT : magMode} and centre_with ${centreWith} — centring by ${centreWord}${sendPointMag === null ? ', with no point_mag — every region is asked fresh' : `, with point_mag for ${remembered} of ${n} region${n === 1 ? '' : 's'}`}${driftOn ? ', and drift_correct true' : ''}${compensationOn ? ', and drift_compensation true' : ''}, with frames ${frames}${surveyOn ? `, and dwell_survey true with survey_dwell_s ${surveyDwell}` : ''}. Each handoff sends its own map_region, drift_region and frames with roi_study_continue.`}
           </SettingsNote>
           {scopeGate !== null && <SettingsNote tone="warn">{scopeGate}</SettingsNote>}
           {currentGate() !== null && (
@@ -630,8 +707,13 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
     square,
     gridLabel,
     calibrated,
+    centreBeamGate,
+    centreWith,
+    centreWord,
     driftGate,
     driftOn,
+    compensationOn,
+    frames,
     driftMapBands,
     acquireGate,
     detectGate,
@@ -651,6 +733,14 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
       rows={[
         { label: `${n} region${n === 1 ? '' : 's'}`, value: `${formatSeconds(estimate.perMapSeconds)} each` },
         { label: 'Map grid', value: `${gridLabel} · ${eds.mapDwellS} s / px` },
+        {
+          label: 'Frames a map',
+          value: `${frames} × ${formatSeconds(estimate.perFrameSeconds)}`,
+        },
+        {
+          label: 'Drift',
+          value: driftOn ? 'row bands (legacy)' : compensationOn ? 'Velox frames' : 'none in-map',
+        },
         {
           label: 'Stops for you',
           value: `${estimate.stops} of ${n}`,
@@ -708,6 +798,9 @@ export default function RoiWizard({ onExit, preset }: RoiWizardProps) {
               : magMode) as RoiMagMode,
             ...(sendPointMag !== null ? { pointMag: sendPointMag } : {}),
             driftCorrect: driftOn,
+            driftCompensation: compensationOn,
+            frames,
+            centreWith,
             dwellSurvey: surveyOn,
             ...(surveyOn ? { surveyDwellS: surveyDwell } : {}),
           });

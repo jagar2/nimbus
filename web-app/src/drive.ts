@@ -222,6 +222,15 @@ export function signedStep(metres: number, sign: 1 | -1): string {
   return `${sign > 0 ? '+' : MINUS} ${formatStep(metres)}`;
 }
 
+export function formatDelta(metres: number): string {
+  const text = formatStep(Math.abs(metres));
+  return metres < 0 ? `${MINUS}${text}` : text;
+}
+
+export function formatResponse(v: readonly [number, number]): string {
+  return `${formatDelta(v[0])}, ${formatDelta(v[1])}`;
+}
+
 function trim(value: number): string {
   const rounded = Math.round(value * 100) / 100;
   return String(rounded);
@@ -292,6 +301,23 @@ export function acquireGateTooltip(s: AppState): string | undefined {
   return acquireGateReason(s) ?? undefined;
 }
 
+export function stageCalibrated(s: AppState): boolean {
+  return s.capabilities.stage_calibrated === true;
+}
+
+export function beamCalibrated(s: AppState): boolean {
+  return s.capabilities.beam_calibrated === true;
+}
+
+export const STAGE_AXES_NOTE =
+  'in stage coordinates — the image may be rotated relative to them';
+export const CALIBRATE_TO_DRIVE_IN_SCREEN =
+  'Calibrate targeting to drive in screen directions.';
+export const CALIBRATE_EXPLAINER =
+  'Measures how the stage and the beam shift move the image so the pad and the ROI centring work in screen directions; takes the beam for a few frames and four small stage moves.';
+export const SCREEN_AXES_MODE = 'screen axes';
+export const STAGE_AXES_MODE = 'stage axes';
+
 /* ---------------------------------------------------------------- verbs --- */
 
 /**
@@ -339,6 +365,10 @@ export function canAcquireNow(): boolean {
 export function nudgeStage(dxSteps: number, dySteps: number): void {
   if (!allowMove()) return;
   const step = currentSteps().stage;
+  if (stageCalibrated(store.get())) {
+    void postCommand('move_view_by', { dx_m: dxSteps * step, dy_m: -dySteps * step });
+    return;
+  }
   void postCommand('move_stage_by', { dx_m: dxSteps * step, dy_m: dySteps * step });
 }
 
@@ -354,10 +384,22 @@ export function nudgeDefocus(sign: 1 | -1): void {
 
 export function nudgeBeamShift(dxSteps: number, dySteps: number): void {
   if (!allowMove()) return;
+  if (beamCalibrated(store.get())) {
+    void postCommand('shift_view_by', {
+      dx_m: dxSteps * BEAM_STEP_M,
+      dy_m: -dySteps * BEAM_STEP_M,
+    });
+    return;
+  }
   void postCommand('add_beam_shift', {
     dx_m: dxSteps * BEAM_STEP_M,
     dy_m: dySteps * BEAM_STEP_M,
   });
+}
+
+export function calibrateTargeting(): void {
+  if (!allowAcquire()) return;
+  void postCommand('calibrate_targeting', { beam: true, stage: true });
 }
 
 /**

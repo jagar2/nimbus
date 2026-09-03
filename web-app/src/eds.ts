@@ -12,6 +12,15 @@ export interface EdsRoi {
   y1: number;
 }
 
+export interface EdsRegion {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export type RoiBoxKind = 'map' | 'drift';
+
 export interface EdsSpectrum {
   runId: string | null;
   x: number;
@@ -106,6 +115,8 @@ export type RoiPass = 'setup' | 'acquire';
 
 export type RoiMagMode = 'ask_every' | 'ask_once';
 
+export type RoiCentreMode = 'beam' | 'stage';
+
 export type RoiTerminal = 'done' | 'aborted';
 
 export type RoiMarkerStatus = 'pending' | 'active' | 'confirmed' | 'mapped' | 'skipped';
@@ -116,6 +127,9 @@ export interface RoiMarker {
   status: RoiMarkerStatus;
   runId: string | null;
   mag: number | null;
+  mapRegion: EdsRegion | null;
+  driftRegion: EdsRegion | null;
+  frames: number | null;
   scanW: number | null;
   scanH: number | null;
   dwellS: number | null;
@@ -237,7 +251,14 @@ export const MAP_AIMING_NOTE =
 export const DRIFT_NEEDS_BANDS =
   "drift correction needs a microscope that can acquire an EDS map one row band at a time; this session's cannot, so there is no moment inside a map at which to correct anything";
 export const DRIFT_NEEDS_CALIBRATION =
-  'drift correction needs a beam-shift calibration and this session holds none — the drift could be measured but not corrected. Pass a calibration to attend(), or leave drift correction off';
+  'drift correction needs a beam-shift calibration and this session holds none — the drift could be measured but not corrected. Run Calibrate targeting on the Drive panel, or leave drift correction off';
+
+export const CENTRE_BEAM_NEEDS_CALIBRATION =
+  'centring with the beam needs a beam-shift calibration and this session holds none — there is no measured relation between a pixel and a shift, so the kernel refuses centre_with beam. Run Calibrate targeting, or centre with the stage';
+export const CENTRE_BEAM_NOTE =
+  'Backlash-free: each region is reached by shifting the beam with the session’s measured beam-shift calibration, so the stage never moves between regions.';
+export const CENTRE_STAGE_NOTE =
+  'Mechanical: the stage drives to each region. No calibration is needed, and this is what every study has done so far.';
 
 export const SCAN_MIN = 4;
 export const SCAN_MAX = 256;
@@ -264,6 +285,12 @@ export const MAX_STUDY_POINTS = 200;
 export const ROI_MAG_MODE_DEFAULT: RoiMagMode = 'ask_every';
 export const ROI_MAG_MIN = 1;
 export const ROI_MAG_MAX = 1e7;
+
+export const ROI_FRAMES_MIN = 1;
+export const ROI_FRAMES_MAX = 64;
+export const ROI_FRAMES_DEFAULT = 1;
+
+export const MIN_REGION_FRAC = 0.01;
 
 export const BLOB_HIT_SLOP_PX = 5;
 
@@ -302,6 +329,9 @@ interface EdsSettings {
   threshold: number;
   runImmediately: boolean;
   driftCorrect: boolean;
+  driftCompensation: boolean;
+  frames: number;
+  centreWith: RoiCentreMode;
 }
 
 interface EdsState extends EdsSettings {
@@ -311,6 +341,8 @@ interface EdsState extends EdsSettings {
   pending: PendingPoint | null;
   roi: EdsRoi | null;
   drawing: EdsRoi | null;
+  mapBox: RoiBoxKind;
+  mapDriftRoi: EdsRoi | null;
   mapPending: boolean;
   mapRun: EdsMapRun | null;
   mapError: string | null;
@@ -349,6 +381,12 @@ interface EdsState extends EdsSettings {
   roiScanH: number;
   roiDwellS: number;
   roiDriftCorrect: boolean;
+  roiFrames: number;
+  roiBox: RoiBoxKind | null;
+  roiBoxDrawing: EdsRegion | null;
+  roiMapRegion: EdsRegion | null;
+  roiDriftRegion: EdsRegion | null;
+  roiCentreMode: RoiCentreMode | null;
   roiSurvey: RoiSurvey | null;
   roiSurveyGen: number;
   roiSurveyResult: RoiSurveyOutcome | null;
@@ -370,6 +408,9 @@ const DEFAULTS: EdsSettings = {
   threshold: THRESHOLD_DEFAULT,
   runImmediately: false,
   driftCorrect: false,
+  driftCompensation: false,
+  frames: ROI_FRAMES_DEFAULT,
+  centreWith: 'beam',
 };
 
 function inRange(value: unknown, min: number, max: number): value is number {
@@ -388,6 +429,11 @@ function cleanSurveyDwell(value: unknown): number | null {
   return Math.round(clamped * 10000) / 10000;
 }
 
+function cleanFrames(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.round(Math.min(ROI_FRAMES_MAX, Math.max(ROI_FRAMES_MIN, value)));
+}
+
 function cleanScan(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return Math.round(Math.min(SCAN_MAX, Math.max(SCAN_MIN, value)));
@@ -396,6 +442,10 @@ function cleanScan(value: unknown): number | null {
 function cleanSigma(value: unknown, min: number, max: number): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return Math.round(Math.min(max, Math.max(min, value)) * 10) / 10;
+}
+
+function cleanCentreWith(value: unknown): RoiCentreMode | null {
+  return value === 'beam' || value === 'stage' ? value : null;
 }
 
 function cleanThreshold(value: unknown): number | null {
@@ -432,6 +482,9 @@ function load(): EdsSettings {
       threshold: cleanThreshold(saved.threshold) ?? DEFAULTS.threshold,
       runImmediately: saved.runImmediately === true,
       driftCorrect: saved.driftCorrect === true,
+      driftCompensation: saved.driftCompensation === true,
+      frames: cleanFrames(saved.frames) ?? DEFAULTS.frames,
+      centreWith: cleanCentreWith(saved.centreWith) ?? DEFAULTS.centreWith,
     };
   } catch {
     return DEFAULTS;
@@ -454,6 +507,9 @@ function save(value: EdsState): void {
         threshold: value.threshold,
         runImmediately: value.runImmediately,
         driftCorrect: value.driftCorrect,
+        driftCompensation: value.driftCompensation,
+        frames: value.frames,
+        centreWith: value.centreWith,
       }),
     );
   } catch {
@@ -471,6 +527,8 @@ let state: EdsState = {
   pending: null,
   roi: null,
   drawing: null,
+  mapBox: 'map',
+  mapDriftRoi: null,
   mapPending: false,
   mapRun: null,
   mapError: null,
@@ -509,6 +567,12 @@ let state: EdsState = {
   roiScanH: initialSettings.scanH,
   roiDwellS: initialSettings.mapDwellS,
   roiDriftCorrect: false,
+  roiFrames: initialSettings.frames,
+  roiBox: null,
+  roiBoxDrawing: null,
+  roiMapRegion: null,
+  roiDriftRegion: null,
+  roiCentreMode: null,
   roiSurvey: null,
   roiSurveyGen: 0,
   roiSurveyResult: null,
@@ -545,7 +609,10 @@ function set(patch: Partial<EdsState>): void {
     next.maxSigma !== state.maxSigma ||
     next.threshold !== state.threshold ||
     next.runImmediately !== state.runImmediately ||
-    next.driftCorrect !== state.driftCorrect;
+    next.driftCorrect !== state.driftCorrect ||
+    next.driftCompensation !== state.driftCompensation ||
+    next.frames !== state.frames ||
+    next.centreWith !== state.centreWith;
   state = next;
   if (settingsChanged) save(state);
   for (const cb of listeners) cb();
@@ -612,6 +679,18 @@ export function pointGateReason(s: AppState): string | null {
 
 export function driftCapable(s: AppState): boolean {
   return s.capabilities.eds_map_bands === true && s.capabilities.beam_calibrated === true;
+}
+
+export function centreBeamCapable(s: AppState): boolean {
+  return s.capabilities.beam_calibrated === true;
+}
+
+export function centreBeamGateReason(s: AppState): string | null {
+  return centreBeamCapable(s) ? null : CENTRE_BEAM_NEEDS_CALIBRATION;
+}
+
+export function effectiveCentreMode(s: AppState, asked: RoiCentreMode): RoiCentreMode {
+  return asked === 'beam' && centreBeamCapable(s) ? 'beam' : 'stage';
 }
 
 export function driftGateReason(s: AppState): string | null {
@@ -695,15 +774,18 @@ export function canRoiNow(): boolean {
 export const ROI_MODE_BUSY =
   'A map study is running — abort it in Workflows to change what Acquire does.';
 
+export const ROI_BOX_NOT_AWAITING =
+  'the boxes are drawn on the live frame at a handoff — there is no region waiting on you right now';
+
 /** Null when the mode changed; the refusal to show the operator when it did not. */
 export function setMode(mode: EdsMode): string | null {
   const next: EdsMode = mode === state.mode ? 'off' : mode;
   if (next !== 'roi' && roiBusy()) return ROI_MODE_BUSY;
   if (next === 'off') {
-    set({ mode: 'off', drawing: null });
+    set({ mode: 'off', drawing: null, mapBox: 'map' });
     return null;
   }
-  set({ mode: next, expanded: true, drawing: null });
+  set({ mode: next, expanded: true, drawing: null, mapBox: 'map' });
   return null;
 }
 
@@ -768,7 +850,21 @@ export function setRunImmediately(runImmediately: boolean): void {
 }
 
 export function setDriftCorrect(driftCorrect: boolean): void {
-  set({ driftCorrect });
+  set({ driftCorrect, ...(driftCorrect ? { driftCompensation: false } : {}) });
+}
+
+export function setDriftCompensation(driftCompensation: boolean): void {
+  set({ driftCompensation, ...(driftCompensation ? { driftCorrect: false } : {}) });
+}
+
+export function setFrames(value: number): void {
+  const clean = cleanFrames(value);
+  if (clean === null) return;
+  set({ frames: clean });
+}
+
+export function setCentreWith(centreWith: RoiCentreMode): void {
+  set({ centreWith });
 }
 
 export function setRoiScanW(value: number): void {
@@ -787,6 +883,12 @@ export function setRoiDwellS(value: number): void {
   const clean = cleanDwell(value, MAP_DWELL_MIN_S, MAP_DWELL_MAX_S);
   if (clean === null) return;
   set({ roiDwellS: clean });
+}
+
+export function setRoiFrames(value: number): void {
+  const clean = cleanFrames(value);
+  if (clean === null) return;
+  set({ roiFrames: clean });
 }
 
 export function setAddPoints(addPoints: boolean): void {
@@ -840,12 +942,202 @@ export function endRoi(): void {
     set({ drawing: null });
     return;
   }
+  if (state.mapBox === 'drift') {
+    set({ drawing: null, mapDriftRoi: roi, expanded: true });
+    return;
+  }
   set({ drawing: null, roi, expanded: true });
 }
 
 export function clearRoi(): void {
   if (state.mapPending || state.mapRun) return;
   set({ roi: null, drawing: null });
+}
+
+/**
+ * Which box the next drag on the LIVE viewport becomes.
+ *
+ * The acquisition area and the drift reference are drawn with the same drag,
+ * so the panel has to say which one is armed before the pointer goes down —
+ * there is no second gesture to tell them apart afterwards.
+ */
+export function setMapBoxMode(kind: RoiBoxKind): void {
+  if (state.mapBox === kind) return;
+  set({ mapBox: kind, drawing: null });
+}
+
+export function clearMapDriftRoi(): void {
+  if (state.mapPending || state.mapRun) return;
+  set({ mapDriftRoi: null, drawing: null });
+}
+
+let boxAnchor: { x: number; y: number } | null = null;
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function roundFrac(value: number): number {
+  return Math.round(value * 1e4) / 1e4;
+}
+
+function regionFrom(x0: number, y0: number, x1: number, y1: number): EdsRegion {
+  const left = Math.min(x0, x1);
+  const top = Math.min(y0, y1);
+  return {
+    left: roundFrac(left),
+    top: roundFrac(top),
+    width: roundFrac(Math.abs(x1 - x0)),
+    height: roundFrac(Math.abs(y1 - y0)),
+  };
+}
+
+export function setRoiBoxMode(kind: RoiBoxKind): string | null {
+  if (!roiAwaiting()) return ROI_BOX_NOT_AWAITING;
+  boxAnchor = null;
+  set({ roiBox: state.roiBox === kind ? null : kind, roiBoxDrawing: null });
+  return null;
+}
+
+export function beginRoiBox(fx: number, fy: number): void {
+  if (state.roiBox === null) return;
+  boxAnchor = { x: clamp01(fx), y: clamp01(fy) };
+  set({ roiBoxDrawing: { left: boxAnchor.x, top: boxAnchor.y, width: 0, height: 0 } });
+}
+
+export function updateRoiBox(fx: number, fy: number): void {
+  if (boxAnchor === null) return;
+  set({ roiBoxDrawing: regionFrom(boxAnchor.x, boxAnchor.y, clamp01(fx), clamp01(fy)) });
+}
+
+export function endRoiBox(): void {
+  const drawing = state.roiBoxDrawing;
+  const kind = state.roiBox;
+  boxAnchor = null;
+  if (drawing === null || kind === null) {
+    set({ roiBoxDrawing: null });
+    return;
+  }
+  if (drawing.width < MIN_REGION_FRAC || drawing.height < MIN_REGION_FRAC) {
+    set({ roiBoxDrawing: null });
+    return;
+  }
+  set({
+    roiBoxDrawing: null,
+    roiBox: null,
+    ...(kind === 'map' ? { roiMapRegion: drawing } : { roiDriftRegion: drawing }),
+  });
+}
+
+export function clearRoiBox(kind: RoiBoxKind): void {
+  boxAnchor = null;
+  set({
+    roiBoxDrawing: null,
+    ...(state.roiBox === kind ? { roiBox: null } : {}),
+    ...(kind === 'map' ? { roiMapRegion: null } : { roiDriftRegion: null }),
+  });
+}
+
+function blankBoxes(): Partial<EdsState> {
+  boxAnchor = null;
+  return { roiBox: null, roiBoxDrawing: null, roiMapRegion: null, roiDriftRegion: null };
+}
+
+export function regionsOverlap(a: EdsRegion, b: EdsRegion): boolean {
+  return (
+    a.left < b.left + b.width &&
+    b.left < a.left + a.width &&
+    a.top < b.top + b.height &&
+    b.top < a.top + a.height
+  );
+}
+
+export function regionShare(region: EdsRegion): number {
+  return Math.sqrt(Math.max(0, region.width) * Math.max(0, region.height));
+}
+
+export function formatRegionShare(region: EdsRegion): string {
+  return `${Math.round(regionShare(region) * 100)}%`;
+}
+
+export function regionGrid(
+  region: EdsRegion,
+  scanW: number,
+  scanH: number,
+): { w: number; h: number } {
+  return {
+    w: Math.max(1, Math.round(scanW * region.width)),
+    h: Math.max(1, Math.round(scanH * region.height)),
+  };
+}
+
+export function regionPixels(
+  region: EdsRegion,
+  srcW: number,
+  srcH: number,
+): { w: number; h: number } {
+  return { w: Math.round(region.width * srcW), h: Math.round(region.height * srcH) };
+}
+
+export function formatRegionSize(
+  region: EdsRegion,
+  srcW: number,
+  srcH: number,
+  pixelSizeM: number | null,
+): string {
+  const { w, h } = regionPixels(region, srcW, srcH);
+  const px = `${w} × ${h} px`;
+  if (pixelSizeM === null || !Number.isFinite(pixelSizeM) || pixelSizeM <= 0) return px;
+  const nmW = Math.round(w * pixelSizeM * 1e9);
+  const nmH = Math.round(h * pixelSizeM * 1e9);
+  return `${px} · ${nmW} × ${nmH} nm`;
+}
+
+/* One line, both pages: the legend under the draw buttons on the LIVE tab's
+   acquire panel and on the multi-ROI handoff card. */
+export const BOX_LEGEND = 'solid = acquisition area · dashed amber = drift reference';
+
+export const DRIFT_BOX_OVERLAPS =
+  'the drift box overlaps the map area — Velox measures drift on a feature OUTSIDE the region it is mapping, or the two acquisitions fight over the same pixels';
+export const DRIFT_BOX_TOO_BIG =
+  'the drift box is at least as large as the map area — it is re-scanned between every frame, so a big one costs more time than the map it is protecting';
+
+export function roiBoxWarning(
+  map: EdsRegion | null,
+  drift: EdsRegion | null,
+): string | null {
+  if (drift === null || map === null) return null;
+  if (regionsOverlap(map, drift)) return DRIFT_BOX_OVERLAPS;
+  if (drift.width * drift.height >= map.width * map.height) return DRIFT_BOX_TOO_BIG;
+  return null;
+}
+
+/**
+ * The LIVE tab's two boxes are held in source pixels, not fractions of the
+ * frame. Both of `roiBoxWarning`'s tests — overlap and relative area — are
+ * scale free, so the same rule reads correctly in either unit.
+ */
+function regionOfRoi(roi: EdsRoi): EdsRegion {
+  const n = normalise(roi);
+  return { left: n.x0, top: n.y0, width: n.x1 - n.x0, height: n.y1 - n.y0 };
+}
+
+export function mapBoxWarning(map: EdsRoi | null, drift: EdsRoi | null): string | null {
+  if (map === null || drift === null) return null;
+  return roiBoxWarning(regionOfRoi(map), regionOfRoi(drift));
+}
+
+/** A LIVE-tab box as fractions of the frame — the shape the wire takes. */
+export function frameRegionOf(roi: EdsRoi, srcW: number, srcH: number): EdsRegion | null {
+  if (!(srcW > 0) || !(srcH > 0)) return null;
+  const n = normalise(roi);
+  return {
+    left: roundFrac(clamp01(n.x0 / srcW)),
+    top: roundFrac(clamp01(n.y0 / srcH)),
+    width: roundFrac(clamp01((n.x1 - n.x0) / srcW)),
+    height: roundFrac(clamp01((n.y1 - n.y0) / srcH)),
+  };
 }
 
 /* --------------------------------------------------------------- derived --- */
@@ -984,10 +1276,17 @@ export function startMap(): void {
   const note = state.note.trim();
   const { scanW, scanH, mapDwellS } = state;
   const driftCorrect = state.driftCorrect && driftCapable(store.get());
+  const frames = cleanFrames(state.frames) ?? ROI_FRAMES_DEFAULT;
+  const driftCompensation = !driftCorrect && state.driftCompensation;
+  const shape = store.get().frame?.meta.shape ?? null;
+  const driftRegion =
+    state.mapDriftRoi === null || shape === null
+      ? null
+      : frameRegionOf(state.mapDriftRoi, shape[1], shape[0]);
   set({ mapPending: true, mapError: null, expanded: true });
   watchOutcome(
     clientRef,
-    mapSecondsCorrected(scanW, scanH, mapDwellS, driftCorrect) + MAP_GRACE_S,
+    mapSecondsCorrected(scanW, scanH, mapDwellS, driftCorrect) * frames + MAP_GRACE_S,
     (rejected) => {
       if (!rejected) {
         if (state.mapPending) set({ mapPending: false });
@@ -1010,7 +1309,10 @@ export function startMap(): void {
       scan_w: scanW,
       scan_h: scanH,
       eds_dwell_s: mapDwellS,
+      frames,
       ...(driftCorrect ? { drift_correct: true } : {}),
+      ...(driftCompensation ? { drift_compensation: true } : {}),
+      ...(driftRegion === null ? {} : { drift_region: driftRegion }),
       ...(note ? { note } : {}),
     },
     clientRef,
@@ -1296,7 +1598,14 @@ if (import.meta.hot) {
 /* ------------------------------------------------------------ roi study --- */
 
 export type RoiEvent =
-  | { kind: 'centering'; study: string; pass: RoiPass; i: number; n: number }
+  | {
+      kind: 'centering';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      centreMode: RoiCentreMode | null;
+    }
   | {
       kind: 'awaiting';
       study: string;
@@ -1313,6 +1622,10 @@ export type RoiEvent =
       magMode: RoiMagMode | null;
       magModes: RoiMagMode[];
       magRestores: boolean | null;
+      mapRegion: EdsRegion | null;
+      driftRegion: EdsRegion | null;
+      frames: number | null;
+      centreMode: RoiCentreMode | null;
     }
   | {
       kind: 'confirming';
@@ -1323,10 +1636,41 @@ export type RoiEvent =
       mag: number | null;
       magMode: RoiMagMode | null;
     }
-  | { kind: 'confirmed'; study: string; pass: RoiPass; i: number; n: number; mag: number | null }
+  | {
+      kind: 'confirmed';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      mag: number | null;
+      mapRegion: EdsRegion | null;
+      driftRegion: EdsRegion | null;
+      frames: number | null;
+      centreMode: RoiCentreMode | null;
+    }
   | { kind: 'restoring'; study: string; pass: RoiPass; i: number; n: number }
-  | { kind: 'mapping'; study: string; pass: RoiPass; i: number; n: number; runId: string | null }
-  | { kind: 'mapped'; study: string; pass: RoiPass; i: number; n: number; runId: string | null }
+  | {
+      kind: 'mapping';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      runId: string | null;
+      mapRegion: EdsRegion | null;
+      driftRegion: EdsRegion | null;
+      frames: number | null;
+    }
+  | {
+      kind: 'mapped';
+      study: string;
+      pass: RoiPass;
+      i: number;
+      n: number;
+      runId: string | null;
+      mapRegion: EdsRegion | null;
+      driftRegion: EdsRegion | null;
+      frames: number | null;
+    }
   | {
       kind: 'surveying';
       study: string;
@@ -1373,6 +1717,7 @@ export type RoiEvent =
       surveyDwellS: number | null;
       edsDwellS: number | null;
       lockedDwellS: number | null;
+      centreMode: RoiCentreMode | null;
     }
   | { kind: 'aborted'; study: string; pass: RoiPass; i: number; n: number }
   | { kind: 'error'; study: string; pass: RoiPass; i: number; n: number; reason: string };
@@ -1532,6 +1877,9 @@ export function roiMarkersOf(s: EdsState = state): RoiMarker[] {
     status: 'pending' as RoiMarkerStatus,
     runId: null,
     mag: null,
+    mapRegion: null,
+    driftRegion: null,
+    frames: null,
     scanW: null,
     scanH: null,
     dwellS: null,
@@ -1545,6 +1893,9 @@ function blankMarker(): RoiMarker {
     status: 'pending',
     runId: null,
     mag: null,
+    mapRegion: null,
+    driftRegion: null,
+    frames: null,
     scanW: null,
     scanH: null,
     dwellS: null,
@@ -1578,12 +1929,26 @@ function markRoi(markers: RoiMarker[], index: number, patch: Partial<RoiMarker>)
   return markers.map((m, i) => (i === index ? { ...m, ...patch } : m));
 }
 
+function recordedRegions(
+  ev: { mapRegion: EdsRegion | null; driftRegion: EdsRegion | null; frames: number | null },
+  held: RoiMarker | undefined,
+): Partial<RoiMarker> {
+  return {
+    mapRegion: ev.mapRegion ?? held?.mapRegion ?? null,
+    driftRegion: ev.driftRegion ?? held?.driftRegion ?? null,
+    frames: ev.frames ?? held?.frames ?? null,
+  };
+}
+
 export interface RoiStudyOptions {
   magMode?: RoiMagMode;
   pointMag?: (number | null)[];
   driftCorrect?: boolean;
+  driftCompensation?: boolean;
+  frames?: number;
   dwellSurvey?: boolean;
   surveyDwellS?: number;
+  centreWith?: RoiCentreMode;
 }
 
 /**
@@ -1614,9 +1979,15 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
   const { scanW, scanH, mapDwellS } = state;
   const driftCorrect =
     (options?.driftCorrect ?? state.driftCorrect) && driftCapable(store.get());
+  const driftCompensation = !driftCorrect && (options?.driftCompensation ?? state.driftCompensation);
+  const frames = cleanFrames(options?.frames ?? state.frames) ?? ROI_FRAMES_DEFAULT;
   const askedSurveyDwell = cleanSurveyDwell(options?.surveyDwellS ?? state.surveyDwellS);
   const surveyDwellS = askedSurveyDwell ?? SURVEY_DWELL_DEFAULT_S;
   const dwellSurvey = options?.dwellSurvey ?? state.dwellSurvey;
+  const centreWith = effectiveCentreMode(
+    store.get(),
+    options?.centreWith ?? state.centreWith,
+  );
   cancelRoiStartWatch();
   cancelRoiActWatch();
   cancelRoiAbortWatch();
@@ -1642,6 +2013,9 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
     roiScanH: scanH,
     roiDwellS: mapDwellS,
     roiDriftCorrect: driftCorrect,
+    roiFrames: frames,
+    ...blankBoxes(),
+    roiCentreMode: centreWith,
     roiSurvey: null,
     roiSurveyGen: 0,
     roiSurveyResult: null,
@@ -1653,6 +2027,9 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
       status: 'pending' as RoiMarkerStatus,
       runId: null,
       mag: null,
+      mapRegion: null,
+      driftRegion: null,
+      frames: null,
       scanW: null,
       scanH: null,
       dwellS: null,
@@ -1675,6 +2052,9 @@ export function startRoiStudy(options?: RoiStudyOptions): void {
       eds_dwell_s: mapDwellS,
       ...(dwellSurvey ? { dwell_survey: true, survey_dwell_s: surveyDwellS } : {}),
       ...(driftCorrect ? { drift_correct: true } : {}),
+      ...(driftCompensation ? { drift_compensation: true } : {}),
+      frames,
+      centre_with: centreWith,
       ...(magMode !== null ? { mag_mode: magMode } : {}),
       ...(pointMag !== null ? { point_mag: pointMag } : {}),
       ...(note ? { note } : {}),
@@ -1698,7 +2078,8 @@ export function confirmRoiStudy(): void {
   const run = state.roiRun;
   if (!run) return;
   const clientRef = nextClientRef();
-  const { roiScanW, roiScanH, roiDwellS } = state;
+  const { roiScanW, roiScanH, roiDwellS, roiMapRegion, roiDriftRegion } = state;
+  const frames = cleanFrames(state.roiFrames) ?? ROI_FRAMES_DEFAULT;
   cancelRoiActWatch();
   set({
     roiActing: true,
@@ -1709,6 +2090,9 @@ export function confirmRoiStudy(): void {
       scanW: roiScanW,
       scanH: roiScanH,
       dwellS: roiDwellS,
+      mapRegion: roiMapRegion,
+      driftRegion: roiDriftRegion,
+      frames,
     }),
   });
   roiActWatch = watchOutcome(clientRef, ROI_ACT_GRACE_S, (rejected) => {
@@ -1722,7 +2106,16 @@ export function confirmRoiStudy(): void {
   });
   void dispatchCommand(
     'roi_study_continue',
-    { i: run.i, pass: 'setup', scan_w: roiScanW, scan_h: roiScanH, eds_dwell_s: roiDwellS },
+    {
+      i: run.i,
+      pass: 'setup',
+      scan_w: roiScanW,
+      scan_h: roiScanH,
+      eds_dwell_s: roiDwellS,
+      ...(roiMapRegion === null ? {} : { map_region: roiMapRegion }),
+      ...(roiDriftRegion === null ? {} : { drift_region: roiDriftRegion }),
+      frames,
+    },
     clientRef,
   );
 }
@@ -1915,6 +2308,7 @@ function adoptStudy(study: string): boolean {
     roiSurveyResult: null,
     roiSurveyDwellS: null,
     roiLockedDwellS: null,
+    ...blankBoxes(),
   });
   return true;
 }
@@ -1958,6 +2352,8 @@ function finishRoiStudy(ev: Extract<RoiEvent, { kind: 'done' }>): void {
     roiMagContext: null,
     roiMapTarget: null,
     roiSurvey: null,
+    ...blankBoxes(),
+    roiCentreMode: ev.centreMode ?? state.roiCentreMode,
     roiResult: {
       status: 'done',
       i: null,
@@ -1997,6 +2393,7 @@ function endRoiStudy(ev: Extract<RoiEvent, { kind: 'aborted' }>): void {
     roiMagContext: null,
     roiMapTarget: null,
     roiSurvey: null,
+    ...blankBoxes(),
     roiResult: {
       status: 'aborted',
       i: ev.i,
@@ -2213,6 +2610,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
     patch.roiRefused = null;
   }
   if (skipDone || skipLost) patch.roiSkipping = null;
+  if ('centreMode' in ev && ev.centreMode !== null) patch.roiCentreMode = ev.centreMode;
   if (state.roiMapTarget === null && PHASE_PASS[phase] === 'acquire') {
     patch.roiMapTarget = markers.filter(
       (m) => m.status === 'confirmed' || m.status === 'mapped',
@@ -2229,6 +2627,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
     };
     patch.roiError = null;
     patch.roiAsk = null;
+    Object.assign(patch, blankBoxes());
     patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
   } else if (ev.kind === 'awaiting') {
     patch.roiRun = {
@@ -2267,6 +2666,10 @@ export function applyRoiStudy(ev: RoiEvent): void {
     if (ev.scanW !== null) patch.roiScanW = ev.scanW;
     if (ev.scanH !== null) patch.roiScanH = ev.scanH;
     if (ev.dwellS !== null) patch.roiDwellS = ev.dwellS;
+    if (!repeat) Object.assign(patch, blankBoxes());
+    if (ev.frames !== null) patch.roiFrames = ev.frames;
+    if (ev.mapRegion !== null) patch.roiMapRegion = ev.mapRegion;
+    if (ev.driftRegion !== null) patch.roiDriftRegion = ev.driftRegion;
   } else if (ev.kind === 'confirming') {
     patch.roiRun = {
       phase: 'confirming',
@@ -2308,6 +2711,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
       scanW: markers[ev.i - 1]?.scanW ?? state.roiScanW,
       scanH: markers[ev.i - 1]?.scanH ?? state.roiScanH,
       dwellS: markers[ev.i - 1]?.dwellS ?? state.roiDwellS,
+      ...recordedRegions(ev, markers[ev.i - 1]),
     });
   } else if (ev.kind === 'restoring') {
     patch.roiRun = {
@@ -2330,7 +2734,11 @@ export function applyRoiStudy(ev: RoiEvent): void {
     };
     patch.roiError = null;
     patch.roiAsk = null;
-    patch.roiMarkers = focusMarkers(markers, ev.i, null, null);
+    patch.roiMarkers = markRoi(
+      focusMarkers(markers, ev.i, null, null),
+      ev.i - 1,
+      recordedRegions(ev, markers[ev.i - 1]),
+    );
   } else if (ev.kind === 'mapped') {
     patch.roiRun = {
       phase: 'mapped',
@@ -2344,6 +2752,7 @@ export function applyRoiStudy(ev: RoiEvent): void {
     patch.roiMarkers = markRoi(focusMarkers(markers, ev.i, null, null), ev.i - 1, {
       status: 'mapped',
       runId: ev.runId,
+      ...recordedRegions(ev, markers[ev.i - 1]),
     });
   } else {
     patch.roiRun = {

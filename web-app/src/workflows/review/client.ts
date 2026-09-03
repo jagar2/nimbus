@@ -48,6 +48,10 @@ export function fetchMap(
   );
 }
 
+export function mapHaadfUrl(runId: string, event: number | null): string {
+  return `/api/runs/${encodeURIComponent(runId)}/map/haadf${query(eventPart(event))}`;
+}
+
 export function fetchNetMap(
   runId: string,
   elements: string[],

@@ -19,18 +19,26 @@ import {
 } from '../segment';
 import {
   beginRoi,
+  beginRoiBox,
   canMapNow,
   canPointNow,
   clickPoints,
   edsState,
   endRoi,
+  endRoiBox,
+  mapBoxWarning,
+  regionGrid,
   requestPointEds,
+  roiBoxWarning,
   roiMarkersOf,
   updateRoi,
+  updateRoiBox,
   useEds,
   type BlobPoint,
+  type EdsRegion,
   type EdsRoi,
   type PendingPoint,
+  type RoiBoxKind,
   type RoiMarker,
 } from '../eds';
 import { renderFrame } from './render';
@@ -65,8 +73,13 @@ const PLATE_INK = '#f4f2fb';
 // here once as sRGB — if the token moves, both uses move together.
 const EDS_ACCENT = POSITIVE_POINT;
 const MARKER = '#efcc36'; // --marker
-const MARKER_INK = '#fbdd67'; // --marker-text
-const CHIP_PLATE = 'rgba(10, 14, 18, 0.84)'; // --scrim-strong
+const AMBER = '#d8953d'; // --amber
+const AMBER_ON = '#1a0f03'; // --amber-on
+const DANGER = '#c92f33'; // --danger
+const TAG_INK = '#060a0e'; // --viewport
+
+/** CSS pixels between the drift box's hatch lines. */
+const HATCH_STEP_PX = 8;
 
 type Surface = 'haadf' | 'eds';
 
@@ -120,32 +133,108 @@ function acquisitionContext(frame: Frame): string {
 }
 
 /**
+ * Where the image sits on screen, in the overlay canvas's own CSS box.
+ *
+ * `.vp-pan` is transformed `translate(pan) scale(zoom)` about the centre of
+ * `.vp-square`, and the image canvas fills it. `scale` is displayed CSS pixels
+ * per source pixel with the zoom folded in; `offsetX/offsetY` are where source
+ * pixel (0, 0) lands. This is the forward map whose inverse `toSourcePixel`
+ * composes, so a marker drawn here and a click read back there agree at every
+ * zoom.
+ */
+interface OverlayGeom {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  dpr: number;
+  cssW: number;
+  cssH: number;
+}
+
+function overlayGeom(
+  srcW: number,
+  cssW: number,
+  cssH: number,
+  view: View,
+  dpr: number,
+): OverlayGeom {
+  const base = cssW > 0 && srcW > 0 ? cssW / srcW : 1;
+  return {
+    scale: base * view.zoom,
+    offsetX: (cssW / 2) * (1 - view.zoom) + view.panX,
+    offsetY: (cssH / 2) * (1 - view.zoom) + view.panY,
+    dpr,
+    cssW,
+    cssH,
+  };
+}
+
+/**
+ * Size an overlay canvas to the screen and hand back a context that still
+ * takes source-pixel coordinates.
+ *
+ * The backing store is the canvas's displayed CSS box times the device pixel
+ * ratio — never the detector's resolution, which the browser would then stretch
+ * and blur — and the transform carries source pixels the rest of the way, so
+ * every geometry call below stays in image coordinates. The clip reproduces
+ * what the old source-sized bitmap gave for free: nothing paints outside the
+ * frame. Callers must `restore()` when they are done.
+ */
+function overlayContext(
+  canvas: HTMLCanvasElement,
+  srcW: number,
+  srcH: number,
+  geom: OverlayGeom,
+): CanvasRenderingContext2D | null {
+  const w = Math.max(1, Math.round(geom.cssW * geom.dpr));
+  const h = Math.max(1, Math.round(geom.cssH * geom.dpr));
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.save();
+  const k = geom.dpr * geom.scale;
+  ctx.setTransform(k, 0, 0, k, geom.dpr * geom.offsetX, geom.dpr * geom.offsetY);
+  ctx.beginPath();
+  ctx.rect(0, 0, srcW, srcH);
+  ctx.clip();
+  return ctx;
+}
+
+/** One CSS pixel expressed in source pixels. */
+function unitOf(geom: OverlayGeom): number {
+  return geom.scale > 0 ? 1 / geom.scale : 1;
+}
+
+/**
  * Paint the segmentation layer.
  *
- * This canvas is a *sibling* of the image canvas inside the panned element, at
- * the detector's own resolution, so masks and prompts are drawn in source pixel
- * coordinates and follow the image through every zoom and pan for free. The
- * image canvas is never touched: overlay work must never cost a re-render of
- * the frame itself.
+ * This canvas is a *sibling* of the panned element, at screen resolution, and
+ * carries the pan and zoom in its own transform, so masks and prompts are still
+ * drawn in source pixel coordinates and still follow the image through every
+ * zoom and pan. The image canvas is never touched: overlay work must never cost
+ * a re-render of the frame itself.
  *
  * `unit` is one CSS pixel expressed in source pixels. Every stroke width and
  * font size is multiplied by it, so the outlines stay 1.5 screen pixels thick
- * whether the operator is at 0.25× or 16×.
+ * whether the operator is at 0.25× or 16× — and, now that the bitmap is dense
+ * enough, a 10 px label is rasterised at 10 device pixels per CSS pixel rather
+ * than being blown up from the detector grid.
  */
 function drawOverlay(
   canvas: HTMLCanvasElement,
   srcW: number,
   srcH: number,
+  geom: OverlayGeom,
   masks: Mask[],
   points: PromptPoint[],
-  unit: number,
   masksCurrent: boolean,
 ): void {
-  if (canvas.width !== srcW) canvas.width = srcW;
-  if (canvas.height !== srcH) canvas.height = srcH;
-  const ctx = canvas.getContext('2d');
+  const ctx = overlayContext(canvas, srcW, srcH, geom);
   if (!ctx) return;
-  ctx.clearRect(0, 0, srcW, srcH);
+  const unit = unitOf(geom);
 
   // Masks describe the frame they were computed from. Once a newer frame has
   // arrived they are a reading of something that is no longer on screen, so
@@ -210,6 +299,8 @@ function drawOverlay(
     ctx.lineWidth = 1.25 * unit;
     ctx.stroke();
   }
+
+  ctx.restore();
 }
 
 function roundedPath(
@@ -332,6 +423,79 @@ function drawRoiMarkers(
   });
 }
 
+/**
+ * How one of the two EDS rectangles is painted.
+ *
+ * The operator has to tell them apart across a room, so the difference is
+ * carried by four independent channels at once — hue, line pattern, fill
+ * texture and the word in the corner tag — not by hue alone.
+ */
+interface BoxStyle {
+  stroke: string;
+  tagInk: string;
+  dash: boolean;
+  handles: boolean;
+  hatch: boolean;
+  crosshair: boolean;
+}
+
+const MAP_BOX_STYLE: BoxStyle = {
+  stroke: MARKER,
+  tagInk: TAG_INK,
+  dash: false,
+  handles: true,
+  hatch: false,
+  crosshair: false,
+};
+
+const DRIFT_BOX_STYLE: BoxStyle = {
+  stroke: AMBER,
+  tagInk: AMBER_ON,
+  dash: true,
+  handles: false,
+  hatch: true,
+  crosshair: true,
+};
+
+const DRIFT_BOX_WARN_STYLE: BoxStyle = {
+  ...DRIFT_BOX_STYLE,
+  stroke: DANGER,
+  tagInk: PLATE_INK,
+};
+
+function boxStyle(kind: RoiBoxKind, warn: boolean): BoxStyle {
+  if (kind === 'map') return MAP_BOX_STYLE;
+  return warn ? DRIFT_BOX_WARN_STYLE : DRIFT_BOX_STYLE;
+}
+
+/** Thin 45-degree lines, clipped to the rectangle — the drift box's texture. */
+function hatchRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  unit: number,
+  stroke: string,
+): void {
+  const step = HATCH_STEP_PX * unit;
+  if (!(step > 0) || !(w > 0) || !(h > 0)) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  ctx.globalAlpha = 0.35;
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 1 * unit;
+  ctx.beginPath();
+  for (let d = -h; d < w + h; d += step) {
+    ctx.moveTo(x + d, y + h);
+    ctx.lineTo(x + d + h, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawMapArea(
   ctx: CanvasRenderingContext2D,
   roi: EdsRoi,
@@ -339,6 +503,7 @@ function drawMapArea(
   srcW: number,
   srcH: number,
   unit: number,
+  style: BoxStyle,
 ): void {
   const x = Math.min(roi.x0, roi.x1);
   const y = Math.min(roi.y0, roi.y1);
@@ -346,42 +511,72 @@ function drawMapArea(
   const h = Math.abs(roi.y1 - roi.y0);
 
   ctx.save();
-  ctx.lineWidth = 1.5 * unit;
-  ctx.strokeStyle = MARKER;
-  ctx.strokeRect(x, y, w, h);
 
-  const handle = 7 * unit;
-  ctx.fillStyle = MARKER;
-  const corners: [number, number][] = [
-    [x, y],
-    [x + w, y],
-    [x, y + h],
-    [x + w, y + h],
-  ];
-  for (const [hx, hy] of corners) {
-    ctx.fillRect(hx - handle / 2, hy - handle / 2, handle, handle);
+  if (style.hatch) {
+    hatchRect(ctx, x, y, w, h, unit, style.stroke);
+  } else {
+    ctx.save();
+    ctx.globalAlpha = 0.1;
+    ctx.fillStyle = style.stroke;
+    ctx.fillRect(x, y, w, h);
+    ctx.restore();
   }
 
-  const fontPx = 12 * unit;
-  ctx.font = `500 ${fontPx}px ui-monospace, monospace`;
+  ctx.lineWidth = 1.5 * unit;
+  ctx.strokeStyle = style.stroke;
+  if (style.dash) ctx.setLineDash([6 * unit, 4 * unit]);
+  ctx.strokeRect(x, y, w, h);
+  ctx.setLineDash([]);
+
+  if (style.handles) {
+    const handle = 7 * unit;
+    ctx.fillStyle = style.stroke;
+    const corners: [number, number][] = [
+      [x, y],
+      [x + w, y],
+      [x, y + h],
+      [x + w, y + h],
+    ];
+    for (const [hx, hy] of corners) {
+      ctx.fillRect(hx - handle / 2, hy - handle / 2, handle, handle);
+    }
+  }
+
+  // The drift box has no handles to say where its middle is, and its middle is
+  // the feature the correlation actually tracks — so it gets a crosshair.
+  if (style.crosshair) {
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const arm = Math.max(2 * unit, Math.min(7 * unit, Math.min(w, h) / 3));
+    ctx.lineWidth = 1.25 * unit;
+    ctx.strokeStyle = style.stroke;
+    ctx.beginPath();
+    ctx.moveTo(cx - arm, cy);
+    ctx.lineTo(cx + arm, cy);
+    ctx.moveTo(cx, cy - arm);
+    ctx.lineTo(cx, cy + arm);
+    ctx.stroke();
+  }
+
+  // Corner tag, filled in the box's own colour and sitting INSIDE the top-left
+  // corner: a chip floating above the rectangle drifts away from it once two
+  // rectangles share the frame, and the operator then has to guess which label
+  // belongs to which box.
+  const fontPx = 11 * unit;
+  ctx.font = `700 ${fontPx}px ui-monospace, monospace`;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
-  const padX = 9 * unit;
-  const chipW = ctx.measureText(label).width + padX * 2;
-  const chipH = 23 * unit;
-  const chipX = Math.min(Math.max(x, 0), Math.max(0, srcW - chipW));
-  // Above the rectangle unless that would leave the frame, then below it —
-  // and clamped so a rect drawn against the bottom edge still shows its label.
-  const chipY = y - chipH - 5 * unit >= 0 ? y - chipH - 5 * unit : Math.min(y + h + 5 * unit, Math.max(0, srcH - chipH));
+  const padX = 6 * unit;
+  const tagW = ctx.measureText(label).width + padX * 2;
+  const tagH = 17 * unit;
+  const tagX = Math.min(Math.max(x, 0), Math.max(0, srcW - tagW));
+  const tagY = Math.min(Math.max(y, 0), Math.max(0, srcH - tagH));
 
-  roundedPath(ctx, chipX, chipY, chipW, chipH, 4 * unit);
-  ctx.fillStyle = CHIP_PLATE;
+  roundedPath(ctx, tagX, tagY, tagW, tagH, 3 * unit);
+  ctx.fillStyle = style.stroke;
   ctx.fill();
-  ctx.lineWidth = 1 * unit;
-  ctx.strokeStyle = MARKER;
-  ctx.stroke();
-  ctx.fillStyle = MARKER_INK;
-  ctx.fillText(label, chipX + padX, chipY + chipH / 2);
+  ctx.fillStyle = style.tagInk;
+  ctx.fillText(label, tagX + padX, tagY + tagH / 2);
   ctx.restore();
 }
 
@@ -389,24 +584,23 @@ function drawEdsOverlay(
   canvas: HTMLCanvasElement,
   srcW: number,
   srcH: number,
-  roi: EdsRoi | null,
-  areaLabel: string,
+  boxes: OverlayBox[],
   point: PendingPoint | null,
   blobs: BlobPoint[],
   markers: RoiMarker[],
   activeIndex: number | null,
-  unit: number,
+  geom: OverlayGeom,
 ): void {
-  if (canvas.width !== srcW) canvas.width = srcW;
-  if (canvas.height !== srcH) canvas.height = srcH;
-  const ctx = canvas.getContext('2d');
+  const ctx = overlayContext(canvas, srcW, srcH, geom);
   if (!ctx) return;
-  ctx.clearRect(0, 0, srcW, srcH);
+  const unit = unitOf(geom);
 
   drawBlobs(ctx, blobs, unit);
   drawRoiMarkers(ctx, markers, unit, activeIndex);
 
-  if (roi) drawMapArea(ctx, roi, areaLabel, srcW, srcH, unit);
+  for (const box of boxes) {
+    drawMapArea(ctx, box.roi, box.label, srcW, srcH, unit, boxStyle(box.kind, box.warn));
+  }
 
   if (point) {
     const r = 6 * unit;
@@ -426,19 +620,40 @@ function drawEdsOverlay(
     ctx.lineTo(point.x + 0.5, point.y + 0.5 + r * 2);
     ctx.stroke();
   }
+
+  ctx.restore();
 }
 
-// e.g. "192 × 128 px · 240 × 160 nm"; just the px half when the frame has no
-// calibrated pixel size.
-function areaLabelFor(roi: EdsRoi, pixelSizeM: number | null): string {
-  const w = Math.round(Math.abs(roi.x1 - roi.x0));
-  const h = Math.round(Math.abs(roi.y1 - roi.y0));
-  const px = `${w} × ${h} px`;
-  if (pixelSizeM === null || !Number.isFinite(pixelSizeM) || pixelSizeM <= 0) return px;
-  const nmW = Math.round(w * pixelSizeM * 1e9);
-  const nmH = Math.round(h * pixelSizeM * 1e9);
-  return `${px} · ${nmW} × ${nmH} nm`;
+/** One rectangle handed to the overlay, already resolved to source pixels. */
+interface OverlayBox {
+  roi: EdsRoi;
+  label: string;
+  kind: RoiBoxKind;
+  warn: boolean;
 }
+
+function regionToRoi(region: EdsRegion, srcW: number, srcH: number): EdsRoi {
+  return {
+    x0: region.left * srcW,
+    y0: region.top * srcH,
+    x1: (region.left + region.width) * srcW,
+    y1: (region.top + region.height) * srcH,
+  };
+}
+
+// The map tag names the grid the box will produce, not its size on screen:
+// "128 x 96" is the number of spectra, which is what the dose and the run time
+// are made of. The physical size stays in the panel readouts beside it.
+function mapTagFor(cols: number, rows: number): string {
+  return `EDS MAP · ${cols}×${rows} px`;
+}
+
+const DRIFT_TAG = 'DRIFT REF';
+
+const HINT_TEXT: Record<RoiBoxKind, string> = {
+  map: 'Drag to set the EDS map area',
+  drift: 'Drag to set the drift reference area',
+};
 
 /**
  * LIVE / PAUSED — the only control in the header, and the one place the app says
@@ -651,7 +866,6 @@ export default function Viewport() {
    * a red banner, is what keeps a paused view from being driven against.
    */
   const paused = state.live === false;
-  const blanked = state.live === false && state.capabilities.beam_blank === true;
   const windowing = useWindowing();
   const { ageSec, level } = useFrameAge();
 
@@ -669,6 +883,8 @@ export default function Viewport() {
   const [view, setView] = useState<View>(FIT);
   const [dragging, setDragging] = useState(false);
   const [boxWidth, setBoxWidth] = useState(0);
+  const [boxHeight, setBoxHeight] = useState(0);
+  const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -677,6 +893,7 @@ export default function Viewport() {
   const segRef = useRef(seg);
   segRef.current = seg;
   const roiDragRef = useRef(false);
+  const boxDragRef = useRef(false);
   const shapeRef = useRef<[number, number] | null>(null);
   shapeRef.current = frame ? frame.meta.shape : null;
 
@@ -707,65 +924,141 @@ export default function Viewport() {
     probeSidecar();
   }, []);
 
-  // The overlay is its own canvas at the detector's resolution. It is repainted
-  // for masks, prompts and zoom changes only — the image canvas above never
-  // re-renders for any of it.
+  // A browser-zoom or monitor change moves devicePixelRatio, and the overlay
+  // bitmaps are sized from it — so the app has to hear about it. The query is
+  // rebuilt around the new ratio each time, since a `dppx` media query only
+  // fires on the way out of the value it was built with.
+  useEffect(() => {
+    const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    const onChange = () => setDpr(window.devicePixelRatio || 1);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [dpr]);
+
+  // The overlay is its own canvas at screen resolution, carrying the pan and
+  // zoom in its own transform. It is repainted for masks, prompts, zoom, pan
+  // and resize only — the image canvas below never re-renders for any of it.
   useEffect(() => {
     const canvas = overlayRef.current;
     if (!canvas || !frame) return;
     const [h, w] = frame.meta.shape;
-    const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
     drawOverlay(
       canvas,
       w,
       h,
+      overlayGeom(w, boxWidth, boxHeight, view, dpr),
       seg.masks,
       seg.points,
-      unit,
       seg.frameId === null || seg.frameId === frame.meta.frameId,
     );
-  }, [frame, seg.masks, seg.points, seg.frameId, boxWidth, view.zoom, showImage]);
+  }, [frame, seg.masks, seg.points, seg.frameId, boxWidth, boxHeight, view, dpr, showImage]);
 
   useEffect(() => {
     const canvas = edsRef.current;
     if (!canvas || !frame) return;
     const [h, w] = frame.meta.shape;
-    const unit = boxWidth > 0 ? w / (boxWidth * view.zoom) : 1;
-    const area = eds.drawing ?? eds.roi;
+    const handingOff = eds.roiRun !== null && eds.roiRun.phase === 'awaiting';
+    const boxes: OverlayBox[] = [];
+
+    if (handingOff) {
+      // The multi-ROI handoff: both boxes are fractions of the frame, and the
+      // one currently under the pointer stands in for its own committed value
+      // so the drag already looks like what it will become.
+      const mapRegion =
+        eds.roiBox === 'map' && eds.roiBoxDrawing !== null ? eds.roiBoxDrawing : eds.roiMapRegion;
+      const driftRegion =
+        eds.roiBox === 'drift' && eds.roiBoxDrawing !== null
+          ? eds.roiBoxDrawing
+          : eds.roiDriftRegion;
+      const warn = roiBoxWarning(mapRegion, driftRegion) !== null;
+      if (mapRegion !== null) {
+        const grid = regionGrid(mapRegion, eds.roiScanW, eds.roiScanH);
+        boxes.push({
+          roi: regionToRoi(mapRegion, w, h),
+          label: mapTagFor(grid.w, grid.h),
+          kind: 'map',
+          warn: false,
+        });
+      }
+      if (driftRegion !== null) {
+        boxes.push({
+          roi: regionToRoi(driftRegion, w, h),
+          label: DRIFT_TAG,
+          kind: 'drift',
+          warn,
+        });
+      }
+    } else {
+      // The LIVE tab: the same pair, held in source pixels.
+      const liveMap = eds.mapBox === 'map' && eds.drawing !== null ? eds.drawing : eds.roi;
+      const liveDrift =
+        eds.mapBox === 'drift' && eds.drawing !== null ? eds.drawing : eds.mapDriftRoi;
+      const warn = mapBoxWarning(liveMap, liveDrift) !== null;
+      if (liveMap !== null) {
+        boxes.push({
+          roi: liveMap,
+          label: mapTagFor(eds.scanW, eds.scanH),
+          kind: 'map',
+          warn: false,
+        });
+      }
+      if (liveDrift !== null) {
+        boxes.push({ roi: liveDrift, label: DRIFT_TAG, kind: 'drift', warn });
+      }
+    }
+
     drawEdsOverlay(
       canvas,
       w,
       h,
-      area,
-      area ? areaLabelFor(area, frame.meta.pixelSizeM) : '',
+      boxes,
       eds.pending,
       eds.blobs,
       roiMarkersOf(edsState()),
       eds.roiRun?.i ?? null,
-      unit,
+      overlayGeom(w, boxWidth, boxHeight, view, dpr),
     );
   }, [
     frame,
     eds.drawing,
     eds.roi,
+    eds.mapBox,
+    eds.mapDriftRoi,
+    eds.scanW,
+    eds.scanH,
     eds.pending,
     eds.blobs,
     eds.roiMarkers,
     eds.roiRun,
+    eds.roiBox,
+    eds.roiBoxDrawing,
+    eds.roiMapRegion,
+    eds.roiDriftRegion,
+    eds.roiScanW,
+    eds.roiScanH,
     eds.mode,
     boxWidth,
-    view.zoom,
+    boxHeight,
+    view,
+    dpr,
     showImage,
   ]);
 
-  // Track the on-screen size of the image box so the scale bar is honest.
+  // Track the on-screen size of the image box so the scale bar is honest and
+  // the overlay bitmaps match the pixels they are painted into. The overlay
+  // canvases are `inset: 0` of this element, so its box is theirs.
   useLayoutEffect(() => {
     const el = squareRef.current;
     if (!el) {
       setBoxWidth(0);
+      setBoxHeight(0);
       return;
     }
-    const measure = () => setBoxWidth(el.getBoundingClientRect().width);
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      setBoxWidth(rect.width);
+      setBoxHeight(rect.height);
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -853,10 +1146,31 @@ export default function Viewport() {
     [],
   );
 
+  const toSourceFraction = useCallback(
+    (clientX: number, clientY: number): [number, number] | null => {
+      const shape = shapeRef.current;
+      const at = toSourcePixelClamped(clientX, clientY);
+      if (at === null || shape === null) return null;
+      const [srcH, srcW] = shape;
+      if (srcW <= 0 || srcH <= 0) return null;
+      return [at[0] / srcW, at[1] / srcH];
+    },
+    [toSourcePixelClamped],
+  );
+
   const onPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
 
     const mode = edsState().mode;
+
+    if (edsState().roiBox !== null) {
+      const at = toSourceFraction(e.clientX, e.clientY);
+      if (!at) return;
+      beginRoiBox(at[0], at[1]);
+      boxDragRef.current = true;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
 
     if (mode === 'point') {
       const at = toSourcePixel(e.clientX, e.clientY);
@@ -893,9 +1207,14 @@ export default function Viewport() {
     dragRef.current = { x: e.clientX, y: e.clientY, panX: current.panX, panY: current.panY };
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
-  }, [toSourcePixel, toSourcePixelClamped]);
+  }, [toSourcePixel, toSourcePixelClamped, toSourceFraction]);
 
   const onPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (boxDragRef.current) {
+      const at = toSourceFraction(e.clientX, e.clientY);
+      if (at) updateRoiBox(at[0], at[1]);
+      return;
+    }
     if (roiDragRef.current) {
       const at = toSourcePixelClamped(e.clientX, e.clientY);
       if (at) updateRoi(at[0], at[1]);
@@ -908,9 +1227,17 @@ export default function Viewport() {
       panX: start.panX + (e.clientX - start.x),
       panY: start.panY + (e.clientY - start.y),
     }));
-  }, [toSourcePixelClamped]);
+  }, [toSourcePixelClamped, toSourceFraction]);
 
   const endDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (boxDragRef.current) {
+      boxDragRef.current = false;
+      endRoiBox();
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      return;
+    }
     if (roiDragRef.current) {
       roiDragRef.current = false;
       endRoi();
@@ -930,6 +1257,11 @@ export default function Viewport() {
   // Losing the capture (browser gesture, device removal) never fires pointerup,
   // so without this the stage would stay stuck in grabbing mode.
   const onLostCapture = useCallback(() => {
+    if (boxDragRef.current) {
+      boxDragRef.current = false;
+      endRoiBox();
+      return;
+    }
     if (roiDragRef.current) {
       roiDragRef.current = false;
       endRoi();
@@ -1017,6 +1349,19 @@ export default function Viewport() {
 
   const alphaText = stage ? `${signed((stage.alpha * 180) / Math.PI, 1)}°` : 'unknown';
 
+  // The handoff arms a box explicitly; the LIVE tab always has one armed while
+  // EDS map mode is on, so there the hint only appears while that box is still
+  // empty — once it is drawn the rectangle says the same thing better.
+  const hintKind: RoiBoxKind | null =
+    eds.roiBox !== null
+      ? eds.roiBox
+      : eds.mode === 'map' &&
+          eds.drawing === null &&
+          (eds.mapBox === 'map' ? eds.roi === null : eds.mapDriftRoi === null)
+        ? eds.mapBox
+        : null;
+  const hint = hintKind === null ? null : { kind: hintKind, text: HINT_TEXT[hintKind] };
+
   return (
     <section className="vp">
       {strip}
@@ -1050,11 +1395,14 @@ export default function Viewport() {
             }}
           >
             <canvas ref={canvasRef} className="vp-canvas" data-pixelated={String(pixelated)} />
-            {/* Overlay layer: same panned box, same source grid, never part of
-                the image repaint. */}
-            <canvas ref={overlayRef} className="vp-overlay-canvas" />
-            <canvas ref={edsRef} className="vp-overlay-canvas vp-eds-canvas" />
           </div>
+
+          {/* Overlay layer: outside the panned box, so it is rasterised at the
+              screen's own resolution rather than the detector's and then
+              stretched. It carries the pan and zoom in its 2D transform, and is
+              never part of the image repaint. */}
+          <canvas ref={overlayRef} className="vp-overlay-canvas" />
+          <canvas ref={edsRef} className="vp-overlay-canvas vp-eds-canvas" />
 
           <div className="vp-ring" data-level={viewLevel} />
 
@@ -1108,13 +1456,13 @@ export default function Viewport() {
 
         </div>
 
-        {eds.mode === 'map' && !eds.roi && !eds.drawing && (
-          <div className="pill pill--overlay vp-hint">Drag on the image to set the EDS map area</div>
-        )}
-
-        {blanked && (
-          <div className="vp-blank">
-            <div className="vp-blank__card">Beam blanked</div>
+        {/* One hint, one wording, whichever page armed the drag: the pill names
+            the box the next drag becomes, in the same words as the button that
+            armed it and the tag that will be painted on it. */}
+        {hint !== null && (
+          <div className="pill pill--overlay vp-hint" data-box={hint.kind}>
+            <span className="vp-hint__swatch" data-box={hint.kind} />
+            {hint.text}
           </div>
         )}
 

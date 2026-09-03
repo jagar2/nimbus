@@ -4,6 +4,7 @@ import {
   DRIFT_UNVALIDATED_NOTE,
   formatMag,
   formatMapBand,
+  formatRegionShare,
   formatSeconds,
   roiAbortQueues,
   roiAwaiting,
@@ -20,8 +21,9 @@ import {
   type RoiMarker,
   type RoiPhase,
 } from '../../eds';
+import Viewport from '../../viewport/Viewport';
 import type { RunningWorkflow } from '../running';
-import RoiHandoffCard from './RoiHandoffCard';
+import RoiHandoffCard, { CENTRE_WORD } from './RoiHandoffCard';
 import RoiSurveyCard from './RoiSurveyCard';
 import RunFrame, { type Chip, type Item, type ItemState } from './RunFrame';
 import './run.css';
@@ -52,12 +54,23 @@ function itemState(
   return 'queued';
 }
 
+function boxWord(marker: RoiMarker): string {
+  const parts: string[] = [];
+  if (marker.frames !== null && marker.frames > 1) parts.push(`${marker.frames} frames`);
+  if (marker.mapRegion !== null) parts.push(`box ${formatRegionShare(marker.mapRegion)}`);
+  if (marker.driftRegion !== null) parts.push('drift box');
+  return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`;
+}
+
 function itemWord(marker: RoiMarker, state: ItemState, phase: RoiPhase | null): string {
-  if (marker.status === 'mapped') return 'mapped';
+  if (marker.status === 'mapped') return `mapped${boxWord(marker)}`;
   if (marker.status === 'skipped') return 'skipped';
-  if (state === 'active') return phase === null ? 'running' : ACTIVE_WORD[phase];
+  if (state === 'active') {
+    return `${phase === null ? 'running' : ACTIVE_WORD[phase]}${boxWord(marker)}`;
+  }
   if (marker.status === 'confirmed') {
-    return marker.mag === null ? 'reference saved' : `saved at ${formatMag(marker.mag)}`;
+    const saved = marker.mag === null ? 'reference saved' : `saved at ${formatMag(marker.mag)}`;
+    return `${saved}${boxWord(marker)}`;
   }
   if (state === 'needs-you') return 'your turn';
   return 'queued';
@@ -111,7 +124,22 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
           },
         ];
 
+  const centreChips: Chip[] =
+    eds.roiCentreMode === null
+      ? []
+      : [
+          {
+            key: 'centre',
+            label: `Centring · ${CENTRE_WORD[eds.roiCentreMode]}`,
+            state: 'queued',
+          },
+        ];
+
+  const mapping = i === null ? undefined : markers[i - 1];
+  const mappingWord = acquiring && mapping !== undefined ? boxWord(mapping) : '';
+
   const chips: Chip[] = [
+    ...centreChips,
     {
       key: 'loop',
       label: `Reference loop · ${n} points`,
@@ -120,7 +148,7 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
     ...surveyChips,
     {
       key: 'maps',
-      label: `Maps · ${target} points`,
+      label: `Maps · ${target} points${mappingWord}`,
       state: acquiring ? (stalled ? 'needs-you' : 'active') : 'queued',
     },
   ];
@@ -282,6 +310,12 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
 
   const queued = roiAbortQueues(eds);
 
+  // The handoff and the dwell-survey card both ask the operator to draw on the
+  // frame, so those two phases get the real viewport here rather than sending
+  // them to the LIVE tab and back. The WORKFLOWS and LIVE tabs are never
+  // mounted at the same time, so this is still the only Viewport on the page.
+  const drawing = awaiting || surveyParked;
+
   return (
     <RunFrame
       running={running}
@@ -291,6 +325,7 @@ export default function RoiRunningView({ running }: RoiRunningViewProps) {
       itemsLabel="POINT PROGRESS"
       itemsAria="Points"
       stageNote="The live image stays on the LIVE tab — this run holds the pen, and the viewport there shows the point it has centred. Magnification is set at the microscope; the drive pad in the rail is for the fine positioning while a point waits."
+      stage={drawing ? <Viewport /> : undefined}
       count={i !== null ? `${i} / ${n}` : '—'}
       right={right}
       abortLabel={queued ? 'Abort after this map' : undefined}

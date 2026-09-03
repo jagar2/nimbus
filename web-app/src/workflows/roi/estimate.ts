@@ -4,6 +4,7 @@ export type RoiMagChoice = RoiMagMode | 'target_auto';
 
 export const DWELL_LADDER_S = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60];
 export const SCAN_LADDER = [4, 8, 16, 32, 64, 128, 256];
+export const FRAMES_LADDER = [1, 2, 4, 8, 16, 32, 64];
 
 export interface RoiSettings {
   magMode: RoiMagMode;
@@ -18,10 +19,12 @@ export interface RoiEstimateInput {
   scanH: number;
   dwellS: number;
   driftCorrect: boolean;
+  frames: number;
   surveyDwellS?: number | null;
 }
 
 export interface RoiEstimate {
+  perFrameSeconds: number;
   perMapSeconds: number;
   mapsSeconds: number;
   stops: number;
@@ -38,15 +41,18 @@ export function roiStops(points: number, remembered: number, magMode: RoiMagChoi
 
 export function estimateRoi(input: RoiEstimateInput): RoiEstimate {
   const bandsPerMap = driftBands(input.scanW, input.scanH, input.dwellS);
-  const perMapSeconds = mapSecondsCorrected(
+  const perFrameSeconds = mapSecondsCorrected(
     input.scanW,
     input.scanH,
     input.dwellS,
     input.driftCorrect,
     bandsPerMap,
   );
+  const frames = Math.max(1, Math.round(input.frames));
+  const perMapSeconds = perFrameSeconds * frames;
   const surveyDwellS = input.surveyDwellS ?? null;
   return {
+    perFrameSeconds,
     perMapSeconds,
     mapsSeconds: perMapSeconds * input.points,
     stops: roiStops(input.points, input.remembered, input.magMode),

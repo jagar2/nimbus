@@ -17,76 +17,165 @@ function dims(shape: number[]): [number, number] {
   return [rows, cols];
 }
 
-export function paintTotal(canvas: HTMLCanvasElement, flat: FlatArray): boolean {
-  const [rows, cols] = dims(flat.shape);
-  if (rows <= 0 || cols <= 0) return false;
-  const ctx = canvas.getContext('2d');
-  if (ctx === null) return false;
-  canvas.width = cols;
-  canvas.height = rows;
-  const lut = getLut('grayscale');
-  const lo = flat.min ?? 0;
-  const hi = flat.max ?? 1;
-  const span = hi > lo ? hi - lo : 1;
-  const img = ctx.createImageData(cols, rows);
-  for (let i = 0; i < rows * cols; i++) {
-    const value = flat.data[i];
-    const t = Number.isFinite(value) ? (value - lo) / span : 0;
-    const idx = Math.max(0, Math.min(255, Math.round(t * 255))) * 3;
-    img.data[i * 4] = lut[idx];
-    img.data[i * 4 + 1] = lut[idx + 1];
-    img.data[i * 4 + 2] = lut[idx + 2];
-    img.data[i * 4 + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-  return true;
+export type MapScale = 'smooth' | 'blocky';
+
+export interface MapCompose {
+  shape: number[];
+  layers: MixLayer[];
+  base: FlatArray | null;
+  baseWeight: number;
+  total: boolean;
+  scale: MapScale;
+  haadf: ImageBitmap | null;
 }
 
-export function paintMix(
-  canvas: HTMLCanvasElement,
-  shape: number[],
-  layers: MixLayer[],
-  base: FlatArray | null,
-  baseWeight: number,
-): boolean {
+const EXTENT_TARGET = 512;
+const EXTENT_MAX_FACTOR = 64;
+
+export function mapExtent(shape: number[]): [number, number] {
   const [rows, cols] = dims(shape);
+  if (rows <= 0 || cols <= 0) return [0, 0];
+  const longest = Math.max(rows, cols);
+  const factor = Math.max(1, Math.min(EXTENT_MAX_FACTOR, Math.ceil(EXTENT_TARGET / longest)));
+  return [rows * factor, cols * factor];
+}
+
+interface Taps {
+  lo: Int32Array;
+  hi: Int32Array;
+  frac: Float32Array;
+}
+
+function taps(source: number, target: number, smooth: boolean): Taps {
+  const lo = new Int32Array(target);
+  const hi = new Int32Array(target);
+  const frac = new Float32Array(target);
+  const step = source / target;
+  const last = source - 1;
+  for (let i = 0; i < target; i++) {
+    const at = (i + 0.5) * step - 0.5;
+    if (!smooth) {
+      const nearest = Math.max(0, Math.min(last, Math.round(at)));
+      lo[i] = nearest;
+      hi[i] = nearest;
+      frac[i] = 0;
+      continue;
+    }
+    const floor = Math.floor(at);
+    const t = at - floor;
+    lo[i] = Math.max(0, Math.min(last, floor));
+    hi[i] = Math.max(0, Math.min(last, floor + 1));
+    frac[i] = t < 0 ? 0 : t > 1 ? 1 : t;
+  }
+  return { lo, hi, frac };
+}
+
+function finite(value: number): number {
+  return Number.isFinite(value) ? value : 0;
+}
+
+function bilinear(
+  data: number[],
+  cols: number,
+  x0: number,
+  x1: number,
+  tx: number,
+  y0: number,
+  y1: number,
+  ty: number,
+): number {
+  const top = y0 * cols;
+  const bottom = y1 * cols;
+  const a = finite(data[top + x0]);
+  const b = finite(data[top + x1]);
+  const c = finite(data[bottom + x0]);
+  const d = finite(data[bottom + x1]);
+  const upper = a + (b - a) * tx;
+  const lower = c + (d - c) * tx;
+  return upper + (lower - upper) * ty;
+}
+
+export function paintMapScaled(canvas: HTMLCanvasElement, spec: MapCompose): boolean {
+  const [rows, cols] = dims(spec.shape);
   if (rows <= 0 || cols <= 0) return false;
   const ctx = canvas.getContext('2d');
   if (ctx === null) return false;
-  canvas.width = cols;
-  canvas.height = rows;
-  const n = rows * cols;
-  const img = ctx.createImageData(cols, rows);
+  const haadf = spec.total ? null : spec.haadf;
+  const [height, width] =
+    haadf === null ? mapExtent(spec.shape) : [haadf.height, haadf.width];
+  if (height <= 0 || width <= 0) return false;
+  canvas.width = width;
+  canvas.height = height;
 
+  const n = rows * cols;
+  const smooth = spec.scale === 'smooth';
+  const across = taps(cols, width, smooth);
+  const down = taps(rows, height, smooth);
+  const base = spec.base !== null && spec.base.data.length === n ? spec.base : null;
   const baseLo = base?.min ?? 0;
   const baseHi = base?.max ?? 1;
   const baseSpan = baseHi > baseLo ? baseHi - baseLo : 1;
+  const layers = spec.layers.filter((layer) => layer.data.length === n);
+  const lut = getLut('grayscale');
+  let img: ImageData;
+  if (haadf === null) {
+    img = ctx.createImageData(width, height);
+  } else {
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(haadf, 0, 0);
+    img = ctx.getImageData(0, 0, width, height);
+  }
 
-  for (let i = 0; i < n; i++) {
-    let r = GROUND[0];
-    let g = GROUND[1];
-    let b = GROUND[2];
-    if (base !== null && baseWeight > 0) {
-      const value = base.data[i];
-      const t = Number.isFinite(value) ? (value - baseLo) / baseSpan : 0;
-      const grey = Math.max(0, Math.min(1, t)) * 255 * baseWeight;
-      r += grey;
-      g += grey;
-      b += grey;
+  let out = 0;
+  for (let y = 0; y < height; y++) {
+    const y0 = down.lo[y];
+    const y1 = down.hi[y];
+    const ty = down.frac[y];
+    for (let x = 0; x < width; x++) {
+      const x0 = across.lo[x];
+      const x1 = across.hi[x];
+      const tx = across.frac[x];
+      if (spec.total) {
+        const value = base === null ? 0 : bilinear(base.data, cols, x0, x1, tx, y0, y1, ty);
+        const t = Math.max(0, Math.min(1, (value - baseLo) / baseSpan));
+        const idx = Math.round(t * 255) * 3;
+        img.data[out] = lut[idx];
+        img.data[out + 1] = lut[idx + 1];
+        img.data[out + 2] = lut[idx + 2];
+        img.data[out + 3] = 255;
+        out += 4;
+        continue;
+      }
+      let r = GROUND[0];
+      let g = GROUND[1];
+      let b = GROUND[2];
+      if (haadf !== null) {
+        const grey = img.data[out] * spec.baseWeight;
+        r += grey;
+        g += grey;
+        b += grey;
+      } else if (base !== null && spec.baseWeight > 0) {
+        const value = bilinear(base.data, cols, x0, x1, tx, y0, y1, ty);
+        const t = Math.max(0, Math.min(1, (value - baseLo) / baseSpan));
+        const grey = t * 255 * spec.baseWeight;
+        r += grey;
+        g += grey;
+        b += grey;
+      }
+      for (const layer of layers) {
+        const value = bilinear(layer.data, cols, x0, x1, tx, y0, y1, ty);
+        if (value <= 0) continue;
+        const t = Math.max(0, Math.min(1, value / (layer.max > 0 ? layer.max : 1)));
+        r += layer.rgb[0] * t;
+        g += layer.rgb[1] * t;
+        b += layer.rgb[2] * t;
+      }
+      img.data[out] = r > 255 ? 255 : r;
+      img.data[out + 1] = g > 255 ? 255 : g;
+      img.data[out + 2] = b > 255 ? 255 : b;
+      img.data[out + 3] = 255;
+      out += 4;
     }
-    for (const layer of layers) {
-      if (layer.data.length !== n) continue;
-      const value = layer.data[i];
-      if (!Number.isFinite(value) || value <= 0) continue;
-      const t = Math.max(0, Math.min(1, value / (layer.max > 0 ? layer.max : 1)));
-      r += layer.rgb[0] * t;
-      g += layer.rgb[1] * t;
-      b += layer.rgb[2] * t;
-    }
-    img.data[i * 4] = r > 255 ? 255 : r;
-    img.data[i * 4 + 1] = g > 255 ? 255 : g;
-    img.data[i * 4 + 2] = b > 255 ? 255 : b;
-    img.data[i * 4 + 3] = 255;
   }
   ctx.putImageData(img, 0, 0);
   return true;

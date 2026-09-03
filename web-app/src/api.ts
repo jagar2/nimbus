@@ -24,6 +24,7 @@ import {
   randomId,
   setBookmarks,
   setBookmarksSupported,
+  setCalibration,
   setCapabilities,
   setDisk,
   setDose,
@@ -40,7 +41,7 @@ import {
 // function declarations, called only from event handlers. The alternative,
 // a second copy of the movement gate, is the thing actually worth avoiding.
 import { canMoveNow } from './drive';
-import { toBookmarks, toDisk, toPen, toSampleId } from './ws';
+import { toBookmarks, toCalSummary, toDisk, toPen, toSampleId } from './ws';
 
 /** Single-operator app: identity is fixed and the server does not authenticate. */
 export const HOLDER = 'Cedric';
@@ -542,6 +543,12 @@ export async function resyncState(): Promise<void> {
       const out: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(caps as Record<string, unknown>)) out[k] = v === true;
       setCapabilities(out);
+    }
+
+    const calibration = body.calibration;
+    if (calibration && typeof calibration === 'object') {
+      const c = calibration as Record<string, unknown>;
+      setCalibration({ beam: toCalSummary(c.beam), stage: toCalSummary(c.stage) });
     }
 
     const dose = body.dose as Record<string, unknown> | undefined;

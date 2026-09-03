@@ -2,6 +2,8 @@ import {
   applyPenFromWs,
   setBookmarks,
   setBusy,
+  setCalibration,
+  setCalibrationRun,
   setCapabilities,
   setConnection,
   setDisk,
@@ -18,6 +20,8 @@ import {
   type Bookmark,
   type BookmarkProvenance,
   type Busy,
+  type CalSummary,
+  type CalibrationStage,
   type CommandRow,
   type DiskStatus,
   type IncomingFrame,
@@ -38,9 +42,11 @@ import {
   setStudyFailed,
   setStudyRunning,
   type EdsMapBand,
+  type EdsRegion,
   type EdsRoi,
   type EdsSpectrum,
   type MapBandStatus,
+  type RoiCentreMode,
   type RoiMagMode,
   type RoiPass,
 } from './eds';
@@ -490,8 +496,31 @@ function toRoiMagMode(value: unknown): RoiMagMode | null {
   return value === 'ask_every' || value === 'ask_once' ? value : null;
 }
 
+function toRoiCentreMode(value: unknown): RoiCentreMode | null {
+  return value === 'beam' || value === 'stage' ? value : null;
+}
+
 function toRoiMagRestores(value: unknown): boolean | null {
   return typeof value === 'boolean' ? value : null;
+}
+
+function toRoiRegion(value: unknown): EdsRegion | null {
+  if (!value || typeof value !== 'object') return null;
+  const r = value as Record<string, unknown>;
+  const left = numberOr(r.left, null);
+  const top = numberOr(r.top, null);
+  const width = numberOr(r.width, null);
+  const height = numberOr(r.height, null);
+  if (left === null || top === null || width === null || height === null) return null;
+  if (width <= 0 || height <= 0) return null;
+  if (left < 0 || top < 0 || left + width > 1.0001 || top + height > 1.0001) return null;
+  return { left, top, width, height };
+}
+
+function toRoiFrames(value: unknown): number | null {
+  const frames = numberOr(value, null);
+  if (frames === null || frames < 1) return null;
+  return Math.round(frames);
 }
 
 function toRoiMagModes(value: unknown): RoiMagMode[] {
@@ -533,6 +562,7 @@ function handleRoiStudy(m: Record<string, unknown>): void {
   const total = Math.round(n);
   const runIdRaw = pick(m, 'runId', 'run_id');
   const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
+  const centreMode = toRoiCentreMode(pick(m, 'centreMode', 'centre_mode'));
 
   if (status === 'done') {
     const skipped = numberOr(m.skipped, 0) ?? 0;
@@ -547,6 +577,7 @@ function handleRoiStudy(m: Record<string, unknown>): void {
       surveyDwellS: numberOr(pick(m, 'surveyDwellS', 'survey_dwell_s'), null),
       edsDwellS: numberOr(pick(m, 'edsDwellS', 'eds_dwell_s'), null),
       lockedDwellS: numberOr(pick(m, 'lockedDwellS', 'locked_dwell_s'), null),
+      centreMode,
     });
     return;
   }
@@ -556,7 +587,7 @@ function handleRoiStudy(m: Record<string, unknown>): void {
   const index = Math.round(i);
 
   if (status === 'centering') {
-    applyRoiStudy({ kind: 'centering', study, pass, i: index, n: total });
+    applyRoiStudy({ kind: 'centering', study, pass, i: index, n: total, centreMode });
     return;
   }
   if (status === 'awaiting') {
@@ -577,6 +608,10 @@ function handleRoiStudy(m: Record<string, unknown>): void {
       magMode: toRoiMagMode(pick(m, 'magMode', 'mag_mode')),
       magModes: toRoiMagModes(pick(m, 'magModes', 'mag_modes')),
       magRestores: toRoiMagRestores(pick(m, 'magRestores', 'mag_restores')),
+      mapRegion: toRoiRegion(pick(m, 'mapRegion', 'map_region')),
+      driftRegion: toRoiRegion(pick(m, 'driftRegion', 'drift_region')),
+      frames: toRoiFrames(m.frames),
+      centreMode,
     });
     return;
   }
@@ -601,6 +636,10 @@ function handleRoiStudy(m: Record<string, unknown>): void {
       i: index,
       n: total,
       mag: numberOr(m.mag, null),
+      mapRegion: toRoiRegion(pick(m, 'mapRegion', 'map_region')),
+      driftRegion: toRoiRegion(pick(m, 'driftRegion', 'drift_region')),
+      frames: toRoiFrames(m.frames),
+      centreMode,
     });
     return;
   }
@@ -653,12 +692,18 @@ function handleRoiStudy(m: Record<string, unknown>): void {
     applyRoiStudy({ kind: 'restoring', study, pass, i: index, n: total });
     return;
   }
-  if (status === 'mapping') {
-    applyRoiStudy({ kind: 'mapping', study, pass, i: index, n: total, runId });
-    return;
-  }
-  if (status === 'mapped') {
-    applyRoiStudy({ kind: 'mapped', study, pass, i: index, n: total, runId });
+  if (status === 'mapping' || status === 'mapped') {
+    applyRoiStudy({
+      kind: status,
+      study,
+      pass,
+      i: index,
+      n: total,
+      runId,
+      mapRegion: toRoiRegion(pick(m, 'mapRegion', 'map_region')),
+      driftRegion: toRoiRegion(pick(m, 'driftRegion', 'drift_region')),
+      frames: toRoiFrames(m.frames),
+    });
     return;
   }
   if (status === 'aborted') {
@@ -798,6 +843,51 @@ function handleScan(m: Record<string, unknown>): void {
   );
 }
 
+function toPair(value: unknown): [number, number] | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const a = numberOr(value[0], null);
+  const b = numberOr(value[1], null);
+  if (a === null || b === null) return null;
+  return [a, b];
+}
+
+export function toCalSummary(value: unknown): CalSummary | null {
+  if (!value || typeof value !== 'object') return null;
+  const m = value as Record<string, unknown>;
+  const at = numberOr(m.at, null);
+  const step = numberOr(m.step, null);
+  const x = toPair(pick(m, 'xResponseM', 'x_response_m'));
+  const y = toPair(pick(m, 'yResponseM', 'y_response_m'));
+  const rows = m.matrix;
+  if (at === null || step === null || x === null || y === null) return null;
+  if (!Array.isArray(rows) || rows.length !== 2) return null;
+  const r0 = toPair(rows[0]);
+  const r1 = toPair(rows[1]);
+  if (r0 === null || r1 === null) return null;
+  return { at, step, xResponseM: x, yResponseM: y, matrix: [r0, r1] };
+}
+
+function toCalibrationStage(value: unknown): CalibrationStage | undefined {
+  return value === 'beam' || value === 'stage' ? value : undefined;
+}
+
+function handleCalibration(m: Record<string, unknown>): void {
+  const status = m.status;
+  if (status === 'running' || status === 'done' || status === 'error') {
+    const stage = toCalibrationStage(m.stage);
+    const reason = typeof m.reason === 'string' && m.reason ? m.reason : undefined;
+    setCalibrationRun({
+      status,
+      ...(stage ? { stage } : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }
+  const matrix = pick(m, 'stageMatrix', 'stage_matrix');
+  if (m.beam !== undefined || matrix !== undefined) {
+    setCalibration({ beam: toCalSummary(m.beam), stage: toCalSummary(matrix) });
+  }
+}
+
 function toBusy(value: unknown): Busy | null {
   if (!value || typeof value !== 'object') return null;
   const m = value as Record<string, unknown>;
@@ -867,6 +957,10 @@ function handleWorkflowState(tag: string, m: Record<string, unknown>): boolean {
   }
   if (tag === 'scan') {
     handleScan(m);
+    return true;
+  }
+  if (tag === 'calibration') {
+    handleCalibration(m);
     return true;
   }
   return false;

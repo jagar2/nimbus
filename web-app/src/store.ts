@@ -116,6 +116,16 @@ export interface CommandRow {
   clientRef?: string;
 }
 
+export const COMMAND_KIND_LABELS: Record<string, string> = {
+  calibrate_targeting: 'calibrate targeting',
+  move_view_by: 'move view',
+  shift_view_by: 'shift view',
+};
+
+export function commandKindLabel(kind: string): string {
+  return COMMAND_KIND_LABELS[kind] ?? kind;
+}
+
 export interface Dose {
   autoStopInSec: number | null;
   beamOn: boolean;
@@ -179,6 +189,29 @@ export interface DiskStatus {
   totalBytes: number;
 }
 
+export type CalibrationStage = 'beam' | 'stage';
+
+export interface CalSummary {
+  at: number;
+  step: number;
+  xResponseM: [number, number];
+  yResponseM: [number, number];
+  matrix: [[number, number], [number, number]];
+}
+
+export interface CalibrationState {
+  beam: CalSummary | null;
+  stage: CalSummary | null;
+}
+
+export interface CalibrationRun {
+  status: 'running' | 'done' | 'error';
+  stage?: CalibrationStage;
+  reason?: string;
+}
+
+export const NO_CALIBRATION: CalibrationState = { beam: null, stage: null };
+
 export interface AppState {
   /** browser <-> companion WebSocket */
   connection: 'connecting' | 'open' | 'closed';
@@ -196,6 +229,8 @@ export interface AppState {
   penMine: boolean;
   /** probed by the kernel; drives greying, never hiding */
   capabilities: Record<string, boolean>;
+  calibration: CalibrationState;
+  calibrationRun: CalibrationRun | null;
   dose: Dose;
   busy: Busy | null;
   /** a kernel relay is polling for commands */
@@ -286,6 +321,8 @@ const INITIAL: AppState = {
   pen: null,
   penMine: false,
   capabilities: {},
+  calibration: NO_CALIBRATION,
+  calibrationRun: null,
   dose: { autoStopInSec: null, beamOn: false },
   busy: null,
   kernelAttached: false,
@@ -447,6 +484,8 @@ export function setConnection(connection: AppState['connection']): void {
     penSyncPending: false,
     synced: false,
     capabilities: {},
+    calibration: NO_CALIBRATION,
+    calibrationRun: null,
     dose: { autoStopInSec: null, beamOn: false },
     busy: null,
     kernelAttached: false,
@@ -601,6 +640,14 @@ export function setSynced(synced: boolean): void {
 
 export function setCapabilities(capabilities: Record<string, boolean>): void {
   set({ capabilities });
+}
+
+export function setCalibration(calibration: CalibrationState): void {
+  set({ calibration });
+}
+
+export function setCalibrationRun(calibrationRun: CalibrationRun | null): void {
+  set({ calibrationRun });
 }
 
 export function setDose(dose: Dose): void {

@@ -38,6 +38,7 @@ function paramText(params: Record<string, unknown>): string {
       return `${k.replace(/_m$/, '')}=${Math.round(v * 1e9)} nm`;
     }
     if (typeof v === 'number') return `${k}=${Math.round(v * 1000) / 1000}`;
+    if (v !== null && typeof v === 'object') return `${k}=${JSON.stringify(v)}`;
     return `${k}=${String(v)}`;
   });
   return parts.join(', ');
@@ -68,6 +69,14 @@ export interface RunFrameProps {
   itemsLabel: string;
   itemsAria: string;
   stageNote: string;
+  /**
+   * A live surface for the left column, in place of the stage note.
+   *
+   * Only the phases that ask the operator to draw on the image pass one — the
+   * rest of a run has nothing to point at, and a viewport that appears and
+   * disappears every phase would be worse than one that never appears at all.
+   */
+  stage?: ReactNode;
   count: string;
   right: ReactNode;
   abortTitle: string;
@@ -83,6 +92,7 @@ export default function RunFrame({
   itemsLabel,
   itemsAria,
   stageNote,
+  stage,
   count,
   right,
   abortTitle,
@@ -136,7 +146,7 @@ export default function RunFrame({
 
       <div className="run__cols">
         <div className="run__left">
-          <div className="run__stage">
+          <div className="run__stage" data-live={stage === undefined ? 'false' : 'true'}>
             <div className="run__stage-head">
               <span className="pill pill--neutral">
                 <span className="pill__dot pill__dot--live" />
@@ -145,9 +155,16 @@ export default function RunFrame({
               <span className="run__stage-phase">
                 {needsYou ? 'waiting for you' : running.phase}
               </span>
+              {stage !== undefined && <span className="run__stage-count mono">{count}</span>}
             </div>
-            <p className="run__stage-note">{stageNote}</p>
-            <div className="run__stage-count mono">{count}</div>
+            {stage === undefined ? (
+              <>
+                <p className="run__stage-note">{stageNote}</p>
+                <div className="run__stage-count mono">{count}</div>
+              </>
+            ) : (
+              <div className="run__stage-live">{stage}</div>
+            )}
           </div>
 
           <section className="run__log" aria-label="Workflow log">

@@ -13,11 +13,16 @@ import {
   DRIFT_BAND_TARGET_S,
   DRIFT_UNVALIDATED_NOTE,
   MAP_AIMING_NOTE,
+  BOX_LEGEND,
   MAP_DWELL_MAX_S,
   MAP_DWELL_MIN_S,
+  ROI_FRAMES_MAX,
+  ROI_FRAMES_MIN,
   SCAN_MAX,
   SCAN_MIN,
   canMapNow,
+  clearMapDriftRoi,
+  clearRoi,
   driftBands,
   driftGateReason,
   driftOverheadSeconds,
@@ -25,10 +30,14 @@ import {
   energyKeV,
   formatMapBand,
   formatSeconds,
+  mapBoxWarning,
   mapGateReason,
   mapSecondsCorrected,
   roiSize,
+  setDriftCompensation,
   setDriftCorrect,
+  setFrames,
+  setMapBoxMode,
   setMapDwellS,
   setMode,
   setScanH,
@@ -42,15 +51,25 @@ import {
 import { PlayIcon } from '../icons';
 import { store, useAppState } from '../store';
 import { STALE_AFTER_S, useFrameAge } from '../viewport/staleness';
+import { FRAMES_LADDER, ladderMove } from '../workflows/roi/estimate';
 import './acquire.css';
 
 const MAP_SIDES = [4, 8, 16, 32, 64, 128, 256];
 const MAP_DWELLS_S = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60];
 
-const FRAMES = 1;
+const IMAGE_FRAMES_FIXED =
+  'the companion takes one frame per acquire_frame — a repeat count is not on the wire yet';
 
-const FRAMES_FIXED =
-  'the companion takes one frame per command — a repeat count is not on the wire yet';
+const DRAW_TITLE = {
+  map: 'Drag a rectangle on the image — the EDS map grid is collected over that box',
+  drift:
+    'Drag a small rectangle on a high-contrast feature near, but not overlapping, the map area — it is re-scanned between frames and cross-correlated',
+};
+
+const DRIFT_COMPENSATION_NOTE =
+  'Velox’s method: the map is acquired as N frames and each is cross-correlated onto the first before they are summed. With a drift reference drawn that box is what gets re-scanned and correlated; with none, the frames themselves are the reference.';
+const DRIFT_EXCLUSIVE =
+  'The two corrections are mutually exclusive — the row-band method corrects inside one long map, the Velox method re-takes the map as frames and aligns them. Turning one on turns the other off.';
 
 const PEN_FLASH = 'You need the pen first — ask for it in the title bar.';
 
@@ -284,7 +303,12 @@ export default function AcquirePanel() {
   const armed = isMap || isImage ? null : (eds.mode as Exclude<EdsMode, 'off' | 'map'>);
   const scanW = eds.scanW;
   const scanH = eds.scanH;
-  const roi = eds.drawing ?? eds.roi;
+  const drawingMap = eds.mapBox === 'map' ? eds.drawing : null;
+  const drawingDrift = eds.mapBox === 'drift' ? eds.drawing : null;
+  const roi = drawingMap ?? eds.roi;
+  const driftRoi = drawingDrift ?? eds.mapDriftRoi;
+  const boxWarning = mapBoxWarning(roi, driftRoi);
+  const frames = eds.frames;
   const running = eds.mapPending || eds.mapRun !== null;
 
   // The 10 Hz age clock, not state.staleness: the store's sampled ladder is
@@ -314,9 +338,9 @@ export default function AcquirePanel() {
   const bands = publishedBands ?? driftBands(scanW, scanH, eds.mapDwellS);
   const bandLine = mapRun !== null ? formatMapBand(mapRun) : null;
 
-  const estimateS = isMap
-    ? mapSecondsCorrected(scanW, scanH, eds.mapDwellS, driftOn, bands) * FRAMES
-    : scanSeconds(acquisition) * FRAMES;
+  const perFrameS = mapSecondsCorrected(scanW, scanH, eds.mapDwellS, driftOn, bands);
+  const estimateS = isMap ? perFrameS * frames : scanSeconds(acquisition);
+  const compensationOn = eds.driftCompensation && !driftOn;
 
   const cta = isMap ? 'Start EDS map' : 'Acquire image';
 
@@ -391,6 +415,85 @@ export default function AcquirePanel() {
         {armed !== null && <p className="acq-note acq-seg__armed">{ARMED_NOTE[armed]}</p>}
       </div>
 
+      {isMap && (
+        <div className="acq-boxes">
+          {/* Same pair as the multi-ROI handoff card, same swatches, same
+              legend: one rectangle is the grid that gets collected, the other
+              is the feature the frames are aligned on. */}
+          <div className="box-pair" role="group" aria-label="Draw a box on the image">
+            <div className="box-col" data-box="map">
+              <button
+                type="button"
+                className="box-draw"
+                aria-pressed={eds.mapBox === 'map'}
+                disabled={running}
+                title={DRAW_TITLE.map}
+                onClick={() => setMapBoxMode('map')}
+              >
+                <span className="box-swatch" data-box="map" />
+                Draw map area
+              </button>
+              <span className="box-col__value mono">
+                {roi === null
+                  ? 'no area drawn'
+                  : areaText(roi, state.frame?.meta.pixelSizeM ?? null)}
+              </span>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                aria-disabled={eds.roi === null || running}
+                title="Drop the map box"
+                onClick={() => {
+                  if (eds.roi === null || running) return;
+                  clearRoi();
+                }}
+              >
+                Clear
+              </button>
+            </div>
+
+            <div className="box-col" data-box="drift">
+              <button
+                type="button"
+                className="box-draw"
+                aria-pressed={eds.mapBox === 'drift'}
+                disabled={running}
+                title={DRAW_TITLE.drift}
+                onClick={() => setMapBoxMode('drift')}
+              >
+                <span className="box-swatch" data-box="drift" />
+                Draw drift reference
+              </button>
+              <span className="box-col__value mono">
+                {driftRoi === null
+                  ? 'none drawn — the frames themselves are the reference'
+                  : areaText(driftRoi, state.frame?.meta.pixelSizeM ?? null)}
+              </span>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                aria-disabled={eds.mapDriftRoi === null || running}
+                title="Drop the drift reference box"
+                onClick={() => {
+                  if (eds.mapDriftRoi === null || running) return;
+                  clearMapDriftRoi();
+                }}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <p className="box-legend">{BOX_LEGEND}</p>
+
+          {boxWarning !== null && (
+            <p className="acq-note acq-note--warn" role="status">
+              {boxWarning}
+            </p>
+          )}
+        </div>
+      )}
+
       <div className="acq-rows">
         {isMap && (
           <Row
@@ -458,13 +561,43 @@ export default function AcquirePanel() {
             </p>
           </>
         )}
-        <Row
-          id="acq-frames"
-          label="Frames"
-          value={String(FRAMES)}
-          title={FRAMES_FIXED}
-          disabled
-        />
+        {isMap ? (
+          <>
+            <SwitchRow
+              id="acq-compensation"
+              label="Drift compensation"
+              checked={compensationOn}
+              disabled={false}
+              title={DRIFT_COMPENSATION_NOTE}
+              onChange={setDriftCompensation}
+            />
+            <p className="acq-note">
+              {compensationOn && frames === 1
+                ? `${DRIFT_EXCLUSIVE} At one frame there is nothing to correlate — raise the frame count below for this to do anything.`
+                : DRIFT_EXCLUSIVE}
+            </p>
+            <Row
+              id="acq-frames"
+              label="Frames"
+              value={frames === 1 ? '1 frame' : `${frames} frames`}
+              title={`${ROI_FRAMES_MIN}–${ROI_FRAMES_MAX} whole passes over the map area, summed. Time and dose are both multiplied by the count.`}
+              decLabel="One frame fewer"
+              incLabel="One frame more"
+              decDisabled={frames <= ROI_FRAMES_MIN}
+              incDisabled={frames >= ROI_FRAMES_MAX}
+              onDec={() => setFrames(ladderMove(FRAMES_LADDER, edsState().frames, -1))}
+              onInc={() => setFrames(ladderMove(FRAMES_LADDER, edsState().frames, 1))}
+            />
+          </>
+        ) : (
+          <Row
+            id="acq-frames"
+            label="Frames"
+            value="1"
+            title={IMAGE_FRAMES_FIXED}
+            disabled
+          />
+        )}
         <p className="acq-note">
           {isMap
             ? 'Scan size on the left is the image the area is drawn on; the map has its own grid.'
@@ -475,13 +608,11 @@ export default function AcquirePanel() {
       <div className="card--inset acq-estimate">
         <div className="acq-estimate__line">
           <span className="acq-estimate__label">
-            {isMap ? 'Area on the image' : 'Frame'}
+            {isMap ? 'Map grid' : 'Frame'}
           </span>
           <span className="mono">
             {isMap
-              ? roi
-                ? areaText(roi, state.frame?.meta.pixelSizeM ?? null)
-                : 'no area drawn'
+              ? `${scanW} × ${scanH} px${frames === 1 ? '' : ` × ${frames} frames`}`
               : `${acquisition.size} × ${acquisition.size} px`}
           </span>
         </div>
@@ -501,7 +632,7 @@ export default function AcquirePanel() {
                 driftOn
                   ? `, plus an estimated ${formatSeconds(driftOverheadSeconds(bands))} of realigning between ${bands} band${bands === 1 ? '' : 's'}`
                   : ''
-              }.`
+              }${frames === 1 ? '' : ` — ${formatSeconds(perFrameS)} a frame, ${frames}× over`}.`
             : `${acquisition.size * acquisition.size} pixels at ${formatDwell(acquisition.dwellUs)} µs each, flyback not counted.`}
         </p>
       </div>

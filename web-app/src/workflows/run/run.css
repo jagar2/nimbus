@@ -75,6 +75,7 @@
 
 .run__left {
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: var(--space-2xl);
@@ -100,6 +101,36 @@
 
 .run[data-needs-you='true'] .run__stage {
   border-color: var(--amber-line-2);
+}
+
+/* The phases that ask for a rectangle put the live viewport in the left column
+   instead of the stage note: the boxes are drawn on the frame, and a page that
+   describes the frame in prose while the frame lives on another tab is the
+   reason the two rectangles were being confused in the first place. */
+.run__stage[data-live='true'] {
+  flex: 1;
+  min-height: 0;
+  padding: var(--space-lg);
+}
+
+.run__stage[data-live='true'] .run__stage-head {
+  justify-content: space-between;
+}
+
+.run__stage-live {
+  flex: 1;
+  min-height: 260px;
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+  background: var(--viewport);
+}
+
+/* The log gives up the slack the viewport needs; it keeps its own scroll. */
+.run__stage[data-live='true'] ~ .run__log {
+  flex: 0 1 auto;
+  max-height: 220px;
 }
 
 .run__stage-head {
@@ -442,6 +473,119 @@
   color: var(--text);
 }
 
+.handoff__box {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.handoff__box-name {
+  flex: none;
+  width: 44px;
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-bold);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-8);
+}
+
+.handoff__box-value {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+/* ------------------------------------------------------- the two EDS boxes */
+
+/* Shared by the multi-ROI handoff card and the LIVE tab's acquire panel: the
+   two rectangles are the same two rectangles on both pages, so the swatch,
+   the button and the legend under them are one set of rules, not two. */
+
+.box-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm);
+}
+
+.box-col {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.box-col__value {
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.box-draw {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: var(--h-32);
+  padding: var(--space-xs) var(--space-md);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--input);
+  font-family: inherit;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.box-draw:hover:not(:disabled) {
+  background: var(--surface-hover-2);
+  color: var(--text);
+}
+
+.box-draw:disabled {
+  color: var(--text-disabled);
+  cursor: default;
+}
+
+.box-col[data-box='map'] .box-draw[aria-pressed='true'] {
+  border-color: var(--marker);
+  color: var(--marker-text);
+  background: var(--surface-selected);
+}
+
+.box-col[data-box='drift'] .box-draw[aria-pressed='true'] {
+  border-color: var(--amber-line-2);
+  color: var(--amber-text);
+  background: var(--amber-hover);
+}
+
+.box-swatch {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 auto;
+  border-radius: var(--radius-xs);
+}
+
+.box-swatch[data-box='map'] {
+  background: var(--marker);
+  border: 1px solid var(--marker);
+}
+
+.box-swatch[data-box='drift'] {
+  background: transparent;
+  border: 1px dashed var(--amber);
+}
+
+.box-legend {
+  margin: 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-tight);
+  color: var(--text-8);
+}
+
 .handoff__secondary {
   display: flex;
   gap: var(--space-sm);
@@ -477,6 +621,21 @@
 
 @media (max-width: 1180px) {
   .run__cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Stacked: the viewport keeps a usable square instead of collapsing to the
+     slack left over in a single scrolling column. */
+  .run__stage[data-live='true'] {
+    flex: none;
+  }
+
+  .run__stage-live {
+    height: 60vh;
+    min-height: 320px;
+  }
+
+  .box-pair {
     grid-template-columns: minmax(0, 1fr);
   }
 }

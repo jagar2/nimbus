@@ -91,7 +91,10 @@ export interface Shortcut {
 
 /** Single source of truth for the bindings and for the overlay that lists them. */
 export const SHORTCUTS: Shortcut[] = [
-  { keys: 'W A S D', what: 'nudge the stage by one step (stage coordinates)' },
+  {
+    keys: 'W A S D',
+    what: 'nudge the stage by one step (screen directions once targeting is calibrated)',
+  },
   { keys: '⇧ + arrows', what: 'nudge the beam shift — fine, no backlash' },
   { keys: 'Q  E', what: 'defocus one step under / over' },
   { keys: '[  ]', what: 'coarser / finer step preset' },

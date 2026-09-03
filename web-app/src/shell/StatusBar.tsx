@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useAppSelector, type AppState, type CommandRow, type DiskStatus } from '../store';
+import {
+  commandKindLabel,
+  useAppSelector,
+  type AppState,
+  type CommandRow,
+  type DiskStatus,
+} from '../store';
 import AuditDrawer from '../rail/AuditDrawer';
 
 type Tone = 'fresh' | 'aging' | 'stale';
@@ -47,7 +53,7 @@ function outcome(row: CommandRow): string {
 
 function lastEventText(row: CommandRow | null): string {
   if (!row) return 'nothing has been commanded this session';
-  return `${row.actor.holder} · ${row.kind} — ${outcome(row)}`;
+  return `${row.actor.holder} · ${commandKindLabel(row.kind)} — ${outcome(row)}`;
 }
 
 const BYTE_UNITS = ['B', 'kB', 'MB', 'GB', 'TB', 'PB'];

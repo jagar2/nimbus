@@ -729,12 +729,20 @@
   padding: 0 var(--space-2xl);
   background: var(--viewport-bar);
   border-bottom: 1px solid var(--border);
+  overflow: hidden;
 }
 
 .rv-stage__meta {
   margin-left: auto;
   font-size: var(--fs-mono-sm);
   color: var(--text-5);
+  white-space: nowrap;
+}
+
+.rv-stage__zoom {
+  font-size: var(--fs-mono-sm);
+  color: var(--text-6);
+  white-space: nowrap;
 }
 
 .rv-stage__canvas {
@@ -745,13 +753,95 @@
   align-items: center;
   justify-content: center;
   padding: var(--space-2xl);
+  overflow: hidden;
+  touch-action: none;
+  container-type: size;
+}
+
+.rv-stage__canvas[data-zoomed='true'] {
+  cursor: grab;
+}
+
+.rv-stage__canvas[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.rv-view {
+  position: relative;
+  height: 100%;
+  max-width: 100%;
+  aspect-ratio: var(--rv-aspect, 1);
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+}
+
+@supports (width: 1cqw) {
+  .rv-view {
+    width: min(100cqw, 100cqh * var(--rv-aspect, 1));
+    height: min(100cqh, 100cqw / var(--rv-aspect, 1));
+    max-width: none;
+    aspect-ratio: auto;
+  }
+}
+
+.rv-view__pan {
+  position: absolute;
+  inset: 0;
+  will-change: transform;
 }
 
 .rv-canvas {
-  max-width: 100%;
-  max-height: 100%;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.rv-canvas[data-pixelated='true'] {
   image-rendering: pixelated;
+}
+
+.rv-probe {
+  position: absolute;
+  right: var(--space-2xl);
+  top: var(--space-2xl);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3xs);
+  min-width: 178px;
+  padding: var(--space-sm) var(--space-md);
   border-radius: var(--radius-sm);
+  background: var(--scrim-pill);
+  border: 1px solid var(--hairline-light-2);
+  font-size: var(--fs-mono-sm);
+  color: var(--on-image);
+  pointer-events: none;
+}
+
+.rv-probe__row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.rv-probe__dot {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: var(--radius-xs);
+}
+
+.rv-probe__label {
+  color: var(--on-image-muted);
+}
+
+.rv-probe__value {
+  margin-left: auto;
+}
+
+.rv-probe__note {
+  margin-top: var(--space-3xs);
+  font-size: var(--fs-micro);
+  color: var(--on-image-muted);
 }
 
 .rv-stage__empty,

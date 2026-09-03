@@ -1,11 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { ArrowLeftIcon } from '../../icons';
 import { PeriodicTable } from '../shared/PeriodicTable';
-import { MAX_NET_ELEMENTS, fetchMap, fetchNetMap, isDataRootAbsent, outcomeReason } from './client';
+import {
+  MAX_NET_ELEMENTS,
+  fetchMap,
+  fetchNetMap,
+  isDataRootAbsent,
+  mapHaadfUrl,
+  outcomeReason,
+} from './client';
 import { formatCount, formatKeV, formatLength, shapeLabel } from './format';
 import { assignHues, cssRgb, type Rgb } from './hues';
 import { NetCache } from './netCache';
-import { paintMix, paintSpectrum, paintThumb, paintTotal, type MixLayer, type SpectrumBand } from './paint';
+import {
+  mapExtent,
+  paintMapScaled,
+  paintSpectrum,
+  paintThumb,
+  type MapScale,
+  type MixLayer,
+  type SpectrumBand,
+} from './paint';
 import type { EventRecord, MapPayload, NetElement, NetModel } from './types';
 
 export interface MapViewProps {
@@ -18,6 +41,24 @@ export interface MapViewProps {
 }
 
 type Mode = 'mix' | 'total';
+
+interface View {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+interface Probe {
+  row: number;
+  col: number;
+  fx: number;
+  fy: number;
+}
+
+const FIT: View = { zoom: 1, panX: 0, panY: 0 };
+const ZOOM_MIN = 1;
+const ZOOM_MAX = 16;
+const PIXELATED_ABOVE = 4;
 
 const QUANT_NOT_YET =
   'Weight and atomic percent need a Cliff–Lorimer quantification that NIMBUS does not have yet: a k-factor set, an absorption correction and a detector solid angle. The columns are drawn here and left empty rather than filled with a number nobody should act on.';
@@ -49,11 +90,22 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
   const [netBusy, setNetBusy] = useState(false);
   const [capped, setCapped] = useState(false);
   const [mode, setMode] = useState<Mode>('mix');
+  const [scale, setScale] = useState<MapScale>('smooth');
+  const [view, setView] = useState<View>(FIT);
+  const [dragging, setDragging] = useState(false);
+  const [probe, setProbe] = useState<Probe | null>(null);
+  const [haadf, setHaadf] = useState<ImageBitmap | null>(null);
+  const [haadfError, setHaadfError] = useState<string | null>(null);
 
   const cache = useRef(new NetCache());
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const spectrumRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const viewRef = useRef(view);
+  viewRef.current = view;
 
   useEffect(() => {
     stageRef.current?.focus();
@@ -145,11 +197,144 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
   }, [selected, nets, hues]);
 
   useEffect(() => {
+    if (map === null || map.haadf === null) {
+      setHaadf(null);
+      return;
+    }
+    const controller = new AbortController();
+    let live = true;
+    let opened: ImageBitmap | null = null;
+    void (async () => {
+      try {
+        const response = await fetch(mapHaadfUrl(runId, event), {
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          setHaadfError(
+            `the companion holds a survey frame for this map but would not serve it (${response.status})`,
+          );
+          return;
+        }
+        const bitmap = await createImageBitmap(await response.blob());
+        if (!live) {
+          bitmap.close();
+          return;
+        }
+        opened = bitmap;
+        setHaadfError(null);
+        setHaadf(bitmap);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setHaadfError(
+          `the survey frame under this map could not be decoded: ${String(error)}`,
+        );
+      }
+    })();
+    return () => {
+      live = false;
+      controller.abort();
+      opened?.close();
+      setHaadf(null);
+    };
+  }, [runId, event, map]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (canvas === null || map === null) return;
-    if (mode === 'total') paintTotal(canvas, map.total_counts);
-    else paintMix(canvas, map.shape, layers, map.total_counts, layers.length === 0 ? 1 : 0.16);
-  }, [map, layers, mode]);
+    paintMapScaled(canvas, {
+      shape: map.shape,
+      layers,
+      base: map.total_counts,
+      baseWeight: layers.length === 0 ? 1 : 0.16,
+      total: mode === 'total',
+      scale,
+      haadf,
+    });
+  }, [map, layers, mode, scale, haadf]);
+
+  const grid = useMemo<[number, number]>(() => {
+    if (map === null) return [0, 0];
+    return [map.shape[0] ?? 0, map.shape[1] ?? 0];
+  }, [map]);
+
+  const hasMap = map !== null;
+
+  useEffect(() => {
+    const el = frameRef.current;
+    if (el === null || !hasMap) return;
+    const onWheel = (wheel: WheelEvent) => {
+      wheel.preventDefault();
+      const box = boxRef.current;
+      if (box === null) return;
+      const rect = box.getBoundingClientRect();
+      const mx = wheel.clientX - (rect.left + rect.width / 2);
+      const my = wheel.clientY - (rect.top + rect.height / 2);
+      const current = viewRef.current;
+      const factor = Math.exp(-wheel.deltaY * 0.0015);
+      const zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, current.zoom * factor));
+      if (zoom === current.zoom) return;
+      const ratio = zoom / current.zoom;
+      setView({
+        zoom,
+        panX: mx - (mx - current.panX) * ratio,
+        panY: my - (my - current.panY) * ratio,
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [hasMap]);
+
+  const toGrid = useCallback(
+    (clientX: number, clientY: number): Probe | null => {
+      const box = boxRef.current;
+      const [rows, cols] = grid;
+      if (box === null || rows <= 0 || cols <= 0) return null;
+      const rect = box.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const v = viewRef.current;
+      const mx = clientX - (rect.left + rect.width / 2);
+      const my = clientY - (rect.top + rect.height / 2);
+      const ux = (mx - v.panX) / v.zoom + rect.width / 2;
+      const uy = (my - v.panY) / v.zoom + rect.height / 2;
+      const fx = ux / rect.width;
+      const fy = uy / rect.height;
+      const col = Math.floor(fx * cols);
+      const row = Math.floor(fy * rows);
+      if (col < 0 || row < 0 || col >= cols || row >= rows) return null;
+      return { row, col, fx, fy };
+    },
+    [grid],
+  );
+
+  const onPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (viewRef.current.zoom <= 1) return;
+    const current = viewRef.current;
+    dragRef.current = { x: e.clientX, y: e.clientY, panX: current.panX, panY: current.panY };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+  }, []);
+
+  const onPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      setProbe(toGrid(e.clientX, e.clientY));
+      const start = dragRef.current;
+      if (start === null) return;
+      setView((v) => ({
+        ...v,
+        panX: start.panX + (e.clientX - start.x),
+        panY: start.panY + (e.clientY - start.y),
+      }));
+    },
+    [toGrid],
+  );
+
+  const endDrag = useCallback(() => {
+    if (dragRef.current === null) return;
+    dragRef.current = null;
+    setDragging(false);
+  }, []);
+
+  const fit = useCallback(() => setView(FIT), []);
 
   const bands = useMemo<SpectrumBand[]>(() => {
     const out: SpectrumBand[] = [];
@@ -192,6 +377,25 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
   const mapEvents = events.filter((e) => e.spectrum_image !== undefined);
   const eventName = events.find((e) => e.index === event)?.name ?? `event ${event}`;
 
+  const cols = grid[1];
+  const overHaadf = haadf !== null && mode === 'mix';
+  const [natHeight, natWidth] =
+    map === null
+      ? [0, 0]
+      : overHaadf && haadf !== null
+        ? [haadf.height, haadf.width]
+        : mapExtent(map.shape);
+  const aspect = natHeight > 0 ? natWidth / natHeight : 1;
+  const zoomed = view.zoom > 1 || view.panX !== 0 || view.panY !== 0;
+  const zoomText =
+    view.zoom === 1
+      ? '1.0× · scroll to zoom'
+      : `${view.zoom.toFixed(1)}× · ${overHaadf ? `${natWidth} × ${natHeight} HAADF` : `${shapeLabel(map?.shape)} grid`}`;
+  const probeIndex = probe === null ? -1 : probe.row * cols + probe.col;
+  const probeStep = (overHaadf ? map?.haadf?.pixel_size_m : map?.pixel_size_m) ?? null;
+  const probeCols = overHaadf ? natWidth : cols;
+  const probeRows = overHaadf ? natHeight : grid[0];
+
   const mixed = layers.map((l) => l.element).join(', ');
   const canvasLabel =
     map === null
@@ -199,8 +403,10 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
       : mode === 'total'
         ? `Total EDS counts for ${eventName} in run ${runId}, ${shapeLabel(map.shape)} pixels, greyscale`
         : layers.length === 0
-          ? `Total EDS counts for ${eventName} in run ${runId}, ${shapeLabel(map.shape)} pixels — no element is mixed in`
-          : `Net-count colour mix for ${eventName} in run ${runId}, ${shapeLabel(map.shape)} pixels, showing ${mixed}`;
+          ? overHaadf
+            ? `Companion HAADF for ${eventName} in run ${runId} — no element is mixed in`
+            : `Total EDS counts for ${eventName} in run ${runId}, ${shapeLabel(map.shape)} pixels — no element is mixed in`
+          : `Net-count colour mix for ${eventName} in run ${runId}, a ${shapeLabel(map.shape)} grid over ${overHaadf ? 'the companion HAADF' : 'the total-counts image'}, showing ${mixed}`;
 
   const announcement =
     mapError !== null
@@ -209,13 +415,15 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
         ? 'Reading the map'
         : netError !== null
           ? `Net counts could not be read: ${netError}`
-          : capped
-            ? `${MAX_NET_ELEMENTS} elements is the most one request serves. Drop one before adding another.`
-            : netBusy
-              ? 'Reading net counts'
-              : layers.length === 0
-                ? 'No element is mixed in. Showing total counts.'
-                : `Showing ${layers.length} element${layers.length === 1 ? '' : 's'}: ${mixed}`;
+          : haadfError !== null
+            ? haadfError
+            : capped
+              ? `${MAX_NET_ELEMENTS} elements is the most one request serves. Drop one before adding another.`
+              : netBusy
+                ? 'Reading net counts'
+                : layers.length === 0
+                  ? `No element is mixed in. Showing ${overHaadf ? 'the survey frame' : 'total counts'}.`
+                  : `Showing ${layers.length} element${layers.length === 1 ? '' : 's'}: ${mixed}`;
 
   return (
     <div className="rv-map">
@@ -270,6 +478,36 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
               Total counts
             </button>
           </div>
+          <div className="seg seg--sm" role="group" aria-label="Map detail">
+            <button
+              type="button"
+              className="seg__item"
+              aria-pressed={scale === 'smooth'}
+              onClick={() => setScale('smooth')}
+              title="Bilinear interpolation between grid points"
+            >
+              Smooth
+            </button>
+            <button
+              type="button"
+              className="seg__item"
+              aria-pressed={scale === 'blocky'}
+              onClick={() => setScale('blocky')}
+              title="One square per acquired grid point — the honest view of the grid"
+            >
+              Blocky
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn btn--quiet btn--sm"
+            onClick={fit}
+            disabled={!zoomed}
+            aria-label="Fit the map to the panel"
+          >
+            Fit
+          </button>
+          <span className="rv-stage__zoom mono">{zoomText}</span>
           <span className="rv-stage__meta mono">
             {map === null
               ? '—'
@@ -277,7 +515,19 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
           </span>
         </div>
 
-        <div className="rv-stage__canvas">
+        <div
+          className="rv-stage__canvas"
+          ref={frameRef}
+          data-zoomed={zoomed}
+          data-dragging={dragging}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
+          onPointerLeave={() => setProbe(null)}
+          onDoubleClick={fit}
+        >
           {map === null ? (
             <p className="rv-stage__empty">
               {mapError === null
@@ -288,7 +538,63 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
             </p>
           ) : (
             <>
-              <canvas className="rv-canvas" ref={canvasRef} role="img" aria-label={canvasLabel} />
+              <div
+                className="rv-view"
+                ref={boxRef}
+                style={{ '--rv-aspect': String(aspect) } as CSSProperties}
+              >
+                <div
+                  className="rv-view__pan"
+                  style={{
+                    transform: `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`,
+                  }}
+                >
+                  <canvas
+                    className="rv-canvas"
+                    ref={canvasRef}
+                    data-pixelated={scale === 'blocky' || view.zoom > PIXELATED_ABOVE}
+                    role="img"
+                    aria-label={canvasLabel}
+                  />
+                </div>
+              </div>
+              {probe !== null && (
+                <div className="rv-probe mono">
+                  <div className="rv-probe__row">
+                    <span className="rv-probe__label">grid</span>
+                    <span className="rv-probe__value">{`row ${probe.row} · col ${probe.col}`}</span>
+                  </div>
+                  {probeStep !== null && (
+                    <div className="rv-probe__row">
+                      <span className="rv-probe__label">
+                        {overHaadf ? 'from corner · HAADF' : 'from corner'}
+                      </span>
+                      <span className="rv-probe__value">
+                        {`x ${formatLength(Math.floor(probe.fx * probeCols) * probeStep)} · ` +
+                          `y ${formatLength(Math.floor(probe.fy * probeRows) * probeStep)}`}
+                      </span>
+                    </div>
+                  )}
+                  <div className="rv-probe__row">
+                    <span className="rv-probe__label">total</span>
+                    <span className="rv-probe__value">
+                      {formatCount(map.total_counts.data[probeIndex])}
+                    </span>
+                  </div>
+                  {layers.map((layer) => (
+                    <div className="rv-probe__row" key={layer.element}>
+                      <span
+                        className="rv-probe__dot"
+                        style={{ background: cssRgb(layer.rgb) }}
+                        aria-hidden="true"
+                      />
+                      <span className="rv-probe__label">{layer.element}</span>
+                      <span className="rv-probe__value">{formatCount(layer.data[probeIndex])}</span>
+                    </div>
+                  ))}
+                  <span className="rv-probe__note">net counts, not quantification</span>
+                </div>
+              )}
               {mode === 'mix' && layers.length > 0 && (
                 <div className="rv-legend">
                   {layers.map((layer) => (
@@ -302,10 +608,16 @@ function MapBody({ runId, runLabel, event, events, onBack, onOpenEvent }: MapVie
                   ))}
                 </div>
               )}
-              {mode === 'mix' && layers.length === 0 && (
+              {mode === 'mix' && haadfError !== null && (
                 <p className="rv-stage__hint">
-                  No element is mixed in yet, so this is the total-counts image. Pick elements on the
-                  right to lay net-count maps over it.
+                  {`${haadfError}. The total-counts grid is standing in for it.`}
+                </p>
+              )}
+              {mode === 'mix' && haadfError === null && layers.length === 0 && (
+                <p className="rv-stage__hint">
+                  {overHaadf
+                    ? 'No element is mixed in yet, so this is the survey frame the map was acquired over. Pick elements on the right to lay net-count maps over it.'
+                    : 'No element is mixed in yet, so this is the total-counts image. Pick elements on the right to lay net-count maps over it.'}
                 </p>
               )}
             </>

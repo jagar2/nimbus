@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useAppState, type CommandRow } from '../store';
+import { commandKindLabel, useAppState, type CommandRow } from '../store';
 import { CloseIcon } from '../icons';
 import { trapTab } from '../shell/focusTrap';
 import './rail.css';
@@ -55,7 +55,7 @@ function formatParam(key: string, value: unknown): string {
 
 function signature(row: CommandRow): string {
   const parts = Object.entries(row.params).map(([k, v]) => formatParam(k, v));
-  return `${row.kind}(${parts.join(', ')})`;
+  return `${commandKindLabel(row.kind)}(${parts.join(', ')})`;
 }
 
 function outcomeText(row: CommandRow): string {

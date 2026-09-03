@@ -2,10 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { useAppState } from '../store';
 import {
   BEAM_STEP_M,
+  CALIBRATE_TO_DRIVE_IN_SCREEN,
   CUSTOM_MAX_NM,
   CUSTOM_MIN_NM,
   PRESETS,
   PRESET_LABELS,
+  SCREEN_AXES_MODE,
+  STAGE_AXES_MODE,
+  STAGE_AXES_NOTE,
+  beamCalibrated,
   currentCustomNm,
   currentSteps,
   formatStep,
@@ -19,9 +24,11 @@ import {
   setPreset,
   signedStep,
   splitStep,
+  stageCalibrated,
   stepsFor,
   useDrive,
 } from '../drive';
+import CalibrateTargetingPanel from './CalibrateTargeting';
 import {
   ArrowDownIcon,
   ArrowLeftIcon,
@@ -198,6 +205,12 @@ export default function DrivePanel() {
   const stage = state.stage;
   const empty = stage == null;
 
+  const stageScreen = stageCalibrated(state);
+  const beamScreen = beamCalibrated(state);
+  const stageStep = formatStep(steps.stage);
+  const padLabel = (screen: string, axis: string) =>
+    stageScreen ? `${screen}, ${stageStep}` : `${axis}, ${stageStep}`;
+
   return (
     <section className="tool" aria-label="Drive">
       <header className="tool__head">
@@ -221,35 +234,47 @@ export default function DrivePanel() {
             announces them as available to a screen reader. */}
         <div className={live ? 'gated' : 'gated is-locked'} title={tooltip} aria-disabled={!live}>
           <fieldset className="gate-set" disabled={!live}>
-            <div className="pad" role="group" aria-label="Stage nudge">
+            <div className="pad-head">
+              <span className="section-sublabel">STAGE</span>
+              <span className="pad-mode">{stageScreen ? SCREEN_AXES_MODE : STAGE_AXES_MODE}</span>
+            </div>
+
+            <div
+              className="pad"
+              role="group"
+              aria-label={stageScreen ? 'Move the view' : 'Stage nudge'}
+            >
               <span className="pad-blank" />
-              <PadButton label={`Stage +Y, ${formatStep(steps.stage)}`} onPress={() => nudgeStage(0, 1)}>
+              <PadButton label={padLabel('Move view up', 'Stage +Y')} onPress={() => nudgeStage(0, 1)}>
                 <ArrowUpIcon size={16} />
               </PadButton>
               <span className="pad-blank" />
 
-              <PadButton label={`Stage −X, ${formatStep(steps.stage)}`} onPress={() => nudgeStage(-1, 0)}>
+              <PadButton label={padLabel('Move view left', 'Stage −X')} onPress={() => nudgeStage(-1, 0)}>
                 <ArrowLeftIcon size={16} />
               </PadButton>
               <div className="pad-centre" aria-hidden="true">
                 <span className="pad-centre-value">{stageCentre.value}</span>
                 <span className="pad-centre-unit">{stageCentre.unit}</span>
               </div>
-              <PadButton label={`Stage +X, ${formatStep(steps.stage)}`} onPress={() => nudgeStage(1, 0)}>
+              <PadButton label={padLabel('Move view right', 'Stage +X')} onPress={() => nudgeStage(1, 0)}>
                 <ArrowRightIcon size={16} />
               </PadButton>
 
               <span className="pad-blank" />
-              <PadButton label={`Stage −Y, ${formatStep(steps.stage)}`} onPress={() => nudgeStage(0, -1)}>
+              <PadButton label={padLabel('Move view down', 'Stage −Y')} onPress={() => nudgeStage(0, -1)}>
                 <ArrowDownIcon size={16} />
               </PadButton>
               <span className="pad-blank" />
             </div>
 
             <p className="drive-hint">
-              <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> nudges the stage{' '}
-              {formatStep(steps.stage)} in stage coordinates
+              <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>{' '}
+              {stageScreen
+                ? `moves the view ${stageStep} in screen directions`
+                : `nudges the stage ${stageStep} ${STAGE_AXES_NOTE}`}
             </p>
+            {!stageScreen && <p className="drive-hint">{CALIBRATE_TO_DRIVE_IN_SCREEN}</p>}
 
             <div className="delta-grid">
               <span className="delta-label">Z</span>
@@ -299,24 +324,45 @@ export default function DrivePanel() {
             <div className="beam">
               <div className="beam-head">
                 <span className="section-sublabel">BEAM SHIFT</span>
+                <span className="pad-mode">{beamScreen ? SCREEN_AXES_MODE : STAGE_AXES_MODE}</span>
                 <span className="beam-step mono">{formatStep(BEAM_STEP_M)}</span>
               </div>
               <div className="beam-row">
-                <div className="pad pad--small" role="group" aria-label="Beam shift nudge">
+                <div
+                  className="pad pad--small"
+                  role="group"
+                  aria-label={beamScreen ? 'Shift the view' : 'Beam shift nudge'}
+                >
                   <span className="pad-blank" />
-                  <PadButton small label="Beam shift +Y" onPress={() => nudgeBeamShift(0, 1)}>
+                  <PadButton
+                    small
+                    label={beamScreen ? 'Shift view up' : 'Beam shift +Y'}
+                    onPress={() => nudgeBeamShift(0, 1)}
+                  >
                     <ArrowUpIcon size={13} />
                   </PadButton>
                   <span className="pad-blank" />
-                  <PadButton small label="Beam shift −X" onPress={() => nudgeBeamShift(-1, 0)}>
+                  <PadButton
+                    small
+                    label={beamScreen ? 'Shift view left' : 'Beam shift −X'}
+                    onPress={() => nudgeBeamShift(-1, 0)}
+                  >
                     <ArrowLeftIcon size={13} />
                   </PadButton>
                   <span className="pad-blank" />
-                  <PadButton small label="Beam shift +X" onPress={() => nudgeBeamShift(1, 0)}>
+                  <PadButton
+                    small
+                    label={beamScreen ? 'Shift view right' : 'Beam shift +X'}
+                    onPress={() => nudgeBeamShift(1, 0)}
+                  >
                     <ArrowRightIcon size={13} />
                   </PadButton>
                   <span className="pad-blank" />
-                  <PadButton small label="Beam shift −Y" onPress={() => nudgeBeamShift(0, -1)}>
+                  <PadButton
+                    small
+                    label={beamScreen ? 'Shift view down' : 'Beam shift −Y'}
+                    onPress={() => nudgeBeamShift(0, -1)}
+                  >
                     <ArrowDownIcon size={13} />
                   </PadButton>
                   <span className="pad-blank" />
@@ -326,9 +372,14 @@ export default function DrivePanel() {
                   stage move. <kbd>⇧</kbd> + arrows.
                 </p>
               </div>
+              {!beamScreen && <p className="beam-caption">{CALIBRATE_TO_DRIVE_IN_SCREEN}</p>}
             </div>
           </fieldset>
         </div>
+
+        <hr className="divider" />
+
+        <CalibrateTargetingPanel />
 
         {gate !== null && (
           <p className="drive-status" role="status">

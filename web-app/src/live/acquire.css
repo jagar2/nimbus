@@ -11,6 +11,17 @@
   padding: var(--space-2xl) var(--space-3xl) var(--space-xl);
 }
 
+/* The two draw buttons sit above the numeric rows, not among them: they arm a
+   gesture on the image rather than set a value, and the swatch on each is the
+   only thing that says which rectangle the next drag becomes. */
+.acq-boxes {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-lg) var(--space-3xl) 0;
+}
+
 .acq-row {
   display: flex;
   align-items: center;
