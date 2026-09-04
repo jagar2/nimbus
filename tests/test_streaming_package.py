@@ -382,3 +382,81 @@ def test_packaging_is_still_idempotent(tmp_path, monkeypatch):
     path = "entry/measurement/event/image/image_2d/real"
     with h5py.File(first) as f:
         assert np.array_equal(f[path][...], frame.image)
+
+
+# --- chunking is what makes streaming possible ----------------------------
+#
+# Measured 2026-09-04. `_chunks_for` gave fine chunks only to 4-D arrays;
+# everything else got `chunks = shape`, ONE chunk covering the whole array. So
+# packaging a 1.05 GB EDS cube peaked at 2.17 GB — twice the array — because
+# zarr must decompress the entire chunk to serve any slice of it. The same
+# writer packaged a 21 GB 4-D array at 0.31 GB.
+#
+# That mattered more than the 4-D case: nimbus cannot acquire 4-D data at all,
+# while a 128x128 EDS map at 4000 channels is 262 MB and both vendors acquire
+# one today. The only large array reachable in practice was the one the
+# chunking rule made unstreamable.
+#
+# After chunking per scan row: 0.54 GB peak, and 36 s instead of 210 s.
+
+
+def test_a_spectrum_image_is_chunked_per_scan_row():
+    from nimbus.nxem.zarr_store import _chunks_for
+
+    assert _chunks_for((256, 256, 4000)) == (1, 256, 4000)
+
+
+def test_a_spectrum_image_chunk_is_a_small_fraction_of_the_cube():
+    """The property that matters, stated independently of the shape rule: a
+    chunk the size of the array makes streaming impossible however carefully
+    the writer asks for blocks."""
+    from nimbus.nxem.zarr_store import _chunks_for
+
+    for shape in [(64, 64, 4000), (128, 128, 4000), (256, 256, 4000)]:
+        chunk = int(np.prod(_chunks_for(shape)))
+        assert chunk / int(np.prod(shape)) < 0.05, shape
+
+
+def test_a_frame_and_a_spectrum_are_still_written_whole():
+    """Unchanged. One chunk is right when the array IS the unit of
+    acquisition — an append stays chunk-aligned."""
+    from nimbus.nxem.zarr_store import _chunks_for
+
+    assert _chunks_for((512, 512)) == (512, 512)
+    assert _chunks_for((4000,)) == (4000,)
+
+
+def test_a_diffraction_stack_is_still_one_frame_per_position():
+    from nimbus.nxem.zarr_store import _chunks_for
+
+    assert _chunks_for((200, 200, 512, 512)) == (1, 1, 512, 512)
+
+
+def test_an_eds_cube_round_trips_through_the_streaming_path(tmp_path, monkeypatch):
+    """End to end on the shape that is actually reachable today."""
+    pytest.importorskip("zarr")
+    import zarr
+
+    from nimbus.nxem import package
+    from nimbus.nxem.zarr_store import _chunks_for
+
+    shape = (8, 8, 512)
+    root = zarr.open_group(str(tmp_path / "c.zarr"), mode="w")
+    group = (root.require_group("entry").require_group("measurement")
+             .require_group("event").require_group("eds")
+             .require_group("spectrum_2d"))
+    group.attrs["NX_class"] = "NXdata"
+    array = group.require_array(
+        "intensity", shape=shape, dtype="float32", chunks=_chunks_for(shape)
+    )
+    data = np.arange(int(np.prod(shape)), dtype="float32").reshape(shape)
+    array[:] = data
+
+    monkeypatch.setattr(hdf5, "LARGE_ARRAY_BYTES", 1024)
+    monkeypatch.setattr(hdf5, "COPY_BUFFER_BYTES", 8192)
+    out = package(tmp_path / "c.zarr", tmp_path / "c.nxs")
+
+    with h5py.File(out) as f:
+        stored = f["entry/measurement/event/eds/spectrum_2d/intensity"]
+        assert np.array_equal(stored[...], data)
+        assert stored.chunks == (1, 8, 512), "HDF5 mirrors the source chunking"

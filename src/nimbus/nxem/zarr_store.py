@@ -127,9 +127,27 @@ def _chunks_for(shape: tuple[int, ...]) -> tuple[int, ...]:
     patterns is an enormous chunk, so a 4-D array is chunked at one detector
     frame per scan position instead. Applying the slow-axis rule blindly there
     would produce chunks nothing can read incrementally.
+
+    **A 3-D spectrum image needs the same treatment**, found 2026-09-04 while
+    measuring the streaming packaging path. Everything that was not 4-D got
+    ``chunks = shape`` -- ONE chunk covering the whole array -- so packaging a
+    1.05 GB EDS cube peaked at 2.17 GB, twice the array, because zarr has to
+    decompress the entire chunk to serve any slice of it. The same code
+    packaged a 21 GB 4-D array at 0.31 GB.
+
+    That mattered more than the 4-D case: nimbus cannot acquire 4-D data at all
+    yet, while a 128x128 EDS map at 4000 channels is 262 MB and both vendors
+    acquire one today. The only large array reachable in practice was the one
+    the chunking rule made unstreamable.
+
+    One scan row of spectra: 4 MB for a 256x256x4000 float32 cube. Only affects
+    newly written stores -- an existing store carries its own chunking in its
+    metadata.
     """
     if len(shape) >= 4:
         chunks = (1, 1) + tuple(shape[2:])
+    elif len(shape) == 3:
+        chunks = (1,) + tuple(shape[1:])
     else:
         chunks = tuple(shape)
 
