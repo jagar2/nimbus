@@ -118,8 +118,44 @@ def _walk_leaves(group: Group, prefix: str = "") -> Iterator[tuple[str, Field]]:
 
 
 def _is_bulk(value: Any) -> bool:
-    """Arrays belong in the file, not in a searchable metadata record."""
-    return hasattr(value, "shape") and getattr(value, "size", 0) > 16
+    """Arrays belong in the file, not in a searchable metadata record.
+
+    Size is derived from the shape when the object does not report one.
+    ``getattr(value, "size", 0)`` defaulted to ZERO, which reads as "tiny" —
+    so an array-like without a ``.size`` was declared small and materialised
+    into the record. numpy and Zarr both have the attribute, so nothing hit it;
+    it fails safe now rather than relying on that.
+    """
+    shape = getattr(value, "shape", None)
+    if shape is None:
+        return False
+    size = getattr(value, "size", None)
+    if size is None:
+        size = 1
+        for axis in shape:
+            size *= int(axis)
+    return size > 16
+
+
+def _plain(value: Any) -> Any:
+    """A small array as plain JSON-able data.
+
+    **The two ways into this function disagreed.** A stage position arrives from
+    ``build_nxem_tree`` as a Python list, and from ``read_store`` as an array —
+    numpy before packaging became lazy, a Zarr handle after. So the same run
+    produced a different catalog record depending on whether it was deposited
+    from the tree or from the store, and after the streaming change the store
+    path would have deposited ``<Array file://... shape=(3,)>`` as the value of
+    the stage position.
+
+    Only reached for values ``_is_bulk`` has already rejected, so this
+    materialises at most sixteen elements.
+    """
+    if hasattr(value, "shape"):
+        import numpy as np
+
+        return np.asarray(value).tolist()
+    return value
 
 
 def extras_from_tree(tree: Group) -> dict[str, Any]:
@@ -132,7 +168,7 @@ def extras_from_tree(tree: Group) -> dict[str, Any]:
     for path, leaf in _walk_leaves(tree):
         if _is_bulk(leaf.value):
             continue
-        entry: dict[str, Any] = {"value": leaf.value}
+        entry: dict[str, Any] = {"value": _plain(leaf.value)}
         if leaf.units:
             entry["unit"] = leaf.units
         iri = term_iri_for(path)
