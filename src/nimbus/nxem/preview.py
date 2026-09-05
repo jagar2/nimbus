@@ -25,6 +25,41 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+#: Faces tried before falling back to Pillow's bitmap default. Ordered by how
+#: widely they are installed rather than by preference; any of them can draw µ,
+#: which the default cannot.
+_TRUETYPE_CANDIDATES: tuple[str, ...] = (
+    "DejaVuSans.ttf",            # ships with matplotlib, so usually present
+    "Helvetica.ttc",             # macOS
+    "/System/Library/Fonts/Helvetica.ttc",
+    "arial.ttf",                 # Windows
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+
+
+def _render_unit(label: str, font) -> str:
+    """The label, with µ replaced by "u" if the font cannot draw it.
+
+    **A box glyph is worse than an ASCII substitute.** It looks like a defect in
+    the image rather than in the renderer, and a scale bar whose unit is
+    unreadable is a scale bar that cannot be used -- which is the one thing this
+    function exists to prevent.
+
+    Measured 2026-09-06: Pillow's ``load_default()`` renders µ as .notdef in
+    both its sized and unsized forms, so every micrometre preview produced
+    before this carried a box where the unit should be.
+    """
+    if "\u00b5" not in label:
+        return label
+    try:
+        mask = font.getmask("\u00b5")
+        if mask.getbbox() is not None:
+            return label
+    except Exception:
+        pass
+    return label.replace("\u00b5", "u")
+
+
 #: Bar lengths worth drawing, in metres. A scale bar reading "1 µm" is read at
 #: a glance; one reading "1.37 µm" has to be worked out, so the bar is sized to
 #: a round number and the *bar* changes length rather than the label.
@@ -138,9 +173,18 @@ def write_preview(
         an index nobody can read cannot be matched to its spectrum, which is
         the only reason it is drawn. ``size=`` needs Pillow 10.1; older
         versions still get the unscaled font rather than an error.
+
+        A real TrueType face is tried first, and not only for looks: **Pillow's
+        default font cannot draw µ**, so every micrometre scale bar carried a
+        .notdef box where the unit should be. See ``_render_unit``.
         """
         from PIL import ImageFont
 
+        for name in _TRUETYPE_CANDIDATES:
+            try:
+                return ImageFont.truetype(name, px)
+            except (OSError, ImportError):
+                continue
         try:
             return ImageFont.load_default(size=px)
         except TypeError:
@@ -171,9 +215,10 @@ def write_preview(
             fill=(0, 0, 0),
         )
         draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255))
+        label_font = _font(max(11, min(width, height) // 40))
         draw.text(
-            (x0, y0 - pad - 13), label, fill=(255, 255, 255),
-            font=_font(max(11, min(width, height) // 40)),
+            (x0, y0 - pad - 13), _render_unit(label, label_font),
+            fill=(255, 255, 255), font=label_font,
         )
 
     # Drawn after the scale bar so a marker near the corner is not hidden by
