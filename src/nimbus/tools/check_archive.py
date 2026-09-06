@@ -8,9 +8,10 @@ Three questions, in the order they bite:
 
 1. **Does it validate against NXem?** Via ``pynx``, whose exit code is unusable
    -- it returns 0 while printing "is NOT valid" -- so the output is parsed.
-2. **Which findings are already understood?** One is a bug in pynxtools 0.15.0
-   rather than a defect in the file, and reporting it identically to a real
-   problem trains the reader to ignore both.
+2. **Which findings are already understood?** One is a defect in the validator
+   rather than in the file — present in every released version, fixed only on
+   master — and reporting it identically to a real problem trains the reader to
+   ignore both.
 3. **What does the file itself say is missing?** ``unavailable_fields`` is the
    archive's own record of what the instrument could not supply. A file can be
    valid and still be thin, and that is invisible to a validator.
@@ -38,11 +39,13 @@ from pathlib import Path
 #: somebody silenced.
 KNOWN_FINDINGS: dict[str, str] = {
     "AXISNAME_indices": (
-        "pynxtools 0.15.0 bug, not a defect in the file: an exhausted "
-        "generator in validation.py means concrete axis names never reach "
-        "ignore_names. Confirmed by the fact that a literally-named "
-        "`AXISNAME_indices` attribute makes it validate — which we are "
-        "deliberately not writing."
+        "a validator defect, not a defect in the file — FAIRmat-NFDI/pynxtools "
+        "#813, fixed by #814. Measured 2026-09-06: the same archive is reported "
+        "invalid by 0.15.0 AND by 0.15.1, the latest release, and validates "
+        "with no findings against master. The fix is merged but unreleased, so "
+        "upgrading the pin does not help. Confirmed independently by the fact "
+        "that an attribute literally named `AXISNAME_indices` makes it "
+        "validate, which we deliberately do not write."
     ),
 }
 
