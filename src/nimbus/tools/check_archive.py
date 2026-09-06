@@ -31,21 +31,29 @@ import argparse
 import sys
 from pathlib import Path
 
-#: Findings that are understood, and why. Matched as substrings against the
-#: validator's own wording.
+#: Findings that are understood: a one-line reason for the report, and the
+#: evidence for anyone who wants it.
 #:
-#: **Deliberately short.** Every entry here is a finding a reader will stop
-#: looking at, so each one has to be a decision somebody made, not a nuisance
-#: somebody silenced.
+#: **Deliberately short**, in both senses. The list holds one entry because
+#: every addition is a finding a reader will stop looking at, so each has to be
+#: a decision somebody made rather than a nuisance somebody silenced. And each
+#: REASON is one line, because this prints once per archive: a four-line
+#: explanation repeated across a thirty-run session buries the findings that
+#: matter, which is what it was written to prevent.
 KNOWN_FINDINGS: dict[str, str] = {
+    "AXISNAME_indices": "a defect in the validator, not in the file",
+}
+
+#: Why we are confident of that, printed once per run rather than per archive.
+KNOWN_FINDING_DETAIL: dict[str, str] = {
     "AXISNAME_indices": (
-        "a validator defect, not a defect in the file — FAIRmat-NFDI/pynxtools "
-        "#813, fixed by #814. Measured 2026-09-06: the same archive is reported "
-        "invalid by 0.15.0 AND by 0.15.1, the latest release, and validates "
-        "with no findings against master. The fix is merged but unreleased, so "
-        "upgrading the pin does not help. Confirmed independently by the fact "
-        "that an attribute literally named `AXISNAME_indices` makes it "
-        "validate, which we deliberately do not write."
+        "FAIRmat-NFDI/pynxtools #813, fixed by #814. Measured 2026-09-06: the "
+        "same archive is reported invalid by 0.15.0 and by 0.15.1 — the latest "
+        "release — and validates with no findings against master, so the fix "
+        "is merged but unreleased and changing the pin does not help. "
+        "Confirmed independently: an attribute literally named "
+        "`AXISNAME_indices` makes the entry validate, which nimbus "
+        "deliberately does not write."
     ),
 }
 
@@ -122,6 +130,11 @@ def describe_file(path: Path) -> dict:
     return facts
 
 
+#: Markers reported during this run, so the detail can be printed once at the
+#: end rather than against every archive.
+seen_known: set[str] = set()
+
+
 def check_one(path: Path, *, strict: bool, verbose: bool) -> int:
     from ..nxem import validate, validation_findings
 
@@ -158,6 +171,7 @@ def check_one(path: Path, *, strict: bool, verbose: bool) -> int:
     for marker, count in sorted(known.items()):
         times = f" ({count}\u00d7)" if count > 1 else ""
         print(f"  known: {marker}{times} — {KNOWN_FINDINGS[marker]}")
+        seen_known.add(marker)
     for finding in new:
         print(f"  FINDING: {finding}")
 
@@ -216,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
     for target in targets:
         worst = max(worst, check_one(target, strict=args.strict,
                                      verbose=args.verbose))
+
+    for marker in sorted(seen_known):
+        print(f"\n{marker} — {KNOWN_FINDING_DETAIL[marker]}")
 
     print(f"\n{len(targets)} archive(s) checked.")
     if worst:
