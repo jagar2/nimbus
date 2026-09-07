@@ -219,8 +219,23 @@ def main(argv: list[str] | None = None) -> int:
     for path in args.paths:
         if path.is_dir():
             targets.extend(sorted(path.rglob("*.nxs")))
-        else:
+        elif path.exists():
             targets.append(path)
+        else:
+            # Said plainly. A path that does not exist used to fall through to
+            # the file branch and be handed to h5py, which reported it as
+            # "unable to synchronously open file" -- an HDF5 error for what is
+            # a typo or a wrong directory, and it sent the reader looking at
+            # the archive rather than at the path.
+            print(f"\n{path}\n  NO SUCH PATH")
+            if path.parent.is_dir():
+                siblings = sorted(
+                    child.name for child in path.parent.iterdir()
+                    if child.is_dir()
+                )[:8]
+                if siblings:
+                    print(f"  {path.parent} contains: {', '.join(siblings)}")
+            return 2
 
     if not targets:
         print("No .nxs files found.")

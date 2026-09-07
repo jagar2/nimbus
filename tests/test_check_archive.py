@@ -101,3 +101,26 @@ def test_nothing_found_is_not_a_pass(tmp_path, capsys):
 
     assert main([str(tmp_path)]) == 2
     assert "No .nxs files found" in capsys.readouterr().out
+
+
+def test_a_path_that_does_not_exist_says_so(tmp_path, capsys):
+    """It used to fall through to the file branch and reach h5py, which
+    reported "unable to synchronously open file" — an HDF5 error for what is a
+    typo, sending the reader to inspect an archive that was never there."""
+    from nimbus.tools.check_archive import main
+
+    assert main([str(tmp_path / "not-a-real-sample")]) == 2
+    out = capsys.readouterr().out
+    assert "NO SUCH PATH" in out
+    assert "Unable to synchronously open" not in out
+
+
+def test_it_lists_what_the_parent_does_contain(tmp_path, capsys):
+    """The next question is always "then where is it?", and the answer is
+    usually one directory along."""
+    from nimbus.tools.check_archive import main
+
+    (tmp_path / "tpm").mkdir()
+    (tmp_path / "other-user").mkdir()
+    main([str(tmp_path / "fkf-magical-20260907-01")])
+    assert "tpm" in capsys.readouterr().out
