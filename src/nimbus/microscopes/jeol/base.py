@@ -1096,6 +1096,22 @@ class JEOLMicroscopeBase:
         rather than rounded to a neighbour: they are discrete lens
         configurations and a substituted one would put the pattern at the wrong
         scale with nothing in the archive to say so.
+
+        ``settle_s`` — **seconds to wait after the lens moves, before returning.
+        Deliberately un-tuned.** How long a projector lens takes to settle is a
+        property of the column and its supply, not of this package, so a
+        constant chosen on one instrument would be a guess elsewhere that reads
+        like a measurement. It is the caller's to set, and it is recorded in the
+        reply so a pattern taken too soon is identifiable afterwards.
+
+        The default of ``0.0`` means *no wait*, which is right for reading back
+        a value and wrong for acquiring immediately after a change. If you are
+        acquiring, pass one; two seconds is a reasonable place to start on the
+        F200 and has not been shown to be necessary or sufficient.
+
+        Verified on the JEM-F200, 2026-09-07: 16 camera lengths from 60 mm to
+        2000 mm, index 0 to 15, with the value read back from the instrument
+        rather than echoed from the request.
         """
         from ...metadata.camera_lengths import index_for_mm
 

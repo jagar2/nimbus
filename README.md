@@ -663,6 +663,46 @@ A stranded working store — a run whose process died before packaging — is
 recovered with `nimbus package`, and an archived run is deposited into the
 catalog with `nimbus deposit`.
 
+### Camera length (JEOL)
+
+`EOS3.SetSelector` takes an *index*, and nothing on the API reports which index
+is which length — so the mapping is walked once per instrument and stored:
+
+```bash
+nimbus camera-lengths discover --model f200 --note "TEM DIFF, 200 kV"
+nimbus camera-lengths list
+```
+
+Run it **in a diffraction mode**, with the instrument free. It steps the lens
+through every setting it has, and the server refuses outside DIFF rather than
+stepping the magnification instead. On a JEM-F200 this returns 16 lengths from
+60 mm to 2000 mm.
+
+Then, from a script:
+
+```python
+reached = microscope.set_camera_length_mm(300, settle_s=2.0)
+# {'index': 7, 'requested_index': 7, 'value': 300, 'unit': 'mm', 'settle_s': 2.0}
+```
+
+The value is **read back from the instrument**, not echoed from the request, so
+a setting that did not take is visible rather than assumed. A length the
+instrument does not offer is refused with the list of what it does — never
+rounded to a neighbour, because they are discrete lens configurations and a
+substitution would put the pattern at the wrong scale with nothing in the
+archive to say so.
+
+**`settle_s` is deliberately un-tuned.** How long a projector lens takes to
+settle belongs to the column and its supply, not to this package; a constant
+measured on one instrument would be a guess everywhere else that reads like a
+measurement. Set it yourself, and it is recorded in the reply so a pattern
+taken too soon can be identified afterwards. The default is `0.0` — right for
+reading a value back, wrong if you acquire immediately after the change.
+
+The camera length is **not restored** afterwards. Unlike spot size and
+dispersion, which an acquisition changes incidentally and hands back, this is
+usually the variable of the experiment.
+
 ### Check archives before relying on them
 
 ```bash
