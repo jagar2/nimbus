@@ -1691,57 +1691,68 @@ class JEOLControl:
         }
 
     def _set_binning_or_refuse(self, det, name, wanted):
-        """Set the camera binning, or explain why this camera cannot.
+        """Set the camera binning, and verify it took.
 
-        **``set_binningindex`` does not exist on this Detector.** Measured
-        2026-09-07 on the F200: `AttributeError: 'Detector' object has no
-        attribute 'set_binningindex'`. It is not in PyJEM's documented
-        ``detectorext`` methods either -- it was written from a reasonable guess
-        and had never executed.
+        **The setter is ``set_detectorsetting(body)``, not a method per field.**
+        There is no ``set_binningindex`` and no ``set_binningsize``; PyJEM takes
+        a settings dict, and binning appears in it two ways -- ``BinningSize``
+        as ``{Width, Height}`` *factors*, and ``BinningIndex`` as an index into
+        a list this code cannot see. The factors are used, because a factor is a
+        physical quantity and an index is not.
 
-        Binning is still *readable*, from ``BinningSize`` in the detector
-        settings, so the honest behaviour is to compare rather than to fail:
+        Set square, because nimbus's ``binning`` argument is one number. The API
+        allows Width and Height to differ; nothing here needs that yet, and
+        inventing an interface for it before anything asks would be guessing at
+        a shape.
 
-        * asked for what the camera is already doing -> proceed, and say so
-        * asked for something else -> refuse, naming the actual binning and the
-          fact that this camera exposes no setter
-
-        The alternative -- ignoring the request -- would archive a frame stating
-        the binning the operator asked for while the camera did something else,
-        which is exactly the class of defect the read-back discipline exists to
-        prevent.
+        **Read back rather than trusting the reply.** The setter is documented
+        to return the applied settings, and on this vendor that is not enough to
+        rely on: ``set_exposuretime_value(200000.0)`` returns
+        ``{'ExposureTimeValue': 12}`` where 12 is an *index*, under the same key
+        the getter uses for microseconds. So the reply is ignored and the
+        camera is asked again.
         """
-        setter = getattr(det, "set_binningindex", None)
-        if callable(setter):
-            setter(wanted)
+        current = self._read_binning(det)
+        if current is not None and int(current[0]) == wanted \
+                and int(current[1]) == wanted:
             return
 
-        # NOT via `_read_or_none`: that coerces to float and is for numeric
-        # getters. A settings dict through it comes back None, which would
-        # report every camera's binning as unreadable.
         try:
-            settings = det.get_detectorsetting()
+            det.set_detectorsetting(
+                {"BinningSize": {"Width": wanted, "Height": wanted}}
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "setting binning %d on camera %r failed: %s: %s"
+                % (wanted, name, type(exc).__name__, exc)
+            ) from exc
+
+        applied = self._read_binning(det)
+        if applied is None:
+            raise RuntimeError(
+                "binning %d was sent to camera %r, but the camera does not "
+                "report its binning back, so there is no way to confirm it "
+                "took. Refusing rather than archiving an unverified setting."
+                % (wanted, name)
+            )
+        if int(applied[0]) != wanted or int(applied[1]) != wanted:
+            raise RuntimeError(
+                "asked camera %r for binning %d and it reports %dx%d. The "
+                "setting did not take, and a frame archived as %d would be "
+                "wrong in a way nothing downstream could detect."
+                % (name, wanted, applied[0], applied[1], wanted)
+            )
+
+    def _read_binning(self, det):
+        """``(width, height)`` as the camera currently reports it, or ``None``.
+
+        Not through ``_read_or_none``: that coerces to float, so a settings
+        dict comes back as ``None`` and every camera looks unreadable.
+        """
+        try:
+            return self._binning_of(det.get_detectorsetting())
         except Exception:
-            settings = None
-        current = self._binning_of(settings)
-        # A pair like (1, 1); compare on the first axis, which is what the
-        # single `binning` argument has ever meant.
-        actual = current[0] if isinstance(current, (list, tuple)) and current             else None
-
-        if actual is not None and int(actual) == wanted:
-            print("[INFO] camera %r has no binning setter; it is already at %d"
-                  % (name, wanted))
-            return
-
-        raise RuntimeError(
-            "camera %r exposes no set_binningindex, so its binning cannot be "
-            "changed from here. It reports %s and %d was requested. Set the "
-            "binning in the vendor software, or acquire at what it is: a frame "
-            "archived as %d while the camera did something else is worse than "
-            "this refusal."
-            % (name, actual if actual is not None else "an unreadable value",
-               wanted, wanted)
-        )
+            return None
 
     @staticmethod
     def _binning_of(settings):
