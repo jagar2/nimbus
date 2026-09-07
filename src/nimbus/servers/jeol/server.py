@@ -1607,7 +1607,7 @@ class JEOLControl:
 
         with self._camera_live(det, name):
             if binning is not None:
-                det.set_binningindex(int(binning))
+                self._set_binning_or_refuse(det, name, int(binning))
             if image_size is not None:
                 det.set_imaging_area(Width=int(image_size), Height=int(image_size))
 
@@ -1689,6 +1689,59 @@ class JEOLControl:
             "camera_name": name,
             "detector_settings": settings,
         }
+
+    def _set_binning_or_refuse(self, det, name, wanted):
+        """Set the camera binning, or explain why this camera cannot.
+
+        **``set_binningindex`` does not exist on this Detector.** Measured
+        2026-09-07 on the F200: `AttributeError: 'Detector' object has no
+        attribute 'set_binningindex'`. It is not in PyJEM's documented
+        ``detectorext`` methods either -- it was written from a reasonable guess
+        and had never executed.
+
+        Binning is still *readable*, from ``BinningSize`` in the detector
+        settings, so the honest behaviour is to compare rather than to fail:
+
+        * asked for what the camera is already doing -> proceed, and say so
+        * asked for something else -> refuse, naming the actual binning and the
+          fact that this camera exposes no setter
+
+        The alternative -- ignoring the request -- would archive a frame stating
+        the binning the operator asked for while the camera did something else,
+        which is exactly the class of defect the read-back discipline exists to
+        prevent.
+        """
+        setter = getattr(det, "set_binningindex", None)
+        if callable(setter):
+            setter(wanted)
+            return
+
+        # NOT via `_read_or_none`: that coerces to float and is for numeric
+        # getters. A settings dict through it comes back None, which would
+        # report every camera's binning as unreadable.
+        try:
+            settings = det.get_detectorsetting()
+        except Exception:
+            settings = None
+        current = self._binning_of(settings)
+        # A pair like (1, 1); compare on the first axis, which is what the
+        # single `binning` argument has ever meant.
+        actual = current[0] if isinstance(current, (list, tuple)) and current             else None
+
+        if actual is not None and int(actual) == wanted:
+            print("[INFO] camera %r has no binning setter; it is already at %d"
+                  % (name, wanted))
+            return
+
+        raise RuntimeError(
+            "camera %r exposes no set_binningindex, so its binning cannot be "
+            "changed from here. It reports %s and %d was requested. Set the "
+            "binning in the vendor software, or acquire at what it is: a frame "
+            "archived as %d while the camera did something else is worse than "
+            "this refusal."
+            % (name, actual if actual is not None else "an unreadable value",
+               wanted, wanted)
+        )
 
     @staticmethod
     def _binning_of(settings):
