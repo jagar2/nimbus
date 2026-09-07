@@ -13,6 +13,12 @@ Requires a **diffraction mode**. ``SetSelector`` is documented as "Mag or camera
 length or rocking angle number value": in DIFF it moves the camera length, in
 MAG the magnification. The server refuses outside DIFF rather than stepping the
 wrong quantity, and this is why.
+
+Measured on the JEM-F200, 2026-09-07: **16 camera lengths, 60 mm to 2000 mm**,
+selector indices 0-15. Both ends announce themselves by raising rather than by
+declining to move, which is what the walk keys on -- it compares the index
+before and after each step, because PyJEM reports every EOS fault with one
+identical string and the message cannot be used.
 """
 
 from __future__ import annotations
