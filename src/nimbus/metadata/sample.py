@@ -20,6 +20,55 @@ from typing import Protocol, runtime_checkable
 #: cannot produce a validating file, so they are named rather than implied.
 REQUIRED_SAMPLE_FIELDS: tuple[str, ...] = ("atom_types", "preparation_date")
 
+#: Everything else a source may supply. Optional, and passed through when
+#: present -- ``description`` is NXsample's own free-text field and is where
+#: supplier and lot belong for a commercial specimen.
+OPTIONAL_SAMPLE_FIELDS: tuple[str, ...] = (
+    "description",
+    "name",
+    "chemical_formula",
+    "physical_form",
+)
+
+
+class _Unknown:
+    """The sentinel meaning "I looked, and there is no such value".
+
+    **Distinct from ``None``, which means "I have nothing to say".** The
+    difference decides a fallback: the sample identifier's date field is
+    *defined* as the preparation date, so a source that says nothing lets the
+    identifier answer. A source that says UNKNOWN has answered, and the
+    identifier must not override it.
+
+    The case that forced this: a **commercially obtained specimen has no
+    preparation date**. Nobody prepared it; it was bought. The identifier still
+    carries a date because the format requires one, and reading that date into
+    ``sample/preparation_date`` puts a claim in the archive that no one can
+    support -- present, plausible and wrong, on the sample side rather than the
+    instrument side.
+
+    What identifies a commercial specimen is its supplier and lot, which go in
+    ``description``. What does not identify it is a date somebody typed to
+    satisfy a required field.
+    """
+
+    _singleton = None
+
+    def __new__(cls):
+        if cls._singleton is None:
+            cls._singleton = super().__new__(cls)
+        return cls._singleton
+
+    def __repr__(self):
+        return "UNKNOWN"
+
+    def __bool__(self):
+        return False
+
+
+#: Sentinel: this value was looked for and genuinely does not exist.
+UNKNOWN = _Unknown()
+
 #: ``preparation_date`` must be **timezone-aware ISO-8601** — e.g.
 #: ``2026-08-08T09:00:00+00:00``. Found by validation, not by reading the
 #: schema: a bare ``2026-08-08`` is accepted by everything until the validator
@@ -73,4 +122,13 @@ class StaticSampleSource:
 
     def fetch(self, sample_id: str) -> dict[str, object]:
         record = self._records.get(sample_id, {})
-        return {field: record.get(field) for field in REQUIRED_SAMPLE_FIELDS}
+        fetched: dict[str, object] = {
+            field: record.get(field) for field in REQUIRED_SAMPLE_FIELDS
+        }
+        # Optional fields are passed through only when present, so an absent
+        # one stays absent rather than becoming an explicit null in every
+        # archive from a lab that does not record it.
+        for field in OPTIONAL_SAMPLE_FIELDS:
+            if field in record:
+                fetched[field] = record[field]
+        return fetched

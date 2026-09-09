@@ -194,6 +194,16 @@ def _sample_group(root: Group, snapshot: dict[str, Any]) -> Group:
     sample.field("atom_types", sample_info.get("atom_types"))
     sample.field("preparation_date", sample_info.get("preparation_date"))
 
+    # NXsample's own free-text field, and where a commercial specimen's
+    # supplier and lot belong: those identify the material, and a preparation
+    # date does not exist for something nobody prepared. Written only when
+    # supplied -- `field` skips None, so a lab that records nothing here gets
+    # no empty field.
+    sample.field("description", sample_info.get("description"))
+    sample.field("name", sample_info.get("name"))
+    sample.field("chemical_formula", sample_info.get("chemical_formula"))
+    sample.field("physical_form", sample_info.get("physical_form"))
+
     # identifier_sample and identifier_parent each carry a required @type
     # naming the scheme, so a later move to a globally resolvable identifier
     # stays interpretable.
