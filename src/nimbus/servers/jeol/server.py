@@ -1303,6 +1303,12 @@ class JEOLControl:
     _EDS_POLL_GRACE_S = 5.0
     _EDS_POLL_INTERVAL_S = 0.2
 
+    #: Consecutive idle readings before an acquisition is believed finished.
+    #: One is not enough: the status goes transiently false during FEMTUS's
+    #: setup, and a run that believed it returned ~10 counts where a complete
+    #: one returns over a thousand.
+    _EDS_QUIET_POLLS = 3
+
     #: What FEMTUS's Conditions.DwellTime is counted in.
     #:
     #: **Contested, and not answerable from the API.** The vendor page for
@@ -2873,9 +2879,40 @@ class JEOLControl:
             )
 
         last = {}
+        # **A single "not running" is not completion.** Measured 2026-09-09:
+        # three point spectra in one run finished in 2.8-3.0 s of the 30 s
+        # asked for, with ~10 counts against 1000+ in the good ones. That is
+        # inside FEMTUS's documented 14.4 s of fixed setup, so the status goes
+        # transiently false while the acquisition is still being set up, and
+        # the loop believed the first reading it saw.
+        #
+        # It has to be seen twice, a poll apart, and in Time mode it is not
+        # believed at all before the instrument has had the time it was asked
+        # for. The instrument keeps that time; a completion well inside it is
+        # a status artefact, not an answer.
+        quiet_polls = 0
+        min_credible_s = 0.0
+        if str(mode) == "Time":
+            min_credible_s = 0.6 * float(sweeps)
+
         while time.monotonic() - started_at < hard_limit:
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
+
+            if status.get("AcquisitionRunning"):
+                quiet_polls = 0
+            elif time.monotonic() - started_at < min_credible_s:
+                # Reported idle far too early to be true. Keep waiting rather
+                # than returning a spectrum with nothing in it.
+                quiet_polls = 0
+                time.sleep(self._EDS_POLL_INTERVAL_S)
+                continue
+            else:
+                quiet_polls += 1
+                if quiet_polls < self._EDS_QUIET_POLLS:
+                    time.sleep(self._EDS_POLL_INTERVAL_S)
+                    continue
+
             if not status.get("AcquisitionRunning"):
                 # NOT IN TIME MODE. ``sweeps`` is a duration in seconds
                 # there, and dividing the wall clock by it recorded "2.362s
