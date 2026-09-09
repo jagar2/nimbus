@@ -201,6 +201,8 @@ def _stage_block(microscope: object) -> dict[str, Any]:
 def _sample_block(
     sample_id: str, sample_source: SampleSource
 ) -> dict[str, Any]:
+    from .sample import OPTIONAL_SAMPLE_FIELDS, UNKNOWN
+
     fetched = sample_source.fetch(sample_id)
     block: dict[str, Any] = {
         "identifier_sample": sample_id,
@@ -210,15 +212,38 @@ def _sample_block(
     for field in REQUIRED_SAMPLE_FIELDS:
         block[field] = fetched.get(field)
 
+    # Anything else the source offered — description carries supplier and lot
+    # for a commercial specimen, which is what identifies it.
+    for field in OPTIONAL_SAMPLE_FIELDS:
+        if field in fetched and fetched[field] is not None:
+            block[field] = fetched[field]
+
     # Fall back to what the identifier already states. The sample source is the
     # authority and is never overridden; this only fills a field it left empty.
     # Both are NXem-required, and both were being written as null while the
     # answer sat inside the sample id — which is why every archive produced so
     # far failed validation on two counts.
-    if block.get("preparation_date") is None:
-        block["preparation_date"] = preparation_date_for_sample_id(sample_id)
-    if block.get("atom_types") is None:
-        block["atom_types"] = atom_types_for_sample_id(sample_id)
+    #
+    # **UNKNOWN is an answer and stops the fallback.** `None` means the source
+    # had nothing to say; UNKNOWN means it looked and there is no such value.
+    # A commercially obtained specimen has no preparation date — nobody
+    # prepared it — and reading the identifier's date into the field would put
+    # a claim in the archive that nobody can support. It becomes an explicit
+    # null instead, and appears in `unavailable_fields` with everything else
+    # the instrument could not report.
+    for field in ("preparation_date", "atom_types"):
+        if block.get(field) is UNKNOWN:
+            # Becomes an ordinary null, and so is listed in
+            # `unavailable_fields` with everything else that could not be
+            # supplied. No parallel bookkeeping: one mechanism for "absent",
+            # whatever the reason.
+            block[field] = None
+        elif block.get(field) is None:
+            block[field] = (
+                preparation_date_for_sample_id(sample_id)
+                if field == "preparation_date"
+                else atom_types_for_sample_id(sample_id)
+            )
     return block
 
 
