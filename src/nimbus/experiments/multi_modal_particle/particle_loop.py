@@ -13,6 +13,7 @@ present (per the testing-log constraint).
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -220,6 +221,16 @@ def run_particle_loop(
     log_threshold: float = 0.2,
     # Per-particle acquisition params.
     per_particle_haadf_dwell: float = 3e-5,
+    #: Seconds to wait after the beam is parked at a particle and before any
+    #: spectrum or pattern is collected from it. The beam is parked *by*
+    #: ``acquire_haadf(park_beam_at=...)``, so this lands between the HAADF and
+    #: the spectroscopy rather than before both.
+    #:
+    #: Default matches ``tracked_tilt_series``, which is the only other place
+    #: in the package that waits for the instrument to stop moving. Set 0.0 to
+    #: disable; it is recorded in every archive either way, because a settle is
+    #: an acquisition condition and not a detail of the script that ran.
+    settle_seconds: float = 2.0,
     run_eds: bool = True,
     #: **No default.** How long an EDS spectrum needs is set by the count
     #: rate, which is a property of this spectrometer, this beam current and
@@ -414,6 +425,13 @@ def run_particle_loop(
                     on_retry=lambda attempt, exc: run.log.retry(i, attempt, exc),
                 )
 
+                # The beam is now parked at the particle — ``acquire_haadf``
+                # did that, not a separate call — so this is the point at
+                # which the instrument is asked to hold still. Everything
+                # below collects from a stationary probe.
+                if settle_seconds > 0:
+                    time.sleep(float(settle_seconds))
+
                 eds: Optional[EDSSpectrum] = None
                 if run_eds:
                     # SAME SIGNATURE, DIFFERENT UNITS. ``acquire_eds`` takes
@@ -481,6 +499,7 @@ def run_particle_loop(
                         "pixel_position": (int(y), int(x)),
                         "survey_dwell_s": survey_dwell,
                         "haadf_dwell_s": per_particle_haadf_dwell,
+                        "settle_s": settle_seconds,
                         "eds_dwell_s": eds_dwell if run_eds else None,
                         "dispersion_index": dispersion_index if run_eds else None,
                         "ed_exposure_s": ed_exposure if run_ed else None,
