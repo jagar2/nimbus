@@ -648,7 +648,11 @@ class TIAControl:
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
         prev_spotnumber = self._ill.SpotsizeIndex
-        self._ill.SpotsizeIndex = int(spotnumber)
+        # None means "leave the spot size as the operator set it", as it
+        # already does for the dispersion below. int(None) here was the
+        # server's whole answer to a client that chose not to choose.
+        if spotnumber is not None:
+            self._ill.SpotsizeIndex = int(spotnumber)
         self._ensure_edx_window("EDX Window")
         if not self._acq_manager.DoesSetupExist("EDX Window"):
             self._acq_manager.AddSetup("EDX Window")
@@ -741,7 +745,8 @@ class TIAControl:
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
         prev_spotnumber = self._ill.SpotsizeIndex
-        self._ill.SpotsizeIndex = int(spotnumber)
+        if spotnumber is not None:
+            self._ill.SpotsizeIndex = int(spotnumber)
         self._ensure_edx_window("EDX Window")
         if not self._acq_manager.DoesSetupExist("EDX Window"):
             self._acq_manager.AddSetup("EDX Window")
@@ -859,7 +864,8 @@ class TIAControl:
         # current, so the value left behind was the one meant to protect the
         # camera, applied to everything afterwards.
         prev_spotnumber = self._ill.SpotsizeIndex
-        self._ill.SpotsizeIndex = int(spotnumber)
+        if spotnumber is not None:
+            self._ill.SpotsizeIndex = int(spotnumber)
         ceta = self._camera_by_name(camera_name)
         self._acq.AddAcqDevice(ceta)
 

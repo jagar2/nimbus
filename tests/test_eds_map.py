@@ -772,6 +772,22 @@ def test_the_experiment_layer_resolves_the_right_default_per_modality(
     assert eds_result.metadata["parameters"]["eds_spot_size"] == 3
 
 
+def test_the_server_accepts_no_spot_size_at_all():
+    """A client that leaves spot_size unset sends None; the server must leave
+    the column's spot size alone, as it already does for the dispersion, not
+    fail with int(None) after the operator has waited for a survey."""
+    import pathlib
+
+    import nimbus.servers.tfs.themis_server as server
+
+    source = pathlib.Path(server.__file__).read_text()
+    sets = source.count("self._ill.SpotsizeIndex = int(spotnumber)")
+    guards = source.count("if spotnumber is not None:")
+    assert sets == guards and sets > 0, (
+        f"{sets} route(s) set the spot size but only {guards} skip it on None"
+    )
+
+
 def test_the_server_restores_any_spot_size_it_sets():
     """point_edx saved and restored it; the ED route set it and left it. So a
     diffraction run changed the column for whoever came next — and what it left
