@@ -594,6 +594,10 @@ class TIAControl:
             )
         else:
             marker.Position = self._tia.Position2D(beam_posX, beam_posY)
+        # TIA: "the scan mode must be set to spot mode in order to set beam
+        # positions". Written in frame mode, the position was accepted and
+        # ignored, and the marker above drew where the beam was not.
+        self._scan.ScanMode = TIA_SCAN_MODE_SPOT
         self._scan.BeamPosition = self._tia.Position2D(beam_posX, beam_posY)
         return image_data, calX, calY, unit_name
 
@@ -685,6 +689,7 @@ class TIAControl:
         self._acq_manager.Reset()
         pos = self._tia.PositionCollection()
         pos.AddPosition(beamposition[0], beamposition[1])
+        self._scan.ScanMode = TIA_SCAN_MODE_SPOT
         with self._beam_unblanked():
             self._acq_manager.AcquireSet(pos, eds_dwell)
             while self._acq_manager.IsAcquiring:
@@ -798,6 +803,7 @@ class TIAControl:
                 beam_positions[r, c] = (bx, by)
 
         # One acquisition over the whole grid.
+        self._scan.ScanMode = TIA_SCAN_MODE_SPOT
         with self._beam_unblanked():
             self._acq_manager.AcquireSet(pos, eds_dwell)
             while self._acq_manager.IsAcquiring:
@@ -854,10 +860,19 @@ class TIAControl:
         binning=2,
         spotnumber=9,
         camera_name="BM-Ceta",
+        beamposition=None,
     ):
         if self._acq_manager.IsAcquiring:
             self._acq_manager.Stop()
         self._acq.RemoveAllAcqDevices()
+        # Without this the pattern came from wherever TIA had left the probe:
+        # this route never positioned the beam, and the park after the HAADF
+        # was written in frame mode, where TIA ignores it.
+        if beamposition is not None:
+            self._scan.ScanMode = TIA_SCAN_MODE_SPOT
+            self._scan.BeamPosition = self._tia.Position2D(
+                float(beamposition[0]), float(beamposition[1])
+            )
         # Saved and handed back, as point_edx does. This route set it and left
         # it, so a diffraction acquisition changed the column's spot size for
         # whoever used the microscope next -- and on FEI a lower number is more
@@ -1000,6 +1015,7 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
             msg["binning"],
             msg["spotnumber"],
             camera_name=msg.get("camera_name", "BM-Ceta"),
+            beamposition=msg.get("beamposition"),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "move_stage_delta":

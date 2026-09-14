@@ -281,6 +281,7 @@ class MockMicroscope:
         image_size: int = 2,
         binning: int = 2,
         spot_size: int = 9,
+        beam_position: tuple[float, float] | None = None,
     ) -> DiffractionFrame:
         self._record(
             "acquire_ed",
@@ -288,6 +289,7 @@ class MockMicroscope:
             image_size=image_size,
             binning=binning,
             spot_size=spot_size,
+            beam_position=beam_position,
         )
         sizes = {0: 2048, 1: 1024, 2: 512, 3: 256}
         n = sizes.get(image_size, 512) // max(binning, 1)

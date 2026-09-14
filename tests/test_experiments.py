@@ -123,6 +123,37 @@ def test_survey_for_particles_then_run_loop_two_step():
         pl.ParticleFinding = orig_pl
 
 
+def test_particle_loop_hands_diffraction_the_particle_position(tmp_path, monkeypatch):
+    """Six particles, six diffraction patterns, one film halo: the ED route
+    was exposing wherever TIA had left the probe. The loop now gives
+    acquire_ed the position it gave acquire_eds, on an instrument whose
+    scan controller does not place the beam for it."""
+    from nimbus.experiments.multi_modal_particle import particle_loop as pl
+    from nimbus.processing import particle_finding as pf_module
+
+    monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path / "data"))
+    fake_blobs = [(10, 20, 3), (40, 50, 2)]
+
+    class _FakeFinder:
+        def __init__(self, image):
+            pass
+
+        def log_blob_detection(self, **kwargs):
+            return fake_blobs
+
+    monkeypatch.setattr(pf_module, "ParticleFinding", _FakeFinder)
+    monkeypatch.setattr(pl, "ParticleFinding", _FakeFinder)
+    mic = MockMicroscope(rng=np.random.default_rng(0))
+    run_particle_loop(
+        mic, sample_id="fkf-test-20260914-01", shape=(64, 64),
+        run_eds=True, eds_dwell=1.0, run_ed=True, ed_exposure=0.1,
+    )
+    eds = [kw["beam_position"] for n, kw in mic.calls if n == "acquire_eds"]
+    ed = [kw["beam_position"] for n, kw in mic.calls if n == "acquire_ed"]
+    assert len(ed) == 2 and ed == eds, (eds, ed)
+    assert all(p is not None for p in ed)
+
+
 def test_redetect_particles_does_not_call_microscope():
     """Re-tuning detection thresholds on an existing survey must not
     re-acquire (otherwise the operator-review pattern is wasteful)."""

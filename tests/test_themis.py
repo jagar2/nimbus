@@ -57,6 +57,27 @@ def test_themis_acquire_ed_sends_camera_name():
     assert seen.get("camera_name") == "BM-Ceta"
 
 
+def test_themis_acquire_ed_sends_a_beam_position_only_when_given():
+    """The ED route never positioned the beam; the particle loop now hands it
+    the particle. A caller that gives no position sends no key, so a server
+    from before the key still answers the plain request."""
+    seen = {}
+
+    def handle_ed(msg):
+        seen.clear()
+        seen.update(msg)
+        return (np.zeros((128, 128), dtype=np.float32), 0.05, "1/nm")
+
+    mic = ThemisMicroscope(
+        InProcessTransport({"point_ed_without_window": handle_ed})
+    )
+    mic.acquire_ed(exposure=0.1)
+    assert "beamposition" not in seen
+
+    mic.acquire_ed(exposure=0.1, beam_position=(1.5e-7, -2.0e-7))
+    assert seen["beamposition"] == (1.5e-7, -2.0e-7)
+
+
 def test_themis_move_stage_with_speed_routes_to_message():
     seen = {}
 

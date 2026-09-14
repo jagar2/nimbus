@@ -752,7 +752,8 @@ def test_the_experiment_layer_resolves_the_right_default_per_modality(
         DEFAULT_STEM_SPOT_SIZE = 3
         DEFAULT_ED_SPOT_SIZE = 9
 
-        def acquire_ed(self, exposure, image_size=2, binning=2, spot_size=None):
+        def acquire_ed(self, exposure, image_size=2, binning=2, spot_size=None,
+                       beam_position=None):
             seen.append(("ed", spot_size))
             return super().acquire_ed(exposure)
 
@@ -770,6 +771,34 @@ def test_the_experiment_layer_resolves_the_right_default_per_modality(
     # And the archive records what was applied, not a placeholder.
     assert ed_result.metadata["parameters"]["ed_spot_size"] == 9
     assert eds_result.metadata["parameters"]["eds_spot_size"] == 3
+
+
+def test_every_beam_position_write_happens_in_spot_mode():
+    """TIA: "the scan mode must be set to spot mode in order to set beam
+    positions". Every park was written straight after a frame scan, in frame
+    mode, so TIA accepted the position and did nothing. The marker drawn
+    beside it showed where the beam was not, which is how this went
+    unnoticed. Six diffraction patterns from six particles came back as one
+    film halo."""
+    import pathlib
+
+    import nimbus.servers.tfs.themis_server as server
+
+    lines = pathlib.Path(server.__file__).read_text().splitlines()
+    writes = [i for i, l in enumerate(lines) if "self._scan.BeamPosition = " in l]
+    assert writes, "no BeamPosition write left in the server"
+    for i in writes:
+        window = "\n".join(lines[max(0, i - 4):i])
+        assert "self._scan.ScanMode = TIA_SCAN_MODE_SPOT" in window, (
+            f"line {i + 1} sets BeamPosition without switching to spot mode first"
+        )
+    sets = [i for i, l in enumerate(lines) if "AcquireSet(pos, eds_dwell)" in l]
+    assert sets, "point EDS no longer uses AcquireSet"
+    for i in sets:
+        window = "\n".join(lines[max(0, i - 4):i])
+        assert "self._scan.ScanMode = TIA_SCAN_MODE_SPOT" in window, (
+            f"line {i + 1} walks a position collection without spot mode"
+        )
 
 
 def test_the_server_accepts_no_spot_size_at_all():

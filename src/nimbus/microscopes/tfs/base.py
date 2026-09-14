@@ -481,9 +481,16 @@ class TFSMicroscopeBase:
         image_size: int = 2,
         binning: int = 2,
         spot_size: int | None = None,
+        beam_position: tuple[float, float] | None = None,
     ) -> DiffractionFrame:
         if spot_size is None:
             spot_size = self.DEFAULT_ED_SPOT_SIZE
+        # Metres from the field centre, the same frame acquire_eds uses. Sent
+        # only when given, so a server that predates the key still answers.
+        placed = (
+            {} if beam_position is None
+            else {"beamposition": (float(beam_position[0]), float(beam_position[1]))}
+        )
         data = self._call(
             "point_ed_without_window",
             ExposureTime=exposure,
@@ -491,6 +498,7 @@ class TFSMicroscopeBase:
             binning=binning,
             spotnumber=spot_size,
             camera_name=self.DIFFRACTION_CAMERA_NAME,
+            **placed,
         )
         image, pixel_to_inv_nm, unit = data
         return DiffractionFrame(

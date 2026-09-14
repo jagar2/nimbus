@@ -280,12 +280,15 @@ def _run_point(
             if run_ed:
                 if not isinstance(microscope, Diffractor):
                     raise TypeError("run_ed=True requires a Diffractor microscope.")
-                ed = microscope.acquire_ed(
+                ed_kwargs: dict = dict(
                     exposure=ed_exposure,
                     image_size=ed_image_size,
                     binning=ed_binning,
                     spot_size=ed_spot_size,
                 )
+                if not hasattr(microscope, "acquire_eds_with_survey"):
+                    ed_kwargs["beam_position"] = beam_position_m
+                ed = microscope.acquire_ed(**ed_kwargs)
 
             metadata = acquisition_metadata(
                 microscope,

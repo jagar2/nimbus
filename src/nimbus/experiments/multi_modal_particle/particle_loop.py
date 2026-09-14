@@ -329,6 +329,9 @@ def run_particle_loop(
     # survey has to come from the controller that positions the beam, the way
     # verify-targeting does it.
     external_scan = run_eds and hasattr(microscope, "acquire_eds_with_survey")
+    # A separate scan controller (JEOL) places its own beam for diffraction;
+    # TIA does not, so the TFS client takes the particle position itself.
+    positions_ed = not hasattr(microscope, "acquire_eds_with_survey")
     if run_eds and eds_dwell is None:
         raise TypeError(
             "particle_loop needs eds_dwell — seconds of EDS at each particle. "
@@ -458,12 +461,15 @@ def run_particle_loop(
 
                 ed: Optional[DiffractionFrame] = None
                 if run_ed:
-                    ed = microscope.acquire_ed(  # type: ignore[union-attr]
+                    ed_kwargs: dict = dict(
                         exposure=ed_exposure,
                         image_size=ed_image_size,
                         binning=ed_binning,
                         spot_size=spot_size,
                     )
+                    if positions_ed:
+                        ed_kwargs["beam_position"] = (beam_x_m, beam_y_m)
+                    ed = microscope.acquire_ed(**ed_kwargs)  # type: ignore[union-attr]
 
                 acq = ParticleAcquisition(
                     particle_index=i,
