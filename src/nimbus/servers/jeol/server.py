@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import faulthandler
+import os
 import pickle
 import signal
 import sys
@@ -32,6 +34,97 @@ import zmq
 
 from ..lutscan import point_lut
 from ..runlock import RunLock
+
+#: Seconds before a PyJEM HTTP call to TEM Center gives up.
+#:
+#: **PyJEM talks to TEM Center over HTTP and sets no socket timeout**, so a
+#: request TEM Center never answers blocks the server forever. Measured
+#: 2026-09-21 with a stack dump taken while hung::
+#:
+#:     socket.readinto
+#:     http/client.py   read_status -> begin -> getresponse
+#:     httplib2         _conn_request -> request
+#:     PyJEM/connect.py request -> get
+#:     PyJEM/detector   snapshot_rawdata
+#:     server.py        acquire_haadf
+#:
+#: It blocks in ``read_status`` — the first line of the response — so **no
+#: bytes arrive at all**. There is nothing to catch: the call neither succeeds
+#: nor fails. A session was lost to it, and two TEM Center restarts, because
+#: every other failure mode in this file reports *something* and this one
+#: reports nothing.
+#:
+#: **This is the only defence.** Checking return values cannot catch a call
+#: that never returns, so every vendor call has to be bounded in time by us —
+#: the vendor API will not do it.
+#:
+#: Sized from the longest legitimate single frame, not the longest experiment:
+#: a 512x512 at 30 us dwell rasters in about 8 s, so 120 is generous without
+#: being indistinguishable from a hang. Override with
+#: ``NIMBUS_PYJEM_HTTP_TIMEOUT_S`` when diagnosing — 30 makes each attempt
+#: cheap.
+PYJEM_HTTP_TIMEOUT_S = float(os.environ.get("NIMBUS_PYJEM_HTTP_TIMEOUT_S", 120))
+
+#: Seconds of no progress before the server prints its own stack, or 0 for off.
+#:
+#: **The diagnostic that found the above, and it took a lost session to reach
+#: it.** The client stack says only "blocked in recv" — that the server has
+#: not replied, and nothing about why. Every hypothesis reasoned from the
+#: client was wrong. Two lines here answered it in one run.
+#:
+#: Off by default because it repeats, and a long acquisition would print a
+#: stack it does not need. Set ``NIMBUS_SERVER_STACK_DUMP_S=120`` when
+#: something hangs, rather than editing this file on the microscope PC where
+#: a re-stage silently reverts it.
+_STACK_DUMP_S = float(os.environ.get("NIMBUS_SERVER_STACK_DUMP_S", 0))
+if _STACK_DUMP_S > 0:  # pragma: no cover - a diagnostic, enabled by hand
+    faulthandler.dump_traceback_later(_STACK_DUMP_S, exit=False, repeat=True)
+    print(
+        "[INFO] stack dump armed: every %.0fs while blocked" % _STACK_DUMP_S,
+        flush=True,
+    )
+
+
+def _bound_pyjem_http(timeout_s: float) -> bool:  # pragma: no cover - needs PyJEM
+    """Give ``httplib2`` a socket timeout before PyJEM builds its client.
+
+    **Ordering is the whole trick.** PyJEM constructs its ``httplib2.Http`` at
+    import time, so patching after ``import PyJEM`` changes nothing and looks
+    like the fix not working. This runs first, and the import below inherits
+    the bound.
+
+    A monkeypatch is ugly. It is here because PyJEM exposes no timeout of its
+    own, and an unbounded vendor call is worse — the alternative is an
+    instrument that stops answering and gives no reason. If a released PyJEM
+    ever takes a timeout, delete this and pass it properly.
+    """
+    try:
+        import httplib2
+    except ImportError:
+        return False
+
+    original = httplib2.Http.__init__
+
+    def _with_timeout(self, *args, **kwargs):
+        kwargs.setdefault("timeout", timeout_s)
+        original(self, *args, **kwargs)
+
+    httplib2.Http.__init__ = _with_timeout
+    return True
+
+
+if _bound_pyjem_http(PYJEM_HTTP_TIMEOUT_S):
+    print(
+        "[INFO] PyJEM HTTP calls bounded at %.0fs" % PYJEM_HTTP_TIMEOUT_S,
+        flush=True,
+    )
+else:
+    # Not fatal: httplib2 is PyJEM's dependency, so its absence means PyJEM is
+    # absent too and this is a development machine. Said out loud rather than
+    # passed over, because on the TEM PC it would mean calls are unbounded and
+    # a hang is indistinguishable from a slow acquisition.
+    print("[WARN] httplib2 not importable; PyJEM HTTP calls are UNBOUNDED",
+          flush=True)
 
 # PyJEM imports are guarded so this module stays importable on a development
 # machine, exactly as the TFS server guards comtypes. Constructing JEOLControl
