@@ -404,6 +404,29 @@ def deposit_run(
         archive_path = directory / ARCHIVE_NAME
         if archive_path.exists():
             backend.attach(identifier, str(archive_path))
+
+        # **The preview goes too, and it is not decoration.** A record whose
+        # only attachment is an opaque HDF5 is not findable in any sense a
+        # colleague would recognise: browsing a collection would mean
+        # downloading several megabytes and writing code to see whether the
+        # acquisition is the one you wanted. The catalog renders an image
+        # inline, so this is what makes the record answer "what is this?"
+        # without leaving the page.
+        #
+        # Attached after the archive deliberately: the archive is the record
+        # and must land first, and a preview that fails to upload must not
+        # take a successful deposit with it.
+        for preview_path in sorted(directory.glob(f"{PREVIEW_STEM}.*")):
+            try:
+                backend.attach(identifier, str(preview_path))
+            except Exception as exc:  # noqa: BLE001 — a preview is not the record
+                warnings.warn(
+                    f"deposited {identifier!r} but could not attach "
+                    f"{preview_path.name}: {type(exc).__name__}: {exc}. "
+                    "The archive is deposited; only the preview is missing.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return {"identifier": identifier, "error": None}
     except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
         warnings.warn(

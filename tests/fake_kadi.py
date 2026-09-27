@@ -5,6 +5,14 @@ invents behaviour produces green tests and a broken deposit, and this package
 has been bitten by exactly that: two components agreeing on a contract nothing
 enforced, and every real archive stored no data.
 
+**Corrected 2026-09-18 against a live instance.** Signatures alone were not
+enough: four of the behaviours below were modelled wrongly and every test
+passed regardless. ``link_record`` takes the target's integer **id**, not a
+record; links are not on the record at all but come from a *paginated*
+``get_record_links()``; and ``add_metadata(force=True)`` replaces a flat
+metadatum but silently does **not** replace a nested one. That last is modelled
+faithfully below, so a deposit path that relies on it fails here too.
+
 So every method below was checked against the installed ``kadi-apy`` 0.51.0
 rather than against its documentation summary:
 
@@ -36,11 +44,25 @@ from __future__ import annotations
 from typing import Any
 
 
+class _FakeResponse:
+    """What kadi-apy hands back: a response whose payload is behind ``json()``."""
+
+    def __init__(self, payload: dict[str, Any]):
+        self._payload = payload
+
+    def json(self) -> dict[str, Any]:
+        return self._payload
+
+
 class FakeRecord:
     """One record. Mutations land here the way they would land on the service."""
 
-    def __init__(self, identifier: str):
+    def __init__(self, identifier: str, record_id: int = 0,
+                 manager: "FakeKadiManager | None" = None):
         self.identifier = identifier
+        #: Integer id. ``link_record`` addresses targets by this, not by object.
+        self.id = record_id
+        self._manager = manager
         self._meta: dict[str, Any] = {
             "identifier": identifier,
             "title": identifier,
@@ -70,6 +92,13 @@ class FakeRecord:
         if key in existing:
             if not force:
                 return
+            # **Nested values are not replaced, even with force=True.** The
+            # real service leaves the first value in place; kadi-apy hints at
+            # it ("Validation supports currently no nested metadata").
+            # Measured 2026-09-18. Every nimbus extra is nested, which is why
+            # the deposit path uses edit(extras=...) instead.
+            if metadatum.get("type") == "dict":
+                return
             self._meta["extras"][existing[key]] = metadatum
             return
         self._meta["extras"].append(metadatum)
@@ -88,19 +117,38 @@ class FakeRecord:
     def get_tags(self) -> list[str]:
         return list(self._meta["tags"])
 
-    def link_record(self, record_to: "FakeRecord", name: str,
+    def link_record(self, record_to: int, name: str,
                     term_iri: str | None = None) -> None:
+        """``record_to`` is the target's integer id, as kadi-apy types it."""
+        target = None
+        if self._manager is not None:
+            target = self._manager.by_id(record_to)
+        if target is None:
+            raise ValueError(f"no record with id {record_to!r}")
         self._links.append(
             {
                 "name": name,
-                "record_to": {"identifier": record_to.identifier},
+                "record_to": {"identifier": target.identifier},
                 "term_iri": term_iri,
             }
         )
 
-    @property
-    def links(self) -> list[dict[str, Any]]:
-        return list(self._links)
+    def get_record_links(self, page: int = 1, per_page: int = 10,
+                         **params: Any) -> "_FakeResponse":
+        """Paginated, as the service is — the default page is ten.
+
+        Returned behind a ``.json()`` so a caller that forgets it fails here
+        rather than against the instance.
+        """
+        start = (page - 1) * per_page
+        window = self._links[start:start + per_page]
+        total = len(self._links)
+        pages = max(1, -(-total // per_page))
+        return _FakeResponse({
+            "_pagination": {"page": page, "per_page": per_page,
+                            "total_items": total, "total_pages": pages},
+            "items": window,
+        })
 
     def upload_file(self, file_path: str, file_name: str | None = None,
                     file_description: str | None = None,
@@ -113,6 +161,14 @@ class FakeKadiManager:
 
     def __init__(self) -> None:
         self.records: dict[str, FakeRecord] = {}
+        self._next_id = 1
+
+    def by_id(self, record_id: int) -> FakeRecord | None:
+        """Resolve an integer id, which is how links address a target."""
+        for record in self.records.values():
+            if record.id == record_id:
+                return record
+        return None
 
     def record(self, identifier: str | None = None, create: bool = False,
                **kwargs: Any) -> FakeRecord | None:
@@ -129,5 +185,8 @@ class FakeKadiManager:
             return self.records[identifier]
         if not create:
             return None
-        self.records[identifier] = FakeRecord(identifier)
+        self.records[identifier] = FakeRecord(
+            identifier, record_id=self._next_id, manager=self
+        )
+        self._next_id += 1
         return self.records[identifier]

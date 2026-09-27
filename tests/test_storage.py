@@ -383,12 +383,19 @@ def test_a_failing_catalog_cannot_destroy_a_run(tmp_path):
     assert (directory / MANIFEST_NAME).exists()
 
 
-def test_a_successful_deposit_is_recorded_in_the_manifest(tmp_path):
+def test_a_successful_deposit_is_recorded_in_the_manifest(tmp_path, monkeypatch):
     """So a sweep can find the runs that never made it in."""
     import json
 
     from nimbus.catalog import MemoryCatalog
+    from nimbus.catalog.config import HOST_ENV_VAR
     from nimbus.runs.storage import MANIFEST_NAME, deposit_run
+
+    # The fixture builds a real run, and a run's teardown deposits. With a
+    # catalog configured in the environment that reaches the live instance,
+    # writes its failure into the manifest, and fails the assertion below on
+    # a machine that merely has a catalog — which is every control PC.
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
 
     directory = _deposit_fixture(tmp_path)
     catalog = MemoryCatalog()
