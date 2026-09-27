@@ -9,23 +9,29 @@ a double without patching imports. That is not a testing convenience bolted on
 afterwards — it is the only way to exercise this code at all before the
 institute instance exists.
 
-**What is verified here, and what is not.** The contract suite in
-``tests/test_catalog_contract.py`` runs against a fake that models what
-``kadi-apy``'s documentation describes. It cannot prove the documentation is
-right about the real service. Four things in particular are assumed and are
-checked by ``tools/check_catalog.py`` on first contact:
+**Settled against a live instance, 2026-09-18.** This file previously listed
+four assumptions the double could not prove. ``tools/check_catalog.py`` was run
+against a real Kadi and **most of them were wrong**, while every test went on
+passing. What the service actually does:
 
-1. ``record(identifier=..., create=True)`` returns the **existing** record on a
-   second call rather than raising or duplicating.
-2. ``add_metadatum(..., force=True)`` **replaces** a metadatum rather than
-   appending a second one with the same key.
-3. ``link_record`` accepts a record object and a name, and links read back the
-   way ``relations`` assumes.
-4. Nested extras survive ``json_to_kadi`` → upload → ``kadi_to_json``.
+1. ``record(identifier=..., create=True)`` **is** get-or-create — the one
+   assumption that held, and the one everything rests on.
+2. ``add_metadata(..., force=True)`` replaces a **flat** metadatum and silently
+   does **not** replace a **nested** one. Every extra written here is nested,
+   so ``upsert`` uses ``edit(extras=...)``, which replaces the block whole.
+3. ``link_record`` takes the target's **integer id**, not a record object.
+4. Links are **not part of the record**. They come from a paginated
+   ``get_record_links()``; the old attribute lookup found nothing and reported
+   a record with no provenance, without failing.
+5. Nested extras do survive ``json_to_kadi`` → upload → ``kadi_to_json``, but
+   ``json_to_kadi`` infers a leaf's type from the *shape of its value* — see
+   ``_untype_false_dates``.
 
 Green tests against a wrong double are worse than no tests, and this package
 has been bitten by exactly that before — two components agreeing on a contract
-nothing enforced. Hence the list, and hence the script.
+nothing enforced. The double in ``tests/fake_kadi.py`` now models the
+behaviour above, including the nested-metadata refusal, so code that relies on
+what the service does not do fails in tests too.
 
 **Known ``kadi-apy`` limitation:** ``check_metadatum`` and metadatum deletion do
 not support nested types. Nothing here uses them; nested values are written
@@ -34,6 +40,7 @@ through ``json_to_kadi`` and read back through ``kadi_to_json``.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import os
 import warnings
@@ -85,9 +92,30 @@ class KadiCatalog:
         """
         if self._manager is None:
             kadi_apy = _kadi()
-            self._manager = kadi_apy.KadiManager(
-                host=self._config.host, token=self._config.token
-            )
+            # ``pat``, not ``token``. The double modelled ``token`` and every
+            # test passed against it; the real signature is
+            # ``KadiManager(instance, host, pat, ...)``. Found on first contact
+            # with a live instance, 2026-09-18.
+            kwargs: dict[str, Any] = {
+                "host": self._config.host,
+                "pat": self._config.token,
+            }
+            if self._config.insecure:
+                # Warned every time, never silent: an unauthenticated
+                # connection cannot establish that a deposit reached the
+                # catalog it names, so a record deposited this way is not
+                # evidence of anything.
+                warnings.warn(
+                    "TLS verification is DISABLED for "
+                    f"{self._config.host} because NIMBUS_CATALOG_INSECURE=1. "
+                    "Demonstration only — do not cite records deposited over "
+                    "an unverified connection.",
+                    stacklevel=2,
+                )
+                kwargs["verify"] = False
+            elif self._config.ca_bundle:
+                kwargs["ca_bundle"] = self._config.ca_bundle
+            self._manager = kadi_apy.KadiManager(**kwargs)
         return self._manager
 
     # --- writing ---------------------------------------------------------
@@ -112,12 +140,18 @@ class KadiCatalog:
             kadi_record.add_tag(tag)
 
         if record.extras:
-            # force=True because this is an upsert: without it a second deposit
-            # would leave the first value in place and the record would go on
-            # describing a file that has since been rewritten.
-            kadi_record.add_metadata(
-                self._to_kadi_extras(record.extras), force=True
-            )
+            # **``edit(extras=...)``, not ``add_metadata(force=True)``.**
+            # Measured against a live instance 2026-09-18: ``force=True``
+            # overwrites a *flat* metadatum and silently does not overwrite a
+            # *nested* one. Every extra nimbus writes is nested — each carries
+            # value, unit and term_iri — so every one of them would have kept
+            # its first value, and a repackaged archive would have deposited
+            # into a record still describing the version it replaced.
+            #
+            # Replacing the whole block is also what an upsert means here: the
+            # archive is the source of truth, so the record mirrors it rather
+            # than accumulating entries across deposits.
+            kadi_record.edit(extras=self._to_kadi_extras(record.extras))
 
         # A record's links are part of the record, so depositing it deposits
         # them. A caller should not have to make a second call to build the
@@ -158,10 +192,12 @@ class KadiCatalog:
                 f"{'source' if record is None else 'target'} does not exist. "
                 "Deposit both records before linking them."
             )
-        # ``link_record(record_to, name, term_iri=None)``. The relation is
+        # ``link_record(record_to, name, term_iri=None)`` where ``record_to``
+        # is the target's **integer id**, not the record object — kadi-apy
+        # types it ``int`` and serialising a ``Record`` raises. The relation is
         # the name; term_iri is left for a later pass that has concept IRIs
         # for the relations themselves rather than only for the fields.
-        record.link_record(linked, relation)
+        record.link_record(linked.id, relation)
 
     def attach(self, identifier: str, path: str, *, external: bool = False) -> None:
         """Upload a payload, or record a reference to one held elsewhere.
@@ -271,6 +307,7 @@ class KadiCatalog:
         """
         conversion = _kadi().lib.conversion
         converted = conversion.json_to_kadi(extras)
+        converted = self._untype_false_dates(converted, extras)
         # json_to_kadi returns the list of metadata entries; a mapping would
         # mean the shape changed under us and is worth failing loudly on.
         if not isinstance(converted, list):
@@ -303,22 +340,79 @@ class KadiCatalog:
         return [str(t) for t in (meta.get("tags") or [])]
 
     @staticmethod
-    def _raw_links(record: Any) -> list[dict[str, Any]]:
-        """Whatever the record exposes as its outgoing links.
+    def _untype_false_dates(
+        converted: list[dict[str, Any]], extras: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Correct leaves ``json_to_kadi`` guessed were dates and are not.
 
-        Tolerant of shape because this is one of the four things the double
-        cannot settle — see the module docstring and
-        ``tools/check_catalog.py``.
+        **Type inference on a value we already typed is the error.** The
+        converter reads a leaf's *shape* to choose a Kadi type, so a string
+        that merely looks numeric-and-dated becomes ``date``, the service
+        rejects it, and — because ``edit(extras=...)`` is all-or-nothing —
+        every other field in the record is lost with it.
+
+        Measured 2026-09-18 on the first live deposit: the git short revision
+        ``7054117`` was typed ``date``, and the whole 58-entry block came back
+        ``400 Not a valid date``. A short SHA is seven hex characters, so it is
+        all digits about four per cent of the time; the deposit would have
+        failed for roughly one commit in twenty-five and worked for the rest,
+        which is the hardest kind of failure to attribute.
+
+        Only leaves that do not parse are corrected, so a genuine timestamp
+        keeps its date type and stays filterable in the catalog.
         """
-        for attribute in ("links", "record_links"):
-            value = getattr(record, attribute, None)
-            if callable(value):
-                value = value()
-            if isinstance(value, dict):
-                value = value.get("items", [])
-            if isinstance(value, list):
-                return value
-        return []
+        for entry in converted:
+            source = extras.get(entry.get("key", ""))
+            if not isinstance(source, dict) or not isinstance(entry.get("value"), list):
+                continue
+            for leaf in entry["value"]:
+                if not isinstance(leaf, dict) or leaf.get("type") != "date":
+                    continue
+                original = source.get(leaf.get("key"))
+                if not isinstance(original, str):
+                    continue
+                try:
+                    datetime.datetime.fromisoformat(original)
+                except ValueError:
+                    leaf["type"] = "str"
+                    leaf["value"] = original
+        return converted
+
+    @staticmethod
+    def _raw_links(record: Any) -> list[dict[str, Any]]:
+        """The record's outgoing links, across every page.
+
+        **Links are not part of the record.** Settled against a live instance
+        2026-09-18: ``record.meta`` has no links key and neither ``links`` nor
+        ``record_links`` exists as an attribute, so the earlier shape-tolerant
+        lookup found nothing and reported a record with no provenance —
+        without failing. Links come from ``get_record_links()``, which returns
+        ``{"_pagination": {...}, "items": [...]}``.
+
+        Each item carries ``name`` and a nested ``record_to``, which is what
+        ``relations`` already expected; only the source was wrong.
+
+        **Paged deliberately rather than asking for a large page.** The
+        default is ten per page, and an acquisition with more than ten
+        relations is exactly the case where a silently truncated provenance
+        chain would be worst.
+        """
+        getter = getattr(record, "get_record_links", None)
+        if not callable(getter):
+            return []
+
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = getter(page=page, per_page=100)
+            payload = response.json() if hasattr(response, "json") else response
+            if not isinstance(payload, dict):
+                return items
+            items.extend(payload.get("items") or [])
+            pagination = payload.get("_pagination") or {}
+            if page >= (pagination.get("total_pages") or 1):
+                return items
+            page += 1
 
     @staticmethod
     def _size_of(path: str) -> int:

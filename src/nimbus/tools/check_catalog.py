@@ -133,37 +133,48 @@ def main(argv: list[str] | None = None) -> int:
         _report("1", "is record(identifier=..., create=True) get-or-create?",
                 f"FAILED — {type(exc).__name__}: {exc}")
 
-    # --- 2. does force=True replace? --------------------------------------
+    # --- 2. does a second deposit replace a nested value? -----------------
+    #
+    # Rewritten 2026-09-18 after measuring the original question against a
+    # live instance. ``add_metadata(force=True)`` replaces a **flat**
+    # metadatum and silently does not replace a **nested** one, which
+    # kadi-apy hints at ("Validation supports currently no nested metadata").
+    # Every extra nimbus writes is nested — value, unit and term_iri — so the
+    # deposit path uses ``edit(extras=...)``, which replaces the block whole.
+    #
+    # The probe now checks the path nimbus actually takes, and would catch
+    # anyone "simplifying" it back to add_metadata.
     try:
         from kadi_apy.lib.conversion import json_to_kadi
 
         record = manager.record(identifier=identifier, create=True)
-        record.add_metadata(json_to_kadi({"probe": {"value": "first"}}),
-                            force=True)
-        record.add_metadata(json_to_kadi({"probe": {"value": "second"}}),
-                            force=True)
+        record.edit(extras=json_to_kadi({"probe": {"value": "first"}}))
+        record.edit(extras=json_to_kadi({"probe": {"value": "second"}}))
 
-        extras = [e for e in (record.meta.get("extras") or [])
+        fresh = manager.record(identifier=identifier, create=False)
+        extras = [e for e in (fresh.meta.get("extras") or [])
                   if e.get("key") == "probe"]
+        question = "does a second deposit replace a nested value?"
         if len(extras) == 1:
             leaf = extras[0].get("value")
             shown = json.dumps(leaf)[:80] if leaf else "(empty)"
-            _report("2", "does add_metadata(force=True) replace?",
-                    f"OK — one 'probe' entry remains: {shown}")
-            if "first" in json.dumps(leaf):
+            if "second" in json.dumps(leaf):
+                _report("2", question, f"OK — replaced: {shown}")
+                _detail("edit(extras=...) replaces the block, nested included.")
+            else:
                 failures += 1
-                _detail("BUT it still holds the FIRST value. force=True is")
-                _detail("not overwriting; a corrected record would keep the")
-                _detail("stale number.")
+                _report("2", question, f"FAILED — still the first value: {shown}")
+                _detail("A repackaged archive would deposit into a record")
+                _detail("still describing the version it replaced.")
         else:
             failures += 1
-            _report("2", "does add_metadata(force=True) replace?",
+            _report("2", question,
                     f"FAILED — {len(extras)} 'probe' entries. It appends.")
             _detail("A corrected value lands beside the wrong one, and the")
             _detail("record describes a file that no longer exists.")
     except Exception as exc:  # noqa: BLE001
         failures += 1
-        _report("2", "does add_metadata(force=True) replace?",
+        _report("2", "does a second deposit replace a nested value?",
                 f"FAILED — {type(exc).__name__}: {exc}")
 
     # --- 3. how do links read back? ---------------------------------------

@@ -85,6 +85,30 @@ if _STACK_DUMP_S > 0:  # pragma: no cover - a diagnostic, enabled by hand
     )
 
 
+#: Whether PyJEM may reuse its HTTP connection to TEM Center between calls.
+#:
+#: **Default off, and this is the interesting one.** `httplib2` keeps a
+#: connection per host and reuses it, so a server process holds one connection
+#: to TEM Center for its entire lifetime while an interactive session holds a
+#: connection minutes old. That is the one structural difference between the
+#: two, and it is the only one that survives the evidence:
+#:
+#: * typed by hand in a REPL, every call sequence works — detector, TEM3 and
+#:   detectorext interleaved, objects rebuilt per call, dozens of snapshots;
+#: * from the server, acquisitions block, and **once blocked they stay
+#:   blocked** — every later call fails the same way;
+#: * restarting the server clears it, and so does restarting TEM Center. Both
+#:   force a new connection;
+#: * nothing in PyJEM itself fails, and the fault cannot be reproduced by
+#:   issuing more calls — because the variable is the connection's age and
+#:   reuse, not the sequence.
+#:
+#: Closing after every request costs one TCP handshake per call, which against
+#: an eight-second raster does not measure. Set
+#: ``NIMBUS_PYJEM_HTTP_REUSE=1`` to restore the old behaviour and A/B it.
+PYJEM_HTTP_REUSE = os.environ.get("NIMBUS_PYJEM_HTTP_REUSE", "") == "1"
+
+
 def _bound_pyjem_http(timeout_s: float) -> bool:  # pragma: no cover - needs PyJEM
     """Give ``httplib2`` a socket timeout before PyJEM builds its client.
 
@@ -110,12 +134,35 @@ def _bound_pyjem_http(timeout_s: float) -> bool:  # pragma: no cover - needs PyJ
         original(self, *args, **kwargs)
 
     httplib2.Http.__init__ = _with_timeout
+
+    if not PYJEM_HTTP_REUSE:
+        # Close the connection after every request, so no call inherits the
+        # state left by the one before it. ``finally`` rather than after the
+        # return, because the request that *fails* is the one whose connection
+        # most needs discarding — leaving it in the pool is how one bad
+        # exchange poisons every later call in the process.
+        original_request = httplib2.Http.request
+
+        def _request_without_reuse(self, uri, *args, **kwargs):
+            try:
+                return original_request(self, uri, *args, **kwargs)
+            finally:
+                for connection in list(self.connections.values()):
+                    try:
+                        connection.close()
+                    except Exception:  # noqa: BLE001 - closing must not raise
+                        pass
+                self.connections.clear()
+
+        httplib2.Http.request = _request_without_reuse
+
     return True
 
 
 if _bound_pyjem_http(PYJEM_HTTP_TIMEOUT_S):
     print(
-        "[INFO] PyJEM HTTP calls bounded at %.0fs" % PYJEM_HTTP_TIMEOUT_S,
+        "[INFO] PyJEM HTTP calls bounded at %.0fs; connection reuse %s"
+        % (PYJEM_HTTP_TIMEOUT_S, "ON" if PYJEM_HTTP_REUSE else "OFF"),
         flush=True,
     )
 else:

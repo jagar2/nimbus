@@ -25,6 +25,25 @@ HOST_ENV_VAR = "NIMBUS_CATALOG_HOST"
 #: Environment variable for the base URI of externally held payloads.
 EXTERNAL_BASE_URI_ENV_VAR = "NIMBUS_CATALOG_EXTERNAL_BASE_URI"
 
+#: Path to a CA bundle that signs the catalog's certificate.
+#:
+#: **This is the supported way to reach an instance behind an institute CA or
+#: a self-signed certificate.** Trust is widened to one named file rather than
+#: switched off, so the connection is still authenticated and a reader of the
+#: configuration can see exactly what is trusted.
+CA_BUNDLE_ENV_VAR = "NIMBUS_CATALOG_CA_BUNDLE"
+
+#: Set to ``1`` to disable TLS verification entirely. **Demonstration only.**
+#:
+#: A self-signed certificate issued for an IP address cannot be trusted through
+#: ``ca_bundle`` when the host is reached by name, because the name is not in
+#: the certificate — which is the situation this exists for. It is deliberately
+#: an environment variable rather than a config field with a default, it warns
+#: on every use, and it must never be set on an instance whose records are
+#: cited: an unauthenticated connection cannot establish that the deposit
+#: reached the catalog it names.
+INSECURE_ENV_VAR = "NIMBUS_CATALOG_INSECURE"
+
 #: Payloads at or above this size are left outside the catalog and referenced.
 #: **Unset until MinIO exists** — Phase 0 item 4 left it open, and guessing a
 #: threshold would mean either uploading something that should be external or
@@ -43,6 +62,12 @@ class CatalogConfig:
     #: check in the system.
     external_base_uri: str | None = None
     upload_max_bytes: int | None = DEFAULT_UPLOAD_MAX_BYTES
+    #: A CA bundle that signs the catalog's certificate, or ``None`` for the
+    #: system trust store.
+    ca_bundle: str | None = None
+    #: ``True`` disables TLS verification. Demonstration only; see
+    #: ``INSECURE_ENV_VAR``.
+    insecure: bool = False
 
     @property
     def token(self) -> str:
@@ -81,6 +106,8 @@ class CatalogConfig:
         return cls(
             host=host,
             external_base_uri=os.environ.get(EXTERNAL_BASE_URI_ENV_VAR),
+            ca_bundle=os.environ.get(CA_BUNDLE_ENV_VAR),
+            insecure=os.environ.get(INSECURE_ENV_VAR, "") == "1",
         )
 
     def is_external(self, size_bytes: int) -> bool:
