@@ -187,6 +187,6 @@ COM or a live catalogue is skipped and says so.
 
 | | |
 |---|---|
-| [`llm.md`](llm.md) | Architecture, the abstractions, the data path, and the invariants that must not be "simplified". Written for an agent reading the repo cold, and equally useful to a person |
+| [`llm.md`](llm.md) | **The package map** — one row per subpackage, so start here for where something lives. Also the architecture, the data path, the four abstractions, and the invariants that must not be "simplified". Written for an agent reading the repo cold, and equally useful to a person |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Site configuration, the two-machine install, server staging, on-scope discovery |
 | [`SAFETY.md`](SAFETY.md) | What needs a scientist present, and what is deliberately not exposed |
