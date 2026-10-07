@@ -1032,14 +1032,72 @@ class JEOLMicroscopeBase:
             camera_name=camera,
         )
 
+    # --- function mode ---------------------------------------------------
+    #
+    # The second of the two optics setters here, and admitted for the same
+    # reason as the camera length below: a workflow that images a place and then
+    # takes a diffraction pattern of it cannot ask an operator to turn a knob in
+    # between. TEM/STEM switching is deliberately not exposed -- see
+    # `select_function_mode`.
+
+    def get_function_mode(self) -> dict:
+        """The column's function mode: ``imaging_mode``, ``index``, ``name``.
+
+        All three, because neither half of the mode stands alone: the index is
+        interpreted differently in TEM and in STEM, and the vendor's names are
+        not unique across them.
+        """
+        return self._call("get_function_mode") or {}
+
+    def select_function_mode(self, name: str, settle_s: float = 0.0) -> dict:
+        """Switch function mode by name — ``"MAG"``, ``"LowMAG"``, ``"DIFF"``.
+
+        **A name, never an index.** ``SelectFunctionMode`` takes an integer
+        whose meaning depends on whether the column is in TEM or STEM — 0 is
+        MAG in TEM and *Align* in STEM, 4 is DIFF in TEM and uuDIFF in STEM —
+        so the index is resolved on the server, against the imaging mode read
+        at the moment of the call. A table living here would be right on one
+        column and quietly wrong on the next. Case, spaces and hyphens do not
+        matter; a name belonging to the other imaging mode is refused by saying
+        so.
+
+        **Confirmed by read-back, and raises if the mode did not take.**
+        ``SelectFunctionMode`` returns nothing and PyJEM gives every EOS fault
+        the same string, so the read-back is the only evidence there is — and a
+        frame acquired in the wrong mode archives exactly like a correct one.
+
+        ``settle_s`` — **seconds to wait after the lens moves, before the mode
+        is read back. Deliberately un-tuned**, exactly as for the camera length.
+        It confirms the mode, not that the optics have stopped moving: EOS3 has
+        no readiness flag. LowMAG and MAG are formed by different lens systems,
+        so that is the transition most likely to need a real wait. Recorded in
+        the reply.
+
+        Entering a diffraction mode with the HAADF inserted is refused rather
+        than retracted — the camera cannot see past it, and when to move a
+        detector is the workflow's decision, not this layer's. Switching between
+        TEM and STEM is not exposed at all: it changes which lens system forms
+        the image and which detectors mean anything, and nothing here has
+        measured what that does to the camera-length table or the pixel-size
+        calibration.
+
+        **Not restored afterwards**, like the camera length and unlike spot
+        size: a workflow that changes mode does so on purpose. ``previous`` in
+        the reply is there for one that wants to put it back.
+        """
+        return self._call(
+            "select_function_mode", name=str(name), settle_s=float(settle_s)
+        ) or {}
+
     # --- camera length ---------------------------------------------------
     #
-    # The first optics SETTER in this client. Everything else on EOS3 is a
-    # getter, deliberately: nimbus reads the column and refuses rather than
-    # driving it. This is the exception, and it is one because a camera-length
-    # calibration is an experiment whose independent variable IS the camera
-    # length -- there is no way to do it by asking an operator to turn a knob
-    # between every acquisition.
+    # The first optics SETTER in this client, and with `select_function_mode`
+    # above still one of only two. Everything else on EOS3 is a getter,
+    # deliberately: nimbus reads the column and refuses rather than driving it.
+    # This is the exception, and it is one because a camera-length calibration
+    # is an experiment whose independent variable IS the camera length -- there
+    # is no way to do it by asking an operator to turn a knob between every
+    # acquisition.
     #
     # `EOS3.SetSelector` is not on the JEOL exclusion list (`models.py`), which
     # covers high tension, gun and emission, apertures and `Detector3.SetScreen`.

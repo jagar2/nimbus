@@ -128,8 +128,8 @@ checkpoint, so the record of what completed cannot disagree with the data.
 Experiments are written against small `Protocol`s naming one thing an
 instrument might do: `STEMImager`, `EDSSpectrometer`, `EDSMapper`,
 `Diffractor`, `Tiltable`/`DualTiltable`, `FocusControl`, `BeamShiftable`,
-`BeamBlanker`, `DetectorMechanics`, `LiveScannable`, `InstrumentState`,
-`ScreenReadable`/`ScreenControl`, `MagnificationReadable`.
+`BeamBlanker`, `DetectorMechanics`, `FunctionModeControl`, `LiveScannable`,
+`InstrumentState`, `ScreenReadable`/`ScreenControl`, `MagnificationReadable`.
 
 No experiment names a manufacturer, so the same acquisition code runs on
 instruments whose control surfaces share no call, no transport and no Python
@@ -192,6 +192,14 @@ session to learn.
    `{'status': 'FAILED'}`, the string `'False'` (note `bool('False')` is
    `True`), an error sentence identical for every fault. Dropping a return
    turns a refused setting into a hang several calls later.
+
+   **And where there is no return, read the state back.** Some setters report
+   nothing at all: `EOS3.SelectFunctionMode` and `SelectProbMode` return `None`,
+   and PyJEM flattens every EOS fault into one identical string, so neither the
+   reply nor the exception text can say whether the optics moved. The getter
+   afterwards is the only evidence. Where acting on a wrong state would produce
+   a file indistinguishable from a correct one, the mismatch **raises** rather
+   than warning — see `select_function_mode` in `servers/jeol/server.py`.
 
 3. **Bound every vendor call in time.** Some vendor calls neither succeed nor
    fail: PyJEM reaches TEM Center over HTTP with no socket timeout, so an

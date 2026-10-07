@@ -303,3 +303,33 @@ class DetectorMechanics(Protocol):
     def insert_detector(self) -> bool: ...
 
     def retract_detector(self) -> bool: ...
+
+
+@runtime_checkable
+class FunctionModeControl(Protocol):
+    """Can read and change the column's imaging function mode.
+
+    Optional and vendor-specific: JEOL exposes it through ``EOS3``, TFS does
+    not, and the two vendors do not describe their optics with the same set of
+    modes — so this is deliberately *not* a mapping onto common names. The mode
+    names are the instrument's own, and ``get_function_mode`` reports which
+    vocabulary is in force.
+
+    **Reading is separate from changing in practice, not in this protocol.**
+    Every instrument that can switch can also read, so splitting them the way
+    ``ScreenReadable`` and ``ScreenControl`` are split would buy nothing;
+    ``imaging_mode`` is already reported by ``InstrumentState`` for a column
+    that can only be read.
+
+    Changing mode is a lens excursion that alters the dose condition on the
+    specimen, so a workflow that does it unattended is making a claim about the
+    specimen's tolerance. That is the workflow's decision — this protocol only
+    provides the means, exactly as ``DetectorMechanics`` does for the detector
+    the two modalities fight over.
+    """
+
+    def get_function_mode(self) -> dict[str, object]: ...
+
+    def select_function_mode(
+        self, name: str, settle_s: float = 0.0
+    ) -> dict[str, object]: ...

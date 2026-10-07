@@ -90,10 +90,10 @@ the TFS list across:
 Anything PyJEM exposes that is **not documented** is out of scope by default —
 add it to that list rather than to the abstraction.
 
-### JEOL — the one optics setter that is used
+### JEOL — the optics setters that are used
 
 Everything else on `EOS3` is a getter: the package reads the column and
-refuses rather than driving it. One setter is an exception, and it moves
+refuses rather than driving it. Two setters are exceptions, and both move
 lenses.
 
 **`EOS3.SetSelector`** selects the camera length, and the server refuses it
@@ -103,12 +103,24 @@ the magnification, so a sweep run in the wrong mode would step the
 magnification and archive images that are not diffraction patterns. The guard
 matches on the mode name from `GetFunctionMode()`.
 
-`settle_s` is caller-supplied and deliberately un-tuned. The read-back
+**`EOS3.SelectFunctionMode`** switches function mode *within* the current
+imaging mode — MAG / MAG2 / LowMAG / SAMAG / DIFF in TEM, Align / SM-LMAG /
+SM-MAG / AMAG / uuDIFF / Rocking in STEM. **Unverified on hardware as of
+2026-10-06.** It takes a name, never an index, because the index means
+different things in TEM and STEM (0 is MAG in TEM and Align in STEM). The mode
+is confirmed by read-back and a mismatch raises, so an unconfirmed mode stops
+the run rather than acquiring. Entering a diffraction mode with the HAADF
+inserted is refused rather than corrected automatically.
+
+Both take a `settle_s` the caller supplies, deliberately un-tuned. The read-back
 confirms the index, **not** that the optics have stopped moving — `EOS3` has
 no readiness flag, and how long a lens takes to settle is a property of the
 column, so a constant measured on the F200 would be a guess elsewhere that
 read like a measurement. It is recorded in the reply, so a frame taken too
 soon is identifiable afterwards.
+
+A LowMAG ↔ MAG transition crosses lens systems and is the one most likely to
+need a real wait.
 
 ### JEOL — deliberately not exposed, and not on the exclusion list either
 

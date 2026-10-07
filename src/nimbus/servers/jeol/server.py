@@ -1916,6 +1916,260 @@ class JEOLControl:
             return None
         return (int(width), int(height))
 
+    # --- function mode ---------------------------------------------------
+    #
+    # The second optics setter in this server, admitted for the same reason as
+    # the first: a workflow that takes a survey image and then a diffraction
+    # pattern of the same place cannot ask an operator to turn a knob in
+    # between. ``EOS3.SelectFunctionMode`` is on neither ``EXCLUDED_CALLS``
+    # (``microscopes/jeol/models.py``) nor ``SAFETY.md``.
+    #
+    # **TEM/STEM is deliberately not exposed.** ``EOS3.SelectTemStem`` exists
+    # and is not excluded either, but crossing between TEM and STEM changes
+    # which lens system forms the image and which detectors mean anything, and
+    # nothing here has measured what that does to the stored camera-length
+    # table or to the pixel-size calibration. Switching *within* the imaging
+    # mode the column is already in is a narrower claim, and it is the one
+    # this makes.
+
+    #: Function-mode names by imaging mode, from the PyJEM 1.4.0 ``EOS3``
+    #: reference (``SelectFunctionMode`` / ``GetFunctionMode``).
+    #:
+    #: **The index means different things in TEM and STEM.** 0 is ``MAG`` in
+    #: TEM and ``Align`` in STEM -- not an imaging mode at all -- and 4 is
+    #: ``DIFF`` in TEM but ``uuDIFF`` in STEM. So no caller passes an index: it
+    #: passes a name, and the index is resolved here against
+    #: ``GetTemStemMode()`` read at the moment of the call. A table held in the
+    #: client would be right on one column and quietly wrong the moment
+    #: somebody left another one in STEM.
+    _FUNCTION_MODES = {
+        "TEM": ("MAG", "MAG2", "LowMAG", "SAMAG", "DIFF"),
+        "STEM": ("Align", "SM-LMAG", "SM-MAG", "AMAG", "uuDIFF", "Rocking"),
+    }
+
+    @staticmethod
+    def _normalise_mode_name(name):
+        """Fold a function-mode name to something comparable.
+
+        Case, spaces, hyphens and underscores all go, so ``"low mag"``,
+        ``"LowMAG"`` and ``"LOW_MAG"`` are one name. The vendor's own spelling
+        is inconsistent -- ``LowMAG``, ``SM-LMAG``, ``uuDIFF`` -- so a caller
+        cannot be expected to reproduce it exactly, and an exact-match API
+        would refuse a correct request over its capitalisation.
+        """
+        return "".join(ch for ch in str(name).upper() if ch not in " -_")
+
+    def get_function_mode(self):
+        """The function mode, with the imaging mode that interprets it.
+
+        Both, because **neither stands alone**: the index is mode-dependent and
+        the vendor's names are not unique across modes. Measured on the F200 --
+        ``GetFunctionMode()`` returned ``[0, 'MAG']`` in TEM and ``[2, 'MAG']``
+        in STEM (see ``metadata/fields.py``).
+
+        ``imaging_mode`` comes from ``GetTemStemMode``, never
+        ``GetProbeMode``: on the F200 in STEM the former returned 1 while the
+        latter returned 0, so only the former answers this question.
+        """
+        raw_imaging = self._eos_call("GetTemStemMode")
+        try:
+            imaging_mode = ("TEM", "STEM")[int(raw_imaging)]
+        except (TypeError, ValueError, IndexError):
+            imaging_mode = None
+        if imaging_mode is None:
+            raise RuntimeError(
+                "GetTemStemMode() returned %r, which is neither 0 (TEM) nor 1 "
+                "(STEM). A function-mode index cannot be interpreted without "
+                "it." % (raw_imaging,)
+            )
+
+        raw = self._eos_call("GetFunctionMode")
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise RuntimeError(
+                "GetFunctionMode() returned %r, which carries no index. The "
+                "function mode cannot be established." % (raw,)
+            )
+        return {
+            "imaging_mode": imaging_mode,
+            "index": int(raw[0]),
+            # Verbatim. The instrument's name is the evidence, so this does not
+            # substitute the table's spelling for what the column said.
+            "name": str(raw[1]) if len(raw) > 1 else None,
+        }
+
+    def select_function_mode(self, name, settle_s=0.0):
+        """Switch function mode by name, confirm it took, and report what it is.
+
+        **The read-back is the verification, because there is nothing else.**
+        ``SelectFunctionMode`` returns ``None`` -- no status dict to inspect,
+        unlike the detector setters -- and PyJEM flattens every EOS fault into
+        the one string ``[EOS] An error was returned from the equipment.``, so
+        neither the return value nor the exception text can say whether the
+        optics moved. ``GetFunctionMode()`` afterwards can.
+
+        **A mismatch raises rather than warning.** ``set_camera_length_index``
+        prints a warning and returns, which is right for a sweep an operator is
+        watching step by step. This is not: a frame acquired in the wrong
+        function mode writes a file that archives exactly like a correct one,
+        and nothing downstream can tell.
+
+        Entering a diffraction mode with the HAADF in the beam path is refused
+        -- the camera cannot see past it and the pattern would be blank. It
+        refuses rather than retracting, because moving a detector is a workflow
+        decision and burying a physical motion inside a mode change is how it
+        stops being visible. ``retract_detector`` is exposed for the caller.
+        """
+        import time
+
+        current = self.get_function_mode()
+        imaging_mode = current["imaging_mode"]
+        index = self._function_mode_index(name, imaging_mode)
+        target_name = self._FUNCTION_MODES[imaging_mode][index]
+
+        # Checked on both paths below, including the one that moves nothing:
+        # the postcondition this call offers is "the column is in that mode and
+        # a pattern taken now would be of the specimen", and a column already
+        # in DIFF behind an inserted detector satisfies neither.
+        if "DIFF" in self._normalise_mode_name(target_name):
+            self._refuse_diffraction_through_the_haadf(target_name)
+
+        if index == current["index"]:
+            # Already there, so the command is not sent. A mode change is a
+            # lens excursion, and a workflow that asserts its mode before every
+            # acquisition should not cycle the optics in order to do it.
+            print(
+                "[INFO] already in %s function mode %d (%r)"
+                % (imaging_mode, index, current["name"])
+            )
+            return {
+                "imaging_mode": imaging_mode,
+                "index": current["index"],
+                "name": current["name"],
+                "requested": str(name),
+                "requested_index": index,
+                "previous": current,
+                "changed": False,
+                "settle_s": 0.0,
+            }
+
+        print(
+            "[INFO] function mode %s: %d (%r) -> %d (%s)"
+            % (imaging_mode, current["index"], current["name"], index, target_name)
+        )
+        self._eos.SelectFunctionMode(int(index))
+
+        # Waited before the read-back, so the mode reported is the one an
+        # acquisition will see. **It confirms the mode, not the optics**: EOS3
+        # has no readiness flag, ``GetFunctionMode`` answers as soon as the
+        # command is accepted, and how long a lens takes to settle is a
+        # property of the column rather than of this package -- a constant
+        # chosen on the F200 would be a guess elsewhere that read like a
+        # measurement. So it is the caller's to set, and it is recorded in the
+        # reply so a frame taken too soon is identifiable afterwards.
+        if settle_s:
+            time.sleep(float(settle_s))
+
+        reached = self.get_function_mode()
+        if reached["imaging_mode"] != imaging_mode:
+            raise RuntimeError(
+                "the column changed imaging mode during the switch: was %s, "
+                "now %s. The function-mode index means something different in "
+                "each, so %r cannot be confirmed."
+                % (imaging_mode, reached["imaging_mode"], name)
+            )
+        if reached["index"] != int(index):
+            raise RuntimeError(
+                "SelectFunctionMode(%d) did not take: asked for %r (%s index "
+                "%d), GetFunctionMode() reports index %d (%r). Refused rather "
+                "than returned, because a frame acquired in an unconfirmed mode "
+                "archives exactly like a correct one."
+                % (index, name, imaging_mode, index, reached["index"], reached["name"])
+            )
+        if self._normalise_mode_name(reached["name"] or "") != (
+            self._normalise_mode_name(target_name)
+        ):
+            # Warned, not raised. The index is what was sent and it matches, and
+            # the vendor's names are neither unique across modes nor spelled
+            # consistently, so a disagreement here is more likely a name this
+            # table does not know than a column in the wrong state. The
+            # instrument's own name goes into the reply either way.
+            print(
+                "[WARN] reached %s index %d but the instrument calls it %r, "
+                "not %r" % (imaging_mode, index, reached["name"], target_name)
+            )
+
+        return {
+            "imaging_mode": reached["imaging_mode"],
+            "index": reached["index"],
+            "name": reached["name"],
+            "requested": str(name),
+            "requested_index": int(index),
+            "previous": current,
+            "changed": True,
+            "settle_s": float(settle_s),
+        }
+
+    def _function_mode_index(self, name, imaging_mode):
+        """Resolve a function-mode name to its index in ``imaging_mode``.
+
+        A name belonging to the *other* imaging mode is refused by saying so,
+        because that is the mistake a caller actually makes: asking for
+        ``DIFF`` on a column somebody left in STEM, where index 4 is ``uuDIFF``
+        and index 0 is ``Align``.
+        """
+        wanted = self._normalise_mode_name(name)
+        if not wanted:
+            raise ValueError("%r names no function mode." % (name,))
+
+        here = self._FUNCTION_MODES[imaging_mode]
+        for index, candidate in enumerate(here):
+            if self._normalise_mode_name(candidate) == wanted:
+                return index
+
+        other = "STEM" if imaging_mode == "TEM" else "TEM"
+        for candidate in self._FUNCTION_MODES[other]:
+            if self._normalise_mode_name(candidate) == wanted:
+                raise ValueError(
+                    "%r is a %s function mode and the column is in %s, where "
+                    "that index means something else entirely. %s offers: %s. "
+                    "Switching between TEM and STEM is deliberately not "
+                    "exposed."
+                    % (name, other, imaging_mode, imaging_mode, ", ".join(here))
+                )
+        raise ValueError(
+            "%r is not a function mode this instrument offers in %s. "
+            "Available: %s." % (name, imaging_mode, ", ".join(here))
+        )
+
+    def _refuse_diffraction_through_the_haadf(self, target_name):
+        """Refuse to enter diffraction with the HAADF in the beam path.
+
+        The detector sits below the specimen and the camera cannot see past it,
+        so the pattern would be blank -- and a blank pattern archives exactly
+        like a real one. An unreadable detector state is refused too: "it could
+        not be established" is not "it is out", and collapsing those two is how
+        the ``Select Detector is not Active!`` sessions happened.
+        """
+        try:
+            inserted = self.get_detector_inserted()
+        except Exception as exc:
+            raise RuntimeError(
+                "cannot enter %s: whether the HAADF is in the beam path could "
+                "not be established (%s: %s). The camera cannot see past an "
+                "inserted detector and a blank pattern archives like a real "
+                "one, so this is refused rather than attempted. Retract it "
+                "explicitly with retract_detector and try again."
+                % (target_name, type(exc).__name__, exc)
+            ) from exc
+        if inserted:
+            raise RuntimeError(
+                "cannot enter %s with the HAADF inserted: it is in the beam "
+                "path and the camera cannot record a pattern through it. "
+                "Retract it with retract_detector first -- this refuses rather "
+                "than moving a detector on its own, because when to move one is "
+                "a workflow decision." % (target_name,)
+            )
+
     @staticmethod
     def _read_or_none(getter):
         try:
@@ -3859,6 +4113,7 @@ _READ_ONLY = frozenset(
         "get_instrument_state",
         "get_screen_position",
         "get_beam_blanked",
+        "get_function_mode",
         "discover_currents",
         "lock_status",
     }
@@ -4011,6 +4266,21 @@ def _dispatch(microscope, msg, lock=None):
             "reply_message": "ok",
             "reply_data": microscope.set_camera_length_index(
                 msg["index"], msg.get("settle_s", 0.0)
+            ),
+        }
+    elif instruction == "get_function_mode":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.get_function_mode(),
+        }
+    # Drives the optics, so not in _READ_ONLY: it needs the run lock. The name
+    # is resolved server-side against the imaging mode, which is why this
+    # forwards a name and never an index.
+    elif instruction == "select_function_mode":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.select_function_mode(
+                msg["name"], msg.get("settle_s", 0.0)
             ),
         }
     elif instruction == "start_live_scan":
