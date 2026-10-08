@@ -119,6 +119,31 @@ loses at most the chunk in flight, where a partially written HDF5 file can be
 unreadable entirely. Resume reads the store itself rather than a separate
 checkpoint, so the record of what completed cannot disagree with the data.
 
+**Why the upload is a separate step.** Payloads at or above a size threshold
+are left outside the catalog, which carries a URI, size and SHA-256 instead —
+see `attach(external=True)` and `CatalogConfig.external_base_uri`. The object
+store is self-hosted, so *we* are the guarantor that objects do not move, and
+that checksum is the only integrity check in the system. What goes up is the
+packaged `.nxs`, one object per run, and that is what keeps a single checksum
+sufficient: a chunked store uploaded as many objects would need an integrity
+story this system does not have.
+
+The alternative was write-through — stream to object storage as the acquisition
+runs, and skip the local copy. It was rejected because it puts the network
+inside the acquisition path, where a stalled upload becomes a stalled
+acquisition on an instrument whose run cannot simply be paused and resumed. So
+the order is fixed: acquire to the local Zarr store, `package()` at teardown,
+upload once, deposit last. Each step can fail without costing the one before
+it, which is the same reason the catalogue record is rebuilt from the archive
+on disk rather than from anything held in memory (invariant 9).
+
+**Not built yet.** No uploader exists: `external_base_uri` and
+`upload_max_bytes` are both `None`, no S3 client is in the dependency set, and
+the threshold is deliberately unset — guessing it would mean either uploading
+something that should be external or externalising something that could simply
+have been uploaded. The seam is implemented and under contract test; what sits
+behind it is not.
+
 ---
 
 ## 5. The four abstractions worth knowing
