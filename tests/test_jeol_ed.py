@@ -134,6 +134,7 @@ def _control(
     mode=("DIFF", 4),
     mag=(1500, "mm", "1500 mm"),
     ed_camera=CAMERA,
+    imaging=0,
 ):
     control = JEOLControl.__new__(JEOLControl)
     ext = _FakeDetectorExt(camera, names)
@@ -141,6 +142,9 @@ def _control(
     control.ed_camera_name = ed_camera
 
     class _EOS:
+        def GetTemStemMode(self):  # noqa: N802
+            return imaging
+
         def GetFunctionMode(self):  # noqa: N802
             return [mode[1], mode[0]]
 
@@ -310,6 +314,40 @@ def test_the_probe_accepts_a_camera_shaped_reply():
     assert _control(_FakeCamera())._probe_ed_camera() is True
 
 
+def test_tem_camera_acquisition_requires_a_tem_real_space_mode():
+    camera = _FakeCamera(raw=np.zeros((2048, 2048), dtype="<u2").tobytes())
+    with pytest.raises(RuntimeError, match="TEM real-space function mode"):
+        _control(camera, mode=("DIFF", 4)).acquire_tem_image(0.1)
+    with pytest.raises(RuntimeError, match="TEM real-space function mode"):
+        _control(camera, mode=("SM-MAG", 2), imaging=1).acquire_tem_image(0.1)
+    assert camera.events == []
+
+
+def test_tem_camera_acquisition_reuses_the_camera_but_returns_real_space_data():
+    camera = _FakeCamera(raw=np.zeros((2048, 2048), dtype="<u2").tobytes())
+    data = _control(camera, mode=("MAG", 0)).acquire_tem_image(0.1)
+
+    assert data["image"].shape == (2048, 2048)
+    assert data["sensor_pitch_m"] == pytest.approx(4.6155e-6)
+    assert data["camera_name"] == CAMERA
+    assert "camera_length_m" not in data
+    assert camera.events == ["livestart", "snapshot", "livestop"]
+
+
+def test_tem_camera_acquisition_is_registered_as_a_server_route():
+    from nimbus.servers.jeol.server import _dispatch
+
+    camera = _FakeCamera(raw=np.zeros((2048, 2048), dtype="<u2").tobytes())
+    reply = _dispatch(
+        _control(camera, mode=("MAG", 0)),
+        {"type": "acquire_tem_image", "exposure_s": 0.1},
+    )
+
+    assert reply["reply_message"] == "ok"
+    assert reply["reply_data"]["image"].shape == (2048, 2048)
+    assert "camera_length_m" not in reply["reply_data"]
+
+
 def test_the_server_declares_the_camera_name_so_the_client_holds_none():
     """The name is per-installation. A constant in the client would be right on
     one microscope and quietly wrong on the next, which is the same mistake as
@@ -471,6 +509,30 @@ def test_the_client_returns_a_frame_with_an_absent_calibration():
     assert frame.camera_length_m == pytest.approx(1.5)
     # The server resolves the name; dropping it here would leave the archive
     # unable to say which camera took the pattern.
+    assert frame.camera_name == CAMERA
+
+
+def test_the_client_returns_a_real_space_camera_frame():
+    image = np.zeros((8, 8), dtype="<u2")
+    mic = _f200_with_ed(
+        acquire_tem_image=lambda msg: {
+            "image": image,
+            "exposure_s": 0.10332787586206899,
+            "sensor_pitch_m": 4.6155e-6,
+            "binning": (2, 2),
+            "camera_name": CAMERA,
+        }
+    )
+
+    frame = mic.acquire_tem_image(0.1, binning=2)
+
+    from nimbus.microscopes.types import TEMCameraFrame
+
+    assert isinstance(frame, TEMCameraFrame)
+    assert frame.image is image
+    assert frame.sensor_pixel_size_m == pytest.approx(4.6155e-6)
+    assert frame.binning == (2, 2)
+    assert frame.exposure_s == pytest.approx(0.10332787586206899)
     assert frame.camera_name == CAMERA
 
 

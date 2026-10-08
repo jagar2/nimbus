@@ -9,6 +9,7 @@ from .types import (
     HAADFFrame,
     ScreenPosition,
     StagePosition,
+    TEMCameraFrame,
 )
 
 
@@ -117,6 +118,22 @@ class Diffractor(Protocol):
         binning: int = ...,
         spot_size: int = ...,
     ) -> DiffractionFrame: ...
+
+
+@runtime_checkable
+class TEMCameraImager(Protocol):
+    def get_function_mode(self) -> dict: ...
+
+    def select_function_mode(
+        self, name: str, settle_s: float = ...
+    ) -> dict: ...
+
+    def acquire_tem_image(
+        self,
+        exposure: float,
+        image_size: int = ...,
+        binning: int = ...,
+    ) -> TEMCameraFrame: ...
 
 
 @runtime_checkable

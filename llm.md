@@ -71,7 +71,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 |---|---|
 | `microscopes/` | Client side of the instrument. `capabilities.py` (the Protocols), `types.py` (frame/spectrum dataclasses), `jeol/`, `tfs/`, `mock.py`, `geometry.py` (pixel ↔ beam), `transport.py` |
 | `servers/` | What runs on the instrument PC. `jeol/server.py`, `tfs/themis_server.py`, `runlock.py`, `lutscan.py`. Copied, never installed |
-| `experiments/` | One acquisition pattern each: `single_frame`, `point_eds`, `eds_map`, `saed`, `tomography`, `multi_modal_particle` (the particle loop) |
+| `experiments/` | One acquisition pattern each: `single_frame`, `point_eds`, `eds_map`, `saed`, `tem_camera` (real-space TEM camera image), `tomography`, `multi_modal_particle` (the particle loop) |
 | `workflows/` | Reusable procedures composed by experiments: autofocus, beam shift, eucentric height, grid scan, stage alignment, live view |
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
@@ -152,7 +152,7 @@ behind it is not.
 
 Experiments are written against small `Protocol`s naming one thing an
 instrument might do: `STEMImager`, `EDSSpectrometer`, `EDSMapper`,
-`Diffractor`, `Tiltable`/`DualTiltable`, `FocusControl`, `BeamShiftable`,
+`Diffractor`, `TEMCameraImager`, `Tiltable`/`DualTiltable`, `FocusControl`, `BeamShiftable`,
 `BeamBlanker`, `DetectorMechanics`, `FunctionModeControl`, `LiveScannable`,
 `InstrumentState`, `ScreenReadable`/`ScreenControl`, `MagnificationReadable`.
 
@@ -171,6 +171,24 @@ Use `has_capability` / `require_capability`; on JEOL the results land in
 There is deliberately **no configuration file** describing the hardware. A
 static description goes stale the first time a detector is swapped or
 retracted, and it is wrong for the second instrument of the same model.
+
+**JEOL TEM-camera workflows share hardware, not data semantics.**
+`experiments.tem_camera.run_tem_camera_image` selects TEM `MAG` and returns a
+`TEMCameraFrame`; `experiments.saed.run_saed` selects TEM `DIFF` and returns a
+`DiffractionFrame`. Both verify mode read-back before acquisition, leave the
+column in the selected mode, and refuse to cross TEM/STEM. Neither moves
+detectors or apertures: the operator must retract the HAADF and prepare the
+camera/selected-area aperture. `settle_s` is a caller-supplied wait for a mode
+change, not a measured readiness flag. These transitions remain
+hardware-unverified; follow `SAFETY.md`.
+
+The server's shared camera capture reads the actual exposure, binning and
+camera name. Real-space images travel under the `tem_image` sink payload key
+and archive as `image`, not `diffraction` or HAADF. Sensor pixel pitch is
+detector metadata, **not specimen-space calibration**: these images have
+uncalibrated pixel-index axes and previews without a scale bar. Diffraction
+retains its separate reciprocal-calibration path. Deploy the updated JEOL
+server bundle before using the new `acquire_tem_image` route.
 
 ### `Sink` — `runs/sink.py`
 

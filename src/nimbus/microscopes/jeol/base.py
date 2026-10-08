@@ -46,6 +46,7 @@ from ..types import (
     HAADFFrame,
     ScreenPosition,
     StagePosition,
+    TEMCameraFrame,
 )
 from .models import ModelSpec, emitter_type_for, gun_name_for, model_spec
 
@@ -960,23 +961,7 @@ class JEOLMicroscopeBase:
         """
         self._refuse_unsettable_ed(spot_size)
 
-        # Checked, not corrected. ``get_detector_inserted`` reads the HAADF; a
-        # camera cannot see past it, so a pattern taken now would be a picture
-        # of a detector. The operator retracts it, from the workflow or the
-        # console.
-        if has_capability(self, "detector_mechanics"):
-            try:
-                inserted = self.get_detector_inserted()
-            except CapabilityUnavailableError:
-                inserted = None
-            if inserted:
-                raise RuntimeError(
-                    "the HAADF is inserted and the camera cannot see past it. "
-                    "Retract it before acquiring diffraction — "
-                    "`microscope.retract_detector()` — rather than having this "
-                    "call move it, which would hide a physical motion inside "
-                    "an acquisition."
-                )
+        self._refuse_camera_behind_haadf()
 
         data = self._call(
             "acquire_ed",
@@ -1031,6 +1016,50 @@ class JEOLMicroscopeBase:
             # the archive records which camera took it.
             camera_name=camera,
         )
+
+    def acquire_tem_image(
+        self,
+        exposure: float,
+        image_size: int | None = None,
+        binning: int | None = None,
+    ) -> TEMCameraFrame:
+        """Acquire one real-space image with the TEM camera.
+
+        The server confirms TEM imaging mode before it activates the camera.
+        Sensor pitch is retained as detector metadata, not promoted to a
+        specimen-space pixel calibration.
+        """
+        self.require_capability("ed_camera", "TEM camera imaging")
+        self._refuse_camera_behind_haadf()
+        data = self._call(
+            "acquire_tem_image",
+            exposure_s=float(exposure),
+            image_size=None if image_size is None else int(image_size),
+            binning=None if binning is None else int(binning),
+        )
+        raw_binning = data.get("binning")
+        return TEMCameraFrame(
+            image=data["image"],
+            sensor_pixel_size_m=data.get("sensor_pitch_m"),
+            binning=tuple(int(v) for v in raw_binning) if raw_binning else None,
+            exposure_s=data.get("exposure_s"),
+            camera_name=data.get("camera_name"),
+        )
+
+    def _refuse_camera_behind_haadf(self) -> None:
+        """Refuse a camera exposure if the HAADF is known to be inserted."""
+        if has_capability(self, "detector_mechanics"):
+            try:
+                inserted = self.get_detector_inserted()
+            except CapabilityUnavailableError:
+                inserted = None
+            if inserted:
+                raise RuntimeError(
+                    "the HAADF is inserted and the camera cannot see past it. "
+                    "Retract it before camera acquisition — "
+                    "`microscope.retract_detector()` — rather than having this "
+                    "call move it."
+                )
 
     # --- function mode ---------------------------------------------------
     #

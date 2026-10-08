@@ -281,6 +281,7 @@ def build_nxem_tree(
     eds_spectrum: Any = None,
     eds_cube: Any = None,
     diffraction: Any = None,
+    tem_image: Any = None,
 ) -> Group:
     """Assemble one NXentry from a snapshot and whichever arrays were acquired.
 
@@ -339,6 +340,25 @@ def build_nxem_tree(
     if haadf is not None:
         image = event.group("image", "NXimage")
         image.children["image_2d"] = _image_2d(haadf)
+
+    if tem_image is not None:
+        image = event.group("image", "NXimage")
+        image.children["image_2d"] = _image_2d(
+            tem_image, signal_name="real-space camera intensity"
+        )
+        conditions = {
+            "sensor_pixel_size_m": getattr(
+                tem_image, "sensor_pixel_size_m", None
+            ),
+            "exposure_s": getattr(tem_image, "exposure_s", None),
+            "camera_name": getattr(tem_image, "camera_name", None),
+        }
+        binning = getattr(tem_image, "binning", None)
+        if binning:
+            conditions["binning"] = f"{int(binning[0])}x{int(binning[1])}"
+        conditions = {k: v for k, v in conditions.items() if v is not None}
+        if conditions:
+            image.children["acquisition"] = collection(**conditions)
 
     if diffraction is not None:
         pattern = event.group("diffraction", "NXimage")

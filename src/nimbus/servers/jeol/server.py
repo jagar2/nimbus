@@ -1738,18 +1738,26 @@ class JEOLControl:
 
     def acquire_ed(self, exposure_s, image_size=None, binning=None,
                    camera_name=None):
-        """One diffraction pattern off the camera.
+        """One diffraction pattern off the camera."""
+        return self._capture_camera(
+            exposure_s,
+            image_size=image_size,
+            binning=binning,
+            camera_name=camera_name,
+        )
 
-        **Nothing is inserted or retracted here.** Sequencing modalities is a
-        workflow concern, and a focused diffraction spot on a bottom-mounted
-        CCD is a damage risk that belongs to the operator at the console. The
-        HAADF-in-the-beam check is the client's, for the same reason.
+    def _capture_camera(self, exposure_s, image_size=None, binning=None,
+                        camera_name=None):
+        """Read one frame from the shared TEM camera.
 
-        Returns the frame plus the inputs a later calibration needs, and the
-        **read-back** exposure rather than the requested one — see below.
+        **Nothing is inserted or retracted here.** Detector positioning is a
+        workflow concern; the client refuses while the HAADF is inserted.
+
+        Returns the frame plus camera settings, including the **read-back**
+        exposure rather than the requested one — see below.
         """
         det, name = self._ed_camera(camera_name)
-        print("[INFO] ED camera %r" % (name,))
+        print("[INFO] camera %r" % (name,))
 
         with self._camera_live(det, name):
             if binning is not None:
@@ -1946,6 +1954,7 @@ class JEOLControl:
         "TEM": ("MAG", "MAG2", "LowMAG", "SAMAG", "DIFF"),
         "STEM": ("Align", "SM-LMAG", "SM-MAG", "AMAG", "uuDIFF", "Rocking"),
     }
+    _TEM_REAL_SPACE_MODES = frozenset(("MAG", "MAG2", "LOWMAG", "SAMAG"))
 
     @staticmethod
     def _normalise_mode_name(name):
@@ -1995,6 +2004,37 @@ class JEOLControl:
             # Verbatim. The instrument's name is the evidence, so this does not
             # substitute the table's spelling for what the column said.
             "name": str(raw[1]) if len(raw) > 1 else None,
+        }
+
+    def acquire_tem_image(self, exposure_s, image_size=None, binning=None):
+        """Capture a real-space frame, refusing non-TEM imaging modes."""
+        mode = self.get_function_mode()
+        name = self._normalise_mode_name(mode.get("name") or "")
+        if (
+            mode["imaging_mode"] != "TEM"
+            or name not in self._TEM_REAL_SPACE_MODES
+        ):
+            raise RuntimeError(
+                "TEM camera imaging requires a TEM real-space function mode "
+                "(MAG, MAG2, LowMAG or SAMAG); the column reports %s %r."
+                % (mode["imaging_mode"], mode.get("name"))
+            )
+
+        # The camera transport and settings are shared with diffraction. Keep
+        # only real-space camera metadata here; camera length and reciprocal
+        # calibration have no meaning for this image.
+        data = self._capture_camera(
+            exposure_s, image_size=image_size, binning=binning
+        )
+        return {
+            key: data.get(key)
+            for key in (
+                "image",
+                "sensor_pitch_m",
+                "binning",
+                "exposure_s",
+                "camera_name",
+            )
         }
 
     def select_function_mode(self, name, settle_s=0.0):
@@ -4252,6 +4292,13 @@ def _dispatch(microscope, msg, lock=None):
             msg.get("image_size"),
             msg.get("binning"),
             msg.get("camera_name"),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_tem_image":
+        data = microscope.acquire_tem_image(
+            msg["exposure_s"],
+            msg.get("image_size"),
+            msg.get("binning"),
         )
         return {"reply_message": "ok", "reply_data": data}
     # Both drive the optics, so neither is in _READ_ONLY and both require the

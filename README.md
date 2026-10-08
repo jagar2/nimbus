@@ -138,6 +138,40 @@ finally:
 That writes a chunked Zarr working store during the run and packages it into a
 validated `.nxs` at the end, with a preview and a manifest beside it.
 
+For a real-space camera image, put the JEOL column in TEM mode and retract the
+HAADF detector first. The workflow switches the TEM function mode to `MAG`
+(and verifies it), but does not cross between TEM and STEM or move detectors:
+
+```python
+from nimbus.microscopes.jeol import F200Microscope
+from nimbus.experiments.tem_camera import run_tem_camera_image
+from nimbus.experiments.saed import run_saed
+
+m = F200Microscope.connect()
+try:
+    image = run_tem_camera_image(
+        m, sample_id="fkf-magical-20260925-01", exposure=0.1
+    )
+    print(image.archive)
+    diffraction = run_saed(
+        m, sample_id="fkf-magical-20260925-01", exposure=0.1
+    )
+    print(diffraction.archive)
+finally:
+    m.close()
+```
+
+The TEM camera workflow switches to `MAG`, and SAED switches to `DIFF`; both
+verify the read-back and leave the column in that mode. Neither crosses between
+TEM and STEM or moves detectors. Retract the HAADF first. Both acquisitions
+require supervision until camera-protector interactions have been verified.
+Sensor pixel pitch is recorded separately for real-space images; it is not
+treated as a calibrated specimen pixel size. Set `settle_s` when a mode
+transition needs time for the optics to settle: read-back confirms selection,
+not lens settling.
+Deploy the updated JEOL server bundle before using the new TEM-image route.
+The automatic function-mode transitions remain unverified on hardware.
+
 ### 5. Check it before relying on it
 
 ```bash

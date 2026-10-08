@@ -22,23 +22,29 @@ the C1 lens loop and waste session time. Always:
 - Verify the search range is acceptable for the current alignment.
 - Restore the original defocus afterwards if not satisfied with the result.
 
-### Real electron diffraction (`acquire_ed` and any `run_ed=True` flag)
+### JEOL TEM-camera acquisitions (real-space imaging and electron diffraction)
 
 Engages a bottom-mount camera — the Ceta on the Thermo Fisher columns,
 `TVCAM_B` on the JEM-F200. CMOS protector and shutter sequencing must be
 correct, and that sequencing is **not verified end to end on this stack**.
-Until it is, operate ED only with supervision:
+Until it is, operate camera acquisitions only with supervision:
 
 - `experiments.point_eds.run_point_eds(..., run_ed=False)` by default
 - `experiments.multi_modal_particle.run_particle_loop(..., run_ed=False)` by
   default
-- `experiments.saed.run_saed` engages the camera whenever it is called
+- `experiments.tem_camera.run_tem_camera_image` switches TEM function mode to
+  MAG and leaves it there, but does not cross TEM/STEM or move detectors;
+  retract the HAADF first
+- `experiments.saed.run_saed` engages the camera whenever it is called, and
+  switches TEM function mode to DIFF and leaves it there, but does not cross
+  TEM/STEM or move detectors; retract the HAADF first
 
 When enabling these flags, confirm the holder / aperture / spot-size
 combination does not put excess flux on the sensor. On Thermo Fisher columns
 note that a *lower* spot number is *more* current, which is why the
 diffraction default is spot 9 rather than the spot 3 used for STEM and
-spectroscopy.
+spectroscopy. For any camera acquisition, confirm the beam and exposure are
+appropriate for the specimen and sensor.
 
 ## Operations the abstraction never performs
 

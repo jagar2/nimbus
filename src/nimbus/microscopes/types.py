@@ -159,6 +159,22 @@ class DiffractionFrame:
     camera_name: str | None = None
 
 
+@dataclass(slots=True)
+class TEMCameraFrame:
+    """Real-space image acquired by a TEM camera.
+
+    ``sensor_pixel_size_m`` is the physical pitch on the camera sensor, not a
+    calibrated specimen pixel size. It must not be used as the image's spatial
+    axis without a magnification calibration.
+    """
+
+    image: np.ndarray
+    sensor_pixel_size_m: float | None = None
+    binning: tuple[int, int] | None = None
+    exposure_s: float | None = None
+    camera_name: str | None = None
+
+
 class ScreenPosition(str, Enum):
     UP = "up"
     DOWN = "down"

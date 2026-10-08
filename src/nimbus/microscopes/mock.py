@@ -10,6 +10,7 @@ from .types import (
     HAADFFrame,
     ScreenPosition,
     StagePosition,
+    TEMCameraFrame,
 )
 
 
@@ -57,6 +58,7 @@ class MockMicroscope:
         self._defocus = 5e-7
         self._mag = 10_000.0
         self._screen = ScreenPosition.UP
+        self._function_mode = "SM-MAG"
         self._blanked = False
         self._rng = rng or np.random.default_rng(0)
         self.calls: list[tuple[str, dict]] = []
@@ -129,7 +131,7 @@ class MockMicroscope:
                 # A camera_length above without a mode beside it would be
                 # exactly the ambiguity these two fields exist to remove.
                 "imaging_mode": "STEM",
-                "function_mode": "SM-MAG",
+                "function_mode": self._function_mode,
                 "high_tension": 300_000.0,
                 "screen_current": 1.0e-9,
                 "dwell_time": 3e-6,
@@ -300,6 +302,7 @@ class MockMicroscope:
                 calibration_source="vendor",
                 exposure_s=float(exposure),
             )
+
         # The JEOL shape: inputs recorded, reciprocal axis absent because
         # nothing measured it. Both branches exist here so the archiving path
         # is exercised for a calibrated *and* an uncalibrated pattern — the
@@ -313,6 +316,40 @@ class MockMicroscope:
             high_tension_v=200000.0,
             exposure_s=float(exposure),
             calibration_source=None,
+        )
+
+    def get_function_mode(self) -> dict:
+        self._record("get_function_mode")
+        state = self.get_instrument_state()
+        return {
+            "imaging_mode": state["imaging_mode"],
+            "name": state["function_mode"],
+        }
+
+    def select_function_mode(
+        self, name: str, settle_s: float = 0.0
+    ) -> dict:
+        self._record("select_function_mode", name=name, settle_s=settle_s)
+        self._function_mode = str(name)
+        return self.get_function_mode()
+
+    def acquire_tem_image(
+        self, exposure: float, image_size: int = 2, binning: int = 1
+    ) -> TEMCameraFrame:
+        self._record(
+            "acquire_tem_image",
+            exposure=exposure,
+            image_size=image_size,
+            binning=binning,
+        )
+        sizes = {0: 2048, 1: 1024, 2: 512, 3: 256}
+        n = sizes.get(image_size, 512) // max(binning, 1)
+        return TEMCameraFrame(
+            image=self._rng.poisson(10, size=(n, n)).astype(np.uint16),
+            sensor_pixel_size_m=4.6155e-6,
+            binning=(binning, binning),
+            exposure_s=float(exposure),
+            camera_name="mock-camera",
         )
 
     def get_rotation_center(self) -> dict[str, float]:
