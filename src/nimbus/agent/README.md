@@ -4,6 +4,70 @@ This first milestone exercises the agent boundary **without connecting to a
 microscope**. It is not a hardware safety certification. The existing
 companion and vendor RPC surfaces are not reused or exposed.
 
+## Architecture and model independence
+
+Nimbus, the agent application and the model provider have separate roles:
+
+```text
+Trusted control PC
++---------------------------------------------------------------+
+| Scientist request                                             |
+|        |                                                      |
+| Agent application / replaceable orchestrator                  |
+|   - Model connector <--- HTTPS -------------------------------+---> GWDG /
+|   - Planning and tool-call handling                           |     other provider
+|        |                                                      |     (inference only)
+|        +--- Local MCP ---> Nimbus MCP adapter                  |
+|                                  |                            |
+|                           Shared coordinator <--- Independent |
+|                                  |                operator    |
+|                           Approved workflow       approval    |
+|                                  |                            |
+|                           One mock client                     |
++----------------------------------+----------------------------+
+                                   |
+                            Mock microscope
+                      (real hardware is disabled)
+```
+
+A locally hosted model replaces the outbound provider connection. In the GWDG
+API arrangement, GWDG performs inference only: it does not run Nimbus, approve
+actions or connect to the microscope. The local application forwards permitted
+tool proposals to Nimbus and returns filtered results to the model.
+
+| Responsibility | Owner |
+|---|---|
+| Interpret the scientist's request and propose a plan | Model and agent application |
+| Select a provider, manage conversation and handle tool calls | Agent application / orchestrator |
+| Authenticate callers and enforce permissions | Nimbus MCP adapter and coordinator |
+| Validate parameters, approval, preparation and shared budgets | Nimbus coordinator |
+| Execute approved steps, serialize operations, clean up and audit | Nimbus instrument workflow and coordinator |
+| Authorize an exact acquisition request | Independent local operator |
+
+An **agent workflow** decides what to propose next. An **instrument workflow**
+is deterministic Nimbus code that carries out an approved operation. The model
+may select a permitted workflow and propose parameters; it cannot replace the
+workflow's internal steps or grant itself execution permission.
+
+Changing a compatible model requires changing the application's model URL,
+model ID and provider credential, not Nimbus's MCP interface or safety policy.
+Changing the orchestrator requires a compatible MCP client. These are separate
+forms of portability: MCP standardizes tool access, but does not guarantee that
+every model supports reliable tool calling.
+
+The current [small model application](../agent_app/README.md) provides one
+terminal request per invocation, defaults to read-only tools and supports
+OpenAI-compatible Chat Completions tool calling. It is not yet a multi-agent
+planner or durable orchestrator. Model credentials and Nimbus MCP credentials
+remain separate; the MCP token is not sent to the model.
+
+Future planning, analysis and acquisition agents may use different MCP
+interfaces, but all instrument-changing interfaces must share one coordinator
+and instrument ownership authority. Analysis of saved data can remain separate.
+For future hardware support, the mock client would be replaced by an approved
+hardware execution path to the vendor control server; that path is not enabled
+by this milestone.
+
 ## Install and start on the trusted control PC
 
 This milestone supports a macOS/Linux operator terminal. Windows operator

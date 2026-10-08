@@ -94,8 +94,12 @@ multiple acquisition requests and unadvertised tools stop the application.
 The default limit is four model rounds (`--max-rounds`, range 1-8), with at
 most 16 model-proposed tool calls and bounded prompt/response sizes.
 
-There are **no automatic model or tool retries**. A disconnect, tool error,
-round limit or application exit does not cancel a pending/running Nimbus
+There are **no automatic model or tool retries**. A disconnect, tool error
+or connection failure is reported with the current application phase and
+sanitized error details, including HTTP status when available. Nested MCP
+transport failures do not hide model errors; raw exception bodies are not
+printed because they can contain credentials or private data.
+A disconnect, tool error, round limit or application exit does not cancel a pending/running Nimbus
 action. Check the independent operator console and Nimbus audit before
 submitting new work. The one-acquisition limit is per invocation, not durable
 deduplication; repeated invocations can create new requests. Shared safety

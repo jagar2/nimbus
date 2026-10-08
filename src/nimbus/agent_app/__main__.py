@@ -21,6 +21,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="allow one request per run; independent operator approval still required")
     parser.add_argument("--max-rounds", type=int, default=4)
     args = parser.parse_args(argv)
+    phase = "configuration"
     try:
         import httpx
         if sys.version_info >= (3, 11):
@@ -56,17 +57,21 @@ def main(argv: list[str] | None = None) -> int:
             raise BridgeError("request contains a configured credential; not sent")
 
         async def exercise() -> str:
+            nonlocal phase
             async with httpx.AsyncClient(timeout=60, trust_env=False) as model_client:
                 provider = OpenAICompatible(model_client, args.model_url, args.model, key)
                 async with httpx.AsyncClient(
                     headers={"Authorization": f"Bearer {token}"},
                     timeout=30, trust_env=False, follow_redirects=False,
                 ) as mcp_client:
+                    phase = "local Nimbus MCP connection"
                     async with streamable_http_client(
                         args.mcp_url, http_client=mcp_client,
                     ) as (read, write, _):
                         async with ClientSession(read, write) as session:
+                            phase = "local Nimbus MCP initialization"
                             await session.initialize()
+                            phase = "model/tool conversation"
                             return await run(
                                 session, provider, prompt,
                                 allow_acquisition=args.allow_simulator_acquisition,
@@ -78,9 +83,26 @@ def main(argv: list[str] | None = None) -> int:
     except BridgeError as exc:
         print(f"Agent application stopped: {exc}", file=sys.stderr)
         return 1
-    except (httpx.HTTPError, OSError, RuntimeError, ExceptionGroup):
-        print("MCP/application transport failed; no retry. Inspect local Nimbus status before "
-              "submitting any new acquisition.", file=sys.stderr)
+    except (httpx.HTTPError, OSError, RuntimeError, ExceptionGroup) as exc:
+        def describe(error: BaseException) -> list[str]:
+            if isinstance(error, ExceptionGroup):
+                return [detail for child in error.exceptions for detail in describe(child)]
+            if isinstance(error, BridgeError):
+                return [str(error)]
+            if isinstance(error, httpx.HTTPStatusError):
+                status = error.response.status_code
+                hint = " Check the local agent token and server credentials." if status in {401, 403} else ""
+                return [f"HTTP {status}.{hint}"]
+            if isinstance(error, httpx.ConnectError):
+                return ["Connection failed; check that the endpoint service is running."]
+            if isinstance(error, httpx.TimeoutException):
+                return ["Connection/request timed out."]
+            # Exception strings can contain URLs, headers or remote response bodies.
+            return [type(error).__name__]
+
+        details = "; ".join(dict.fromkeys(describe(exc)))
+        print(f"Agent application stopped during {phase}: {details} No retry. "
+              "Inspect local Nimbus status before submitting any new acquisition.", file=sys.stderr)
         return 1
     except (EOFError, KeyboardInterrupt):
         print("Agent application interrupted; pending/running Nimbus actions are not cancelled.",

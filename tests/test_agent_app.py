@@ -398,7 +398,8 @@ def test_optional_dependency_failure_and_help(monkeypatch, capsys):
     assert error.value.code == 0
 
 
-def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, capsys):
+@pytest.mark.parametrize("failure", [None, "model", "auth", "connect"])
+def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, capsys, failure):
     from contextlib import asynccontextmanager
 
     import mcp
@@ -417,7 +418,17 @@ def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, 
     @asynccontextmanager
     async def connection(url, *, http_client):
         configured["mcp"] = (url, http_client.headers["Authorization"])
+        if failure == "auth":
+            request = httpx.Request("POST", url)
+            error = httpx.HTTPStatusError(
+                "private-token", request=request, response=httpx.Response(401, request=request),
+            )
+            raise ExceptionGroup("private-group", [error])
+        if failure == "connect":
+            raise ExceptionGroup("private-group", [httpx.ConnectError("private-token")])
         yield (None, None, None)
+        if failure == "model":
+            raise ExceptionGroup("private-group", [BridgeError("model HTTP 400; request not retried")])
 
     class SessionContext:
         def __init__(self, read, write):
@@ -444,10 +455,22 @@ def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, 
     monkeypatch.setenv("NIMBUS_MCP_TOKEN", "agent-token")
     monkeypatch.setenv("NIMBUS_MODEL_API_KEY", "provider-key")
     monkeypatch.setattr("builtins.input", lambda _: "Read state")
-    assert main([
+    result = main([
         "--model-url", "https://model.example/v1", "--model", "swappable-model",
         "--allow-remote-model",
-    ]) == 0
+    ])
+    if failure:
+        assert result == 1
+        error = capsys.readouterr().err
+        assert "private" not in error and "agent-token" not in error
+        if failure == "model":
+            assert "model HTTP 400" in error and "model/tool conversation" in error
+        elif failure == "auth":
+            assert "HTTP 401" in error and "local agent token" in error
+        else:
+            assert "Connection failed" in error
+        return
+    assert result == 0
     assert configured == {
         "provider": ("https://model.example/v1", "swappable-model", "provider-key"),
         "mcp": ("http://127.0.0.1:8765/mcp", "Bearer agent-token"),
