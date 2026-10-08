@@ -7,6 +7,26 @@ of these were found the expensive way.
 
 Adding a vendor does not create an exception to anything here.
 
+## Agent interface
+
+The `nimbus agent-simulator` command is **simulation only**. It constructs a
+mock client internally; it accepts no instrument address, vendor method,
+hardware client, Python expression or stage-movement parameter. Its artifacts
+are synthetic NumPy arrays, not NXem acquisitions from an instrument.
+
+Agents authenticate independently but share one coordinator, execution thread
+and session scan-time budget. Acquisition requires a separate local operator
+approval. No approval or ownership-override tool is exposed to agents.
+
+This milestone is **not a certification of unattended microscope control**.
+Before enabling hardware, require positive capability and prepared-state
+checks, authenticated instrument ownership with lease renewal/fencing,
+execution-time approval/state checks, measured exposure limits, verified beam
+cleanup and review of alternative network/control paths. The existing
+companion pen and vendor RPC interfaces must not be exposed as agent tools.
+
+See [the simulator guide](src/nimbus/agent/README.md) for the current boundary.
+
 ## Routines that require a scientist present
 
 The following are not to be run unsupervised — operate them only with a

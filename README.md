@@ -82,6 +82,17 @@ table at runtime, so even a new subcommand needs no reinstall.
 **Site configuration, the microscope-PC install and server staging are in
 [`DEPLOYMENT.md`](DEPLOYMENT.md).** Do that once per installation.
 
+## Agent interface: simulator milestone
+
+An optional, **simulator-only** MCP server lets multiple agents share one
+coordinator and one mock microscope. It cannot connect to real hardware.
+See [the agent interface guide](src/nimbus/agent/README.md) for installation,
+credentials, operator approval and the limits of this milestone.
+
+The optional [replaceable model application](src/nimbus/agent_app/README.md)
+connects compatible local or hosted models to that unchanged MCP interface.
+It is read-only by default; remote inference requires explicit consent.
+
 ---
 
 ## A first archive

@@ -1,0 +1,127 @@
+# Replaceable model application
+
+This optional application is separate from instrument control. It connects an
+OpenAI-compatible **Chat Completions tool-calling** endpoint to the unchanged
+Nimbus MCP interface. It supports the simulator only, not hardware operation.
+It has no microscope client, operator approval API, arbitrary Python execution,
+artifact reader, RAG database or orchestration-framework dependency.
+
+```text
+model provider <--- HTTPS ---> local agent application
+                                     |
+                                  local MCP
+                                     |
+                         Nimbus coordinator + operator
+                                     |
+                              mock microscope
+```
+
+Changing a compatible provider requires changing its base URL, model ID and
+model API credential, not Nimbus. Compatibility is conditional: the selected
+endpoint/model must implement `tools`, `tool_calls`, `tool_choice: auto` and
+`max_tokens` on `/chat/completions`. OpenAI-compatible text generation alone is
+insufficient. Native Anthropic and native Ollama protocols are not implemented;
+compatible gateways can be used. No remote provider has been contacted or
+certified by the automated tests.
+
+## Setup
+
+Use the existing simulator service and independent operator terminal described
+in [the server guide](../agent/README.md). On the control PC:
+
+```bash
+conda activate nimbus
+pip install -e ".[agent-app]"
+```
+
+Provide credentials through `NIMBUS_MCP_TOKEN` and `NIMBUS_MODEL_API_KEY` using
+your local secret-management mechanism. Do not paste secrets into chat, prompts,
+shell history, source files or command-line arguments. Use only the requesting
+agent's MCP token, never the entire server credentials file. Model and MCP
+credentials must be different. Local unauthenticated model servers may omit
+`NIMBUS_MODEL_API_KEY`. Environment variables are not an OS security boundary;
+isolate the application from the operator's files, terminal and instrument NIC.
+
+For a compatible local model server:
+
+```bash
+nimbus agent-chat --model-url http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID
+```
+
+For GWDG, after obtaining authorized API access and verifying the selected
+model's tool-calling support:
+
+```bash
+nimbus agent-chat \
+  --model-url https://chat-ai.academiccloud.de/v1 \
+  --model YOUR_GWDG_MODEL_ID --allow-remote-model
+```
+
+The command reads one scientist request interactively and prints one final
+model answer. It does not discover provider models or persist conversation
+history. The base URL must include the provider's API prefix; the connector
+appends `/chat/completions`. To replace the model, change these settings.
+
+Remote inference requires explicit consent because **the prompt, advertised
+tool descriptions/schemas and filtered tool results leave the PC**. Do not put
+confidential sample information into prompts without institutional approval.
+No images, artifact paths, sample IDs from tool results, agent names, raw
+diagnostics or MCP credentials are forwarded by the bridge. Model answers
+remain untrusted text and are not authoritative execution records.
+
+## Tool and execution boundaries
+
+By default only `get_state` and `list_approved_workflows` are advertised.
+The application checks the simulator state before any inference request and
+rejects a hardware-enabled endpoint.
+
+To permit **one** simulator acquisition/workflow request per invocation:
+
+```bash
+nimbus agent-chat --model-url http://127.0.0.1:8000/v1 \
+  --model YOUR_MODEL_ID --allow-simulator-acquisition
+```
+
+This additionally advertises `acquire_single_frame`, `request_workflow` and
+`get_action_status`. The server still enforces agent permissions and separate
+local operator approval. Status queries are limited to actions requested in
+this invocation. There is no approval, cancellation, stage, vendor or Python
+tool. The application never drives the operator terminal.
+
+All arguments in a model response are validated before any calls in that
+response execute. Calls run sequentially, not in parallel. Duplicate call IDs,
+multiple acquisition requests and unadvertised tools stop the application.
+The default limit is four model rounds (`--max-rounds`, range 1-8), with at
+most 16 model-proposed tool calls and bounded prompt/response sizes.
+
+There are **no automatic model or tool retries**. A disconnect, tool error,
+round limit or application exit does not cancel a pending/running Nimbus
+action. Check the independent operator console and Nimbus audit before
+submitting new work. The one-acquisition limit is per invocation, not durable
+deduplication; repeated invocations can create new requests. Shared safety
+budgets and approval remain the coordinator's responsibility.
+
+Polling is bounded by model rounds; the model may conclude that approval is
+pending instead of waiting for completion. This is a small connector, not a
+durable asynchronous orchestrator.
+
+Both HTTP clients ignore environment proxies (`trust_env=False`); redirects
+are not followed. Nimbus MCP is restricted to `http://127.0.0.1:<port>/mcp`.
+Remote model URLs require HTTPS and cannot contain embedded credentials,
+query strings or fragments. Deployments requiring institutional proxies or
+custom trust configuration need an explicitly reviewed connector change.
+
+## Extending and testing
+
+[The bridge](bridge.py) defines a small `Provider` protocol and a separate
+tool-session protocol. A new native provider adapter supplies normalized
+assistant responses; it does not modify Nimbus or receive operator authority.
+
+```bash
+python -m pytest -q tests/test_agent_app.py tests/test_agent_cli.py tests/test_cli.py
+```
+
+Tests use deterministic model responses and HTTP mocks, plus the real local
+MCP transport in the simulator integration test. They validate tool mapping,
+result filtering, strict call arguments, budgets, no retries and the approval
+boundary. Actual model quality/tool compatibility must be evaluated separately.

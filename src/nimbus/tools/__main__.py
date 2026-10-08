@@ -35,6 +35,14 @@ from typing import Callable
 #: subcommand -> (module, one-line help). The module is imported only when the
 #: subcommand is actually run.
 COMMANDS: dict[str, tuple[str, str]] = {
+    "agent-chat": (
+        "nimbus.agent_app.__main__",
+        "connect a replaceable model provider to local simulator MCP",
+    ),
+    "agent-simulator": (
+        "nimbus.agent.__main__",
+        "serve the simulator-only, operator-approved MCP interface",
+    ),
     "acquire": (
         "nimbus.tools.acquire",
         "acquire one frame and archive it as NXem",

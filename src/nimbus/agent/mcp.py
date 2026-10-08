@@ -1,0 +1,192 @@
+"""Authenticated loopback transport. No operator actions are registered tools."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+import stat
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import jsonschema
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ContentBlock, Tool
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+
+from .control import AgentError, FrameParameters, Principal, SimulatorCoordinator
+
+logger = logging.getLogger(__name__)
+
+
+class Credential(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True,
+    )
+
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    token: str = Field(min_length=32, max_length=256, pattern=r"^[a-zA-Z0-9_-]+$", repr=False)
+    permissions: list[Literal["read", "acquire", "workflow"]] = Field(min_length=1, max_length=3)
+
+    def principal(self) -> Principal:
+        return Principal(self.name, frozenset(self.permissions))
+
+
+class Credentials(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    agents: list[Credential] = Field(min_length=1, max_length=32)
+
+
+class FrameInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sample_id: str = Field(max_length=96)
+    size: Literal[64, 128, 256] = 128
+    dwell_s: float = Field(default=1e-6, ge=1e-7, le=1e-5, allow_inf_nan=False)
+
+    def parameters(self) -> FrameParameters:
+        return FrameParameters(self.sample_id, self.size, self.dwell_s)
+
+
+def load_credentials(path: Path) -> tuple[Credential, ...]:
+    """Only load a small, operator-owned private regular file (POSIX)."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 65536):
+            raise ValueError("credentials must be an operator-owned private regular file <=64 KiB")
+        # JSON mode validates lists without coercing arbitrary Python objects.
+        credentials = tuple(Credentials.model_validate_json(stream.read()).agents)
+    if len({a.name for a in credentials}) != len(credentials):
+        raise ValueError("agent names must be unique")
+    if len({a.token for a in credentials}) != len(credentials):
+        raise ValueError("each agent needs its own token")
+    if any("read" not in a.permissions for a in credentials):
+        raise ValueError("every agent needs read permission for action status")
+    for credential in credentials:
+        credential.principal()
+    return credentials
+
+
+class _Verifier:
+    def __init__(self, credentials: tuple[Credential, ...], resource: str):
+        self._credentials = credentials
+        self._resource = resource
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        for credential in self._credentials:
+            if hmac.compare_digest(token.encode(), credential.token.encode()):
+                return AccessToken(
+                    token=token, client_id=credential.name, scopes=["nimbus"],
+                    resource=self._resource,
+                )
+        logger.warning("Rejected invalid agent bearer token")
+        return None
+
+
+class _StrictFastMCP(FastMCP):
+    """FastMCP's generated outer argument models otherwise ignore extra keys."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any],
+    ) -> Sequence[ContentBlock] | dict[str, Any]:
+        tools = {tool.name: tool for tool in await self.list_tools()}
+        if name not in tools:
+            raise ToolError("unknown_tool: tool is not exposed")
+        try:
+            jsonschema.validate(arguments, tools[name].inputSchema)
+        except jsonschema.ValidationError as exc:
+            logger.warning("Rejected invalid arguments for tool %s", name)
+            raise ToolError(f"invalid_parameters: {exc.message}") from exc
+        return await super().call_tool(name, arguments)
+
+
+def create_server(
+    coordinator: SimulatorCoordinator,
+    credentials: tuple[Credential, ...],
+    *, port: int = 8765,
+) -> FastMCP:
+    if not credentials or len({c.name for c in credentials}) != len(credentials):
+        raise ValueError("configure unique agent credentials")
+    if len({c.token for c in credentials}) != len(credentials):
+        raise ValueError("agent tokens must be unique")
+    principals = {c.name: c.principal() for c in credentials}
+    url = AnyHttpUrl(f"http://127.0.0.1:{port}/mcp")
+    server = _StrictFastMCP(
+        "Nimbus simulator",
+        instructions=(
+            "Simulation only; no microscope is connected. Acquisition tools "
+            "request operator approval and return pending actions. Poll status; "
+            "never retry an uncertain acquisition automatically."
+        ),
+        host="127.0.0.1", port=port, stateless_http=True, json_response=True,
+        token_verifier=_Verifier(credentials, str(url)),
+        auth=AuthSettings(
+            issuer_url=url, resource_server_url=url, required_scopes=["nimbus"],
+            validate_token_resource=True,
+        ),
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[f"127.0.0.1:{port}"],
+            allowed_origins=[],
+        ),
+    )
+
+    def principal() -> Principal:
+        token = get_access_token()
+        if token is None or token.client_id not in principals:
+            raise AgentError("unauthorized", "an authenticated agent is required")
+        return principals[token.client_id]
+
+    @server.tool()
+    async def get_state() -> dict[str, object]:
+        """Read fresh simulated state and remaining session scan-time limits."""
+        return await asyncio.to_thread(coordinator.get_state, principal())
+
+    @server.tool()
+    async def acquire_single_frame(parameters: FrameInput) -> dict[str, object]:
+        """Request one synthetic frame; requires separate local operator approval."""
+        return await asyncio.to_thread(coordinator.request, principal(), parameters.parameters())
+
+    @server.tool()
+    async def list_approved_workflows() -> list[dict[str, object]]:
+        """List fixed simulator workflows and their physical-effect descriptions."""
+        return await asyncio.to_thread(coordinator.list_workflows, principal())
+
+    @server.tool()
+    async def request_workflow(
+        workflow: Literal["single_frame", "preview_pair"], parameters: FrameInput,
+    ) -> dict[str, object]:
+        """Request a fixed synthetic workflow; requires local operator approval."""
+        return await asyncio.to_thread(
+            coordinator.request, principal(), parameters.parameters(),
+            workflow=workflow, as_workflow=True,
+        )
+
+    @server.tool()
+    async def get_action_status(action_id: str) -> dict[str, object]:
+        """Read only your own action status and synthetic artifact references."""
+        return await asyncio.to_thread(coordinator.get_action, principal(), action_id)
+
+    @server.tool()
+    async def cancel_action(action_id: str) -> dict[str, object]:
+        """Cancel only your own unstarted action; never interrupts a running scan."""
+        return await asyncio.to_thread(coordinator.cancel, principal(), action_id)
+
+    return server
