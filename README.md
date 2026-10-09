@@ -92,6 +92,9 @@ credentials, operator approval and the limits of this milestone.
 The optional [replaceable model application](src/nimbus/agent_app/README.md)
 connects compatible local or hosted models to that unchanged MCP interface.
 It is read-only by default; remote inference requires explicit consent.
+For process/filesystem/network isolation, see the
+[OpenShell sandbox deployment](deployment/openshell/README.md). The agent runs
+inside the sandbox; the trusted coordinator and operator remain outside it.
 
 ---
 

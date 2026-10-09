@@ -110,10 +110,31 @@ pending instead of waiting for completion. This is a small connector, not a
 durable asynchronous orchestrator.
 
 Both HTTP clients ignore environment proxies (`trust_env=False`); redirects
-are not followed. Nimbus MCP is restricted to `http://127.0.0.1:<port>/mcp`.
+are not followed. By default Nimbus MCP is restricted to `http://127.0.0.1:<port>/mcp`.
 Remote model URLs require HTTPS and cannot contain embedded credentials,
 query strings or fragments. Deployments requiring institutional proxies or
-custom trust configuration need an explicitly reviewed connector change.
+custom trust configuration must use the explicit CA-bundle options; ordinary
+environment-configured HTTP proxies remain unsupported.
+
+## Sandboxed deployment
+
+The [OpenShell deployment guide](../../../deployment/openshell/README.md)
+provides a client-only image, default-deny filesystem/network policy, scoped
+credential profiles and a restricted host TLS bridge. The coordinator and
+operator remain outside the sandbox; hardware is still disabled.
+
+The default loopback MCP restriction is unchanged. `--sandbox-mcp-url` selects
+an explicit HTTPS bridge with an explicit port and `/mcp` path. Use
+`--mcp-ca-bundle` and `--model-ca-bundle` for reviewed trust bundles.
+`--host-model` permits host-local inference only at
+`host.openshell.internal:<explicit-port>`; it does not permit arbitrary remote
+HTTP endpoints. These options select endpoints, not sandbox enforcement:
+the site must install and qualify the OpenShell policy.
+
+OpenShell provider placeholders are accepted for `NIMBUS_MCP_TOKEN` (only with
+the sandbox MCP option) and `NIMBUS_MODEL_API_KEY`; real secrets are resolved
+outside the agent. Site administrators own provider choice and data-release
+policy. Changing models never changes Nimbus permissions or approval authority.
 
 ## Extending and testing
 

@@ -399,7 +399,8 @@ def test_optional_dependency_failure_and_help(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("failure", [None, "model", "auth", "connect"])
-def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, capsys, failure):
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, capsys, failure, sandbox):
     from contextlib import asynccontextmanager
 
     import mcp
@@ -410,8 +411,9 @@ def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, 
     provider = FakeProvider(reply(content="Simulator is ready."))
     configured = {}
 
-    def make_provider(client, url, model, key):
+    def make_provider(client, url, model, key, *, host_model=False):
         configured["provider"] = (url, model, key)
+        assert host_model is False
         assert "Authorization" not in client.headers
         return provider
 
@@ -452,13 +454,19 @@ def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, 
     monkeypatch.setattr(bridge, "OpenAICompatible", make_provider)
     monkeypatch.setattr(mcp.client.streamable_http, "streamable_http_client", connection)
     monkeypatch.setattr(mcp, "ClientSession", SessionContext)
-    monkeypatch.setenv("NIMBUS_MCP_TOKEN", "agent-token")
-    monkeypatch.setenv("NIMBUS_MODEL_API_KEY", "provider-key")
+    token = "openshell:resolve:env:NIMBUS_MCP_TOKEN" if sandbox else "agent-token"
+    key = "openshell:resolve:env:NIMBUS_MODEL_API_KEY" if sandbox else "provider-key"
+    monkeypatch.setenv("NIMBUS_MCP_TOKEN", token)
+    monkeypatch.setenv("NIMBUS_MODEL_API_KEY", key)
     monkeypatch.setattr("builtins.input", lambda _: "Read state")
-    result = main([
+    arguments = [
         "--model-url", "https://model.example/v1", "--model", "swappable-model",
         "--allow-remote-model",
-    ])
+    ]
+    url = "https://host.openshell.internal:8766/mcp" if sandbox else "http://127.0.0.1:8765/mcp"
+    if sandbox:
+        arguments.extend(["--sandbox-mcp-url", url])
+    result = main(arguments)
     if failure:
         assert result == 1
         error = capsys.readouterr().err
@@ -472,11 +480,13 @@ def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, 
         return
     assert result == 0
     assert configured == {
-        "provider": ("https://model.example/v1", "swappable-model", "provider-key"),
-        "mcp": ("http://127.0.0.1:8765/mcp", "Bearer agent-token"),
+        "provider": ("https://model.example/v1", "swappable-model", key),
+        "mcp": (url, f"Bearer {token}"),
         "initialized": True,
     }
     output = capsys.readouterr().out
     assert "Simulator is ready." in output
     assert "agent-token" not in json.dumps(provider.requests)
     assert "provider-key" not in json.dumps(provider.requests)
+    assert token not in json.dumps(provider.requests)
+    assert key not in json.dumps(provider.requests)

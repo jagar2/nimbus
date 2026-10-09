@@ -1,0 +1,26 @@
+id: nimbus-gwdg
+display_name: Nimbus GWDG inference
+description: Site-approved OpenAI-compatible GWDG tool-calling endpoint
+category: inference
+inference_capable: true
+credentials:
+  - name: model_key
+    description: Site-authorized model API key
+    env_vars: [NIMBUS_MODEL_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [model_key]
+endpoints:
+  - host: chat-ai.academiccloud.de
+    port: 443
+    path: /v1/chat/completions
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow:
+          method: POST
+          path: /v1/chat/completions
+binaries:
+  - /usr/local/bin/python3.12

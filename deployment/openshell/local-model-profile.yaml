@@ -1,0 +1,18 @@
+id: nimbus-local-model
+display_name: Nimbus host-local inference
+description: OpenAI-compatible model on the gateway host
+category: inference
+inference_capable: true
+credentials: []
+endpoints:
+  - host: host.openshell.internal
+    port: 8000
+    path: /v1/chat/completions
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow:
+          method: POST
+          path: /v1/chat/completions
+binaries:
+  - /usr/local/bin/python3.12

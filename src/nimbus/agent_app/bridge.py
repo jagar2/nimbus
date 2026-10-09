@@ -55,7 +55,9 @@ class ToolSession(Protocol):
     ) -> CallToolResult: ...
 
 
-def validate_endpoint(url: str, *, mcp: bool = False) -> bool:
+def validate_endpoint(
+    url: str, *, mcp: bool = False, sandbox: bool = False, host_model: bool = False,
+) -> bool:
     """Return whether the endpoint is remote; prohibit embedded credentials."""
     parsed = urlsplit(url)
     try:
@@ -67,9 +69,16 @@ def validate_endpoint(url: str, *, mcp: bool = False) -> bool:
         raise BridgeError("endpoint must be HTTP(S), without credentials, query or fragment")
     local = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
     if mcp:
-        if (parsed.hostname != "127.0.0.1" or parsed.scheme != "http"
-                or parsed.path != "/mcp" or port is None):
+        if sandbox:
+            if parsed.scheme != "https" or parsed.path != "/mcp" or port is None:
+                raise BridgeError("sandbox MCP must be https://<approved-host>:<port>/mcp")
+        elif (parsed.hostname != "127.0.0.1" or parsed.scheme != "http"
+              or parsed.path != "/mcp" or port is None):
             raise BridgeError("Nimbus MCP must be http://127.0.0.1:<port>/mcp")
+    elif host_model:
+        if parsed.hostname != "host.openshell.internal" or port is None:
+            raise BridgeError("host inference requires host.openshell.internal and an explicit port")
+        return False
     elif not local and parsed.scheme != "https":
         raise BridgeError("remote model endpoints require HTTPS")
     return not local
@@ -78,8 +87,11 @@ def validate_endpoint(url: str, *, mcp: bool = False) -> bool:
 class OpenAICompatible:
     """Chat-completions tool calling; no SDK retries or provider-specific imports."""
 
-    def __init__(self, client: httpx.AsyncClient, base_url: str, model: str, api_key: str):
-        validate_endpoint(base_url)
+    def __init__(
+        self, client: httpx.AsyncClient, base_url: str, model: str, api_key: str,
+        *, host_model: bool = False,
+    ):
+        validate_endpoint(base_url, host_model=host_model)
         if not model.strip() or len(model) > 256:
             raise BridgeError("a model identifier of 1-256 characters is required")
         self.client = client

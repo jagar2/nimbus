@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import ssl
 import sys
 
 
@@ -15,6 +16,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-url", required=True, help="API base URL including /v1 if required")
     parser.add_argument("--model", required=True, help="provider's exact tool-capable model ID")
     parser.add_argument("--mcp-url", default="http://127.0.0.1:8765/mcp")
+    parser.add_argument("--sandbox-mcp-url",
+                        help="explicit approved HTTPS bridge URL; overrides the loopback MCP URL")
+    parser.add_argument("--host-model", action="store_true",
+                        help="use site-approved host.openshell.internal inference with an explicit port")
+    parser.add_argument("--mcp-ca-bundle", help="CA certificate bundle for the MCP bridge")
+    parser.add_argument("--model-ca-bundle", help="CA certificate bundle for inference")
     parser.add_argument("--allow-remote-model", action="store_true",
                         help="consent to sending prompts, tool schemas and filtered results off this PC")
     parser.add_argument("--allow-simulator-acquisition", action="store_true",
@@ -36,15 +43,23 @@ def main(argv: list[str] | None = None) -> int:
         print("Install nimbus[agent-app] to use this command.", file=sys.stderr)
         return 2
     try:
-        remote = validate_endpoint(args.model_url)
-        validate_endpoint(args.mcp_url, mcp=True)
+        remote = validate_endpoint(args.model_url, host_model=args.host_model)
+        mcp_url = args.sandbox_mcp_url or args.mcp_url
+        validate_endpoint(mcp_url, mcp=True, sandbox=bool(args.sandbox_mcp_url))
         if remote and not args.allow_remote_model:
             raise BridgeError("remote inference requires --allow-remote-model")
         if not 1 <= args.max_rounds <= 8:
             raise BridgeError("max-rounds must be between 1 and 8")
         token = os.environ.get("NIMBUS_MCP_TOKEN", "")
         key = os.environ.get("NIMBUS_MODEL_API_KEY", "")
-        if not token or not token.isascii() or not all(c.isalnum() or c in "_-" for c in token):
+
+        def placeholder(value: str, variable: str) -> bool:
+            return value == f"openshell:resolve:env:{variable}"
+
+        if not token or not token.isascii() or not (
+            all(c.isalnum() or c in "_-" for c in token)
+            or args.sandbox_mcp_url and placeholder(token, "NIMBUS_MCP_TOKEN")
+        ):
             raise BridgeError("set NIMBUS_MCP_TOKEN to your agent's token")
         if remote and not key:
             raise BridgeError("set NIMBUS_MODEL_API_KEY for remote inference")
@@ -52,21 +67,36 @@ def main(argv: list[str] | None = None) -> int:
             raise BridgeError("model API credential must contain printable ASCII without whitespace")
         if key == token:
             raise BridgeError("model and MCP credentials must be different")
+        if key.startswith("openshell:") and not placeholder(key, "NIMBUS_MODEL_API_KEY"):
+            raise BridgeError("invalid model credential placeholder")
+
+        def tls_context(bundle: str | None) -> ssl.SSLContext:
+            try:
+                return ssl.create_default_context(cafile=bundle)
+            except (OSError, ssl.SSLError):
+                raise BridgeError("could not load configured CA bundle") from None
+
+        mcp_tls = tls_context(args.mcp_ca_bundle)
+        model_tls = tls_context(args.model_ca_bundle)
         prompt = input("Scientist request (sent to selected model)> ")
         if token in prompt or key and key in prompt:
             raise BridgeError("request contains a configured credential; not sent")
 
         async def exercise() -> str:
             nonlocal phase
-            async with httpx.AsyncClient(timeout=60, trust_env=False) as model_client:
-                provider = OpenAICompatible(model_client, args.model_url, args.model, key)
+            async with httpx.AsyncClient(
+                timeout=60, trust_env=False, verify=model_tls,
+            ) as model_client:
+                provider = OpenAICompatible(
+                    model_client, args.model_url, args.model, key, host_model=args.host_model,
+                )
                 async with httpx.AsyncClient(
                     headers={"Authorization": f"Bearer {token}"},
-                    timeout=30, trust_env=False, follow_redirects=False,
+                    timeout=30, trust_env=False, follow_redirects=False, verify=mcp_tls,
                 ) as mcp_client:
                     phase = "local Nimbus MCP connection"
                     async with streamable_http_client(
-                        args.mcp_url, http_client=mcp_client,
+                        mcp_url, http_client=mcp_client,
                     ) as (read, write, _):
                         async with ClientSession(read, write) as session:
                             phase = "local Nimbus MCP initialization"
