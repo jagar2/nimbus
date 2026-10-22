@@ -212,6 +212,12 @@ export interface CalibrationRun {
 
 export const NO_CALIBRATION: CalibrationState = { beam: null, stage: null };
 
+export interface TiltLock {
+  holding: boolean;
+  allowed: string[];
+  alphaDeg: number | null;
+}
+
 export interface AppState {
   /** browser <-> companion WebSocket */
   connection: 'connecting' | 'open' | 'closed';
@@ -309,6 +315,7 @@ export interface AppState {
   wf: WorkflowKey | null;
   sampleId: string | null;
   disk: DiskStatus | null;
+  tiltLock: TiltLock | null;
 }
 
 const INITIAL: AppState = {
@@ -340,6 +347,7 @@ const INITIAL: AppState = {
   wf: null,
   sampleId: null,
   disk: null,
+  tiltLock: null,
 };
 
 let state: AppState = INITIAL;
@@ -377,7 +385,11 @@ function derive(next: AppState): AppState {
     next.kernelAttached &&
     next.penMine;
 
-  next.canMove = next.canAcquire && next.frame !== null && next.staleness !== 'stale';
+  next.canMove =
+    next.canAcquire &&
+    next.frame !== null &&
+    next.staleness !== 'stale' &&
+    next.tiltLock === null;
   return next;
 }
 
@@ -489,6 +501,7 @@ export function setConnection(connection: AppState['connection']): void {
     dose: { autoStopInSec: null, beamOn: false },
     busy: null,
     kernelAttached: false,
+    tiltLock: null,
     // Whether the scope is scanning is a fact only the companion can vouch for,
     // and a remembered `false` would keep telling the operator the beam is
     // blanked while nothing is watching it.
@@ -658,8 +671,23 @@ export function setBusy(busy: Busy | null): void {
   set({ busy });
 }
 
+export function setTiltLock(tiltLock: TiltLock | null): void {
+  const prev = state.tiltLock;
+  if (
+    prev === tiltLock ||
+    (prev !== null &&
+      tiltLock !== null &&
+      prev.holding === tiltLock.holding &&
+      prev.alphaDeg === tiltLock.alphaDeg &&
+      prev.allowed.join('|') === tiltLock.allowed.join('|'))
+  ) {
+    return;
+  }
+  set({ tiltLock });
+}
+
 export function setKernelAttached(attached: boolean): void {
-  set({ kernelAttached: attached });
+  set(attached ? { kernelAttached: attached } : { kernelAttached: attached, tiltLock: null });
 }
 
 export function setTab(tab: ConsoleTab): void {

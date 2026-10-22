@@ -1,6 +1,13 @@
 import { useSyncExternalStore } from 'react';
 import { dispatchCommand, nextClientRef } from './api';
-import { acquireGateReason, canAcquireNow, canMoveNow, gateReason } from './drive';
+import {
+  acquireGateReason,
+  canAcquireNow,
+  canMoveNow,
+  canViewActNow,
+  gateReason,
+  moveGateFor,
+} from './drive';
 import { store, type AppState } from './store';
 
 export type EdsMode = 'off' | 'point' | 'map' | 'points' | 'roi';
@@ -674,7 +681,7 @@ export function pointsGateReason(s: AppState): string | null {
 
 export function pointGateReason(s: AppState): string | null {
   if (!pointCapable(s)) return EDS_ABSENT_POINT;
-  return gateReason(s);
+  return moveGateFor(s, 'point_eds');
 }
 
 export function driftCapable(s: AppState): boolean {
@@ -701,7 +708,7 @@ export function driftGateReason(s: AppState): string | null {
 
 export function mapGateReason(s: AppState): string | null {
   if (!mapCapable(s)) return EDS_ABSENT_MAP;
-  return gateReason(s);
+  return moveGateFor(s, 'eds_map');
 }
 
 export function pointGateTooltip(s: AppState): string | undefined {
@@ -713,11 +720,11 @@ export function mapGateTooltip(s: AppState): string | undefined {
 }
 
 function allowPoint(): boolean {
-  return canMoveNow() && pointCapable(store.get());
+  return canViewActNow('point_eds') && pointCapable(store.get());
 }
 
 function allowMap(): boolean {
-  return canMoveNow() && mapCapable(store.get());
+  return canViewActNow('eds_map') && mapCapable(store.get());
 }
 
 function allowDetect(): boolean {

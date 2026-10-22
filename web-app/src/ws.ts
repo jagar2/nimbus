@@ -725,6 +725,16 @@ function handleRoiStudy(m: Record<string, unknown>): void {
 
 const TILT_TERMINALS: TiltStatus[] = ['done', 'aborted', 'error'];
 
+function toDegList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+}
+
+function toStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((v): v is string => typeof v === 'string');
+}
+
 function handleTiltSeries(m: Record<string, unknown>): void {
   const n = numberOr(m.n, null);
   const i = numberOr(m.i, null);
@@ -733,12 +743,17 @@ function handleTiltSeries(m: Record<string, unknown>): void {
   const runId = typeof runIdRaw === 'string' ? runIdRaw : null;
   const status = m.status;
 
-  if (status === 'running') {
+  if (status === 'running' || status === 'holding') {
+    const holding = status === 'holding';
     setTiltRunning({
+      status,
       i: Math.round(i),
       n: Math.round(n),
       alphaDeg: numberOr(pick(m, 'alphaDeg', 'alpha_deg'), null),
       runId,
+      holds: toDegList(m.holds),
+      holdPending: !holding && pick(m, 'holdPending', 'hold_pending') === true,
+      allowed: holding ? toStringList(m.allowed) : [],
       startedAt: Date.now() / 1000,
     });
     return;

@@ -1,10 +1,16 @@
 import { formatSeconds } from '../../eds';
+import { AlertIcon } from '../../icons';
 import { useAppState } from '../../store';
 import {
   MAX_TILTS,
   ROUGH_S_PER_ANCHOR,
   anchorCount,
   formatDeg,
+  holdGateReason,
+  holdKey,
+  holdRequested,
+  isHoldDeg,
+  requestTiltHold,
   tiltCount,
   useTomo,
 } from '../../tomo';
@@ -16,6 +22,7 @@ import {
 } from '../tilt/estimate';
 import type { RunningWorkflow } from '../running';
 import HandoffCard from './HandoffCard';
+import HoldCard from './HoldCard';
 import PointRunningView from './PointRunningView';
 import RoiRunningView from './RoiRunningView';
 import RunFrame, { type Chip, type Item, type ItemState } from './RunFrame';
@@ -52,9 +59,12 @@ function TiltRunningView({ running }: RunningViewProps) {
   // The awaiting state outranks tomo's run bookkeeping: a reconnect heartbeat
   // can be the first and only evidence a pass is waiting, and the card must
   // show on it even before a teachRun exists.
-  const needsYou = awaiting !== null;
-  const teaching = needsYou || tomo.teachPending || tomo.teachRun !== null;
+  const teaching = awaiting !== null || tomo.teachPending || tomo.teachRun !== null;
+  const run = teaching ? null : tomo.run;
+  const holding = run !== null && run.status === 'holding' ? run : null;
+  const needsYou = awaiting !== null || holding !== null;
   const predict = tomo.mode === 'taught';
+  const holds = run?.holds ?? tomo.holdAtDeg;
 
   const anchorAngles = angles(tomo.alphaStartDeg, tomo.alphaEndDeg, tomo.anchorStepDeg);
   const tiltAngles = angles(tomo.alphaStartDeg, tomo.alphaEndDeg, tomo.alphaStepDeg);
@@ -69,7 +79,15 @@ function TiltRunningView({ running }: RunningViewProps) {
     label: `Series · ${tiltAngles.length} tilts`,
     state: teaching ? 'queued' : 'active',
   };
-  const chips: Chip[] = predict || teaching ? [teachChip, seriesChip] : [seriesChip];
+  const holdChip: Chip | null =
+    holding === null
+      ? null
+      : { key: 'hold', label: `Hold · tilt ${holding.i}`, state: 'needs-you' };
+  const chips: Chip[] = [
+    ...(predict || teaching ? [teachChip] : []),
+    seriesChip,
+    ...(holdChip === null ? [] : [holdChip]),
+  ];
 
   const i = awaiting?.i ?? running.i;
   const n = awaiting?.n ?? running.n;
@@ -106,10 +124,10 @@ function TiltRunningView({ running }: RunningViewProps) {
         : `${formatSeconds(remaining * estimate.perStepSeconds)} left`;
 
   const ladder = teaching ? anchorAngles : tiltAngles;
-  const labels =
-    n !== null && ladder.length !== n
-      ? Array.from({ length: n }, (_, index) => `${teaching ? 'anchor' : 'tilt'} ${index + 1}`)
-      : ladder.map((deg) => formatDeg(deg));
+  const onLadder = n === null || ladder.length === n;
+  const labels = !onLadder
+    ? Array.from({ length: n ?? 0 }, (_, index) => `${teaching ? 'anchor' : 'tilt'} ${index + 1}`)
+    : ladder.map((deg) => formatDeg(deg));
   const items: Item[] = labels.map((label, index) => {
     const at = index + 1;
     const state: ItemState =
@@ -128,12 +146,52 @@ function TiltRunningView({ running }: RunningViewProps) {
           ? 'taught'
           : 'saved'
         : state === 'needs-you'
-          ? 'your turn'
+          ? holding !== null
+            ? 'holding'
+            : 'your turn'
           : state === 'active'
             ? 'running'
             : 'queued';
-    return { key: `${at}`, label, state, word };
+    const hold = !teaching && onLadder && isHoldDeg(ladder[index], holds);
+    return { key: `${at}`, label, state, word, hold };
   });
+
+  const holdGate = holdGateReason(app);
+  const asked = holdRequested(tomo);
+  const holdBusy = tomo.holdSending !== null;
+  const holdLocked = holdGate !== null || asked || holdBusy || tomo.aborting;
+  const holdButton =
+    run !== null && run.status === 'running' ? (
+      <>
+        <button
+          type="button"
+          className="btn btn--ghost btn--md btn--block"
+          aria-disabled={holdLocked}
+          title={
+            holdGate ??
+            (asked
+              ? 'The series will park after this tilt is saved'
+              : 'Park the stage after this tilt is saved, beam blanked, until you resume')
+          }
+          onClick={() => {
+            if (holdLocked) return;
+            requestTiltHold();
+          }}
+        >
+          {asked
+            ? 'Hold requested'
+            : tomo.holdSending === 'hold'
+              ? 'Requesting hold…'
+              : 'Hold after this tilt'}
+        </button>
+        {tomo.holdRefused !== null && (
+          <p className="run__gate" role="status">
+            <AlertIcon size={14} />
+            {tomo.holdRefused}
+          </p>
+        )}
+      </>
+    ) : null;
 
   const right =
     awaiting !== null ? (
@@ -142,6 +200,13 @@ function TiltRunningView({ running }: RunningViewProps) {
         awaiting={awaiting}
         sending={sending}
         refused={refused}
+      />
+    ) : holding !== null ? (
+      <HoldCard
+        key={holdKey(holding)}
+        run={holding}
+        sending={tomo.holdSending}
+        refused={tomo.holdRefused}
       />
     ) : (
       <section className="run__progress" aria-label="Progress">
@@ -170,6 +235,7 @@ function TiltRunningView({ running }: RunningViewProps) {
           </span>
           <span className="mono">{timeLeft ?? '—'}</span>
         </div>
+        {holdButton}
       </section>
     );
 

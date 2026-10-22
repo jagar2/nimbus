@@ -8,7 +8,7 @@ import {
   stepDwell,
   useAcquisition,
 } from '../acquisition';
-import { STALE_VIEW_REASON, acquireFrame, acquireGateReason } from '../drive';
+import { STALE_VIEW_REASON, acquireFrame, acquireGateFor, holdWaivesAge } from '../drive';
 import {
   DRIFT_BAND_TARGET_S,
   DRIFT_UNVALIDATED_NOTE,
@@ -50,6 +50,7 @@ import {
 } from '../eds';
 import { PlayIcon } from '../icons';
 import { store, useAppState } from '../store';
+import { formatDeg } from '../tomo';
 import { STALE_AFTER_S, useFrameAge } from '../viewport/staleness';
 import { FRAMES_LADDER, ladderMove } from '../workflows/roi/estimate';
 import './acquire.css';
@@ -315,11 +316,13 @@ export default function AcquirePanel() {
   // for display, and a gate that only re-evaluates when something else
   // happens to render would let a quietly aging view stay armable.
   const { ageSec } = useFrameAge();
-  const staleNow = ageSec !== null && !(ageSec < STALE_AFTER_S);
+  const staleNow =
+    ageSec !== null && !(ageSec < STALE_AFTER_S) && !holdWaivesAge(state, 'eds_map');
 
   const gate = isMap
     ? (mapGateReason(state) ?? (staleNow ? STALE_VIEW_REASON : null))
-    : acquireGateReason(state);
+    : acquireGateFor(state, 'acquire_frame');
+  const holding = state.tiltLock !== null && state.tiltLock.holding ? state.tiltLock : null;
   const missingRoi = isMap && eds.roi === null;
   const blocked = gate !== null || missingRoi || (isMap && running);
 
@@ -383,6 +386,14 @@ export default function AcquirePanel() {
 
   return (
     <>
+      {holding !== null && (
+        <p className="acq-hold" role="status">
+          {holding.alphaDeg === null
+            ? 'Tilt series holding'
+            : `Tilt series holding at α = ${formatDeg(holding.alphaDeg)}`}
+          {' — the image on screen is this projection, and the EDS you collect now belongs to it. Acquiring a frame is optional, e.g. to refresh the picture after unblanking.'}
+        </p>
+      )}
       <div className="acq-seg">
         <div className="seg" role="group" aria-label="What to acquire">
           <button

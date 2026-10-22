@@ -96,6 +96,7 @@ from .control import (
     TARGETING_NEEDS_STAGE_REASON,
     TEACH_REVIEW_DRIVE_KINDS,
     TEACH_VERDICTS,
+    TILT_HOLD_KINDS,
     is_number,
     normalize_roi,
     roi_centre_mode_error,
@@ -105,6 +106,7 @@ from .control import (
     survey_max_passes,
     teach_alphas_deg,
     tilt_alphas_deg,
+    tilt_hold_indices,
     validate_params,
 )
 from .publisher import DEFAULT_ADDRESS, CompanionView
@@ -405,6 +407,12 @@ TEACH_REVIEW_POLL_S = 1.0
 TEACH_REVIEW_HEARTBEAT_S = 5.0
 
 WORKFLOW_RUNNING_REASON = "a tilt series is running — abort it first"
+
+TILT_HOLDING_REASON = "the tilt series is holding — resume it or abort it first"
+
+TILT_ALREADY_HOLDING_REASON = "already holding"
+
+TILT_NOT_HOLDING_REASON = "the series is not holding"
 
 NO_WORKFLOW_REASON = "no workflow is running"
 
@@ -1406,7 +1414,7 @@ def _dispatch(
                     "roi_study_continue", "roi_study_skip",
                     "set_blank", "set_live", "set_scan", "restore_bookmark",
                     "tilt_series", "teach_pass", "teach_review",
-                    "abort_workflow"):
+                    "tilt_hold", "abort_workflow"):
         return "rejected", f"unknown command kind {kind!r}"
     bad = validate_params(str(kind), params)
     if bad is not None:
@@ -1520,6 +1528,8 @@ def _dispatch(
         )
     elif kind == "teach_review":
         return "rejected", NO_TEACH_REVIEW_REASON
+    elif kind == "tilt_hold":
+        return "rejected", NO_WORKFLOW_REASON
     elif kind == "abort_workflow":
         if state.study is not None:
             return _roi_study_abort(
@@ -4878,20 +4888,51 @@ def _tilt_series_on_request(
     from ..runs.sink import new_run_id
 
     run_id = new_run_id()
-    progress = {"done": 0}
+    progress: dict[str, Any] = {"done": 0, "alpha_deg": float(alphas_deg[0])}
+    hold_indices = set(tilt_hold_indices(params))
+    holds = sorted(float(alphas_deg[k]) for k in hold_indices)
+    hold: dict[str, Any] = {"pending": False, "abort": False, "frame": None}
 
-    def on_tilt(completed: int, alpha_rad: float) -> None:
-        progress["done"] = int(completed)
+    def publish_running() -> None:
         view.publish_state(
             "tilt_series",
             status="running",
-            i=int(completed),
+            i=int(progress["done"]),
             n=total,
-            alpha_deg=float(np.rad2deg(alpha_rad)),
+            alpha_deg=float(progress["alpha_deg"]),
             run_id=run_id,
+            holds=list(holds),
+            hold_pending=bool(hold["pending"]),
         )
 
+    def on_frame(_i: int, frame: Any) -> None:
+        hold["frame"] = frame
+
+    def on_tilt(completed: int, alpha_rad: float) -> None:
+        progress["done"] = int(completed)
+        progress["alpha_deg"] = float(np.rad2deg(alpha_rad))
+        publish_running()
+        if int(completed) - 1 not in hold_indices and not hold["pending"]:
+            return
+        hold["pending"] = False
+        # The operator draws the EDS box on this tilt's frame, so it is the
+        # frame the EDS handlers must convert pixels through.
+        if hold["frame"] is not None:
+            state.frame = hold["frame"]
+        _tilt_hold_wait(
+            microscope, view, link, dwell=dwell, shape=shape,
+            offset=offset, caps=caps, state=state, sample_id=sample_id,
+            data_root=data_root, calibration=calibration, run_id=run_id,
+            index=int(completed), total=total,
+            alpha_deg=float(progress["alpha_deg"]), holds=holds,
+            hold=hold,
+        )
+        if not hold["abort"]:
+            publish_running()
+
     def should_stop() -> bool:
+        if hold["abort"]:
+            return True
         # A displaced relay can neither receive a real abort nor honestly
         # refuse other rows — letting the series finish and archive beats
         # killing an hour of dose on a relay handover.
@@ -4913,18 +4954,21 @@ def _tilt_series_on_request(
                     f"tilt series aborted at tilt {progress['done']}/{total}",
                 )
                 stop = True
+            elif row.get("kind") == "tilt_hold" and not stop:
+                action = _tilt_hold_action(link, row, run_id)
+                if action == "hold":
+                    hold["pending"] = True
+                    _report(link, row, "done", (
+                        f"will hold after tilt {progress['done'] + 1}/{total}"
+                    ))
+                    publish_running()
+                elif action == "resume":
+                    _report(link, row, "rejected", TILT_NOT_HOLDING_REASON)
             else:
                 _report(link, row, "rejected", WORKFLOW_RUNNING_REASON)
         return stop
 
-    view.publish_state(
-        "tilt_series",
-        status="running",
-        i=0,
-        n=total,
-        alpha_deg=float(alphas_deg[0]),
-        run_id=run_id,
-    )
+    publish_running()
     try:
         from ..experiments.tomography import run_tracked_tilt_series
 
@@ -4952,6 +4996,7 @@ def _tilt_series_on_request(
                 live=view,
                 should_stop=should_stop,
                 on_tilt=on_tilt,
+                on_frame=on_frame,
             )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -4985,6 +5030,175 @@ def _tilt_series_on_request(
             f"aborted at tilt {frames}/{total} — archived as run {run_id}"
         )
     return "done", f"archived as run {run_id}"
+
+
+def _tilt_hold_action(
+    link: KernelRelay, row: dict[str, Any], run_id: str
+) -> Optional[str]:
+    """The checked ``tilt_hold`` action of a row, or ``None`` once refused."""
+    params = row.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    bad = validate_params("tilt_hold", params)
+    if bad is not None:
+        _report(link, row, "rejected", f"invalid parameters — {bad}")
+        return None
+    asked_run = params.get("run_id")
+    if asked_run is not None and str(asked_run) != run_id:
+        _report(link, row, "rejected", (
+            f"that request answers run {asked_run} — this series is run "
+            f"{run_id}"
+        ))
+        return None
+    return str(params["action"])
+
+
+def _tilt_hold_row(
+    microscope: Any,
+    view: CompanionView,
+    link: KernelRelay,
+    row: dict[str, Any],
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str],
+    data_root: Optional[str | Path],
+    calibration: Any,
+    run_id: str,
+    index: int,
+    total: int,
+) -> Optional[str]:
+    """Answer one row polled during a hold: ``"resume"``, ``"abort"`` or ``None``."""
+    kind = row.get("kind")
+    if kind == "abort_workflow":
+        _report(link, row, "done", f"tilt series aborted at tilt {index}/{total}")
+        return "abort"
+    if kind == "tilt_hold":
+        action = _tilt_hold_action(link, row, run_id)
+        if action == "resume":
+            _report(link, row, "done", f"resuming after tilt {index}/{total}")
+            return "resume"
+        if action == "hold":
+            _report(link, row, "rejected", TILT_ALREADY_HOLDING_REASON)
+        return None
+    if kind in TILT_HOLD_KINDS:
+        try:
+            status, reason = _dispatch(
+                microscope, view, link, row, dwell=dwell, shape=shape,
+                offset=offset, caps=caps, state=state, sample_id=sample_id,
+                data_root=data_root, calibration=calibration,
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except InstrumentBusyError as exc:
+            status, reason = "rejected", _busy_reason(exc)
+        except Exception as exc:
+            status, reason = "error", f"{type(exc).__name__}: {exc}"
+        _report(link, row, status, reason)
+        return None
+    _report(link, row, "rejected", TILT_HOLDING_REASON)
+    return None
+
+
+def _tilt_hold_wait(
+    microscope: Any,
+    view: CompanionView,
+    link: KernelRelay,
+    *,
+    dwell: float,
+    shape: tuple[int, int],
+    offset: tuple[float, float],
+    caps: dict[str, bool],
+    state: "_LoopState",
+    sample_id: Optional[str],
+    data_root: Optional[str | Path],
+    calibration: Any,
+    run_id: str,
+    index: int,
+    total: int,
+    alpha_deg: float,
+    holds: list[float],
+    hold: dict[str, bool],
+) -> None:
+    """Park the series after tilt ``index``, beam blanked, until resume or abort."""
+    # Called from ``on_tilt`` rather than ``should_stop`` on purpose: on_tilt
+    # also fires after the last tilt, so the final projection can be held, and
+    # at that point the stage is still parked at the projection just archived
+    # — exactly the pose the operator wants to analyse. The wait is
+    # open-ended, so the beam comes off the sample on entry and the state it
+    # was found in is put back on the way out; the operator unblanks for EDS
+    # deliberately, through set_blank or in Velox.
+
+    def publish_holding() -> None:
+        try:
+            view.publish_state(
+                "tilt_series", status="holding", i=index, n=total,
+                alpha_deg=alpha_deg, run_id=run_id, holds=list(holds),
+                hold_pending=False, allowed=list(TILT_HOLD_KINDS),
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            log.warning("companion could not publish a tilt hold state")
+
+    found: Optional[bool] = None
+    if caps.get("beam_blank"):
+        getter = getattr(microscope, "get_beam_blanked", None)
+        found = bool(getter()) if callable(getter) else bool(state.blanked)
+        _blank(microscope, caps, state)
+    try:
+        publish_holding()
+        heard = time.monotonic()
+        while True:
+            if getattr(link, "displaced", False):
+                hold["abort"] = True
+                return
+            try:
+                rows = link.poll(TEACH_REVIEW_POLL_S)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:
+                rows = []
+            rows = [
+                row for row in rows
+                if isinstance(row, dict) and row.get("id")
+            ]
+            aborting = any(row.get("kind") == "abort_workflow" for row in rows)
+            outcome: Optional[str] = None
+            for row in rows:
+                if getattr(link, "displaced", False):
+                    break
+                if outcome is not None or (
+                    aborting and row.get("kind") != "abort_workflow"
+                ):
+                    _report(link, row, "rejected", WORKFLOW_RUNNING_REASON)
+                    continue
+                outcome = _tilt_hold_row(
+                    microscope, view, link, row, dwell=dwell, shape=shape,
+                    offset=offset, caps=caps, state=state,
+                    sample_id=sample_id, data_root=data_root,
+                    calibration=calibration, run_id=run_id, index=index,
+                    total=total,
+                )
+                if outcome is None and row.get("kind") in TILT_HOLD_KINDS:
+                    publish_holding()
+                    heard = time.monotonic()
+            if outcome == "abort":
+                hold["abort"] = True
+                return
+            if outcome == "resume":
+                return
+            now = time.monotonic()
+            if now - heard >= TEACH_REVIEW_HEARTBEAT_S:
+                publish_holding()
+                heard = now
+    finally:
+        if found is not None:
+            microscope.set_beam_blanked(found)
+            state.blanked = found
 
 
 def _tilt_direction(alphas_deg: list[float]) -> str:

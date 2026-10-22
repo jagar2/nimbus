@@ -52,6 +52,18 @@
   color: var(--amber-text);
 }
 
+.acq-hold {
+  margin: 0;
+  padding: var(--space-md) var(--space-lg);
+  border: 1px solid var(--amber-line-2);
+  border-radius: var(--radius-card);
+  background: var(--amber-fill);
+  color: var(--amber-text);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-relaxed);
+  text-wrap: pretty;
+}
+
 .acq-toggle {
   width: 46px;
   height: var(--h-26);

@@ -9,6 +9,7 @@ export function formatAngle(deg: number): string {
 export interface TiltLadderProps {
   angles: number[];
   anchors: number[];
+  holds?: number[];
   label: string;
 }
 
@@ -17,7 +18,7 @@ const H = 150;
 const PAD = 26;
 const BASE_Y = 92;
 
-export function TiltLadder({ angles, anchors, label }: TiltLadderProps) {
+export function TiltLadder({ angles, anchors, holds = [], label }: TiltLadderProps) {
   const low = angles.length > 0 ? Math.min(...angles) : -1;
   const high = angles.length > 0 ? Math.max(...angles) : 1;
   const span = high - low || 1;
@@ -59,6 +60,17 @@ export function TiltLadder({ angles, anchors, label }: TiltLadderProps) {
             />
           );
         })}
+        {holds.map((deg, i) => (
+          <rect
+            key={`hold-${deg}-${i}`}
+            className="tilt-ladder__hold"
+            x={x(deg) - 3.5}
+            y={BASE_Y + 5}
+            width={7}
+            height={7}
+            transform={`rotate(45 ${x(deg)} ${BASE_Y + 8.5})`}
+          />
+        ))}
         {anchors.map((deg, i) => (
           <circle
             key={`anchor-${deg}-${i}`}

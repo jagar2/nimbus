@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -243,6 +243,7 @@ def run_tracked_tilt_series(
     should_stop: Optional[Callable[[], bool]] = None,
     on_tilt: Optional[Callable[[int, float], None]] = None,
     on_ready: Optional[Callable[[], None]] = None,
+    on_frame: Optional[Callable[[int, Any], None]] = None,
 ) -> TrackedSeriesResult:
     """Tracked tilt series: stage feed-forward + beam-shift residual + autofocus.
 
@@ -268,6 +269,8 @@ def run_tracked_tilt_series(
     and a ``True`` breaks cleanly: the run archives what it has and the
     result carries ``aborted=True``. ``on_tilt(completed, alpha_rad)`` fires
     after each archived tilt; both default to absent with today's behaviour.
+    ``on_frame(i, frame)`` fires just before ``on_tilt`` with the tilt index
+    and the saved HAADF frame, the same object kept as ``acq.haadf``.
 
     The schedule is given exactly one way: ``tilt_steps_rad`` (relative
     increments, each a da) or ``tilt_targets_rad`` (absolute stage alphas,
@@ -543,6 +546,8 @@ def run_tracked_tilt_series(
                     )
 
                 run.step_done()
+                if on_frame is not None:
+                    on_frame(i, frame)
                 if on_tilt is not None:
                     on_tilt(len(result.acquisitions), float(pos.alpha))
 

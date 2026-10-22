@@ -1,6 +1,6 @@
 import {
   CALIBRATE_EXPLAINER,
-  acquireGateReason,
+  acquireGateFor,
   calibrateTargeting,
   formatResponse,
 } from '../drive';
@@ -19,7 +19,7 @@ export interface CalibrateTargetingButtonProps {
 
 export function CalibrateTargetingButton({ className }: CalibrateTargetingButtonProps) {
   const state = useAppState();
-  const gate = acquireGateReason(state);
+  const gate = acquireGateFor(state, 'calibrate_targeting');
   const run = state.calibrationRun;
   const running = run !== null && run.status === 'running';
   const word = running ? (run.stage ? RUNNING_WORD[run.stage] : 'calibrating…') : null;

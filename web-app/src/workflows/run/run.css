@@ -369,6 +369,19 @@
   opacity: 0.8;
 }
 
+.run__item-hold {
+  flex: none;
+  padding: 0 var(--space-sm);
+  border: 1px solid var(--amber-line);
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  color: var(--amber-text-soft);
+}
+
+.run__item[data-hold='true'][data-state='queued'] .run__item-dot {
+  background: var(--amber-line-2);
+}
+
 .run__gate,
 .handoff__gate {
   display: flex;

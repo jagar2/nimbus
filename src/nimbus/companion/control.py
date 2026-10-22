@@ -82,6 +82,7 @@ COMMAND_KINDS = (
     "tilt_series",
     "teach_pass",
     "teach_review",
+    "tilt_hold",
     "abort_workflow",
 )
 # Kinds that produce a run and so inherit the session sample id when the
@@ -115,6 +116,7 @@ CAPABILITY_FOR: dict[str, str] = {
     "tilt_series": "tilt_series",
     "teach_pass": "tilt_series",
     "teach_review": "tilt_series",
+    "tilt_hold": "tilt_series",
 }
 
 # Numeric parameters per kind: (required, optional). Anything else a caller
@@ -168,6 +170,7 @@ NUMERIC_PARAMS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("dwell_us", "af_dwell_us"),
     ),
     "teach_review": ((), ("delta_m",)),
+    "tilt_hold": ((), ()),
     "abort_workflow": ((), ()),
 }
 
@@ -185,6 +188,17 @@ TEACH_VERDICTS = ("accept", "nudge", "refocus", "retake", "abort")
 TEACH_REVIEW_DRIVE_KINDS = (
     "move_stage_by", "move_stage_z", "add_beam_shift",
     "move_view_by", "shift_view_by",
+)
+
+TILT_HOLD_ACTIONS = ("hold", "resume")
+
+# What the operator may do while a tilt series holds: look (one frame), collect
+# EDS on it, and manage the beam and scan settings. Drive kinds are excluded on
+# purpose — a stage or beam move made during a hold would be measured as drift
+# on the next tilt and nulled with beam shift, eating the shift budget the
+# rest of the series needs.
+TILT_HOLD_KINDS = (
+    "acquire_frame", "point_eds", "eds_map", "set_blank", "set_scan",
 )
 
 # The pose ``restore_bookmark`` carries once the companion has resolved the id.
@@ -420,7 +434,7 @@ KERNEL_LOST_REASON = (
 STALE_EXEMPT = (
     "acquire_frame", "detect_blobs", "set_blank", "set_live", "set_scan",
     "abort_workflow", "roi_study_continue", "roi_study_skip", "teach_review",
-    "calibrate_targeting",
+    "calibrate_targeting", "tilt_hold",
 )
 
 NO_KERNEL_REASON = "no kernel attached — run attend() in the notebook"
@@ -919,6 +933,19 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             run_id = params["run_id"]
             if not isinstance(run_id, str) or not run_id.strip():
                 return f"run_id must be a non-empty string, got {run_id!r}"
+    if kind == "tilt_hold":
+        action = params.get("action")
+        if action is None:
+            return "action is required"
+        if not isinstance(action, str) or action not in TILT_HOLD_ACTIONS:
+            return (
+                f"action must be one of {', '.join(TILT_HOLD_ACTIONS)}, got "
+                f"{action!r}"
+            )
+        if "run_id" in params:
+            run_id = params["run_id"]
+            if not isinstance(run_id, str) or not run_id.strip():
+                return f"run_id must be a non-empty string, got {run_id!r}"
     if kind in ("eds_map", "roi_study", "roi_study_continue"):
         low, high = SCAN_SIDE_RANGE
         for field in ("scan_w", "scan_h"):
@@ -998,6 +1025,10 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
                     f"use_teach must be true or false, got "
                     f"{params['use_teach']!r}"
                 )
+            if "hold_at_deg" in params:
+                bad = hold_at_deg_error(params["hold_at_deg"])
+                if bad is not None:
+                    return bad
         else:
             if "review" in params and not isinstance(params["review"], bool):
                 return (
@@ -1015,6 +1046,41 @@ def validate_params(kind: str, params: Any) -> Optional[str]:
             if field in params and not is_number(params[field]):
                 return f"{field} must be a finite number, got {params[field]!r}"
     return None
+
+
+def hold_at_deg_error(holds: Any) -> Optional[str]:
+    """Why a ``hold_at_deg`` list is unusable, or ``None``."""
+    if not isinstance(holds, list):
+        return f"hold_at_deg must be a list, got {type(holds).__name__}"
+    if len(holds) > MAX_TILTS:
+        return (
+            f"hold_at_deg has {len(holds)} entries, at most {MAX_TILTS} allowed"
+        )
+    low, high = ALPHA_DEG_RANGE
+    for value in holds:
+        if not is_number(value):
+            return f"hold_at_deg entries must be finite numbers, got {value!r}"
+        if not (low <= float(value) <= high):
+            return (
+                f"hold_at_deg entries must be between {low:g} and {high:g} "
+                f"deg, got {value!r}"
+            )
+    return None
+
+
+def tilt_hold_indices(params: dict[str, Any]) -> list[int]:
+    """The 0-based ladder indices ``hold_at_deg`` resolves to, sorted."""
+    holds = params.get("hold_at_deg") or []
+    alphas = tilt_alphas_deg(params)
+    tolerance = abs(float(params["alpha_step_deg"])) / 2.0
+    found: set[int] = set()
+    for value in holds:
+        index = min(
+            range(len(alphas)), key=lambda k: abs(alphas[k] - float(value))
+        )
+        if abs(alphas[index] - float(value)) <= tolerance:
+            found.add(index)
+    return sorted(found)
 
 
 def tilt_alphas_deg(params: dict[str, Any]) -> list[float]:
@@ -1192,6 +1258,7 @@ class ControlPlane:
         self.busy: Optional[dict[str, Any]] = None
         self.busy_until: Optional[float] = None
         self.teach_awaiting = False
+        self.tilt_holding = False
         self.commands: deque[dict[str, Any]] = deque(maxlen=AUDIT_RING)
         self.queue: deque[dict[str, Any]] = deque()
         self._priority_queued = 0
@@ -1789,6 +1856,12 @@ class ControlPlane:
             return
         self.teach_awaiting = state.get("status") == "awaiting"
 
+    def set_tilt_series(self, state: Any) -> None:
+        """Track whether a tilt series is parked on a hold."""
+        if not isinstance(state, dict):
+            return
+        self.tilt_holding = state.get("status") == "holding"
+
     def clear_busy(self) -> None:
         self.busy_until = None
         if self.busy is not None:
@@ -1872,6 +1945,7 @@ class ControlPlane:
         permanently in-flight move is worse than one that admits the gap.
         """
         self.teach_awaiting = False
+        self.tilt_holding = False
         lost: list[dict[str, Any]] = []
         for row in self.commands:
             if row.get("status") != "executing":
@@ -2093,7 +2167,13 @@ class ControlPlane:
                     f"stale frame — command aimed at frame {sent_id}, "
                     f"latest is {int(latest_frame_id)}"
                 )
-            if latest_frame_age is None or latest_frame_age > STALE_AFTER:
+            # The view is paused by design for the whole hold, so the age
+            # check is waived; the frame-id match is kept, because a box drawn
+            # on an older frame is still misaimed.
+            held = self.tilt_holding and kind in TILT_HOLD_KINDS
+            if not held and (
+                latest_frame_age is None or latest_frame_age > STALE_AFTER
+            ):
                 age = (
                     "unknown" if latest_frame_age is None
                     else f"{latest_frame_age:.0f}s"

@@ -66,9 +66,13 @@ export function useRunningWorkflow(): RunningWorkflow | null {
       phase:
         run === null
           ? 'starting'
-          : run.alphaDeg === null
-            ? 'acquiring'
-            : `acquiring at ${formatDeg(run.alphaDeg)}`,
+          : run.status === 'holding'
+            ? run.alphaDeg === null
+              ? 'holding · waiting for you'
+              : `holding at ${formatDeg(run.alphaDeg)} · waiting for you`
+            : run.alphaDeg === null
+              ? 'acquiring'
+              : `acquiring at ${formatDeg(run.alphaDeg)}`,
       i: run?.i ?? null,
       n: run?.n ?? null,
       abort: abortTiltSeries,

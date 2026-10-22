@@ -59,6 +59,7 @@ let seenTiltStep = '';
 let seenTeachResult: unknown = null;
 let seenTiltResult: unknown = null;
 let seenWait = '';
+let seenHold = '';
 
 function scan(): void {
   const tomo = tomoStore.get();
@@ -84,6 +85,17 @@ function scan(): void {
     push(`tilt ${run!.i} of ${run!.n} · acquiring at ${angle(run!.alphaDeg)}`, 'machine');
   }
   seenTiltStep = tiltStep;
+
+  const hold = run !== null && run.status === 'holding' ? tiltStep : '';
+  if (hold !== '' && hold !== seenHold) {
+    push(
+      `tilt ${run!.i} of ${run!.n} at ${angle(run!.alphaDeg)} · holding, beam blanked — waiting for you`,
+      'human',
+    );
+  } else if (hold === '' && seenHold !== '' && run !== null) {
+    push('series resumed', 'machine');
+  }
+  seenHold = hold;
 
   if (tomo.teachResult !== seenTeachResult) {
     seenTeachResult = tomo.teachResult;

@@ -22,6 +22,7 @@ export interface Item {
   label: string;
   state: ItemState;
   word: string;
+  hold?: boolean;
 }
 
 const RUN_START_KINDS = ['teach_pass', 'tilt_series', 'roi_study', 'point_study'];
@@ -191,9 +192,15 @@ export default function RunFrame({
             <span className="section-label">{itemsLabel}</span>
             <ul className="run__item-list">
               {items.map((item) => (
-                <li className="run__item" key={item.key} data-state={item.state}>
+                <li
+                  className="run__item"
+                  key={item.key}
+                  data-state={item.state}
+                  data-hold={item.hold === true ? 'true' : 'false'}
+                >
                   <span className="run__item-dot" />
                   <span className="run__item-label mono">{item.label}</span>
+                  {item.hold === true && <span className="run__item-hold">EDS hold</span>}
                   <span className="run__item-state">{item.word}</span>
                 </li>
               ))}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { useAppState } from '../store';
 import type { AppState, Frame } from '../store';
-import { acquireGateTooltip, requestLive, useLivePending } from '../drive';
+import { acquireGateTooltip, requestLive, tiltLockReason, useLivePending } from '../drive';
 import { frameKey, maybeAutoWindow, useWindowing, windowStore } from '../windowStore';
 import type { Windowing } from '../windowStore';
 import {
@@ -669,7 +669,7 @@ function LiveChip({ state }: { state: AppState }) {
   const live = state.live;
   if (live === null) return null;
 
-  const gate = acquireGateTooltip(state);
+  const gate = acquireGateTooltip(state) ?? tiltLockReason(state, 'set_live') ?? undefined;
   const blankCapable = state.capabilities.beam_blank === true;
   const disabled = gate !== undefined || pending;
 

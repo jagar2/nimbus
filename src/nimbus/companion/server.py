@@ -651,6 +651,8 @@ def _handle(hub: _Hub, parts: list[bytes]) -> None:
             hub.last_study_kernel = hub.control.kernel_id
         if kind == "teach":
             hub.control.set_teach(state)
+        if kind == "tilt_series":
+            hub.control.set_tilt_series(state)
         if kind == "calibration":
             hub.control.set_calibration(state)
         if kind not in UNCACHED_STATE_KINDS:

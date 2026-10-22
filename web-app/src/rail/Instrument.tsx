@@ -10,6 +10,7 @@ import {
   acquireGateTooltip,
   applyScanToLiveView,
   setBlank,
+  tiltLockReason,
   toggleLive,
   useLivePending,
 } from '../drive';
@@ -68,6 +69,9 @@ export default function Instrument() {
   const acquireGate = acquireGateReason(state);
   const canAcquire = acquireGate === null;
   const acquireTooltip = acquireGateTooltip(state);
+  const scanLock = tiltLockReason(state, 'set_scan');
+  const blankLock = tiltLockReason(state, 'set_blank');
+  const liveLock = tiltLockReason(state, 'set_live');
 
   const blankCapable = state.capabilities.beam_blank === true;
   const scanning = state.live;
@@ -80,7 +84,9 @@ export default function Instrument() {
   const scanTitle =
     scanning === null
       ? 'the companion has not said whether the scope is scanning'
-      : acquireTooltip ?? (scanning ? 'Stop the continuous scan' : 'Start scanning continuously');
+      : acquireTooltip ??
+        liveLock ??
+        (scanning ? 'Stop the continuous scan' : 'Start scanning continuously');
 
   return (
     <>
@@ -162,9 +168,10 @@ export default function Instrument() {
       <button
         type="button"
         className="btn btn--quiet btn--sm btn--block"
-        disabled={!canAcquire}
+        disabled={!canAcquire || scanLock !== null}
         title={
           acquireGate ??
+          scanLock ??
           'Retune the live view to this dwell and scan size — the settings above otherwise apply only to the next frame you take'
         }
         onClick={applyScanToLiveView}
@@ -185,7 +192,7 @@ export default function Instrument() {
           <button
             type="button"
             className={scanning ? 'btn btn--lg btn--block btn--scan-on' : 'btn btn--lg btn--block btn--scan-off'}
-            disabled={scanning === null || livePending}
+            disabled={scanning === null || livePending || liveLock !== null}
             title={scanTitle}
             onClick={toggleLive}
           >
@@ -200,11 +207,12 @@ export default function Instrument() {
             <button
               type="button"
               className={blankCapable ? 'btn btn--md btn--blank' : 'btn btn--md btn--blank is-uncapable'}
-              disabled={!blankCapable}
+              disabled={!blankCapable || blankLock !== null}
               title={
-                blankCapable
+                blankLock ??
+                (blankCapable
                   ? 'Blank the beam between acquisitions'
-                  : 'requires server patch NIMB-10 — redeploy on-site'
+                  : 'requires server patch NIMB-10 — redeploy on-site')
               }
               onClick={() => setBlank(true)}
             >
@@ -214,11 +222,12 @@ export default function Instrument() {
             <button
               type="button"
               className={blankCapable ? 'btn btn--md btn--blank' : 'btn btn--md btn--blank is-uncapable'}
-              disabled={!blankCapable}
+              disabled={!blankCapable || blankLock !== null}
               title={
-                blankCapable
+                blankLock ??
+                (blankCapable
                   ? 'Unblank the beam'
-                  : 'requires server patch NIMB-10 — redeploy on-site'
+                  : 'requires server patch NIMB-10 — redeploy on-site')
               }
               onClick={() => setBlank(false)}
             >

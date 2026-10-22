@@ -275,15 +275,41 @@ export function acquireGateReason(s: AppState): string | null {
 export const STALE_VIEW_REASON =
   'View is stale — this is not what the microscope is looking at now. Commands stay blocked until a fresh frame arrives.';
 
+export const TILT_RUNNING_REASON =
+  'A tilt series is running — ask it to hold after this tilt in Workflows to acquire or collect EDS here.';
+
+export const TILT_HOLDING_REASON =
+  'The tilt series is holding — only frames, EDS, blanking and scan settings are open until you resume it in Workflows.';
+
+export function tiltLockReason(s: AppState, kind: string): string | null {
+  const lock = s.tiltLock;
+  if (lock === null) return null;
+  if (!lock.holding) return TILT_RUNNING_REASON;
+  return lock.allowed.includes(kind) ? null : TILT_HOLDING_REASON;
+}
+
+export function holdWaivesAge(s: AppState, kind: string): boolean {
+  const lock = s.tiltLock;
+  return lock !== null && lock.holding && lock.allowed.includes(kind);
+}
+
+export function acquireGateFor(s: AppState, kind: string): string | null {
+  return acquireGateReason(s) ?? tiltLockReason(s, kind);
+}
+
 export function gateReason(s: AppState): string | null {
-  const base = acquireGateReason(s);
+  return moveGateFor(s, 'move');
+}
+
+export function moveGateFor(s: AppState, kind: string): string | null {
+  const base = acquireGateFor(s, kind);
   if (base !== null) return base;
   if (s.frame === null) {
     // Never driven blind. Until a frame has arrived there is nothing to judge a
     // move against, and the way out is the one control that stays live.
     return 'No frame yet — acquire one first.';
   }
-  if (s.staleness === 'stale') {
+  if (s.staleness === 'stale' && !holdWaivesAge(s, kind)) {
     // The companion applies the same threshold, so a command issued now would
     // be refused anyway. The way out is a fresh frame, which the kernel's live
     // loop produces on its own once it is running again.
@@ -339,19 +365,34 @@ function allowAcquire(): boolean {
  * a held key, dispatching a stage move against a view the operator can no
  * longer vouch for. Age is cheap to compute, so compute it.
  */
-function allowMove(): boolean {
+function allowAcquireKind(kind: string): boolean {
+  const s = store.get();
+  return s.canAcquire && tiltLockReason(s, kind) === null;
+}
+
+function allowView(kind: string): boolean {
   const s = store.get();
   if (!s.canAcquire) return false;
+  if (tiltLockReason(s, kind) !== null) return false;
   const frame = s.frame;
   if (!frame) return false;
+  if (holdWaivesAge(s, kind)) return true;
   const age = Date.now() / 1000 - frame.meta.localArrivedAt;
   if (!Number.isFinite(age)) return false;
   return Math.max(0, age) < STALE_AFTER_S;
 }
 
+function allowMove(): boolean {
+  return allowView('move');
+}
+
 /** Read by the keyboard so its throttle does not queue work the gate will drop. */
 export function canMoveNow(): boolean {
   return allowMove();
+}
+
+export function canViewActNow(kind: string): boolean {
+  return allowView(kind);
 }
 
 export function canAcquireNow(): boolean {
@@ -398,7 +439,7 @@ export function nudgeBeamShift(dxSteps: number, dySteps: number): void {
 }
 
 export function calibrateTargeting(): void {
-  if (!allowAcquire()) return;
+  if (!allowAcquireKind('calibrate_targeting')) return;
   void postCommand('calibrate_targeting', { beam: true, stage: true });
 }
 
@@ -414,12 +455,12 @@ export function calibrateTargeting(): void {
  * gets a frame either way, and the audit row records what was asked for.
  */
 export function acquireFrame(): void {
-  if (!allowAcquire()) return;
+  if (!allowAcquireKind('acquire_frame')) return;
   void postCommand('acquire_frame', acquisitionParams());
 }
 
 export function applyScanToLiveView(): void {
-  if (!allowAcquire()) return;
+  if (!allowAcquireKind('set_scan')) return;
   void postCommand('set_scan', acquisitionParams());
 }
 
@@ -429,7 +470,7 @@ export function applyScanToLiveView(): void {
  * stale view must not be told to go and refresh the view first.
  */
 export function setBlank(on: boolean): void {
-  if (!allowAcquire()) return;
+  if (!allowAcquireKind('set_blank')) return;
   if (!store.get().capabilities.beam_blank) return;
   void postCommand('set_blank', { on });
 }
@@ -493,7 +534,7 @@ export function useLivePending(): boolean {
 
 /** Ask the companion to start or stop live scanning. */
 export function requestLive(on: boolean): void {
-  if (!allowAcquire()) return;
+  if (!allowAcquireKind('set_live')) return;
   const ref = nextClientRef();
   setLivePending(ref);
   setTimeout(() => {
@@ -514,5 +555,5 @@ export function toggleLive(): void {
 
 /** Read by the keyboard, so `Space` is dead rather than silently ignored. */
 export function canToggleLiveNow(): boolean {
-  return allowAcquire() && store.get().live !== null;
+  return allowAcquireKind('set_live') && store.get().live !== null;
 }

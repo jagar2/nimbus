@@ -12,9 +12,13 @@ import {
   STEP_MIN_DEG,
   anchorCount,
   anchorOverlapWarning,
+  clearHolds,
   formError,
   formatDeg,
   formatStepDeg,
+  holdEnds,
+  holdEvery,
+  isHoldDeg,
   setAfDwellUs,
   setAlphaEndDeg,
   setAlphaStartDeg,
@@ -32,6 +36,7 @@ import {
   teachFormError,
   tiltCount,
   tiltGateReason,
+  toggleHoldAtDeg,
   useTomo,
 } from '../../tomo';
 import {
@@ -68,6 +73,7 @@ const ANGLE_INCREMENT_DEG = 5;
 const STEP_INCREMENT_DEG = 0.5;
 const DWELL_LADDER = [0.1, 0.25, 0.5, 1, 2, 3, 4, 8, 16, 32, 64];
 const AF_DWELL_LADDER = [0.1, 0.25, 0.5, 1, 1.25, 2, 4, 8, 16, 32, 64];
+const HOLD_EVERY = [2, 5, 10];
 
 function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
@@ -130,6 +136,9 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
   const teachInvalid = teachFormError(tomo);
   const overlap = anchorOverlapWarning(tomo, app.frame);
   const scopeGate = tiltGateReason(app);
+  const heldAngles = angles.filter((deg) => isHoldDeg(deg, tomo.holdAtDeg));
+  const holdCount = heldAngles.length;
+  const holdList = heldAngles.map((deg) => formatAngle(deg)).join(' · ');
 
   const dwellConsumers = [
     ...(afMethod !== 'off' ? ['autofocus probes'] : []),
@@ -250,6 +259,81 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
                 'takes unless the companion was attended with another.'
               : `Frame shape is the companion's, not this tab's: the last frame came in at ${frameRows}×${frameCols}.`}
           </SettingsNote>
+        </SettingsGroup>
+      ),
+    };
+
+    const holdsStep: WizardStep = {
+      id: 'holds',
+      title: 'EDS holds',
+      render: () => (
+        <SettingsGroup title="EDS holds">
+          <SettingsNote>
+            The series parks at each marked projection once its frame is saved: the stage stays at that α and
+            the beam is blanked until you resume. Acquire a frame and collect EDS from the LIVE tab, or use
+            Velox, while it waits. You can also ask for a hold while the series runs.
+          </SettingsNote>
+          <div className="tilt-holds__quick" role="group" aria-label="Quick hold patterns">
+            {HOLD_EVERY.map((k) => (
+              <button
+                type="button"
+                key={k}
+                className="btn btn--ghost btn--sm"
+                disabled={angles.length === 0}
+                onClick={() => holdEvery(k)}
+              >
+                Every {k === 2 ? '2nd' : `${k}th`} tilt
+              </button>
+            ))}
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              disabled={angles.length === 0}
+              onClick={holdEnds}
+            >
+              Ends only
+            </button>
+            <button
+              type="button"
+              className="btn btn--quiet btn--sm"
+              disabled={tomo.holdAtDeg.length === 0}
+              onClick={clearHolds}
+            >
+              Clear
+            </button>
+          </div>
+          {angles.length === 0 ? (
+            <SettingsNote tone="warn">This range yields no tilts to hold at — fix the range first.</SettingsNote>
+          ) : (
+            <div className="tilt-holds" role="group" aria-label="Tilt angles — click to mark a hold">
+              {angles.map((deg, index) => {
+                const held = isHoldDeg(deg, tomo.holdAtDeg);
+                return (
+                  <button
+                    type="button"
+                    key={`${deg}-${index}`}
+                    className="tilt-holds__chip mono"
+                    aria-pressed={held}
+                    title={`Tilt ${index + 1} at ${formatAngle(deg)} — ${held ? 'holds here; click to clear' : 'click to hold here'}`}
+                    onClick={() => toggleHoldAtDeg(deg)}
+                  >
+                    {held && <span className="tilt-holds__marker" aria-hidden="true" />}
+                    {formatAngle(deg)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <SettingsNote tone={holdCount > 0 ? 'good' : 'default'}>
+            {holdCount === 0
+              ? 'No holds — the series runs straight through.'
+              : `${holdCount} hold${holdCount === 1 ? '' : 's'} · ${holdList}`}
+          </SettingsNote>
+          {needsTeach && holdCount > 0 && (
+            <SettingsNote>
+              The next Run is the teach pass, which never holds — these holds apply to the series Run after it.
+            </SettingsNote>
+          )}
         </SettingsGroup>
       ),
     };
@@ -570,6 +654,13 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
                 `, saved frame ${formatSeconds(estimate.savedSeconds)}.`}
             </SettingsNote>
           )}
+          {!needsTeach && (
+            <SettingsNote>
+              {holdCount === 0
+                ? 'No EDS holds — the series runs straight through.'
+                : `EDS holds at ${holdList} — the series parks at each, beam blanked, until you resume.`}
+            </SettingsNote>
+          )}
           {!needsTeach && calibrated && !correct && (
             <SettingsNote tone="warn">
               Correction is switched off in this wizard, but the companion has no parameter for it: with beam shift
@@ -594,7 +685,7 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
       ),
     };
 
-    return [range, centred, autofocus, ...(predict ? [teach] : []), review];
+    return [range, holdsStep, centred, autofocus, ...(predict ? [teach] : []), review];
   }, [
     tomo,
     app,
@@ -618,6 +709,8 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
     calibrated,
     needsTeach,
     perStep,
+    holdCount,
+    holdList,
   ]);
 
   const nav = useWizard(steps);
@@ -653,7 +746,9 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
         needsTeach
           ? 'This Run is the teach pass alone — it waits on you at every anchor and never times out. The series ' +
             'is a second Run once the model is taught.'
-          : undefined
+          : holdCount > 0
+            ? `${holdCount} EDS hold${holdCount === 1 ? '' : 's'} — the time you spend at them is not counted.`
+            : undefined
       }
     />
   );
@@ -677,11 +772,13 @@ export default function TiltWizard({ onExit }: TiltWizardProps) {
           <TiltLadder
             angles={angles}
             anchors={predict ? anchorAngles : []}
+            holds={heldAngles}
             label={
               n < 1
                 ? 'no angles in this range'
                 : `${n} angle${n === 1 ? '' : 's'} · ${formatStepDeg(tomo.alphaStepDeg)} apart` +
-                  (predict ? ` · ${anchors} anchors` : '')
+                  (predict ? ` · ${anchors} anchors` : '') +
+                  (holdCount > 0 ? ` · ${holdCount} hold${holdCount === 1 ? '' : 's'}` : '')
             }
           />
         }
