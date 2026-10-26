@@ -1,8 +1,7 @@
 """Round-trip tests for the datasave save/load helpers.
 
 The loaders (``load_quantem`` / ``load_hyperspy``) are symmetric with the
-savers and back the ported analysis scripts in ``legacy/analysis/``. Each
-backend is skipped if its optional dependency isn't installed.
+savers. Each backend is skipped if its optional dependency isn't installed.
 """
 
 from __future__ import annotations
