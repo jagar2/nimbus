@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 — unreleased
+## 2.0.0 — 2026-10-27
 
 The package was renamed from `fourdstem_eds` to `nimbus`, and the thing it
 produces changed. Version 1.0.0 saved vendor-shaped files and left the
