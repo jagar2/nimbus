@@ -190,3 +190,16 @@ COM or a live catalogue is skipped and says so.
 | [`llm.md`](llm.md) | **The package map** — one row per subpackage, so start here for where something lives. Also the architecture, the data path, the four abstractions, and the invariants that must not be "simplified". Written for an agent reading the repo cold, and equally useful to a person |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Site configuration, the two-machine install, server staging, on-scope discovery |
 | [`SAFETY.md`](SAFETY.md) | What needs a scientist present, and what is deliberately not exposed |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed between releases |
+
+---
+
+## Licence
+
+NIMBUS is free software under the **GNU General Public License v3.0 only**.
+See [`LICENSE`](LICENSE) for the full terms.
+
+Copyright © 2026 Tara Mishra and the NIMBUS contributors.
+
+The licence file is the FSF's verbatim text, which may not be modified, so the
+copyright notice lives here rather than inside it.

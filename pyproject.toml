@@ -6,7 +6,23 @@ build-backend = "hatchling.build"
 name = "nimbus"
 version = "2.0.0"
 description = "Multi-modal acquisition and analysis for TFS and JEOL electron microscopes."
+readme = "README.md"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Tara Mishra", email = "t.mishra@fkf.mpg.de" }]
+keywords = ["electron-microscopy", "stem", "nexus", "nxem", "fair-data", "eds"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
 # Core is what ACQUISITION needs, and nothing else: client, transport,
 # snapshot, Zarr sink. Verified by AST walk over src/ — no module on that path
 # imports cv2, sklearn, skimage or scipy.
@@ -37,6 +53,11 @@ dependencies = [
 # would break every script written against it.
 [project.scripts]
 nimbus = "nimbus.tools.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/taramatsci/nimbus"
+Repository = "https://github.com/taramatsci/nimbus"
+Changelog = "https://github.com/taramatsci/nimbus/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]

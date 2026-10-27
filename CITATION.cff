@@ -1,0 +1,41 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "NIMBUS: Next-gen Infrastructure for Microscopy and Built-in Unified Solutions for Analysis"
+abstract: >-
+  Multi-modal acquisition for Thermo Fisher and JEOL electron microscopes that
+  writes each acquisition as a NeXus/NXem record at the moment the measurement
+  is made, rather than converting vendor files afterwards.
+type: software
+license: GPL-3.0-only
+version: 2.0.0
+repository-code: "https://github.com/taramatsci/nimbus"
+
+# Software authorship, which is a different list from the manuscript's.
+# Contribution to the software, not to the study: these two are the only
+# identities in the commit history.
+#
+# CFF 1.2.0 has no `contributors` key, so the project's wider collaborators
+# are recorded in .zenodo.json instead, under `contributors`.
+#
+# TO FILL AT RELEASE:
+#   - Cedric Lim's ORCID and affiliation (absent rather than guessed)
+#   - date-released, when the tag is cut
+authors:
+  - given-names: Tara
+    family-names: Mishra
+    email: t.mishra@fkf.mpg.de
+    affiliation: "Max Planck Institute for Solid State Research"
+    orcid: "https://orcid.org/0000-0002-3000-2555"
+  - given-names: Cedric
+    family-names: Lim
+
+keywords:
+  - electron microscopy
+  - STEM
+  - NeXus
+  - NXem
+  - FAIR data
+  - research data management
+  - energy-dispersive X-ray spectroscopy
+  - electron diffraction
+  - instrument control

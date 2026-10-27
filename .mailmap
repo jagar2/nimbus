@@ -1,0 +1,10 @@
+# Collapses the several git identities one person has committed under, so
+# `git shortlog -sn`, GitHub's contributor list and Zenodo's author inference
+# all count a contribution once.
+#
+# Format: Canonical Name <canonical@email> Commit Name <commit@email>
+
+taramatsci <tara.matsci@gmail.com> Quantumstud <tpmishra@lbl.gov>
+taramatsci <tara.matsci@gmail.com> Tara Mishra <tara.matsci@gmail.com>
+taramatsci <tara.matsci@gmail.com> Tara Prasad Mishra <tara.matsci@gmail.com>
+taramatsci <tara.matsci@gmail.com> Tara Prasad Mishra <t.mishra@fkf.mpg.de>
