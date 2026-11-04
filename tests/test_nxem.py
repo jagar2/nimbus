@@ -258,6 +258,22 @@ def test_custom_fields_live_in_an_nxcollection():
     assert nimbus_group.get("unavailable_fields") is not None
 
 
+def test_each_unavailable_field_is_written_with_its_reason():
+    """The archive must say why a field is empty, not only that it is.
+
+    The reasons existed in the snapshot and in the printed null report, but
+    the record carried names only, so the archive could not answer "why?".
+    """
+    snap, mic = _snapshot()
+    tree = build_nxem_tree(snap, haadf=mic.acquire_haadf(3e-6, (16, 16)))
+    nimbus_group = tree.get("/entry/nimbus")
+    fields = list(nimbus_group.get("unavailable_fields").value)
+    reasons = list(nimbus_group.get("unavailable_reasons").value)
+    assert fields, "precondition: the mock leaves some fields unavailable"
+    assert len(reasons) == len(fields)
+    assert all(reasons), "every unavailable field needs a non-empty reason"
+
+
 def test_the_per_event_instrument_group_is_only_created_when_filled():
     """Creating it obliges you to supply ebeam_column inside it, so an empty
     shell built just to hold optics fails where writing nothing passes."""

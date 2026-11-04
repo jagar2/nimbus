@@ -426,6 +426,10 @@ def build_nxem_tree(
     if eds_spectrum is not None or eds_cube is not None:
         _eds_indexing(entry, snapshot)
 
+    from ..metadata.snapshot import unavailable_reason
+
+    nulls = sorted(snapshot.get("nulls", []))
+
     # Everything NeXus has no name for. Verified silent to the validator,
     # unlike the same fields loose in a group.
     entry.children["nimbus"] = collection(
@@ -457,7 +461,11 @@ def build_nxem_tree(
         # The honest-nulls record. Kept in the file, not only in the log,
         # because a reader years later needs to distinguish "not measured"
         # from "not recorded".
-        unavailable_fields=sorted(snapshot.get("nulls", [])),
+        unavailable_fields=nulls,
+        # Same order as `unavailable_fields`, one entry each. The reasons were
+        # collected during acquisition and printed, but not written here, so
+        # the archive said what was missing and never why.
+        unavailable_reasons=[unavailable_reason(snapshot, path) for path in nulls],
         unverified_conventions=sorted(snapshot.get("unverified_conventions", [])),
     )
     return root

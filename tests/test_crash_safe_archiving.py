@@ -264,7 +264,7 @@ def test_an_empty_field_does_not_break_the_store(tmp_path):
     sink.close()
 
     nimbus_group = read_store(store).children["entry"].children["nimbus"]
-    for name in ("unavailable_fields", "unverified_conventions"):
+    for name in ("unavailable_fields", "unavailable_reasons", "unverified_conventions"):
         node = nimbus_group.children.get(name)
         assert node is not None, f"{name} was dropped"
         assert np.asarray(node.value).shape == (0,)

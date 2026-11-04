@@ -271,3 +271,74 @@ def test_a_pixel_size_that_cannot_help_leaves_the_list_alone():
 
     assert s["dose"]["dose_rate"] is None
     assert "dose.dose_rate" in s["nulls"]
+
+
+# --- reasons for nulls ---------------------------------------------------
+
+
+def test_every_null_has_a_reason():
+    """The archive says why, not only what — and never an empty string."""
+    from nimbus.metadata.snapshot import unavailable_reason
+
+    s = snap()
+    assert s["nulls"]
+    for path in s["nulls"]:
+        assert unavailable_reason(s, path), path
+
+
+def test_server_reasons_are_found_by_leaf_name():
+    from nimbus.metadata.snapshot import unavailable_reason
+
+    class _PartialMicroscope(MockMicroscope):
+        def get_instrument_state(self):
+            state = super().get_instrument_state()
+            state["probe_current"] = None
+            state["_unavailable"] = {"probe_current": "COMError: unsupported"}
+            return state
+
+    s = acquisition_snapshot(_PartialMicroscope(), sample_id=SAMPLE)
+    assert unavailable_reason(s, "instrument_state.probe_current") == (
+        "COMError: unsupported"
+    )
+
+
+def test_block_reasons_are_used_for_their_own_fields():
+    from nimbus.metadata.snapshot import unavailable_reason
+
+    s = acquisition_snapshot(_BareMicroscope(), sample_id=SAMPLE)
+    assert unavailable_reason(s, "stage_position.alpha") == (
+        "microscope does not implement Tiltable"
+    )
+
+
+def test_an_unconfigured_location_says_so(monkeypatch):
+    from nimbus.metadata.conventions import INSTRUMENT_LOCATION_ENV_VAR
+    from nimbus.metadata.snapshot import unavailable_reason
+
+    monkeypatch.delenv(INSTRUMENT_LOCATION_ENV_VAR, raising=False)
+    s = snap()
+    assert "instrument_location" in s["nulls"]
+    assert INSTRUMENT_LOCATION_ENV_VAR in unavailable_reason(s, "instrument_location")
+
+
+def test_a_sample_declared_unknown_is_distinguished_from_one_not_supplied():
+    from nimbus.metadata.sample import UNKNOWN
+    from nimbus.metadata.snapshot import unavailable_reason
+
+    source = StaticSampleSource({SAMPLE: {"preparation_date": UNKNOWN}})
+    s = snap(sample_source=source)
+    assert unavailable_reason(s, "sample.preparation_date") == (
+        "declared unknown by the sample source"
+    )
+
+
+def test_dose_rate_borrows_the_dose_explanation():
+    from nimbus.metadata.snapshot import unavailable_reason
+
+    s = snap()
+    assert unavailable_reason(s, "dose.dose_rate") == s["dose"]["dose_management"]
+
+
+def test_the_null_report_shows_each_reason():
+    text = null_report(acquisition_snapshot(_BareMicroscope(), sample_id=SAMPLE))
+    assert "microscope does not implement InstrumentState" in text

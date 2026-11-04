@@ -30,6 +30,7 @@ from ..microscopes.capabilities import InstrumentState, ScreenReadable, Tiltable
 from .operator import current_operator
 from .conventions import (
     CONVENTIONS_VERSION,
+    INSTRUMENT_LOCATION_ENV_VAR,
     NO_PARENT,
     SAMPLE_ID_TYPE,
     conventions_for,
@@ -231,6 +232,7 @@ def _sample_block(
     # a claim in the archive that nobody can support. It becomes an explicit
     # null instead, and appears in `unavailable_fields` with everything else
     # the instrument could not report.
+    reasons: dict[str, str] = {}
     for field in ("preparation_date", "atom_types"):
         if block.get(field) is UNKNOWN:
             # Becomes an ordinary null, and so is listed in
@@ -238,12 +240,22 @@ def _sample_block(
             # supplied. No parallel bookkeeping: one mechanism for "absent",
             # whatever the reason.
             block[field] = None
+            reasons[field] = "declared unknown by the sample source"
         elif block.get(field) is None:
             block[field] = (
                 preparation_date_for_sample_id(sample_id)
                 if field == "preparation_date"
                 else atom_types_for_sample_id(sample_id)
             )
+            if block[field] is None:
+                reasons[field] = (
+                    "not supplied by the sample source and not stated by the "
+                    "sample identifier"
+                )
+    # Kept with the block it explains, like the stage block's. The leading
+    # underscore keeps it out of the null list and out of the NXsample group.
+    if reasons:
+        block["_unavailable"] = reasons
     return block
 
 
@@ -262,6 +274,43 @@ def _collect_nulls(snapshot: dict[str, Any]) -> list[str]:
 
     walk(snapshot, "")
     return sorted(nulls)
+
+
+#: Written when nothing says why a field is empty. Explicit, so a reader can
+#: tell "no reason was reported" from a reason that was lost on the way.
+NO_REASON = "no reason reported"
+
+
+def unavailable_reason(snapshot: dict[str, Any], path: str) -> str:
+    """Why the null at dotted *path* has no value.
+
+    Reasons live in three places, checked nearest first: the ``_unavailable``
+    entry of the block the field sits in (stage, sample), the snapshot-wide
+    ``unavailable_reasons`` (instrument state, screen, site), and, for dose, its
+    ``dose_management`` string. The snapshot-wide table is keyed by full path
+    where nimbus added the reason and by leaf name where a server supplied it,
+    so both are tried.
+    """
+    parent_path, _, leaf = path.rpartition(".")
+    parent: Any = snapshot
+    for key in parent_path.split(".") if parent_path else ():
+        parent = parent.get(key) if isinstance(parent, dict) else None
+    local = parent.get("_unavailable") if isinstance(parent, dict) else None
+    if isinstance(local, str):
+        return local
+    if isinstance(local, dict) and local.get(leaf):
+        return str(local[leaf])
+
+    reasons = snapshot.get("unavailable_reasons") or {}
+    why = reasons.get(path) or reasons.get(leaf)
+    if why:
+        return str(why)
+
+    if parent_path == "dose":
+        management = (snapshot.get("dose") or {}).get("dose_management")
+        if management:
+            return str(management)
+    return NO_REASON
 
 
 def acquisition_snapshot(
@@ -356,6 +405,11 @@ def acquisition_snapshot(
         "conventions": conventions_for(vendor),
     }
 
+    if snapshot["instrument_location"] is None:
+        unavailable["instrument_location"] = (
+            f"not configured at this site ({INSTRUMENT_LOCATION_ENV_VAR} is unset)"
+        )
+
     snapshot["unverified_conventions"] = unverified_fields(vendor)
     snapshot["unavailable_reasons"] = unavailable
     snapshot["nulls"] = _collect_nulls(snapshot)
@@ -436,11 +490,8 @@ def null_report(snapshot: dict[str, Any]) -> str:
         "",
         f"{len(snapshot['nulls'])} field(s) with no value:",
     ]
-    reasons = snapshot.get("unavailable_reasons", {})
     for path in snapshot["nulls"]:
-        leaf = path.rsplit(".", 1)[-1]
-        why = reasons.get(leaf)
-        lines.append(f"  {path}" + (f"  <- {why}" if why else ""))
+        lines.append(f"  {path}  <- {unavailable_reason(snapshot, path)}")
 
     unverified = snapshot.get("unverified_conventions", [])
     if unverified:
