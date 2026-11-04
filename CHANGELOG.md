@@ -26,6 +26,9 @@ the environment rather than from source.
   NeXus/HDF5 `acquisition.nxs` at the end. HDF5 cannot be the live container
   because its single-writer mode forbids creating groups once the writer has
   entered, and NXem models acquisitions as one group per event.
+- **Unavailable fields with their reasons.** Every quantity the instrument or
+  sample source could not supply is listed in `nimbus/unavailable_fields`, and
+  `nimbus/unavailable_reasons` gives the reason for each, in the same order.
 - **JEOL JEM-F200 support**, over PyJEM and the FEMTUS REST interface,
   alongside the existing Thermo Fisher path over TIA/COM. No experiment names
   a manufacturer.
