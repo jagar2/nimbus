@@ -108,14 +108,14 @@ def test_it_archives_a_real_space_camera_frame(site):
     )
 
     with h5py.File(result.archive, "r") as handle:
-        image = handle["/entry/measurement/event/image/image_2d"]
+        image = handle["/entry/measurement/event_00000/image/image_2d"]
         assert image["real"].shape == result.image.image.shape
         assert "axis_j" in image and "axis_i" in image
         assert "units" not in image["axis_j"].attrs
         acquisition = handle[
-            "/entry/measurement/event/image/acquisition"
+            "/entry/measurement/event_00000/image/acquisition"
         ]
-        assert acquisition["camera_name"][()] == "mock-camera"
+        assert acquisition["camera_name"][()].decode() == "mock-camera"
         assert acquisition["sensor_pixel_size_m"][()] > 0
 
     assert result.metadata["parameters"]["modality"] == "tem_camera_image"

@@ -68,7 +68,7 @@ class MockMicroscope:
         #: Default ``True`` keeps every existing test's expectations.
         self.ed_calibrated = ed_calibrated
 
-    def _record(self, name: str, **kwargs):
+    def _record(self, name: str, /, **kwargs):
         self.calls.append((name, kwargs))
 
     def get_stage_position(self) -> StagePosition:
@@ -334,7 +334,10 @@ class MockMicroscope:
         return self.get_function_mode()
 
     def acquire_tem_image(
-        self, exposure: float, image_size: int = 2, binning: int = 1
+        self,
+        exposure: float,
+        image_size: int | None = None,
+        binning: int | None = None,
     ) -> TEMCameraFrame:
         self._record(
             "acquire_tem_image",
@@ -342,6 +345,8 @@ class MockMicroscope:
             image_size=image_size,
             binning=binning,
         )
+        # ``None`` means "leave the camera as it is", as on the real client.
+        binning = 1 if binning is None else binning
         sizes = {0: 2048, 1: 1024, 2: 512, 3: 256}
         n = sizes.get(image_size, 512) // max(binning, 1)
         return TEMCameraFrame(

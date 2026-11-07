@@ -261,6 +261,9 @@ def _bind(fake):
     from nimbus.microscopes.jeol.base import JEOLMicroscopeBase
 
     fake.acquire_ed = JEOLMicroscopeBase.acquire_ed.__get__(fake)
+    fake._refuse_camera_behind_haadf = (
+        JEOLMicroscopeBase._refuse_camera_behind_haadf.__get__(fake)
+    )
     return fake
 
 

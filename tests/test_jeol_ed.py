@@ -328,7 +328,7 @@ def test_tem_camera_acquisition_reuses_the_camera_but_returns_real_space_data():
     data = _control(camera, mode=("MAG", 0)).acquire_tem_image(0.1)
 
     assert data["image"].shape == (2048, 2048)
-    assert data["sensor_pitch_m"] == pytest.approx(4.6155e-6)
+    assert data["sensor_pitch_m"] == pytest.approx(1 / 216663.0)
     assert data["camera_name"] == CAMERA
     assert "camera_length_m" not in data
     assert camera.events == ["livestart", "snapshot", "livestop"]
