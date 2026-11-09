@@ -98,9 +98,9 @@ add it to that list rather than to the abstraction.
 
 ### JEOL — the optics setters that are used
 
-Everything else on `EOS3` is a getter: the package reads the column and
-refuses rather than driving it. Two setters are exceptions, and both move
-lenses.
+On `EOS3`, everything except the two setters below is a getter: the package
+reads the column and refuses rather than driving it. The condenser setters for
+the quasi-parallel alignment follow after them.
 
 **`EOS3.SetSelector`** selects the camera length, and the server refuses it
 outside a diffraction mode. PyJEM documents the call as "Mag or camera length
@@ -111,8 +111,8 @@ matches on the mode name from `GetFunctionMode()`.
 
 **`EOS3.SelectFunctionMode`** switches function mode *within* the current
 imaging mode — MAG / MAG2 / LowMAG / SAMAG / DIFF in TEM, Align / SM-LMAG /
-SM-MAG / AMAG / uuDIFF / Rocking in STEM. **Unverified on hardware as of
-2026-10-06.** It takes a name, never an index, because the index means
+SM-MAG / AMAG / uuDIFF / Rocking in STEM. **The setter is unverified on
+hardware as of 2026-11-09**; the mode read-back it relies on is verified. It takes a name, never an index, because the index means
 different things in TEM and STEM (0 is MAG in TEM and Align in STEM). The mode
 is confirmed by read-back and a mismatch raises, so an unconfirmed mode stops
 the run rather than acquiring. Entering a diffraction mode with the HAADF
@@ -127,6 +127,46 @@ soon is identifiable afterwards.
 
 A LowMAG ↔ MAG transition crosses lens systems and is the one most likely to
 need a real wait.
+
+In STEM the F200 reports its modes as `[0, 'Alignment']` and `[2, 'MAG']`
+(measured 2026-11-09), not the reference's `Align` and `SM-MAG`; both
+spellings are accepted.
+
+**Condenser lenses and alignment deflectors** (quasi-parallel / nanobeam
+alignment), approved for nimbus to set on 2026-11-09. Every name was identified
+on the F200 that day by perturbation against the panel, and the first writes
+were run with the operator at the console:
+
+| Knob | Call | Note |
+|---|---|---|
+| Beam Align 1 (shift), Beam Align 2 (tilt) | `Def3.SetCLA1`, `SetCLA2` | shared between MAG and ALIGN |
+| CL stigmator, PLA | `Def3.SetCLs`, `SetPLA` | stored per function mode |
+| CL1, CL2, CL3, CM | `Lens3.SetFLCAbs(id, value)` | puts the lens under free control, as typing in the FLC dialogue does |
+| release a lens | `Lens3.SetFLCSw(id, 0)` | the FLC dialogue's Reset: the lens returns to its preset |
+
+- **Every one of these returns `None`.** The server reads each value back and
+  raises on a mismatch; there is no other evidence a write landed.
+- **Step caps per write** live in `workflows/optics_session.py`
+  (`STEP_CAPS`). The current values are deliberately tight first-run caps,
+  one tenth of the largest step made by hand on 2026-11-05, to be revised
+  after the first runs. CM went to 0x8000 by hand without reaching a limit,
+  so the caps limit the size of each write, not where a lens may end up.
+- **Workflows change optics only through `OpticsSession`**, which records
+  every write and restores the column on exit, including on an exception:
+  lenses are released from FLC, deflectors written back, in every function
+  mode the run entered, and the result compared with the starting state. An
+  incomplete restore warns, and says what to reset by hand.
+- **Never written:** OLf and OLc (the probe is focused with CL3 in this mode,
+  and chasing it with OLf dragged the objective off its reference on
+  2026-11-05); probe size (it overwrites CL1/CL2); `Def3.SetScan1/2` and
+  `SetStemIS` (they read identical to CLA1/2 even while scanning, so what
+  writing them does is unknown); `SetSpotA` (never perturbed);
+  `Lens3.SetFLCSwAllLens`, `SetStdFocus` and `SetNtrl`, which move many
+  lenses at once.
+
+Lens currents decide how much current reaches the specimen and any camera
+below it. Run these with a scientist present until the alignment workflow has
+been exercised on the instrument.
 
 ### JEOL — deliberately not exposed, and not on the exclusion list either
 

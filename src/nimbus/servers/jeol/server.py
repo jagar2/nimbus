@@ -1954,6 +1954,18 @@ class JEOLControl:
         "TEM": ("MAG", "MAG2", "LowMAG", "SAMAG", "DIFF"),
         "STEM": ("Align", "SM-LMAG", "SM-MAG", "AMAG", "uuDIFF", "Rocking"),
     }
+
+    #: What the F200 itself calls some of those modes, measured 2026-11-09.
+    #: In STEM, ``GetFunctionMode()`` returned ``[0, 'Alignment']`` and
+    #: ``[2, 'MAG']`` -- not the reference's ``Align`` and ``SM-MAG``. Without
+    #: these, asking for a mode by the name the instrument displays was refused,
+    #: and every switch into ALIGN warned that the name did not match. Keyed by
+    #: imaging mode for the same reason as the table: ``MAG`` is index 0 in TEM
+    #: and index 2 in STEM.
+    _FUNCTION_MODE_ALIASES = {
+        "TEM": {},
+        "STEM": {"ALIGNMENT": 0, "MAG": 2},
+    }
     _TEM_REAL_SPACE_MODES = frozenset(("MAG", "MAG2", "LOWMAG", "SAMAG"))
 
     @staticmethod
@@ -2125,7 +2137,12 @@ class JEOLControl:
                 "archives exactly like a correct one."
                 % (index, name, imaging_mode, index, reached["index"], reached["name"])
             )
-        if self._normalise_mode_name(reached["name"] or "") != (
+        reached_name = self._normalise_mode_name(reached["name"] or "")
+        known_alias = (
+            self._FUNCTION_MODE_ALIASES.get(imaging_mode, {}).get(reached_name)
+            == int(index)
+        )
+        if not known_alias and reached_name != (
             self._normalise_mode_name(target_name)
         ):
             # Warned, not raised. The index is what was sent and it matches, and
@@ -2165,6 +2182,9 @@ class JEOLControl:
         for index, candidate in enumerate(here):
             if self._normalise_mode_name(candidate) == wanted:
                 return index
+        alias = self._FUNCTION_MODE_ALIASES.get(imaging_mode, {}).get(wanted)
+        if alias is not None:
+            return alias
 
         other = "STEM" if imaging_mode == "TEM" else "TEM"
         for candidate in self._FUNCTION_MODES[other]:
@@ -2209,6 +2229,187 @@ class JEOLControl:
                 "than moving a detector on its own, because when to move one is "
                 "a workflow decision." % (target_name,)
             )
+
+    # --- condenser optics: lenses through FLC, and the alignment deflectors --
+    #
+    # The quasi-parallel (nanobeam) alignment is done with these, and every
+    # name below was identified on the F200 on 2026-11-09 by perturbation: one
+    # panel knob turned by one notch, the getter that moved, the move reversed
+    # on undo, and the value equal to the panel's hex. Nothing here is taken
+    # from a docstring alone.
+    #
+    # **Only what was identified that way is writable.** OLf is read but never
+    # written: in quasi-parallel mode the probe is focused with CL3, and chasing
+    # it with OLf on 2026-11-05 dragged the objective far from its reference.
+    # ``SetScan1/2`` and ``SetStemIS`` are never called: their getters read the
+    # same as CLA1/2 even with the scan running, so what writing them does is
+    # unknown. Probe size is not written at all, because it overwrites CL1 and
+    # CL2. ``SetFLCSwAllLens``, ``SetStdFocus`` and ``SetNtrl`` move many lenses
+    # at once and are not exposed.
+    #
+    # **Every setter here returns ``None`` on the F200** -- measured, all four
+    # calls of the first write test. There is no status to inspect, so the
+    # read-back is the only evidence a write landed, and a mismatch raises.
+    #
+    # Step limits are not enforced here; they are workflow policy and live in
+    # ``workflows/optics_session.py``. This layer refuses what is never right
+    # (an unknown name, a value outside the 16-bit DAC range) and proves what
+    # it did.
+
+    #: ``Lens3`` lens ids, from PyJEM's ``GetFLCInfo`` docstring.
+    _LENS_IDS = {
+        "CL1": 0, "CL2": 1, "CL3": 2, "CM": 3,
+        "OLc": 6, "OLf": 7, "OM1": 8, "OM2": 9,
+        "IL1": 10, "IL2": 11, "IL3": 12, "IL4": 13,
+        "PL1": 14, "PL2": 15, "PL3": 16,
+    }
+
+    #: Lenses a workflow may set through FLC. ``SetFLCAbs`` is the only setter
+    #: PyJEM offers for CL1, CL2 and CM, and it puts the lens under free control
+    #: exactly as typing a value into the FLC dialogue does (measured on CM).
+    _WRITABLE_LENSES = ("CL1", "CL2", "CL3", "CM")
+
+    #: Deflectors by the operator's name: (getter, setter or None).
+    _DEFLECTORS = {
+        "BA1": ("GetCLA1", "SetCLA1"),        # Beam Align 1, shift
+        "BA2": ("GetCLA2", "SetCLA2"),        # Beam Align 2, tilt
+        "CL_STIG": ("GetCLs", "SetCLs"),      # condenser stigmator, per mode
+        "PLA": ("GetPLA", "SetPLA"),          # projector alignment, per mode
+        # Read only: its getter changed with spot size, but it was never
+        # perturbed, so a write would be the first test of what it does.
+        "SPOT_A": ("GetSpotA", None),
+    }
+
+    _DAC_MAX = 0xFFFF
+
+    def get_optics_state(self):
+        """Every lens with its FLC state, every alignment deflector, the mode.
+
+        Raw 16-bit DAC integers, never the panel's decimal display: that rounds
+        to 0.01 and hid a 0x0FF8 difference in OLf on 2026-11-05. Each field is
+        read on its own and a failure is recorded with its reason, as in
+        ``get_instrument_state``.
+
+        ``lenses[name]`` is ``{"value": int, "flc": bool}``. **The FLC state is
+        only visible here**: ``GetCL3`` and friends report the value whether or
+        not the lens is under free control, and the panel has no FLC switch.
+        """
+        state = {
+            "function_mode": None,
+            "spot_size_index": None,
+            "lenses": {},
+            "deflectors": {},
+            "unavailable": {},
+        }
+
+        def read(key, getter):
+            try:
+                return getter()
+            except Exception as exc:
+                state["unavailable"][key] = "%s: %s" % (type(exc).__name__, exc)
+                return None
+
+        state["function_mode"] = read("function_mode", self.get_function_mode)
+        # 0-indexed: the panel's spot 10 reads 9 (2026-11-09).
+        state["spot_size_index"] = read(
+            "spot_size_index", lambda: int(self._eos.GetSpotSize())
+        )
+        for name, lens_id in self._LENS_IDS.items():
+            info = read(
+                "lens:" + name, lambda i=lens_id: list(self._lens.GetFLCInfo(i))
+            )
+            if info is not None:
+                state["lenses"][name] = {
+                    "value": int(info[1]),
+                    "flc": bool(int(info[0])),
+                }
+        for name, (getter, _setter) in self._DEFLECTORS.items():
+            pair = read(
+                "deflector:" + name, lambda g=getter: list(getattr(self._def3, g)())
+            )
+            if pair is not None:
+                state["deflectors"][name] = [int(pair[0]), int(pair[1])]
+        return state
+
+    def _dac(self, value, what):
+        if isinstance(value, bool) or int(value) != value:
+            raise ValueError("%s must be an integer DAC value, got %r" % (what, value))
+        value = int(value)
+        if not 0 <= value <= self._DAC_MAX:
+            raise ValueError(
+                "%s=%d is outside the 16-bit DAC range 0..0xFFFF" % (what, value)
+            )
+        return value
+
+    def set_deflector(self, name, x, y):
+        """Write one alignment deflector and prove it by read-back."""
+        entry = self._DEFLECTORS.get(name)
+        if entry is None or entry[1] is None:
+            writable = sorted(k for k, v in self._DEFLECTORS.items() if v[1])
+            raise ValueError(
+                "%r is not a writable deflector. Writable: %s." % (name, ", ".join(writable))
+            )
+        getter, setter = entry
+        target = [self._dac(x, name + " x"), self._dac(y, name + " y")]
+        before = [int(v) for v in getattr(self._def3, getter)()]
+        getattr(self._def3, setter)(target[0], target[1])
+        after = [int(v) for v in getattr(self._def3, getter)()]
+        if after != target:
+            raise RuntimeError(
+                "%s(%#06x, %#06x) did not take: %s() reads %s. The setter "
+                "returns nothing, so the read-back is the only evidence."
+                % (setter, target[0], target[1], getter, [hex(v) for v in after])
+            )
+        return {"name": name, "before": before, "after": after}
+
+    def _lens_id(self, name, writable_only):
+        allowed = self._WRITABLE_LENSES if writable_only else tuple(self._LENS_IDS)
+        if name not in allowed:
+            raise ValueError(
+                "%r is not a lens this server %s. Allowed: %s."
+                % (name, "writes" if writable_only else "knows", ", ".join(allowed))
+            )
+        return self._LENS_IDS[name]
+
+    def _flc_info(self, lens_id):
+        info = list(self._lens.GetFLCInfo(lens_id))
+        return {"value": int(info[1]), "flc": bool(int(info[0]))}
+
+    def set_lens_flc(self, name, value):
+        """Set a condenser lens through FLC, like typing it into the dialogue.
+
+        The write puts the lens under free control; the read-back must show
+        both the value and the FLC state ON.
+        """
+        lens_id = self._lens_id(name, writable_only=True)
+        value = self._dac(value, name)
+        before = self._flc_info(lens_id)
+        self._lens.SetFLCAbs(lens_id, value)
+        after = self._flc_info(lens_id)
+        if after != {"value": value, "flc": True}:
+            raise RuntimeError(
+                "SetFLCAbs(%d, %#06x) for %s did not take: GetFLCInfo reads %s."
+                % (lens_id, value, name, after)
+            )
+        return {"name": name, "before": before, "after": after}
+
+    def release_lens_flc(self, name):
+        """Release a lens from free control: the FLC dialogue's Reset button.
+
+        The lens returns to its preset for the current mode and spot size, so
+        restoring it needs no remembered value. Measured on CM, 2026-11-09:
+        ``SetFLCSw(3, 0)`` took it from ``[1, 0x0010]`` to ``[0, 0x0000]``.
+        """
+        lens_id = self._lens_id(name, writable_only=True)
+        before = self._flc_info(lens_id)
+        self._lens.SetFLCSw(lens_id, 0)
+        after = self._flc_info(lens_id)
+        if after["flc"]:
+            raise RuntimeError(
+                "SetFLCSw(%d, 0) for %s did not release it: GetFLCInfo still "
+                "reports free control, %s." % (lens_id, name, after)
+            )
+        return {"name": name, "before": before, "after": after}
 
     @staticmethod
     def _read_or_none(getter):
@@ -4154,6 +4355,7 @@ _READ_ONLY = frozenset(
         "get_screen_position",
         "get_beam_blanked",
         "get_function_mode",
+        "get_optics_state",
         "discover_currents",
         "lock_status",
     }
@@ -4323,6 +4525,23 @@ def _dispatch(microscope, msg, lock=None):
     # Drives the optics, so not in _READ_ONLY: it needs the run lock. The name
     # is resolved server-side against the imaging mode, which is why this
     # forwards a name and never an index.
+    elif instruction == "get_optics_state":
+        return {"reply_message": "ok", "reply_data": microscope.get_optics_state()}
+    elif instruction == "set_deflector":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.set_deflector(msg["name"], msg["x"], msg["y"]),
+        }
+    elif instruction == "set_lens_flc":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.set_lens_flc(msg["name"], msg["value"]),
+        }
+    elif instruction == "release_lens_flc":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.release_lens_flc(msg["name"]),
+        }
     elif instruction == "select_function_mode":
         return {
             "reply_message": "ok",

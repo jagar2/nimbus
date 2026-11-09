@@ -1118,6 +1118,29 @@ class JEOLMicroscopeBase:
             "select_function_mode", name=str(name), settle_s=float(settle_s)
         ) or {}
 
+    # --- condenser optics ---------------------------------------------------
+    #
+    # Primitives for the quasi-parallel alignment. The server range-checks and
+    # proves each write by read-back; step limits and restoring the column are
+    # ``workflows.optics_session.OpticsSession``'s job, so workflows go through
+    # that rather than calling these directly.
+
+    def get_optics_state(self) -> dict:
+        """Lenses (value + FLC state), alignment deflectors and mode, raw DAC."""
+        return self._call("get_optics_state") or {}
+
+    def set_deflector(self, name: str, x: int, y: int) -> dict:
+        """Write ``BA1``, ``BA2``, ``CL_STIG`` or ``PLA``; returns before/after."""
+        return self._call("set_deflector", name=str(name), x=int(x), y=int(y)) or {}
+
+    def set_lens_flc(self, name: str, value: int) -> dict:
+        """Set ``CL1``/``CL2``/``CL3``/``CM`` through FLC (puts it under free control)."""
+        return self._call("set_lens_flc", name=str(name), value=int(value)) or {}
+
+    def release_lens_flc(self, name: str) -> dict:
+        """The FLC dialogue's Reset: the lens returns to its preset."""
+        return self._call("release_lens_flc", name=str(name)) or {}
+
     # --- camera length ---------------------------------------------------
     #
     # The first optics SETTER in this client, and with `select_function_mode`

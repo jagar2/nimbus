@@ -350,3 +350,25 @@ class FunctionModeControl(Protocol):
     def select_function_mode(
         self, name: str, settle_s: float = 0.0
     ) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class OpticsControl(Protocol):
+    """Reads and writes the condenser optics used to align a quasi-parallel probe.
+
+    JEOL-specific in practice: the lens and deflector names are the F200's,
+    each identified on the instrument by perturbation (2026-11-09). Values are
+    raw 16-bit DAC integers, and FLC (free lens control) is per lens.
+
+    Writes are primitives: a range check and a read-back, nothing else. Step
+    limits, per-mode baselines and restoring the column belong to
+    ``workflows.optics_session.OpticsSession``; call these through it.
+    """
+
+    def get_optics_state(self) -> dict[str, object]: ...
+
+    def set_deflector(self, name: str, x: int, y: int) -> dict[str, object]: ...
+
+    def set_lens_flc(self, name: str, value: int) -> dict[str, object]: ...
+
+    def release_lens_flc(self, name: str) -> dict[str, object]: ...

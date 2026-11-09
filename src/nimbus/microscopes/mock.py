@@ -44,6 +44,49 @@ class MockMicroscope:
     DEFAULT_DISPERSION_INDEX: int = 14
     DEFAULT_STEM_SPOT_SIZE: int = 3
 
+    #: F200 condenser presets, 2026-11-09, raw DAC. ``ALIGN`` is STEM ALIGN at
+    #: spot 8; every other mode gets the STEM MAG values (spot 10).
+    OPTICS_PRESETS: dict = {
+        "ALIGN": {
+            "lenses": {
+                "CL1": 0xE000, "CL2": 0x6AFA, "CL3": 0xB6C0, "CM": 0x0000,
+                "OLc": 0xB7FE, "OLf": 0x8017, "OM1": 0, "OM2": 0,
+                "IL1": 0x5297, "IL2": 0x519C, "IL3": 0xDD9A, "IL4": 0,
+                "PL1": 0xE234, "PL2": 0, "PL3": 0,
+            },
+            "deflectors": {
+                "CL_STIG": [0x8BE0, 0x80C0],
+                "PLA": [0x8000, 0x8000],
+                "SPOT_A": [0x93B8, 0x78E9],
+            },
+            "spot_size_index": 7,
+        },
+        "MAG": {
+            "lenses": {
+                "CL1": 0xFFFF, "CL2": 0x68F6, "CL3": 0xAC00, "CM": 0x0000,
+                "OLc": 0xB7FE, "OLf": 0x8017, "OM1": 0, "OM2": 0,
+                "IL1": 0x5092, "IL2": 0xBAFC, "IL3": 0x8C9C, "IL4": 0,
+                "PL1": 0xFA00, "PL2": 0, "PL3": 0,
+            },
+            "deflectors": {
+                "CL_STIG": [0x8BC0, 0x7ED0],
+                "PLA": [0x8010, 0x7FB0],
+                "SPOT_A": [0x9410, 0x78B0],
+            },
+            "spot_size_index": 9,
+        },
+    }
+    SHARED_DEFLECTOR_PRESET: dict = {"BA1": [0x7800, 0x7EE0], "BA2": [0x6A90, 0x854C]}
+    WRITABLE_LENSES: tuple = ("CL1", "CL2", "CL3", "CM")
+    WRITABLE_DEFLECTORS: tuple = ("BA1", "BA2", "CL_STIG", "PLA")
+
+    #: STEM function-mode indices, including the names the F200 itself
+    #: reports (``Alignment``, ``MAG``).
+    _STEM_MODE_INDEX: dict = {
+        "ALIGN": 0, "ALIGNMENT": 0, "SMLMAG": 1, "SMMAG": 2, "MAG": 2,
+        "AMAG": 3, "UUDIFF": 4, "ROCKING": 5,
+    }
+
     FOCUS_OPTIMUM: float = 0.0
     FOCUS_SIGMA: float = 2e-7
     NOISE_LEVEL: float = 0.01
@@ -59,6 +102,19 @@ class MockMicroscope:
         self._mag = 10_000.0
         self._screen = ScreenPosition.UP
         self._function_mode = "SM-MAG"
+        #: Condenser optics, per function mode, created on first visit from
+        #: the presets the F200 reported on 2026-11-09. BA1/BA2 are shared
+        #: between modes, as on the instrument; everything else is per mode.
+        self._optics_modes: dict[str, dict] = {}
+        self._shared_deflectors = {
+            name: list(xy) for name, xy in self.SHARED_DEFLECTOR_PRESET.items()
+        }
+        #: Fault injection. A name in ``optics_drop_writes`` accepts a write
+        #: and changes nothing -- how a refused PyJEM write presents, since the
+        #: setters return ``None`` either way. A name in ``optics_fail_reads``
+        #: raises when read.
+        self.optics_drop_writes: set[str] = set()
+        self.optics_fail_reads: set[str] = set()
         self._blanked = False
         self._rng = rng or np.random.default_rng(0)
         self.calls: list[tuple[str, dict]] = []
@@ -318,13 +374,113 @@ class MockMicroscope:
             calibration_source=None,
         )
 
+    @staticmethod
+    def _fold(name: str) -> str:
+        return "".join(ch for ch in str(name).upper() if ch not in " -_")
+
     def get_function_mode(self) -> dict:
         self._record("get_function_mode")
         state = self.get_instrument_state()
         return {
             "imaging_mode": state["imaging_mode"],
+            "index": self._STEM_MODE_INDEX.get(self._fold(self._function_mode)),
             "name": state["function_mode"],
         }
+
+    # --- condenser optics (OpticsControl) ---------------------------------
+    #
+    # Same contract as the JEOL server: raw DAC integers, range-checked, every
+    # write proven by read-back and a mismatch raised.
+
+    def _optics_here(self) -> dict:
+        key = "ALIGN" if self._STEM_MODE_INDEX.get(self._fold(self._function_mode)) == 0 else "MAG"
+        mode_key = self._fold(self._function_mode)
+        if mode_key not in self._optics_modes:
+            preset = self.OPTICS_PRESETS[key]
+            self._optics_modes[mode_key] = {
+                "preset": preset,
+                "lenses": {
+                    n: {"value": v, "flc": False} for n, v in preset["lenses"].items()
+                },
+                "deflectors": {n: list(xy) for n, xy in preset["deflectors"].items()},
+            }
+        return self._optics_modes[mode_key]
+
+    def _deflector_ref(self, name: str) -> list:
+        if name in self._shared_deflectors:
+            return self._shared_deflectors[name]
+        return self._optics_here()["deflectors"][name]
+
+    def get_optics_state(self) -> dict:
+        self._record("get_optics_state")
+        here = self._optics_here()
+        state = {
+            "function_mode": self.get_function_mode(),
+            "spot_size_index": here["preset"]["spot_size_index"],
+            "lenses": {},
+            "deflectors": {},
+            "unavailable": {},
+        }
+        for name, lens in here["lenses"].items():
+            if name in self.optics_fail_reads:
+                state["unavailable"]["lens:" + name] = "TEMError: injected"
+            else:
+                state["lenses"][name] = dict(lens)
+        names = list(self._shared_deflectors) + list(here["deflectors"])
+        for name in names:
+            if name in self.optics_fail_reads:
+                state["unavailable"]["deflector:" + name] = "TEMError: injected"
+            else:
+                state["deflectors"][name] = list(self._deflector_ref(name))
+        return state
+
+    @staticmethod
+    def _dac(value, what: str) -> int:
+        if isinstance(value, bool) or int(value) != value or not 0 <= int(value) <= 0xFFFF:
+            raise ValueError(f"{what}={value!r} is outside the 16-bit DAC range 0..0xFFFF")
+        return int(value)
+
+    def set_deflector(self, name: str, x: int, y: int) -> dict:
+        self._record("set_deflector", name=name, x=x, y=y)
+        if name not in self.WRITABLE_DEFLECTORS:
+            raise ValueError(f"{name!r} is not a writable deflector.")
+        target = [self._dac(x, name + " x"), self._dac(y, name + " y")]
+        ref = self._deflector_ref(name)
+        before = list(ref)
+        if name not in self.optics_drop_writes:
+            ref[:] = target
+        after = list(self._deflector_ref(name))
+        if after != target:
+            raise RuntimeError(f"set_deflector {name} did not take: reads {after}")
+        return {"name": name, "before": before, "after": after}
+
+    def set_lens_flc(self, name: str, value: int) -> dict:
+        self._record("set_lens_flc", name=name, value=value)
+        if name not in self.WRITABLE_LENSES:
+            raise ValueError(f"{name!r} is not a lens this microscope writes.")
+        value = self._dac(value, name)
+        lens = self._optics_here()["lenses"][name]
+        before = dict(lens)
+        if name not in self.optics_drop_writes:
+            lens.update(value=value, flc=True)
+        after = dict(lens)
+        if after != {"value": value, "flc": True}:
+            raise RuntimeError(f"set_lens_flc {name} did not take: reads {after}")
+        return {"name": name, "before": before, "after": after}
+
+    def release_lens_flc(self, name: str) -> dict:
+        self._record("release_lens_flc", name=name)
+        if name not in self.WRITABLE_LENSES:
+            raise ValueError(f"{name!r} is not a lens this microscope writes.")
+        here = self._optics_here()
+        lens = here["lenses"][name]
+        before = dict(lens)
+        if name not in self.optics_drop_writes:
+            lens.update(value=here["preset"]["lenses"][name], flc=False)
+        after = dict(lens)
+        if after["flc"]:
+            raise RuntimeError(f"release_lens_flc {name} did not release it: {after}")
+        return {"name": name, "before": before, "after": after}
 
     def select_function_mode(
         self, name: str, settle_s: float = 0.0

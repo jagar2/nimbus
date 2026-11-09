@@ -163,6 +163,21 @@ EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
         "Nitrogen3",
         # whole-stage moves
         "Stage3.SetOrg",
+        # condenser optics never written by the nanobeam alignment (2026-11-09).
+        # Scan1/2 and StemIS read identical to CLA1/2 even while scanning, so
+        # what writing them does is unknown; CLA1/2 are the identified knobs.
+        "Def3.SetScan1",
+        "Def3.SetScan2",
+        "Def3.SetStemIS",
+        # The probe is focused with CL3 in quasi-parallel mode; chasing it with
+        # the objective dragged OLf far off its reference on 2026-11-05.
+        "Lens3.SetOLc",
+        "Lens3.SetOLf",
+        # Many lenses or deflectors at once, outside OpticsSession's restore.
+        "Lens3.SetFLCSwAllLens",
+        "Lens3.SetStdFocus",
+        "Lens3.SetNtrl",
+        "Def3.SetNtrl",
         # instrument-side automatic routines
         "detector.Detector.AutoFocus",
         "detector.Detector.AutoZ",

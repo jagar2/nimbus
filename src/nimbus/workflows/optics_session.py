@@ -1,0 +1,339 @@
+"""Bounded, restorable changes to the condenser optics.
+
+The quasi-parallel (nanobeam) alignment moves the condenser lenses through FLC
+and the alignment deflectors, often in two function modes. This is the one
+place a workflow does that, so that three things are true of every run:
+
+1. **No single write is larger than the step cap** for that knob. The caps
+   here are deliberately tight first-run values -- one tenth of the largest
+   step made by hand on the F200 on 2026-11-05 -- to be revisited after the
+   first runs on the instrument. They are caps per write, not limits on where a
+   knob may end up: a larger move is several writes, each read back.
+2. **The column is put back** when the session ends, however it ends. Lenses
+   are released from FLC (the dialogue's Reset), which returns them to their
+   preset without needing any remembered value; deflectors are written back to
+   what was read at the start.
+3. **Every write is recorded** -- before, after, and the caller's reason -- so
+   a run can be reconstructed afterwards.
+
+Why per-mode baselines
+----------------------
+Measured on the F200, 2026-11-09: the CL stigmator, PLA and every FLC lens value
+are stored separately for MAG and ALIGN, while Beam Align 1 and 2 are shared.
+So restoring means visiting every mode the run touched and restoring *that
+mode's* registers from the state it was in when the session first entered it;
+the shared BA1/BA2 come from the very first snapshot, never from a later mode's,
+because a later snapshot may already contain this run's changes.
+
+Mode switches must go through :meth:`OpticsSession.select_function_mode` for
+this to hold: a mode entered behind the session's back has no baseline.
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass, field
+from typing import Any
+
+#: Largest single write per knob, in DAC counts. **First-run values**, one tenth
+#: of the largest step logged by hand on 2026-11-05 (rounded down to 0x10):
+#: CM 0x1000, CL1 0x1840 (67C0 -> 8000), CL3 0x12B0 (B6C0 -> A410),
+#: BA1 0x2D30 (Y 6C20 -> 3EF0), BA2 0x04E0 (X 67F3 -> 6313), PLA 0x0360.
+#: CL2 and the CL stigmator were never stepped by hand through FLC, so they get
+#: a conservative 0x0100. Decide the real values after the first runs.
+STEP_CAPS: dict[str, int] = {
+    "CM": 0x0190,
+    "CL1": 0x0260,
+    "CL2": 0x0100,
+    "CL3": 0x01D0,
+    "BA1": 0x0480,
+    "BA2": 0x0070,
+    "CL_STIG": 0x0100,
+    "PLA": 0x0050,
+}
+
+#: Deflectors shared between function modes (measured 2026-11-05 and -09).
+SHARED_DEFLECTORS = ("BA1", "BA2")
+
+#: Deflectors whose value belongs to one function mode.
+PER_MODE_DEFLECTORS = ("CL_STIG", "PLA")
+
+WRITABLE_LENSES = ("CL1", "CL2", "CL3", "CM")
+
+#: Warn when a deflector comes this close to either end of the 16-bit range.
+#: On 2026-11-05 raising CL1 pushed BA1 Y to 0x3EF0, a quarter of the range.
+HEADROOM_FRACTION = 0.25
+
+_DAC_MAX = 0xFFFF
+
+
+class OpticsStepError(ValueError):
+    """A requested write is larger than the step cap for that knob."""
+
+
+@dataclass
+class RestoreReport:
+    """What restoring the column did, and whether it got everything back."""
+
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    mismatches: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def complete(self) -> bool:
+        return not self.errors and not self.mismatches
+
+
+def _fold(name: Any) -> str:
+    return "".join(ch for ch in str(name).upper() if ch not in " -_")
+
+
+def mode_key(function_mode: dict | None) -> tuple:
+    """A function mode as a dictionary key.
+
+    By index where the instrument reports one, because the F200's names are
+    not unique across TEM and STEM; by name otherwise.
+    """
+    if not function_mode:
+        return ("?", "?")
+    index = function_mode.get("index")
+    ident = int(index) if index is not None else _fold(function_mode.get("name"))
+    return (function_mode.get("imaging_mode"), ident)
+
+
+class OpticsSession:
+    """Context manager for every optics change a workflow makes.
+
+    >>> with OpticsSession(microscope) as optics:
+    ...     optics.nudge_deflector("BA1", dx=0x10, why="centre the probe")
+    ...     optics.set_lens("CM", 0x0100, why="CM ramp step 1")
+    ... # the column is back where it started; optics.restore_report says so
+    """
+
+    def __init__(self, microscope: Any, step_caps: dict[str, int] | None = None):
+        for method in ("get_optics_state", "set_deflector", "set_lens_flc", "release_lens_flc"):
+            if not callable(getattr(microscope, method, None)):
+                raise TypeError(
+                    f"{type(microscope).__name__} has no {method}(); it does not "
+                    "implement OpticsControl."
+                )
+        self.microscope = microscope
+        self.step_caps = dict(STEP_CAPS if step_caps is None else step_caps)
+        self.events: list[dict[str, Any]] = []
+        self.restore_report: RestoreReport | None = None
+        self._initial: dict | None = None
+        #: mode key -> the optics state when the session first entered it.
+        self._baselines: dict[tuple, dict] = {}
+        self._visit_order: list[tuple] = []
+
+    # --- lifecycle -------------------------------------------------------
+
+    def __enter__(self) -> OpticsSession:
+        self._initial = self._snapshot_for_baseline()
+        self._remember(self._initial)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.restore_report = self.restore()
+        if not self.restore_report.complete:
+            warnings.warn(
+                "the optics were NOT fully restored: errors=%s mismatches=%s. "
+                "Reset the lenses in the FLC dialogue and check BA1/BA2/CL stig/PLA "
+                "against the session's starting values."
+                % (self.restore_report.errors, self.restore_report.mismatches),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return False  # never swallow the workflow's own exception
+
+    def _snapshot_for_baseline(self) -> dict:
+        """Read the optics, refusing if anything this session could change is unreadable.
+
+        A knob whose starting value is unknown cannot be put back, so a
+        session that might move it does not start.
+        """
+        state = self.microscope.get_optics_state()
+        missing = [n for n in WRITABLE_LENSES if n not in state.get("lenses", {})]
+        missing += [
+            n for n in SHARED_DEFLECTORS + PER_MODE_DEFLECTORS
+            if n not in state.get("deflectors", {})
+        ]
+        if missing or not state.get("function_mode"):
+            raise RuntimeError(
+                "cannot start an optics session: %s unreadable (%s). What cannot "
+                "be read cannot be restored."
+                % (missing or ["function_mode"], state.get("unavailable"))
+            )
+        return state
+
+    def _remember(self, state: dict) -> None:
+        key = mode_key(state["function_mode"])
+        if key not in self._baselines:
+            self._baselines[key] = state
+            self._visit_order.append(key)
+
+    def _record(self, action: str, name: str, why: str, reply: dict) -> None:
+        self.events.append(
+            {
+                "action": action,
+                "name": name,
+                "why": why,
+                "mode": mode_key(self.microscope.get_function_mode())
+                if callable(getattr(self.microscope, "get_function_mode", None))
+                else None,
+                "before": reply.get("before"),
+                "after": reply.get("after"),
+            }
+        )
+
+    # --- reads -----------------------------------------------------------
+
+    def state(self) -> dict:
+        return self.microscope.get_optics_state()
+
+    @property
+    def initial_state(self) -> dict | None:
+        return self._initial
+
+    # --- guarded writes ----------------------------------------------------
+
+    def _require_entered(self) -> None:
+        if self._initial is None:
+            raise RuntimeError("use OpticsSession as a context manager: `with OpticsSession(m) as o:`")
+
+    def _check_step(self, name: str, current: int, target: int) -> None:
+        cap = self.step_caps.get(name)
+        if cap is None:
+            raise OpticsStepError(f"no step cap is defined for {name!r}; refusing to write it.")
+        if abs(int(target) - int(current)) > cap:
+            raise OpticsStepError(
+                f"{name}: {current:#06x} -> {int(target):#06x} is a step of "
+                f"{abs(int(target) - int(current)):#06x}, over the cap of {cap:#06x}. "
+                "Make it in smaller writes."
+            )
+
+    def set_deflector(self, name: str, x: int, y: int, why: str = "") -> dict:
+        self._require_entered()
+        current = self.state()["deflectors"][name]
+        self._check_step(name, current[0], x)
+        self._check_step(name, current[1], y)
+        reply = self.microscope.set_deflector(name, int(x), int(y))
+        self._record("set_deflector", name, why, reply)
+        margin = int(HEADROOM_FRACTION * _DAC_MAX)
+        for axis, value in zip("xy", reply.get("after", [x, y])):
+            if value < margin or value > _DAC_MAX - margin:
+                warnings.warn(
+                    f"{name} {axis} is at {value:#06x}, within "
+                    f"{int(HEADROOM_FRACTION * 100)}% of the end of its range.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        return reply
+
+    def nudge_deflector(self, name: str, dx: int = 0, dy: int = 0, why: str = "") -> dict:
+        self._require_entered()
+        x, y = self.state()["deflectors"][name]
+        return self.set_deflector(name, x + int(dx), y + int(dy), why=why)
+
+    def set_lens(self, name: str, value: int, why: str = "") -> dict:
+        self._require_entered()
+        current = self.state()["lenses"][name]["value"]
+        self._check_step(name, current, value)
+        reply = self.microscope.set_lens_flc(name, int(value))
+        self._record("set_lens_flc", name, why, reply)
+        return reply
+
+    def nudge_lens(self, name: str, delta: int, why: str = "") -> dict:
+        self._require_entered()
+        current = self.state()["lenses"][name]["value"]
+        return self.set_lens(name, current + int(delta), why=why)
+
+    def release_lens(self, name: str, why: str = "") -> dict:
+        """Release from FLC: the lens returns to its preset (no step cap applies)."""
+        self._require_entered()
+        reply = self.microscope.release_lens_flc(name)
+        self._record("release_lens_flc", name, why, reply)
+        return reply
+
+    def select_function_mode(self, name: str, settle_s: float = 0.0, why: str = "") -> dict:
+        """Switch mode and, on the first visit, record that mode's baseline."""
+        self._require_entered()
+        reply = self.microscope.select_function_mode(name, settle_s=settle_s)
+        self.events.append({"action": "select_function_mode", "name": str(name), "why": why})
+        self._remember(self._snapshot_for_baseline())
+        return reply
+
+    # --- restore -----------------------------------------------------------
+
+    def restore(self) -> RestoreReport:
+        """Put every touched mode back, then return to the starting mode. Never raises."""
+        report = RestoreReport()
+        if self._initial is None:
+            return report
+        start_key = self._visit_order[0]
+        # Other modes first, the starting mode last, so the column ends where
+        # the session found it.
+        for key in self._visit_order[1:] + [start_key]:
+            baseline = self._baselines[key]
+            try:
+                self._go_to(baseline, report)
+                self._restore_mode(baseline, report, shared=(key == start_key))
+            except Exception as exc:  # noqa: BLE001 - restore must not raise
+                report.errors.append(f"mode {key}: {type(exc).__name__}: {exc}")
+        try:
+            final = self.microscope.get_optics_state()
+            report.mismatches = _differences(self._initial, final)
+        except Exception as exc:  # noqa: BLE001
+            report.errors.append(f"final read-back: {type(exc).__name__}: {exc}")
+        return report
+
+    def _go_to(self, baseline: dict, report: RestoreReport) -> None:
+        here = mode_key(self.microscope.get_function_mode())
+        if here == mode_key(baseline["function_mode"]):
+            return
+        name = baseline["function_mode"].get("name")
+        self.microscope.select_function_mode(name)
+        report.actions.append({"action": "select_function_mode", "name": name})
+
+    def _restore_mode(self, baseline: dict, report: RestoreReport, shared: bool) -> None:
+        now = self.microscope.get_optics_state()
+        for name in WRITABLE_LENSES:
+            want, have = baseline["lenses"][name], now["lenses"].get(name)
+            try:
+                if not want["flc"] and (have is None or have["flc"]):
+                    self.microscope.release_lens_flc(name)
+                    report.actions.append({"action": "release_lens_flc", "name": name})
+                elif want["flc"] and have != want:
+                    self.microscope.set_lens_flc(name, want["value"])
+                    report.actions.append({"action": "set_lens_flc", "name": name, "value": want["value"]})
+            except Exception as exc:  # noqa: BLE001
+                report.errors.append(f"lens {name}: {type(exc).__name__}: {exc}")
+        names = PER_MODE_DEFLECTORS + (SHARED_DEFLECTORS if shared else ())
+        for name in names:
+            # Shared deflectors come from the session's first snapshot: a
+            # later mode's baseline may already hold this run's changes.
+            origin = self._initial if name in SHARED_DEFLECTORS else baseline
+            want = origin["deflectors"][name]
+            if now["deflectors"].get(name) == want:
+                continue
+            try:
+                self.microscope.set_deflector(name, want[0], want[1])
+                report.actions.append({"action": "set_deflector", "name": name, "value": want})
+            except Exception as exc:  # noqa: BLE001
+                report.errors.append(f"deflector {name}: {type(exc).__name__}: {exc}")
+
+
+def _differences(initial: dict, final: dict) -> dict:
+    """Writable lenses and alignment deflectors that differ from the start."""
+    out: dict[str, Any] = {}
+    if mode_key(initial.get("function_mode")) != mode_key(final.get("function_mode")):
+        out["function_mode"] = {"start": initial.get("function_mode"), "end": final.get("function_mode")}
+    for name in WRITABLE_LENSES:
+        a, b = initial["lenses"].get(name), final.get("lenses", {}).get(name)
+        if a != b:
+            out["lens:" + name] = {"start": a, "end": b}
+    for name in SHARED_DEFLECTORS + PER_MODE_DEFLECTORS:
+        a, b = initial["deflectors"].get(name), final.get("deflectors", {}).get(name)
+        if a != b:
+            out["deflector:" + name] = {"start": a, "end": b}
+    return out
