@@ -2297,6 +2297,7 @@ class JEOLControl:
         state = {
             "function_mode": None,
             "spot_size_index": None,
+            "spot_size_index_base": None,
             "lenses": {},
             "deflectors": {},
             "unavailable": {},
@@ -2310,10 +2311,12 @@ class JEOLControl:
                 return None
 
         state["function_mode"] = read("function_mode", self.get_function_mode)
-        # 0-indexed: the panel's spot 10 reads 9 (2026-11-09).
+        # 0-indexed: the panel's spot 10 reads 9 (2026-11-09). The base travels
+        # with the value, because a bare index is read as the panel number.
         state["spot_size_index"] = read(
             "spot_size_index", lambda: int(self._eos.GetSpotSize())
         )
+        state["spot_size_index_base"] = 0
         for name, lens_id in self._LENS_IDS.items():
             info = read(
                 "lens:" + name, lambda i=lens_id: list(self._lens.GetFLCInfo(i))

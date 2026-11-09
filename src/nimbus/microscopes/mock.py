@@ -380,11 +380,12 @@ class MockMicroscope:
 
     def get_function_mode(self) -> dict:
         self._record("get_function_mode")
-        state = self.get_instrument_state()
+        # Read directly, not through get_instrument_state: the snapshot's
+        # optics read calls this, and the snapshot must read state once.
         return {
-            "imaging_mode": state["imaging_mode"],
+            "imaging_mode": "STEM",
             "index": self._STEM_MODE_INDEX.get(self._fold(self._function_mode)),
-            "name": state["function_mode"],
+            "name": self._function_mode,
         }
 
     # --- condenser optics (OpticsControl) ---------------------------------
@@ -417,6 +418,7 @@ class MockMicroscope:
         state = {
             "function_mode": self.get_function_mode(),
             "spot_size_index": here["preset"]["spot_size_index"],
+            "spot_size_index_base": 0,
             "lenses": {},
             "deflectors": {},
             "unavailable": {},
