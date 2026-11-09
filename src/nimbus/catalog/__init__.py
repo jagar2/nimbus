@@ -16,6 +16,7 @@ from .config import (
 from .record import (
     CatalogRecord,
     extras_from_tree,
+    identity_tags,
     make_identifier,
     record_from_tree,
     term_iri_for,
@@ -31,6 +32,7 @@ __all__ = [
     "HOST_ENV_VAR",
     "PAT_ENV_VAR",
     "extras_from_tree",
+    "identity_tags",
     "make_identifier",
     "record_from_tree",
     "term_iri_for",
