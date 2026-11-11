@@ -77,7 +77,7 @@ class MockMicroscope:
         },
     }
     SHARED_DEFLECTOR_PRESET: dict = {"BA1": [0x7800, 0x7EE0], "BA2": [0x6A90, 0x854C]}
-    WRITABLE_LENSES: tuple = ("CL1", "CL2", "CL3", "CM")
+    WRITABLE_LENSES: tuple = ("CL1", "CL2", "CL3", "CM", "OLf")
     WRITABLE_DEFLECTORS: tuple = ("BA1", "BA2", "CL_STIG", "PLA")
 
     #: STEM function-mode indices, including the names the F200 itself
@@ -115,6 +115,11 @@ class MockMicroscope:
         #: raises when read.
         self.optics_drop_writes: set[str] = set()
         self.optics_fail_reads: set[str] = set()
+        #: What the camera sees in ALIGN and MAG, driven by the optics above.
+        #: Its ``aperture_offset`` is the operator's condenser aperture.
+        from .probe_sim import ProbeOpticsModel
+
+        self.beam_model = ProbeOpticsModel(rng=np.random.default_rng(1))
         self._blanked = False
         self._rng = rng or np.random.default_rng(0)
         self.calls: list[tuple[str, dict]] = []
@@ -469,6 +474,24 @@ class MockMicroscope:
         if after != {"value": value, "flc": True}:
             raise RuntimeError(f"set_lens_flc {name} did not take: reads {after}")
         return {"name": name, "before": before, "after": after}
+
+    def acquire_beam_image(self, exposure_s: float) -> dict:
+        """The camera frame for the current optics (BeamImager)."""
+        self._record("acquire_beam_image", exposure_s=exposure_s)
+        optics = self.get_optics_state()
+        return {
+            "image": self.beam_model.render(optics, exposure_s),
+            "exposure_s": float(exposure_s),
+            "function_mode": optics["function_mode"],
+        }
+
+    def set_lens_for_test(self, name: str, value: int) -> None:
+        """Set any lens directly, bypassing FLC. **Mock only.**
+
+        The real server never writes OLf (it is on EXCLUDED_CALLS); tests need
+        it to reproduce the operator rocking focus by hand.
+        """
+        self._optics_here()["lenses"][name]["value"] = int(value)
 
     def release_lens_flc(self, name: str) -> dict:
         self._record("release_lens_flc", name=name)

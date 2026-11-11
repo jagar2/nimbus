@@ -1125,6 +1125,15 @@ class JEOLMicroscopeBase:
     # ``workflows.optics_session.OpticsSession``'s job, so workflows go through
     # that rather than calling these directly.
 
+    def acquire_beam_image(self, exposure_s: float) -> dict:
+        """One frame from the screen camera ('Flu Cam'), for the alignment.
+
+        Refused while the server declares no screen camera (``--beam-camera``
+        unset): the capability is False then, with the reason.
+        """
+        self.require_capability("beam_camera", "seeing the beam on the screen camera")
+        return self._call("acquire_beam_image", exposure_s=float(exposure_s)) or {}
+
     def get_optics_state(self) -> dict:
         """Lenses (value + FLC state), alignment deflectors and mode, raw DAC."""
         return self._call("get_optics_state") or {}

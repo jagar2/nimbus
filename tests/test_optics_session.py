@@ -13,7 +13,12 @@ import pytest
 
 from nimbus.microscopes.capabilities import OpticsControl
 from nimbus.microscopes.mock import MockMicroscope
-from nimbus.workflows.optics_session import STEP_CAPS, OpticsSession, OpticsStepError
+from nimbus.workflows.optics_session import (
+    OLF_ROCK_WINDOW,
+    STEP_CAPS,
+    OpticsSession,
+    OpticsStepError,
+)
 
 
 def _scope(mode="MAG"):
@@ -163,3 +168,67 @@ def test_writes_outside_a_session_are_refused():
     optics = OpticsSession(_scope())
     with pytest.raises(RuntimeError, match="context manager"):
         optics.nudge_lens("CM", 0x10)
+
+
+# --- OLf: rocked for the tilt check, never used to focus -------------------
+
+
+def test_olf_rocks_within_the_window_and_is_put_back():
+    scope = _scope("Alignment")
+    with OpticsSession(scope) as optics:
+        with optics.olf_rocked(+0x200, why="tilt check"):
+            assert scope.get_optics_state()["lenses"]["OLf"] == {"value": 0x8217, "flc": True}
+        assert scope.get_optics_state()["lenses"]["OLf"] == {"value": 0x8017, "flc": False}
+    assert optics.restore_report.complete
+
+
+def test_olf_beyond_the_window_is_refused_before_it_is_written():
+    scope = _scope("Alignment")
+    with OpticsSession(scope) as optics:
+        with pytest.raises(OpticsStepError, match="Focus with CL3"):
+            with optics.olf_rocked(OLF_ROCK_WINDOW + 0x10):
+                pass
+    assert not any(c[0] == "set_lens_flc" and c[1]["name"] == "OLf" for c in scope.calls)
+
+
+def test_olf_cannot_walk_off_in_small_steps():
+    """The window is around the session's starting value, not the last write."""
+    scope = _scope("Alignment")
+    with OpticsSession(scope) as optics:
+        optics.nudge_lens("OLf", 0x200)
+        with pytest.raises(OpticsStepError, match="only be rocked"):
+            optics.nudge_lens("OLf", 0x200)
+
+
+def test_olf_is_put_back_even_when_the_observation_fails():
+    scope = _scope("Alignment")
+    with OpticsSession(scope) as optics:
+        with pytest.raises(ZeroDivisionError):
+            with optics.olf_rocked(-0x100):
+                1 / 0
+        assert scope.get_optics_state()["lenses"]["OLf"]["flc"] is False
+
+
+def test_the_tilt_check_sees_a_tilt_error_through_the_session():
+    """SOP 6.2 end to end on the simulator: rock OLf, watch the probe move."""
+    from nimbus.workflows.observers import CameraObserver
+
+    def rock_shift(scope):
+        camera = CameraObserver(scope)
+        with OpticsSession(scope) as optics:
+            with optics.olf_rocked(+0x300):
+                a = camera.observe("probe")
+            with optics.olf_rocked(-0x300):
+                b = camera.observe("probe")
+        assert a.usable and b.usable
+        return ((a.values["dx_px"] - b.values["dx_px"]) ** 2
+                + (a.values["dy_px"] - b.values["dy_px"]) ** 2) ** 0.5
+
+    aligned = _scope("Alignment")
+    tilted = _scope("Alignment")
+    tilted.set_deflector("BA2", 0x6A90 + 0x200, 0x854C)
+    # A defocused probe is ~18 px across at this rock, so its centroid
+    # wanders ~0.6 px on noise alone; the controller's tolerance must allow
+    # for that. The tilted beam moves ten times further.
+    assert rock_shift(aligned) < 1.5
+    assert rock_shift(tilted) > 5

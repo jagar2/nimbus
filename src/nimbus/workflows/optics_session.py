@@ -32,8 +32,18 @@ this to hold: a mode entered behind the session's back has no baseline.
 from __future__ import annotations
 
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+
+#: How far OLf may move from where it was when the session started, in DAC
+#: counts. **OLf is written only to rock focus** for the tilt check (SOP 6.2,
+#: approved 2026-11-09): "a few hundred counts around the reference", as done
+#: by hand. Never to focus -- in quasi-parallel mode the probe is focused with
+#: CL3, and chasing it with OLf dragged the objective off its reference on
+#: 2026-11-05. Note: the hand rock that day went dot 0x6C5E -> disc 0x7C56,
+#: about 0xFF8; if 0x300 shows no tilt on the column, widen it then.
+OLF_ROCK_WINDOW = 0x0300
 
 #: Largest single write per knob, in DAC counts. **First-run values**, one tenth
 #: of the largest step logged by hand on 2026-11-05 (rounded down to 0x10):
@@ -50,6 +60,9 @@ STEP_CAPS: dict[str, int] = {
     "BA2": 0x0070,
     "CL_STIG": 0x0100,
     "PLA": 0x0050,
+    # One write may cover the whole rock window: rocking is a jump to a
+    # defocus and straight back, not a ramp.
+    "OLf": OLF_ROCK_WINDOW,
 }
 
 #: Deflectors shared between function modes (measured 2026-11-05 and -09).
@@ -58,7 +71,8 @@ SHARED_DEFLECTORS = ("BA1", "BA2")
 #: Deflectors whose value belongs to one function mode.
 PER_MODE_DEFLECTORS = ("CL_STIG", "PLA")
 
-WRITABLE_LENSES = ("CL1", "CL2", "CL3", "CM")
+WRITABLE_LENSES = ("CL1", "CL2", "CL3", "CM", "OLf")
+
 
 #: Warn when a deflector comes this close to either end of the 16-bit range.
 #: On 2026-11-05 raising CL1 pushed BA1 Y to 0x3EF0, a quarter of the range.
@@ -238,6 +252,10 @@ class OpticsSession:
     def set_lens(self, name: str, value: int, why: str = "") -> dict:
         self._require_entered()
         current = self.state()["lenses"][name]["value"]
+        if name == "OLf":
+            # Before the step cap: for OLf the right answer is "focus with
+            # CL3", not "make it in smaller writes".
+            self._check_olf_window(value)
         self._check_step(name, current, value)
         reply = self.microscope.set_lens_flc(name, int(value))
         self._record("set_lens_flc", name, why, reply)
@@ -247,6 +265,31 @@ class OpticsSession:
         self._require_entered()
         current = self.state()["lenses"][name]["value"]
         return self.set_lens(name, current + int(delta), why=why)
+
+    def _check_olf_window(self, value: int) -> None:
+        reference = self._initial["lenses"]["OLf"]["value"]
+        if abs(int(value) - reference) > OLF_ROCK_WINDOW:
+            raise OpticsStepError(
+                f"OLf {int(value):#06x} is {abs(int(value) - reference):#06x} from its "
+                f"reference {reference:#06x}; OLf may only be rocked within "
+                f"{OLF_ROCK_WINDOW:#06x}. Focus with CL3."
+            )
+
+    @contextmanager
+    def olf_rocked(self, delta: int, why: str = ""):
+        """Rock OLf by ``delta`` counts from its reference, and always put it back.
+
+        For the tilt check (SOP 6.2): observe inside the ``with`` block. On
+        leaving -- normally or not -- OLf is released from FLC, which returns
+        it to its non-FLC value, i.e. the reference.
+        """
+        self._require_entered()
+        reference = self._initial["lenses"]["OLf"]["value"]
+        self.set_lens("OLf", reference + int(delta), why=why or f"rock OLf {int(delta):+#x}")
+        try:
+            yield
+        finally:
+            self.release_lens("OLf", why="end of OLf rock")
 
     def release_lens(self, name: str, why: str = "") -> dict:
         """Release from FLC: the lens returns to its preset (no step cap applies)."""

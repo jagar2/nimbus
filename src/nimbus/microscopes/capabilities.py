@@ -372,3 +372,20 @@ class OpticsControl(Protocol):
     def set_lens_flc(self, name: str, value: int) -> dict[str, object]: ...
 
     def release_lens_flc(self, name: str) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class BeamImager(Protocol):
+    """Can show the beam on the screen camera: the probe in STEM ALIGN, the
+    transmitted disc in MAG. Every alignment observation comes from here; the
+    bottom camera (TVCAM_B) is for the final diffraction capture only.
+
+    On JEOL this is the camera watching the fluorescent screen ("Flu Cam" in
+    TEM Center), declared on the server with ``--beam-camera`` once its name
+    is known; until then the ``beam_camera`` capability is False. Returns at
+    least ``{"image": array, "exposure_s": float, "function_mode": dict}``,
+    the exposure being the camera's read-back.
+    """
+
+    def acquire_beam_image(self, exposure_s: float) -> dict[str, object]: ...
+

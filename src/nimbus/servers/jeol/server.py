@@ -251,7 +251,15 @@ _INSTRUMENT_STATE_FIELDS = (
 class JEOLControl:
     """Thin wrapper over PyJEM. One instance per server process."""
 
-    def __init__(self, model, offline=False, ed_camera=None):
+    def __init__(self, model, offline=False, ed_camera=None, beam_camera=None,
+                 beam_camera_package="detector"):
+        # Checked first: a typo in a startup flag should be the error the
+        # operator sees, not whatever fails after it.
+        if beam_camera_package not in ("detector", "detectorext", "sightx"):
+            raise ValueError(
+                "--beam-camera-package must be detector, detectorext or sightx, "
+                "not %r" % (beam_camera_package,)
+            )
         if offline:
             if not _HAS_PYJEM_OFFLINE:
                 raise RuntimeError(
@@ -275,6 +283,21 @@ class JEOLControl:
         #: the server runs on is the only place that knows. Reported in
         #: ``identify()`` so the client never holds one.
         self.ed_camera_name = ed_camera
+        #: The camera that watches the fluorescent screen, used for **all** of
+        #: the nanobeam alignment -- the probe in ALIGN and the disc in MAG
+        #: (operator, 2026-11-11). The bottom camera (``ed_camera``, TVCAM_B)
+        #: is for the final capture only. TEM Center calls it the **Large
+        #: Screen Camera** ("lowers the large fluorescent screen and uses the
+        #: large fluorescent screen observation camera", EMF200-15 p. 4-95).
+        #: ``PyJEM.detector.get_attached_detector()`` listed **'Screen Camera'**
+        #: in every session 2026-08-11..17, but it has never been opened, so it
+        #: is the expected name, not a confirmed one: declared at startup with
+        #: ``--beam-camera "Screen Camera" --beam-camera-package detector`` once
+        #: a frame has shown the screen. Until then ``acquire_beam_image``
+        #: refuses and the ``beam_camera`` capability is False, so the
+        #: alignment falls back to the operator answering at the console.
+        self.beam_camera_name = beam_camera
+        self.beam_camera_package = beam_camera_package
         self._tem3 = tem3
         self._detector_mod = det
         self._detectorext_mod = None if offline else detectorext
@@ -313,6 +336,8 @@ class JEOLControl:
             # constant in the client would be right on one microscope and
             # quietly wrong on the next.
             "ed_camera_name": self.ed_camera_name,
+            "beam_camera_name": getattr(self, "beam_camera_name", None),
+            "beam_camera_package": getattr(self, "beam_camera_package", None),
             "capabilities": self.capabilities(),
         }
 
@@ -364,6 +389,18 @@ class JEOLControl:
         # callable as None with its reason, which is exactly the behaviour
         # wanted, so it is registered the same way as the rest.
         probe("ed_camera", self._probe_ed_camera)
+        # The screen camera. False -- not None -- when no name was declared:
+        # that is a fact about this server's configuration, not an unanswered
+        # question, and the alignment must fall back to the operator rather
+        # than try.
+        if getattr(self, "beam_camera_name", None):
+            probe("beam_camera", self._probe_beam_camera)
+        else:
+            capabilities["beam_camera"] = False
+            reasons["beam_camera"] = (
+                "no --beam-camera declared: the screen camera ('Flu Cam' in "
+                "TEM Center) has not been identified on this instrument yet"
+            )
 
         if reasons:
             print("[INFO] capabilities not determined: %r" % (reasons,))
@@ -1624,6 +1661,91 @@ class JEOLControl:
         )
         return ext.Detector(first), first
 
+    def _beam_camera(self):
+        """The screen camera's handle, from the package it was declared in."""
+        if not getattr(self, "beam_camera_name", None):
+            raise RuntimeError(
+                "no screen camera is configured. Start the server with "
+                "--beam-camera <name> (and --beam-camera-package sightx if it is "
+                "a SightX camera) once the 'Flu Cam' has been identified."
+            )
+        package = getattr(self, "beam_camera_package", "detector")
+        if package == "sightx":
+            from PyJEM import sightx
+
+            module = sightx
+        elif package == "detector":
+            module = self._detector_mod
+        else:
+            module = self._detectorext()
+        return module.Detector(self.beam_camera_name), self.beam_camera_name
+
+    def _screen_or_none(self):
+        try:
+            return self.get_screen_position()
+        except Exception as exc:
+            print("[WARN] screen position unreadable: %s: %s" % (type(exc).__name__, exc))
+            return None
+
+    def _probe_beam_camera(self):
+        """Whether the declared screen camera answers as a camera. True or raise.
+
+        Read-only, like ``_probe_ed_camera``: settings are asked for, the
+        camera is not started.
+        """
+        det, name = self._beam_camera()
+        settings = det.get_detectorsetting() or {}
+        if "OutputImageInformation" not in settings:
+            raise RuntimeError(
+                "%r answered get_detectorsetting() without "
+                "OutputImageInformation, so it is not a camera: %r"
+                % (name, sorted(settings))
+            )
+        return True
+
+    def acquire_beam_image(self, exposure_s):
+        """One frame from the screen camera: the probe in ALIGN, the disc in MAG.
+
+        Same camera discipline as diffraction (``_read_camera_frame``): the
+        camera is stopped on every path, the archived exposure is the read-back,
+        and the frame's shape comes from the camera, not the STEM raster.
+
+        **Nothing moves here.** The screen is not lowered and no detector is
+        inserted or retracted; the screen position is read and returned so a
+        frame of a raised screen is recognisable afterwards.
+        """
+        det, name = self._beam_camera()
+        print("[INFO] screen camera %r" % (name,))
+        # Read before and after: in TEM Center, selecting the Large Screen
+        # Camera LOWERS the screen. If starting it through PyJEM does too, that
+        # is a physical motion nimbus otherwise never makes (SetScreen is
+        # excluded), and it must be visible rather than silent.
+        before = self._screen_or_none()
+        image, settings, actual_us, _output = self._read_camera_frame(
+            det, name, exposure_s
+        )
+        screen = self._screen_or_none()
+        if before is not None and screen is not None and before != screen:
+            print(
+                "[WARN] the screen moved while the screen camera ran: %r -> %r. "
+                "Starting the camera moves the screen on this instrument."
+                % (before, screen)
+            )
+        mode = None
+        try:
+            mode = self.get_function_mode()
+        except Exception as exc:
+            print("[WARN] function mode unreadable: %s: %s" % (type(exc).__name__, exc))
+        return {
+            "image": image,
+            "exposure_s": float(actual_us) / 1e6,
+            "camera_name": name,
+            "screen_position": screen,
+            "screen_position_before": before,
+            "function_mode": mode,
+            "binning": self._binning_of(settings),
+        }
+
     @contextlib.contextmanager
     def _camera_live(self, det, name):
         """Activate the camera for the duration, and stop it on every path.
@@ -1758,7 +1880,17 @@ class JEOLControl:
         """
         det, name = self._ed_camera(camera_name)
         print("[INFO] camera %r" % (name,))
+        image, settings, actual_us, output = self._read_camera_frame(
+            det, name, exposure_s, image_size=image_size, binning=binning
+        )
+        return self._diffraction_reply(name, image, settings, actual_us, output)
 
+    def _read_camera_frame(self, det, name, exposure_s, image_size=None,
+                           binning=None):
+        """Live, set, read back, snapshot, stop. Shared by every camera.
+
+        Returns ``(image, settings, actual_exposure_us, output_info)``.
+        """
         with self._camera_live(det, name):
             if binning is not None:
                 self._set_binning_or_refuse(det, name, int(binning))
@@ -1809,7 +1941,10 @@ class JEOLControl:
             raw = det.snapshot_rawdata()
 
         image = self._decode_camera_frame(raw, width, height)
+        return image, settings, actual_us, output
 
+    def _diffraction_reply(self, name, image, settings, actual_us, output):
+        """What a diffraction pattern is archived with."""
         # Sensor pixel pitch, real space on the detector. NOT a reciprocal
         # quantity, and recorded as an input to a calibration rather than as
         # one. PixelsPerMeter is the same field name that read as a specimen
@@ -2267,7 +2402,15 @@ class JEOLControl:
     #: Lenses a workflow may set through FLC. ``SetFLCAbs`` is the only setter
     #: PyJEM offers for CL1, CL2 and CM, and it puts the lens under free control
     #: exactly as typing a value into the FLC dialogue does (measured on CM).
-    _WRITABLE_LENSES = ("CL1", "CL2", "CL3", "CM")
+    #:
+    #: **OLf is here only to rock focus** (approved 2026-11-09): SOP 6.2 tells a
+    #: tilt error from an off-centre aperture by rocking OLf, which the operator
+    #: did through FLC on 2026-11-05. The window it may move in (a few hundred
+    #: counts around the session's starting value) is enforced by
+    #: ``OpticsSession``; releasing FLC returns it to its non-FLC value. The
+    #: direct ``SetOLf``/``SetOLc`` stay on ``EXCLUDED_CALLS``, and OLc is never
+    #: written.
+    _WRITABLE_LENSES = ("CL1", "CL2", "CL3", "CM", "OLf")
 
     #: Deflectors by the operator's name: (getter, setter or None).
     _DEFLECTORS = {
@@ -4528,6 +4671,11 @@ def _dispatch(microscope, msg, lock=None):
     # Drives the optics, so not in _READ_ONLY: it needs the run lock. The name
     # is resolved server-side against the imaging mode, which is why this
     # forwards a name and never an index.
+    elif instruction == "acquire_beam_image":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.acquire_beam_image(msg["exposure_s"]),
+        }
     elif instruction == "get_optics_state":
         return {"reply_message": "ok", "reply_data": microscope.get_optics_state()}
     elif instruction == "set_deflector":
@@ -4567,7 +4715,8 @@ def _dispatch(microscope, msg, lock=None):
         }
 
 
-def main(model, port=7002, offline=False, bind="*", ed_camera=None):
+def main(model, port=7002, offline=False, bind="*", ed_camera=None,
+         beam_camera=None, beam_camera_package="detector"):
     """Serve one instrument.
 
     ``bind`` is the interface to listen on. It defaults to ``*`` (every
@@ -4583,7 +4732,10 @@ def main(model, port=7002, offline=False, bind="*", ed_camera=None):
             "unknown --model %r; declared models: %s" % (model, ", ".join(_MODELS))
         )
 
-    microscope = JEOLControl(model, offline=offline, ed_camera=ed_camera)
+    microscope = JEOLControl(
+        model, offline=offline, ed_camera=ed_camera,
+        beam_camera=beam_camera, beam_camera_package=beam_camera_package,
+    )
 
     # Clear a stranded MDP before serving anything. If a previous run exited
     # without releasing it, the scan still belongs to the MDP and the first
@@ -4682,6 +4834,27 @@ if __name__ == "__main__":
             "lists a camera."
         ),
     )
+    parser.add_argument(
+        "--beam-camera",
+        default=None,
+        help=(
+            "the camera that watches the fluorescent screen (TEM Center's "
+            "'Large Screen Camera'), by the name its package lists -- expected "
+            "'Screen Camera' in PyJEM.detector on the F200, not yet confirmed. "
+            "Used by the nanobeam alignment to see the probe; without it the "
+            "alignment falls back to the operator."
+        ),
+    )
+    parser.add_argument(
+        "--beam-camera-package",
+        default="detector",
+        choices=("detector", "detectorext", "sightx"),
+        help=(
+            "which PyJEM package opens --beam-camera. On the F200 the Large "
+            "Screen Camera is expected as 'Screen Camera' in 'detector' "
+            "(listed, never yet opened). Default: detector"
+        ),
+    )
     args = parser.parse_args()
     main(
         args.model,
@@ -4689,4 +4862,6 @@ if __name__ == "__main__":
         offline=args.offline,
         bind=args.bind,
         ed_camera=args.ed_camera,
+        beam_camera=args.beam_camera,
+        beam_camera_package=args.beam_camera_package,
     )

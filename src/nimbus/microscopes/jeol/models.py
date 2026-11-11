@@ -170,7 +170,9 @@ EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
         "Def3.SetScan2",
         "Def3.SetStemIS",
         # The probe is focused with CL3 in quasi-parallel mode; chasing it with
-        # the objective dragged OLf far off its reference on 2026-11-05.
+        # the objective dragged OLf far off its reference on 2026-11-05. The
+        # direct setters stay excluded. OLf may only be rocked, through FLC and
+        # within OpticsSession's window (approved 2026-11-09).
         "Lens3.SetOLc",
         "Lens3.SetOLf",
         # Many lenses or deflectors at once, outside OpticsSession's restore.

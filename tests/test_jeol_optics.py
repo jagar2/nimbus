@@ -156,8 +156,15 @@ def test_a_dropped_lens_write_raises():
         _server(lens=_FakeLens(drop=True)).set_lens_flc("CM", 0x0010)
 
 
-@pytest.mark.parametrize("name", ["OLf", "OLc", "IL1", "PL1", "cl3"])
-def test_only_condenser_lenses_are_writable(name):
+def test_olf_is_writable_through_flc_for_the_focus_rock():
+    lens = _FakeLens()
+    reply = _server(lens=lens).set_lens_flc("OLf", 0x8017 + 0x100)
+    assert reply["after"] == {"value": 0x8117, "flc": True}
+    assert lens.writes == [("SetFLCAbs", 7, 0x8117)]
+
+
+@pytest.mark.parametrize("name", ["OLc", "IL1", "PL1", "cl3"])
+def test_only_condenser_lenses_and_olf_are_writable(name):
     lens = _FakeLens()
     with pytest.raises(ValueError, match="not a lens this server writes"):
         _server(lens=lens).set_lens_flc(name, 0x8000)
@@ -193,3 +200,132 @@ def test_optics_reads_are_read_only_on_the_wire():
     assert "get_optics_state" in _READ_ONLY
     for write in ("set_deflector", "set_lens_flc", "release_lens_flc"):
         assert write not in _READ_ONLY
+
+
+# --- the screen camera ("Flu Cam"), name filled in later ----------------------
+
+
+def _beam_control(beam_camera=None, package="detectorext"):
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_jeol_ed import _FakeCamera, _FakeDetectorExt, _settings
+
+    raw = np.arange(64 * 32, dtype="<u2").tobytes()
+    camera = _FakeCamera(raw=raw, settings=_settings(width=64, height=32))
+    control = _server()
+    control._detectorext_mod = _FakeDetectorExt(camera)
+    control.ed_camera_name = None
+    control.beam_camera_name = beam_camera
+    control.beam_camera_package = package
+
+    class _Det3:
+        def GetScreen(self):  # noqa: N802
+            return 0
+
+    control._det3 = _Det3()
+    return control, camera
+
+
+def test_without_a_declared_screen_camera_the_server_refuses_and_says_how_to_fix_it():
+    control, camera = _beam_control(beam_camera=None)
+    with pytest.raises(RuntimeError, match="--beam-camera"):
+        control.acquire_beam_image(0.01)
+    assert camera.events == []  # nothing was started
+
+
+def test_a_declared_screen_camera_returns_a_frame_with_the_read_back_exposure():
+    control, camera = _beam_control(beam_camera="FLU_CAM_TBD")
+    reply = control.acquire_beam_image(0.1)
+    assert reply["image"].shape == (32, 64)
+    assert reply["camera_name"] == "FLU_CAM_TBD"
+    # The setter answered with an index (6); the archived value is the read-back.
+    assert reply["exposure_s"] != 6 / 1e6
+    assert reply["screen_position"] == 0
+    assert reply["function_mode"]["name"] == "MAG"
+    assert camera.events == ["livestart", "snapshot", "livestop"]
+    assert control._detectorext_mod.opened == ["FLU_CAM_TBD"]
+
+
+def test_the_screen_camera_is_stopped_even_when_the_snapshot_fails():
+    control, camera = _beam_control(beam_camera="FLU_CAM_TBD")
+    camera.snapshot_raises = True
+    with pytest.raises(RuntimeError):
+        control.acquire_beam_image(0.1)
+    assert camera.events[-1] == "livestop"
+
+
+def test_an_unknown_camera_package_is_refused_at_startup():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    with pytest.raises(ValueError, match="detector, detectorext or sightx"):
+        JEOLControl.__init__(
+            JEOLControl.__new__(JEOLControl), "f200", offline=True,
+            beam_camera="X", beam_camera_package="femtus",
+        )
+
+
+def test_the_capability_is_false_with_a_reason_until_the_camera_is_named():
+    control, _ = _beam_control(beam_camera=None)
+    for name in ("_probe_eds", "_probe_eds_inserted", "_probe_detector_mechanics", "_probe_ed_camera"):
+        setattr(control, name, lambda: True)
+    control._detectorext_mod.check_connection = lambda: True
+    caps = control.capabilities()
+    assert caps["present"]["beam_camera"] is False
+    assert "Flu Cam" in caps["undetermined"]["beam_camera"]
+
+    named, _ = _beam_control(beam_camera="FLU_CAM_TBD")
+    for name in ("_probe_eds", "_probe_eds_inserted", "_probe_detector_mechanics", "_probe_ed_camera"):
+        setattr(named, name, lambda: True)
+    named._detectorext_mod.check_connection = lambda: True
+    assert named.capabilities()["present"]["beam_camera"] is True
+
+
+def test_the_camera_observer_refuses_an_unconfigured_server_before_any_frame():
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.microscopes.capabilities import CapabilityUnavailableError
+    from nimbus.workflows.observers import CameraObserver
+
+    scope = MockMicroscope()
+    scope.select_function_mode("Alignment")
+    scope.declared_capabilities = {"beam_camera": False}
+    camera = CameraObserver(scope)
+    with pytest.raises(CapabilityUnavailableError, match="beam_camera"):
+        camera.observe("probe")
+    assert not any(c[0] == "acquire_beam_image" for c in scope.calls)
+
+
+def test_the_detector_package_opens_the_screen_camera_by_name():
+    """PyJEM.detector listed 'Screen Camera' in every August session."""
+    control, camera = _beam_control(beam_camera="Screen Camera", package="detector")
+    opened = []
+
+    class _DetectorModule:
+        def Detector(self, name):  # noqa: N802
+            opened.append(name)
+            return camera
+
+    control._detector_mod = _DetectorModule()
+    reply = control.acquire_beam_image(0.05)
+    assert opened == ["Screen Camera"]
+    assert reply["camera_name"] == "Screen Camera"
+    assert control._detectorext_mod.opened == []
+
+
+def test_a_screen_that_moves_while_the_camera_runs_is_reported(capsys):
+    """TEM Center lowers the screen when the Large Screen Camera is chosen."""
+    control, camera = _beam_control(beam_camera="Screen Camera", package="detectorext")
+    positions = iter([2, 0])
+
+    class _Det3:
+        def GetScreen(self):  # noqa: N802
+            return next(positions)
+
+    control._det3 = _Det3()
+    reply = control.acquire_beam_image(0.05)
+    assert reply["screen_position_before"] == 2
+    assert reply["screen_position"] == 0
+    assert "the screen moved" in capsys.readouterr().out
