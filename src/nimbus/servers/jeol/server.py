@@ -1463,7 +1463,43 @@ class JEOLControl:
                 "set_spotposition(X=%d, Y=%d)" % (col, row),
             )
 
+        # Remembered so park_beam can address this field without a new raster.
+        self._last_survey_shape = (rows, cols)
         return image, self._pixel_size_m(shape)
+
+    def park_beam(self, beam_m):
+        """Move the parked beam within the last survey's field. No raster.
+
+        Point-by-point 4D-STEM needs one survey and then a park per point;
+        a full ``acquire_haadf`` per point would cost a frame of dwell and
+        dose every time. This is the second half of ``acquire_haadf``'s
+        image-then-park on its own: Spot mode, then ``set_spotposition``,
+        both returns checked (a silently unparked beam puts every following
+        pattern somewhere nobody recorded).
+
+        Refused without a survey in this server process -- the position is in
+        that field's coordinates -- and outside the field.
+        """
+        shape = getattr(self, "_last_survey_shape", None)
+        if shape is None:
+            raise RuntimeError(
+                "park_beam needs a survey first: the position is in the field "
+                "of the last acquire_haadf, and this server has taken none."
+            )
+        row, col = self._beam_m_to_scan_px(beam_m, shape)
+        rows, cols = shape
+        if not (0 <= row < rows and 0 <= col < cols):
+            raise ValueError(
+                "beam position %r m is outside the %dx%d survey field "
+                "(pixel %d, %d)" % (tuple(beam_m), rows, cols, row, col)
+            )
+        det, _name = self._haadf()
+        self._require_ok(det.set_scanmode(1), "set_scanmode(1)")  # 1 = Spot
+        self._require_ok(
+            det.set_spotposition(X=col, Y=row),
+            "set_spotposition(X=%d, Y=%d)" % (col, row),
+        )
+        return {"row": row, "col": col, "survey_shape": [rows, cols]}
 
     # --- EDS ------------------------------------------------------------
 
@@ -4671,6 +4707,11 @@ def _dispatch(microscope, msg, lock=None):
     # Drives the optics, so not in _READ_ONLY: it needs the run lock. The name
     # is resolved server-side against the imaging mode, which is why this
     # forwards a name and never an index.
+    elif instruction == "park_beam":
+        return {
+            "reply_message": "ok",
+            "reply_data": microscope.park_beam(tuple(msg["beam_m"])),
+        }
     elif instruction == "acquire_beam_image":
         return {
             "reply_message": "ok",

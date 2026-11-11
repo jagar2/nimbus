@@ -120,6 +120,15 @@ class MockMicroscope:
         from .probe_sim import ProbeOpticsModel
 
         self.beam_model = ProbeOpticsModel(rng=np.random.default_rng(1))
+        #: A phantom specimen (``specimen_sim.SpecimenPhantom``). When set, the
+        #: HAADF survey shows it and ``acquire_ed`` returns the pattern of
+        #: whatever is under the parked beam. ``None`` keeps the old synthetic
+        #: behaviour every other test relies on.
+        self.specimen = None
+        #: Where the beam is parked (metres), and the shape/pixel size of the
+        #: survey it was parked within -- park_beam refuses without one.
+        self.parked_m: tuple[float, float] | None = None
+        self._last_survey: tuple[tuple[int, int], float] | None = None
         self._blanked = False
         self._rng = rng or np.random.default_rng(0)
         self.calls: list[tuple[str, dict]] = []
@@ -259,11 +268,17 @@ class MockMicroscope:
             offset=offset,
             park_beam_at=park_beam_at,
         )
-        q = self._synthetic_focus_quality()
-        image = (
-            1.0
-            + 0.5 * np.sqrt(q) * self._rng.standard_normal(shape).astype(np.float32)
-        )
+        self._last_survey = (tuple(shape), 1e-9)
+        if park_beam_at is not None:
+            self.parked_m = (float(park_beam_at[0]), float(park_beam_at[1]))
+        if self.specimen is not None:
+            image = self.specimen.haadf(tuple(shape), 1e-9, self._rng)
+        else:
+            q = self._synthetic_focus_quality()
+            image = (
+                1.0
+                + 0.5 * np.sqrt(q) * self._rng.standard_normal(shape).astype(np.float32)
+            )
         return HAADFFrame(
             image=image,
             pixel_size_m=1e-9,
@@ -354,7 +369,12 @@ class MockMicroscope:
         )
         sizes = {0: 2048, 1: 1024, 2: 512, 3: 256}
         n = sizes.get(image_size, 512) // max(binning, 1)
-        image = self._rng.poisson(10, size=(n, n)).astype(np.float32)
+        if self.specimen is not None:
+            if self.parked_m is None:
+                raise RuntimeError("the beam is not parked: take a survey or park it first")
+            image = self.specimen.pattern(*self.parked_m, n, exposure, self._rng)
+        else:
+            image = self._rng.poisson(10, size=(n, n)).astype(np.float32)
         if self.ed_calibrated:
             return DiffractionFrame(
                 image=image,
@@ -474,6 +494,19 @@ class MockMicroscope:
         if after != {"value": value, "flc": True}:
             raise RuntimeError(f"set_lens_flc {name} did not take: reads {after}")
         return {"name": name, "before": before, "after": after}
+
+    def park_beam(self, position_m: tuple[float, float]) -> dict:
+        """Move the parked beam within the last survey's field (BeamParker)."""
+        self._record("park_beam", position_m=position_m)
+        if self._last_survey is None:
+            raise RuntimeError("park_beam needs a survey first: it addresses that survey's field")
+        (rows, cols), pixel = self._last_survey
+        half_x, half_y = rows * pixel / 2, cols * pixel / 2
+        x, y = float(position_m[0]), float(position_m[1])
+        if not (-half_x <= x <= half_x and -half_y <= y <= half_y):
+            raise ValueError(f"{position_m} is outside the survey field (±{half_x}, ±{half_y} m)")
+        self.parked_m = (x, y)
+        return {"parked_m": self.parked_m}
 
     def acquire_beam_image(self, exposure_s: float) -> dict:
         """The camera frame for the current optics (BeamImager)."""

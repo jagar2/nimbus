@@ -358,6 +358,16 @@ def _finish_run(
         )
 
 
+#: Largest archive uploaded into the catalog itself, in bytes (250 MB,
+#: decimal; user decision 2026-11-11). Above it -- a 4D-STEM datacube, a large
+#: spectrum image -- the archive is recorded as an EXTERNAL payload (path, size,
+#: SHA-256) instead of uploaded: the settled large-tier design puts big
+#: ``.nxs`` files in MinIO with the record pointing at them, and pushing
+#: gigabytes into Kadi would contradict it. The MinIO uploader is not built
+#: yet, so for now the reference is the local path, and the warning says so.
+MAX_CATALOG_UPLOAD_BYTES = 250_000_000
+
+
 def deposit_run(
     directory: Path,
     *,
@@ -402,8 +412,24 @@ def deposit_run(
         identifier = backend.upsert(record)
 
         archive_path = directory / ARCHIVE_NAME
+        external_note = None
         if archive_path.exists():
-            backend.attach(identifier, str(archive_path))
+            size = archive_path.stat().st_size
+            if size > MAX_CATALOG_UPLOAD_BYTES:
+                # Referenced, not uploaded: path, size and checksum go into
+                # the record, so it still says what the data is and lets a
+                # copy be verified later.
+                backend.attach(identifier, str(archive_path.resolve()), external=True)
+                external_note = (
+                    f"archive is {size / 1e6:.0f} MB, over the "
+                    f"{MAX_CATALOG_UPLOAD_BYTES / 1e6:.0f} MB catalog upload limit; "
+                    "recorded as an external reference (local path, size, SHA-256), "
+                    "not uploaded. The large-tier (MinIO) uploader is not built yet."
+                )
+                warnings.warn(f"deposited {identifier!r}, but {external_note}",
+                              RuntimeWarning, stacklevel=2)
+            else:
+                backend.attach(identifier, str(archive_path))
 
         # **The preview goes too, and it is not decoration.** A record whose
         # only attachment is an opaque HDF5 is not findable in any sense a
@@ -427,7 +453,11 @@ def deposit_run(
                     RuntimeWarning,
                     stacklevel=2,
                 )
-        return {"identifier": identifier, "error": None}
+        outcome: dict[str, Any] = {"identifier": identifier, "error": None}
+        if external_note:
+            outcome["archive"] = "external"
+            outcome["archive_note"] = external_note
+        return outcome
     except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
         warnings.warn(
             f"the run completed and was archived, but depositing it into the "

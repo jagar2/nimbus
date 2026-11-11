@@ -389,3 +389,13 @@ class BeamImager(Protocol):
 
     def acquire_beam_image(self, exposure_s: float) -> dict[str, object]: ...
 
+
+
+@runtime_checkable
+class BeamParker(Protocol):
+    """Can move a parked STEM beam within the last survey's field, without
+    rastering again. What makes point-by-point 4D-STEM affordable: one survey,
+    then a park and a pattern per point. Refuses without a survey to refer to.
+    """
+
+    def park_beam(self, position_m: tuple[float, float]) -> dict[str, object]: ...

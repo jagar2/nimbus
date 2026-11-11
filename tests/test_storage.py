@@ -568,3 +568,54 @@ def test_a_per_user_run_is_still_enumerable_from_its_manifest(tmp_path, monkeypa
     assert manifest["sample_id"] == "fkf-test-20260808-01"
     assert manifest["run_id"]
     assert manifest["complete"] is True
+
+
+def test_an_archive_over_the_upload_limit_is_referenced_not_uploaded(tmp_path, monkeypatch):
+    """A 4D-STEM cube must not be pushed into Kadi: the large tier is MinIO."""
+    from nimbus.catalog import MemoryCatalog
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.runs import storage
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    directory = _deposit_fixture(tmp_path)
+    size = (directory / storage.ARCHIVE_NAME).stat().st_size
+    monkeypatch.setattr(storage, "MAX_CATALOG_UPLOAD_BYTES", size - 1)
+    (directory / f"{storage.PREVIEW_STEM}.png").write_bytes(b"png")
+
+    catalog = MemoryCatalog()
+    with pytest.warns(RuntimeWarning, match="upload limit"):
+        outcome = storage.deposit_run(directory, sample_id="fkf-test-20260808-01",
+                                      run_id="r", backend=catalog)
+
+    assert outcome["error"] is None
+    assert outcome["archive"] == "external"
+    archive = [a for a in catalog.attachments if a["path"].endswith(".nxs")]
+    assert len(archive) == 1 and archive[0]["external"] is True
+    assert archive[0]["path"] == str((directory / storage.ARCHIVE_NAME).resolve())
+    # The record and the preview still go: only the large file stays out.
+    assert catalog.records
+    assert any(a["path"].endswith(".png") and not a["external"] for a in catalog.attachments)
+
+
+def test_an_archive_at_the_limit_is_uploaded_as_before(tmp_path, monkeypatch):
+    from nimbus.catalog import MemoryCatalog
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.runs import storage
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    directory = _deposit_fixture(tmp_path)
+    size = (directory / storage.ARCHIVE_NAME).stat().st_size
+    monkeypatch.setattr(storage, "MAX_CATALOG_UPLOAD_BYTES", size)
+
+    catalog = MemoryCatalog()
+    outcome = storage.deposit_run(directory, sample_id="fkf-test-20260808-01",
+                                  run_id="r", backend=catalog)
+    assert outcome == {"identifier": outcome["identifier"], "error": None}
+    archive = [a for a in catalog.attachments if a["path"].endswith(".nxs")]
+    assert archive[0]["external"] is False
+
+
+def test_the_upload_limit_is_250_mb():
+    from nimbus.runs.storage import MAX_CATALOG_UPLOAD_BYTES
+
+    assert MAX_CATALOG_UPLOAD_BYTES == 250_000_000

@@ -1125,6 +1125,14 @@ class JEOLMicroscopeBase:
     # ``workflows.optics_session.OpticsSession``'s job, so workflows go through
     # that rather than calling these directly.
 
+    def park_beam(self, position_m: tuple[float, float]) -> dict:
+        """Move the parked beam within the last survey's field, without a raster.
+
+        Metres from the field centre, like ``acquire_haadf(park_beam_at=...)``;
+        the server converts to scan pixels against the last survey's shape.
+        """
+        return self._call("park_beam", beam_m=tuple(float(v) for v in position_m)) or {}
+
     def acquire_beam_image(self, exposure_s: float) -> dict:
         """One frame from the screen camera ('Flu Cam'), for the alignment.
 

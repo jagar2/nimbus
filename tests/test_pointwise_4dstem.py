@@ -1,0 +1,272 @@
+"""Point-by-point 4D-STEM on the phantom specimen, and the parts it is built from."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from nimbus.experiments.pointwise_4dstem import (
+    CameraProtectionStop,
+    run_pointwise_4dstem,
+    scan_grid_m,
+    scan_order,
+)
+from nimbus.microscopes.mock import MockMicroscope
+from nimbus.microscopes.specimen_sim import SpecimenPhantom
+from nimbus.processing.drift import measure_drift
+
+SAMPLE = "fkf-au-20261111-01"
+
+
+@pytest.fixture(autouse=True)
+def _no_catalog(monkeypatch):
+    """Never deposit test runs into a real Kadi configured on this machine."""
+    for name in ("NIMBUS_CATALOG_HOST", "NIMBUS_CATALOG_PAT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _scope(**phantom):
+    scope = MockMicroscope()
+    scope.specimen = SpecimenPhantom(**phantom)
+    return scope
+
+
+def _run(scope, tmp_path, **kwargs):
+    args = dict(sample_id=SAMPLE, scan_shape=(16, 16), step_m=10e-9, ed_exposure=0.05,
+                survey_dwell=1e-6, survey_shape=(200, 200), ed_image_size=3, ed_binning=2,
+                data_root=tmp_path)
+    args.update(kwargs)
+    return run_pointwise_4dstem(scope, **args)
+
+
+# --- grid and order ------------------------------------------------------------
+
+
+def test_the_grid_is_centred_and_evenly_spaced():
+    xs, ys = scan_grid_m((3, 4), 2e-9, centre_m=(1e-9, 0.0))
+    assert xs == pytest.approx([-1e-9, 1e-9, 3e-9])
+    assert ys == pytest.approx([-3e-9, -1e-9, 1e-9, 3e-9])
+
+
+def test_serpentine_order_visits_every_point_once_without_flyback():
+    order = scan_order((3, 4))
+    assert len(order) == len(set(order)) == 12
+    assert order[3] == (0, 3) and order[4] == (1, 3)  # turns, does not jump back
+
+
+# --- drift ------------------------------------------------------------------------
+
+
+def test_drift_is_measured_on_the_phantom_and_noise_is_not_trusted():
+    rng = np.random.default_rng(0)
+    phantom = SpecimenPhantom()
+    a = phantom.haadf((200, 200), 1e-9, rng)
+    phantom.drift_m = (-4.3e-9, 7.6e-9)
+    d = measure_drift(a, phantom.haadf((200, 200), 1e-9, rng))
+    assert (d.d_row, d.d_col) == pytest.approx((4.3, -7.6), abs=0.3)
+    assert d.confidence > 0.9
+    for seed in range(50):
+        r = np.random.default_rng(seed)
+        assert measure_drift(r.standard_normal((96, 96)), r.standard_normal((96, 96))).confidence < 0.1
+
+
+# --- park_beam ------------------------------------------------------------------------
+
+
+def test_park_beam_needs_a_survey_and_stays_inside_its_field():
+    scope = _scope()
+    with pytest.raises(RuntimeError, match="survey first"):
+        scope.park_beam((0.0, 0.0))
+    scope.acquire_haadf(1e-6, (100, 100))
+    scope.park_beam((10e-9, -20e-9))
+    assert scope.parked_m == (10e-9, -20e-9)
+    with pytest.raises(ValueError, match="outside the survey field"):
+        scope.park_beam((80e-9, 0.0))
+
+
+def test_the_server_parks_without_a_raster_and_checks_both_returns():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    calls = []
+
+    class _Det:
+        def set_scanmode(self, mode):
+            calls.append(("scanmode", mode))
+            return {"status": "OK"}
+
+        def set_spotposition(self, X, Y):  # noqa: N803 - vendor spelling
+            calls.append(("spot", X, Y))
+            return {"status": "OK"}
+
+    control = JEOLControl.__new__(JEOLControl)
+    control._haadf = lambda: (_Det(), "HAADF")
+    control._pixel_size_m = lambda shape: 1e-9
+    with pytest.raises(RuntimeError, match="survey first"):
+        control.park_beam((0.0, 0.0))
+    control._last_survey_shape = (100, 100)
+    reply = control.park_beam((10e-9, -20e-9))
+    assert reply == {"row": 60, "col": 30, "survey_shape": [100, 100]}
+    assert calls == [("scanmode", 1), ("spot", 30, 60)]
+    with pytest.raises(ValueError, match="outside"):
+        control.park_beam((80e-9, 0.0))
+
+
+# --- the scan ---------------------------------------------------------------------------
+
+
+def test_a_scan_fills_the_cube_and_packages_a_valid_shape(tmp_path):
+    import h5py
+
+    result = _run(_scope(), tmp_path)
+    assert result.cube_shape == (16, 16, 128, 128)
+    assert result.done.all()
+    (nxs,) = list(tmp_path.rglob("acquisition.nxs"))
+    with h5py.File(nxs) as f:
+        cube = f["entry/measurement/event_00000/diffraction_4d"]
+        assert cube["image_4d/real"].shape == (16, 16, 128, 128)
+        assert cube["acquisition/points_done"][()].all()
+        assert "virtual_dark_field" in cube["acquisition"]
+        assert f["entry/measurement/event_00000/image/image_2d/real"].shape == (200, 200)
+
+
+def test_the_virtual_dark_field_shows_the_particles(tmp_path):
+    scope = _scope()
+    result = _run(scope, tmp_path, scan_shape=(20, 20), step_m=8e-9)
+    xs, ys = scan_grid_m((20, 20), 8e-9)
+    truth = np.array([[scope.specimen.particle_at(x, y) is not None for y in ys] for x in xs])
+    assert truth.any() and not truth.all()
+    df = result.virtual_df
+    assert df[truth].mean() > df[~truth].mean() + 5 * df[~truth].std() / math.sqrt((~truth).sum())
+
+
+def test_an_oversized_scan_is_refused_after_one_pattern(tmp_path):
+    scope = _scope()
+    with pytest.raises(ValueError, match="would store"):
+        _run(scope, tmp_path, max_bytes=1e5)
+    assert sum(1 for c in scope.calls if c[0] == "acquire_ed") == 1
+
+
+def test_a_saturating_pattern_stops_the_scan_and_keeps_what_was_taken(tmp_path):
+    import h5py
+
+    scope = _scope(flux_per_s=4e9)
+    with pytest.raises(CameraProtectionStop, match="saturated"):
+        _run(scope, tmp_path)
+    # Stopped at the very first pattern: the camera was exposed once, no grid
+    # was scanned, and the run still left an archive that says it stopped.
+    assert sum(1 for c in scope.calls if c[0] == "acquire_ed") == 1
+    (nxs,) = list(tmp_path.rglob("acquisition.nxs"))
+    with h5py.File(nxs) as f:
+        assert "diffraction_4d" not in f["entry/measurement"].get("event_00000", {})
+    import json
+
+    (manifest,) = list(tmp_path.rglob("run.json"))
+    assert json.loads(manifest.read_text())["complete"] is False
+
+
+def test_a_stop_mid_scan_keeps_the_patterns_already_taken(tmp_path):
+    scope = _scope()
+    original = scope.acquire_ed
+    count = {"n": 0}
+
+    def flaky(**kwargs):
+        count["n"] += 1
+        if count["n"] == 40:
+            scope.specimen.flux_per_s = 4e9  # the beam current jumps
+        return original(**kwargs)
+
+    scope.acquire_ed = flaky
+    with pytest.raises(CameraProtectionStop):
+        _run(scope, tmp_path)
+    import zarr
+
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    done = zarr.open_group(str(store), mode="r")[
+        "entry/measurement/event_00000/diffraction_4d/acquisition/points_done"][...]
+    assert done.sum() == 39
+
+
+def test_drift_during_the_scan_is_corrected_from_the_re_survey(tmp_path):
+    scope = _scope()
+    original = scope.acquire_ed
+    count = {"n": 0}
+
+    def drifting(**kwargs):
+        count["n"] += 1
+        if count["n"] == 60:
+            scope.specimen.drift_m = (6e-9, -5e-9)  # the specimen moves
+        return original(**kwargs)
+
+    scope.acquire_ed = drifting
+    result = _run(scope, tmp_path, drift_every=64)
+    used = [row for row in result.drift_log if row[4]]
+    assert used, result.drift_log
+    # 6 nm of drift at 1 nm pixels: about 6 px measured, then corrected.
+    _, d_row, d_col, confidence, _ = used[-1]
+    assert (d_row, d_col) == pytest.approx((-6.0, 5.0), abs=0.6)
+    # After the correction the beam goes where the specimen now is.
+    last = result.positions_m[15, 0]
+    xs, ys = scan_grid_m((16, 16), 10e-9)
+    assert last[0] == pytest.approx(xs[15] - 6e-9, abs=0.6e-9)
+    assert last[1] == pytest.approx(ys[0] + 5e-9, abs=0.6e-9)
+
+
+def test_a_grid_outside_the_survey_is_refused_before_any_pattern(tmp_path):
+    scope = _scope()
+    with pytest.raises(ValueError, match="survey field"):
+        _run(scope, tmp_path, step_m=20e-9)  # 16 x 20 nm > 200 nm field
+    assert not any(c[0] == "acquire_ed" for c in scope.calls)
+
+
+def test_it_needs_a_microscope_that_can_park_and_diffract():
+    class HaadfOnly:
+        def acquire_haadf(self, dwell, shape, offset=(0, 0), park_beam_at=None):
+            raise AssertionError("never reached")
+
+    with pytest.raises(TypeError, match="BeamParker"):
+        run_pointwise_4dstem(HaadfOnly(), sample_id=SAMPLE, scan_shape=(2, 2), step_m=1e-9,
+                             ed_exposure=0.1, survey_dwell=1e-6)
+
+
+# --- the datacube writer -----------------------------------------------------------
+
+
+def _writer(tmp_path):
+    from nimbus.metadata.snapshot import acquisition_snapshot
+    from nimbus.nxem import ZarrSink
+    from nimbus.nxem.datacube import DatacubeWriter
+
+    snap = acquisition_snapshot(MockMicroscope(), sample_id=SAMPLE)
+    sink = ZarrSink(tmp_path / "run.zarr")
+    sink.open("r1", snap)
+    writer = DatacubeWriter.create(sink, 0, snap, scan_axes_m=(np.arange(3) * 1e-9, np.arange(4) * 1e-9),
+                                   frame_shape=(16, 16))
+    return sink, writer
+
+
+def test_a_pattern_is_marked_done_only_once_stored_and_a_cube_reopens(tmp_path):
+    from nimbus.nxem.datacube import DatacubeWriter
+
+    sink, writer = _writer(tmp_path)
+    writer.write(1, 2, np.full((16, 16), 7, dtype=np.uint16))
+    again = DatacubeWriter.reopen(sink, 0)
+    mask = again.done_mask()
+    assert mask.sum() == 1 and mask[1, 2]
+    assert again.shape == (3, 4, 16, 16)
+
+
+def test_a_pattern_of_the_wrong_size_is_refused(tmp_path):
+    _, writer = _writer(tmp_path)
+    with pytest.raises(ValueError, match="does not fit"):
+        writer.write(0, 0, np.zeros((32, 32), dtype=np.uint16))
+    assert not writer.done_mask().any()
+
+
+def test_only_the_zarr_store_can_hold_a_cube():
+    from nimbus.nxem.datacube import DatacubeWriter
+    from nimbus.runs import MemorySink
+
+    with pytest.raises(TypeError, match="Zarr working store"):
+        DatacubeWriter.create(MemorySink(), 0, {}, scan_axes_m=([0.0], [0.0]), frame_shape=(4, 4))
