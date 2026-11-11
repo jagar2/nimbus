@@ -1,5 +1,65 @@
 # Changelog
 
+## 2.1.0 — Unreleased
+
+### Added
+
+- **JEOL function-mode switching by name.** `select_function_mode("MAG")`
+  drives `EOS3.SelectFunctionMode` within the current imaging mode — MAG /
+  MAG2 / LowMAG / SAMAG / DIFF in TEM, Align / SM-LMAG / SM-MAG / AMAG /
+  uuDIFF / Rocking in STEM. The name is resolved against `GetTemStemMode()` at
+  the moment of the call, because the index means different things on either
+  side, and the result is confirmed by read-back: a mismatch raises. Entering
+  diffraction with the HAADF inserted is refused. TEM ↔ STEM switching is
+  deliberately not exposed. The names the F200 itself reports in STEM,
+  `Alignment` and `MAG`, are accepted alongside the reference names. The
+  mode read-back is verified on the F200; the switch itself is not yet.
+- **Real-space TEM camera imaging** (`experiments.tem_camera.run_tem_camera_image`),
+  archived as an NXem record. It switches to MAG and refuses any mode that is
+  not TEM real-space. `run_saed` now switches to DIFF the same way.
+- **Condenser optics, read and set (JEOL).** `get_optics_state` returns every
+  lens with its value and free-lens-control (FLC) state, the alignment
+  deflectors, spot size and function mode, as raw DAC integers.
+  `set_deflector` (Beam Align 1/2, CL stigmator, PLA), `set_lens_flc` (CL1–3,
+  CM) and `release_lens_flc` (the FLC dialogue's Reset) prove every write by
+  read-back, because the PyJEM setters return nothing. Each knob was
+  identified on the F200 by perturbation against the panel.
+- **`workflows.optics_session.OpticsSession`**, the only way a workflow changes
+  optics: a step cap per write (deliberately tight first-run values), a range
+  warning for Beam Align 1/2, a record of every write with its reason, and a
+  restore on exit — including after an error — that visits every function
+  mode the run entered, because CL stigmator, PLA and FLC values are stored
+  per mode while Beam Align 1/2 are shared.
+- **`processing.probe_metrics`** (numpy only): probe centre, size and
+  ellipticity; probe movement through focus; transmitted-disc centre and
+  diameter; noise-corrected sharpness; convergence semi-angle from disc
+  diameter over disc spacing. Every result carries a confidence and its
+  reasons; pure noise stays below 0.03 for spot and disc and below 0.3 for
+  sharpness.
+- **Every lens and alignment deflector setting is archived with each event**,
+  in NXem `ebeam_column`: 15 lens groups with the raw DAC count in
+  `power_setting` (units `counts`) and `mode` (`free lens control` /
+  `preset`), deflector groups with their names, their `[x, y]` counts in an
+  `NXcollection`, and `operation_mode`. `current` is deliberately left empty:
+  the count is not a calibrated current.
+
+### Changed
+
+- `SAFETY.md` documents the condenser setters; `EXCLUDED_CALLS` now also
+  covers `Def3.SetScan1/2`, `Def3.SetStemIS`, `Lens3.SetOLc/SetOLf` and the
+  bulk calls `SetFLCSwAllLens`, `SetStdFocus` and `SetNtrl`.
+
+### Fixed
+
+- **Spot size is 0-indexed on JEOL, and archives did not say so.**
+  `GetSpotSize()` reports panel spot 10 as 9. Earlier JEOL archives carry the
+  raw index in `probe` with nothing stating the base; the base (0) is now
+  archived beside it, and applies to those archives too.
+- `MockMicroscope._record` takes the call name positionally, so a mocked call
+  can record its own `name=` argument.
+- The mock `acquire_tem_image` accepts `image_size=None` / `binning=None`, as
+  the JEOL client does.
+
 ## 2.0.0 — 2026-10-27
 
 The package was renamed from `fourdstem_eds` to `nimbus`, and the thing it
