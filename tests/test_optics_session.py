@@ -232,3 +232,35 @@ def test_the_tilt_check_sees_a_tilt_error_through_the_session():
     # for that. The tilted beam moves ten times further.
     assert rock_shift(aligned) < 1.5
     assert rock_shift(tilted) > 5
+
+
+# --- keep(): a finished alignment is left on the column ----------------------
+
+
+def test_keep_leaves_the_changes_when_the_session_ends_normally():
+    scope = _scope()
+    with OpticsSession(scope) as optics:
+        optics.nudge_lens("CM", 0x100)
+        optics.keep()
+    assert optics.restore_report.kept
+    assert scope.get_optics_state()["lenses"]["CM"] == {"value": 0x100, "flc": True}
+
+
+def test_keep_does_not_survive_an_exception():
+    scope = _scope()
+    with pytest.raises(ZeroDivisionError):
+        with OpticsSession(scope) as optics:
+            optics.nudge_lens("CM", 0x100)
+            optics.keep()
+            1 / 0
+    assert not optics.restore_report.kept
+    assert scope.get_optics_state()["lenses"]["CM"] == {"value": 0, "flc": False}
+
+
+def test_moves_to_a_target_are_split_into_capped_writes():
+    scope = _scope()
+    with OpticsSession(scope) as optics:
+        optics.move_lens("CM", 0x1000)
+        writes = [c for c in scope.calls if c[0] == "set_lens_flc" and c[1]["name"] == "CM"]
+        assert len(writes) == -(-0x1000 // STEP_CAPS["CM"])
+        assert scope.get_optics_state()["lenses"]["CM"]["value"] == 0x1000

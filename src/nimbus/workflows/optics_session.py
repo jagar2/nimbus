@@ -92,6 +92,9 @@ class RestoreReport:
     actions: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     mismatches: dict[str, Any] = field(default_factory=dict)
+    #: True when the session ended with :meth:`OpticsSession.keep` and no
+    #: exception: the changes were deliberately left on the column.
+    kept: bool = False
 
     @property
     def complete(self) -> bool:
@@ -138,6 +141,7 @@ class OpticsSession:
         self._initial: dict | None = None
         #: mode key -> the optics state when the session first entered it.
         self._baselines: dict[tuple, dict] = {}
+        self._keep = False
         self._visit_order: list[tuple] = []
 
     # --- lifecycle -------------------------------------------------------
@@ -148,6 +152,12 @@ class OpticsSession:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._keep and exc_type is None:
+            # A finished alignment is the point of the run: leave it. The
+            # starting state stays in ``baselines`` (and in the decision log)
+            # so returning to normal STEM later is a deliberate step.
+            self.restore_report = RestoreReport(kept=True)
+            return False
         self.restore_report = self.restore()
         if not self.restore_report.complete:
             warnings.warn(
@@ -201,6 +211,44 @@ class OpticsSession:
         )
 
     # --- reads -----------------------------------------------------------
+
+    def keep(self) -> None:
+        """Leave this session's changes on the column when it ends normally.
+
+        For a completed alignment. An exception still restores everything:
+        ``keep`` is a statement that the run *succeeded*, and a run that
+        raised did not.
+        """
+        self._require_entered()
+        self._keep = True
+
+    @property
+    def baselines(self) -> dict[tuple, dict]:
+        """The optics of every mode, as first entered by this session."""
+        return dict(self._baselines)
+
+    def move_lens(self, name: str, target: int, why: str = "") -> dict | None:
+        """Take a lens to ``target`` in writes no larger than its step cap."""
+        self._require_entered()
+        reply = None
+        current = self.state()["lenses"][name]["value"]
+        cap = self.step_caps[name]
+        while current != int(target):
+            current += max(-cap, min(cap, int(target) - current))
+            reply = self.set_lens(name, current, why=why)
+        return reply
+
+    def move_deflector(self, name: str, x: int, y: int, why: str = "") -> dict | None:
+        """Take a deflector to ``(x, y)`` in writes no larger than its step cap."""
+        self._require_entered()
+        reply = None
+        cx, cy = self.state()["deflectors"][name]
+        cap = self.step_caps[name]
+        while (cx, cy) != (int(x), int(y)):
+            cx += max(-cap, min(cap, int(x) - cx))
+            cy += max(-cap, min(cap, int(y) - cy))
+            reply = self.set_deflector(name, cx, cy, why=why)
+        return reply
 
     def state(self) -> dict:
         return self.microscope.get_optics_state()
