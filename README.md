@@ -43,6 +43,7 @@ the whole package:
 | Deployed at | three institutions, four instruments, two manufacturers, one codebase |
 | Vendor interfaces | PyJEM + FEMTUS (JEOL), AutoScript and COM/TIA (Thermo Fisher) |
 | Hardware-validated | HAADF, point EDS, EDS mapping, selected-area diffraction, and an unattended particle loop |
+| Built, not yet run on a microscope | JEOL nanobeam (quasi-parallel STEM) alignment, and point-by-point 4D-STEM capture — tested end to end on a simulated column |
 | Archives | validated against the reference NeXus validator |
 
 Two of the three deployments run with no electronic lab notebook at all, and
@@ -66,6 +67,7 @@ that could not write NXem would fail on the first acquisition.
 ```bash
 pip install -e ".[dev,analysis]"   # + drift correction and particle finding
 pip install -e ".[dev,catalog]"    # + Kadi4Mat deposition
+pip install -e ".[dev,largetier]"  # + upload of large archives (>= 250 MB) to MinIO
 ```
 
 `analysis` is for deciding *where to look* — cross-correlating tilts, detecting
@@ -90,7 +92,12 @@ table at runtime, so even a new subcommand needs no reinstall.
 
 ```cmd
 :: JEOL — --model declares the instrument, since PyJEM cannot report it
-python -m nimbus.servers.jeol.server --model f200 --port 7002
+python -m nimbus.servers.jeol.server --model f200 --port 7002 --ed-camera TVCAM_B
+
+:: + the camera watching the fluorescent screen, for the nanobeam alignment
+::   (expected name on the F200; confirm with one frame before relying on it)
+python -m nimbus.servers.jeol.server --model f200 --port 7002 --ed-camera TVCAM_B ^
+    --beam-camera "Screen Camera" --beam-camera-package detector
 
 :: Thermo Fisher
 python -m nimbus.servers.tfs.themis_server --port 7001
@@ -170,7 +177,42 @@ treated as a calibrated specimen pixel size. Set `settle_s` when a mode
 transition needs time for the optics to settle: read-back confirms selection,
 not lens settling.
 Deploy the updated JEOL server bundle before using the new TEM-image route.
-The automatic function-mode transitions remain unverified on hardware.
+The automatic function-mode transitions remain unverified on hardware (the mode
+read-back is verified; the F200's own names, `Alignment` and `MAG` in STEM, are
+accepted).
+
+### Nanobeam alignment and 4D-STEM (JEOL, supervised)
+
+The quasi-parallel STEM alignment of the F200 NBD SOP (6.2–6.6) runs as a
+procedure: nimbus moves the condenser lenses (through free lens control) and
+the alignment deflectors, measures the probe on the **screen camera**, and
+hands every step it cannot do — apertures, probe size, the screen — to the
+operator. Without a camera configured, the operator judges each step by eye
+and nimbus still makes the CM ramp, the mode switches and the copy into MAG,
+recording everything. A completed alignment is kept; an aborted one is
+restored. The capture then parks the beam on a grid and records one
+diffraction pattern per point on the bottom camera (TVCAM_B):
+
+```python
+from nimbus.microscopes.jeol import F200Microscope
+from nimbus.workflows.nanobeam_capture import align_and_scan
+from nimbus.workflows.observers import CameraObserver
+
+m = F200Microscope.connect()
+result = align_and_scan(
+    m, ask=input,
+    camera=CameraObserver(m),          # or None: the operator judges by eye
+    scan=dict(sample_id="fkf-au-20261111-01", scan_shape=(32, 32), step_m=5e-9,
+              ed_exposure=0.05, survey_dwell=3e-6, ed_binning=2, drift_every=128),
+)
+```
+
+The scan checks the full datacube size before taking its second pattern,
+stops (keeping what it has) if a pattern saturates the camera, re-surveys for
+drift, and can be resumed with `resume_from=<store>`. Every alignment decision
+is written beside the archive as `alignment_decisions.jsonl`. **None of this
+has run on a microscope yet; read `SAFETY.md` first** — the optics setters and
+step caps are listed there.
 
 ### 5. Check it before relying on it
 
@@ -214,6 +256,11 @@ pytest
 
 `MockMicroscope` is the contract. Anything requiring a microscope PC, PyJEM,
 COM or a live catalogue is skipped and says so.
+
+**On a machine configured to deposit, unset the catalogue first** —
+`NIMBUS_CATALOG_HOST` (and `NIMBUS_LARGE_TIER_ENDPOINT`, if set). Runs created
+by the tests deposit at teardown like any other run, so with a catalogue
+configured they reach the real one.
 
 ---
 

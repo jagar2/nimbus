@@ -22,6 +22,12 @@ What keeps it honest:
 - **A live check.** A virtual bright-field and dark-field image are built as
   patterns arrive (inside / outside the transmitted disc found on the first
   pattern), stored with the cube, and returned.
+- **Resume.** ``resume_from=<store>`` continues an interrupted scan in the same
+  run directory: the done map says which points remain. Between the crash and
+  the restart the specimen has moved, so a resumed scan surveys again and
+  registers that survey against the ORIGINAL one before taking any pattern; if
+  it cannot register confidently it refuses (``allow_unregistered_resume``
+  overrides, and the archive says so). The seam is recorded in the archive.
 
 Not done here: the dose per point (the probe current is not readable on the
 F200) and the time per point on the real column (measure it on the first
@@ -35,6 +41,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -55,6 +62,10 @@ class CameraProtectionStop(RuntimeError):
     """A pattern saturated the camera; the scan stopped, keeping what it had."""
 
 
+class ResumeError(RuntimeError):
+    """An interrupted scan cannot be continued safely as asked."""
+
+
 @dataclass
 class Pointwise4DResult:
     survey: HAADFFrame
@@ -70,6 +81,11 @@ class Pointwise4DResult:
     drift_log: list[tuple[int, float, float, float, bool]] = field(default_factory=list)
     seconds_per_point: np.ndarray | None = None
     run_id: str | None = None
+    #: Points taken by THIS call (a resumed call skips the done ones).
+    points_taken: int = 0
+    resumed: bool = False
+    #: The run directory, when the run was archived (None with a caller's sink).
+    directory: Path | None = None
 
 
 def scan_grid_m(scan_shape: tuple[int, int], step_m: float,
@@ -91,18 +107,78 @@ def scan_order(scan_shape: tuple[int, int], order: str = "serpentine") -> list[t
     raise ValueError(f"order must be 'serpentine' or 'raster', not {order!r}")
 
 
-def _drift_m(drift, survey: HAADFFrame) -> tuple[float, float]:
+def _drift_m(drift, pixel_size_m: float, shape: tuple[int, int], rot90_k: int = 0
+             ) -> tuple[float, float]:
     """A drift in displayed pixels -> beam metres, through the survey's rotation."""
-    shape = survey.image.shape
     centre = (shape[0] // 2, shape[1] // 2)
     moved = (int(round(centre[0] + drift.d_row)), int(round(centre[1] + drift.d_col)))
-    k = int(getattr(survey, "rot90_k", 0))
-    a = pixel_to_beam_position_m(centre, shape, survey.pixel_size_m, k)
-    b = pixel_to_beam_position_m(moved, shape, survey.pixel_size_m, k)
-    # Sub-pixel part along the same axes.
+    a = pixel_to_beam_position_m(centre, shape, pixel_size_m, rot90_k)
+    b = pixel_to_beam_position_m(moved, shape, pixel_size_m, rot90_k)
     frac = (drift.d_row - round(drift.d_row), drift.d_col - round(drift.d_col))
-    return (b[0] - a[0] + frac[0] * survey.pixel_size_m * (1 if k % 2 == 0 else 0),
-            b[1] - a[1] + frac[1] * survey.pixel_size_m * (1 if k % 2 == 0 else 0))
+    keep = 1 if rot90_k % 2 == 0 else 0
+    return (b[0] - a[0] + frac[0] * pixel_size_m * keep,
+            b[1] - a[1] + frac[1] * pixel_size_m * keep)
+
+
+def _check_saturation(frame: np.ndarray, limit: float, index: int) -> None:
+    if frame.dtype.kind not in "ui":
+        return
+    full = np.iinfo(frame.dtype).max
+    fraction = float(np.mean(frame >= full))
+    if fraction > limit:
+        raise CameraProtectionStop(
+            f"pattern {index}: {fraction:.2%} of the camera is saturated (limit "
+            f"{limit:.2%}). Stopped to protect the camera; the points taken so far "
+            "are kept. Shorten the exposure or reduce the beam current."
+        )
+
+
+@dataclass
+class _Scan:
+    """Everything the point loop reads and writes; shared by fresh and resumed scans."""
+
+    writer: DatacubeWriter
+    xs: np.ndarray
+    ys: np.ndarray
+    reference: np.ndarray
+    pixel_size_m: float
+    rot90_k: int
+    bf_disc: tuple[float, float, float]
+    positions: np.ndarray
+    seconds: np.ndarray
+    vbf: np.ndarray
+    vdf: np.ndarray
+    drift_log: list[tuple[int, float, float, float, bool]]
+    correction: tuple[float, float] = (0.0, 0.0)
+
+    def bf_mask(self, shape: tuple[int, int]) -> np.ndarray:
+        x, y, diameter = self.bf_disc
+        yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
+        return np.hypot(xx - x, yy - y) <= max(diameter / 2, 1.0) * 1.2
+
+    def store(self, r: int, c: int, frame: np.ndarray, pos: tuple[float, float],
+              dt: float, mask: np.ndarray) -> None:
+        self.writer.write(r, c, frame)
+        self.positions[r, c] = pos
+        self.seconds[r, c] = dt
+        total = float(frame.sum())
+        self.vbf[r, c] = float(frame[mask].sum())
+        self.vdf[r, c] = total - self.vbf[r, c]
+
+    def save(self, **extra: Any) -> None:
+        self.writer.add_metadata(
+            positions_m=self.positions, seconds_per_point=self.seconds,
+            virtual_bright_field=self.vbf, virtual_dark_field=self.vdf,
+            drift_log=(np.array(self.drift_log, dtype=float) if self.drift_log
+                       else np.zeros((0, 5))),
+            drift_log_columns="point_index, d_row_px, d_col_px, confidence, used",
+            bright_field_disc_px=list(self.bf_disc),
+            reference_survey=self.reference,
+            reference_survey_pixel_size_m=self.pixel_size_m,
+            reference_survey_rot90_k=self.rot90_k,
+            positions_note="planned grid plus the drift correction in force",
+            **extra,
+        )
 
 
 def run_pointwise_4dstem(
@@ -128,6 +204,8 @@ def run_pointwise_4dstem(
     sample_source: SampleSource | None = None,
     elements: list[str] | str | None = None,
     note: str | None = None,
+    resume_from: str | Path | None = None,
+    allow_unregistered_resume: bool = False,
 ) -> Pointwise4DResult:
     for protocol, name in ((STEMImager, "STEMImager"), (BeamParker, "BeamParker"),
                            (Diffractor, "Diffractor")):
@@ -144,8 +222,13 @@ def run_pointwise_4dstem(
     if ed_binning is not None:
         ed_kwargs["binning"] = ed_binning
 
-    with archived_run("pointwise_4dstem", sample_id=sample_id, run_id=run_id,
-                      data_root=data_root, sink=sink) as run_files:
+    stored_run_id = None
+    if resume_from is not None:
+        stored_run_id = _stored_run_id(resume_from)
+
+    with archived_run("pointwise_4dstem", sample_id=sample_id,
+                      run_id=stored_run_id or run_id, data_root=data_root, sink=sink,
+                      resume_from=resume_from) as run_files:
         with run_context("pointwise_4dstem", sink=run_files.sink, run_id=run_files.run_id,
                          sample_id=sample_id) as run:
             survey = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
@@ -160,109 +243,176 @@ def run_pointwise_4dstem(
                     f"from the centre; the survey field is ±{half_x:.3g} x ±{half_y:.3g} m"
                 )
 
-            # First pattern: sets the frame shape, the size check, and the
-            # transmitted disc for the virtual detectors -- before the cube exists.
-            r0, c0 = points[0]
-            microscope.park_beam((float(xs[r0]), float(ys[c0])))
-            t0 = time.monotonic()
-            first = microscope.acquire_ed(**ed_kwargs)
-            frame0 = np.asarray(first.image)
-            cube_bytes = len(xs) * len(ys) * frame0.nbytes
-            if cube_bytes > max_bytes:
-                raise ValueError(
-                    f"this scan would store {cube_bytes / 1e9:.2f} GB "
-                    f"({len(xs)}x{len(ys)} patterns of {frame0.shape} {frame0.dtype}); "
-                    f"the limit is {max_bytes / 1e9:.2f} GB. Bin or crop the camera, or scan "
-                    "fewer points."
-                )
-            _check_saturation(frame0, max_saturated_fraction, 0)
+            if resume_from is not None:
+                scan, todo = _reopen(run_files.sink, xs, ys, points, survey,
+                                     drift_min_confidence, allow_unregistered_resume)
+                taken = 0
+            else:
+                scan, todo = _start(microscope, run_files, xs, ys, points, survey, ed_kwargs,
+                                    max_bytes, max_saturated_fraction, sample_id, note,
+                                    sample_source, elements, run, {
+                                        "scan_shape": list(scan_shape), "step_m": step_m,
+                                        "centre_m": list(centre_m), "order": order,
+                                        "ed_exposure_s": ed_exposure,
+                                        "ed_image_size": ed_image_size,
+                                        "ed_binning": ed_binning,
+                                        "survey_dwell_s": survey_dwell,
+                                        "survey_shape": list(survey_shape),
+                                        "drift_every": drift_every,
+                                        "drift_min_confidence": drift_min_confidence,
+                                        "max_saturated_fraction": max_saturated_fraction,
+                                    })
+                taken = 1
 
-            disc = measure_disc(frame0)
-            yy, xx = np.mgrid[0:frame0.shape[0], 0:frame0.shape[1]]
-            bf_mask = np.hypot(xx - disc.x, yy - disc.y) <= max(disc.diameter_px / 2, 1.0) * 1.2
-
-            metadata = acquisition_metadata(
-                microscope, sample_id=sample_id, note=note, sample_source=sample_source,
-                elements=elements,
-                parameters={
-                    "scan_shape": list(scan_shape), "step_m": step_m,
-                    "centre_m": list(centre_m), "order": order,
-                    "ed_exposure_s": ed_exposure, "ed_image_size": ed_image_size,
-                    "ed_binning": ed_binning, "survey_dwell_s": survey_dwell,
-                    "survey_shape": list(survey_shape), "drift_every": drift_every,
-                    "drift_min_confidence": drift_min_confidence,
-                    "max_saturated_fraction": max_saturated_fraction,
-                },
-            )
-            writer = DatacubeWriter.create(
-                run_files.sink, 0, metadata, scan_axes_m=(xs, ys),
-                frame_shape=frame0.shape, dtype=str(np.dtype(frame0.dtype)) if
-                frame0.dtype.kind in "ui" else "float32", survey=survey,
-            )
-
-            n_rows, n_cols = len(xs), len(ys)
-            positions = np.full((n_rows, n_cols, 2), np.nan)
-            seconds = np.full((n_rows, n_cols), np.nan)
-            vbf = np.zeros((n_rows, n_cols))
-            vdf = np.zeros((n_rows, n_cols))
-            drift_log: list[tuple[int, float, float, float, bool]] = []
-            correction = (0.0, 0.0)
-
-            def store(r: int, c: int, frame: np.ndarray, pos: tuple[float, float],
-                      dt: float) -> None:
-                writer.write(r, c, frame)
-                positions[r, c] = pos
-                seconds[r, c] = dt
-                total = float(frame.sum())
-                vbf[r, c] = float(frame[bf_mask].sum())
-                vdf[r, c] = total - vbf[r, c]
-
+            mask = scan.bf_mask(scan.writer.shape[2:])
             try:
-                store(r0, c0, frame0, (float(xs[r0]), float(ys[c0])), time.monotonic() - t0)
-                run.step_done()
-                for index, (r, c) in enumerate(points[1:], start=1):
+                for index, (r, c) in todo:
                     if drift_every and index % drift_every == 0:
                         again = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
-                        drift = measure_drift(survey.image, again.image)
+                        drift = measure_drift(scan.reference, again.image)
                         used = drift.confidence >= drift_min_confidence
                         if used:
-                            correction = _drift_m(drift, survey)
-                        drift_log.append((index, drift.d_row, drift.d_col,
-                                          drift.confidence, used))
-                    target = (float(xs[r]) + correction[0], float(ys[c]) + correction[1])
+                            scan.correction = _drift_m(drift, scan.pixel_size_m,
+                                                       scan.reference.shape, scan.rot90_k)
+                        scan.drift_log.append((index, drift.d_row, drift.d_col,
+                                               drift.confidence, used))
+                    target = (float(xs[r]) + scan.correction[0], float(ys[c]) + scan.correction[1])
                     t0 = time.monotonic()
                     microscope.park_beam(target)
                     frame = np.asarray(microscope.acquire_ed(**ed_kwargs).image)
                     _check_saturation(frame, max_saturated_fraction, index)
-                    store(r, c, frame, target, time.monotonic() - t0)
+                    scan.store(r, c, frame, target, time.monotonic() - t0, mask)
+                    taken += 1
                     run.step_done()
             finally:
                 # Whatever was taken is described, including on a stop.
-                writer.add_metadata(
-                    positions_m=positions, seconds_per_point=seconds,
-                    virtual_bright_field=vbf, virtual_dark_field=vdf,
-                    drift_log=(np.array(drift_log, dtype=float) if drift_log
-                               else np.zeros((0, 5))),
-                    drift_log_columns="point_index, d_row_px, d_col_px, confidence, used",
-                    bright_field_disc_px=[float(disc.x), float(disc.y), float(disc.diameter_px)],
-                    positions_note="planned grid plus the drift correction in force",
-                )
+                scan.save()
 
             return Pointwise4DResult(
-                survey=survey, cube_shape=writer.shape, done=writer.done_mask(),
-                positions_m=positions, virtual_bf=vbf, virtual_df=vdf,
-                drift_log=drift_log, seconds_per_point=seconds, run_id=run_files.run_id,
+                survey=survey, cube_shape=scan.writer.shape, done=scan.writer.done_mask(),
+                positions_m=scan.positions, virtual_bf=scan.vbf, virtual_df=scan.vdf,
+                drift_log=scan.drift_log, seconds_per_point=scan.seconds,
+                run_id=run_files.run_id, points_taken=taken,
+                resumed=resume_from is not None,
+                directory=getattr(run_files, "directory", None),
             )
 
 
-def _check_saturation(frame: np.ndarray, limit: float, index: int) -> None:
-    if frame.dtype.kind not in "ui":
-        return
-    full = np.iinfo(frame.dtype).max
-    fraction = float(np.mean(frame >= full))
-    if fraction > limit:
-        raise CameraProtectionStop(
-            f"pattern {index}: {fraction:.2%} of the camera is saturated (limit "
-            f"{limit:.2%}). Stopped to protect the camera; the points taken so far "
-            "are kept. Shorten the exposure or reduce the beam current."
+def _start(microscope, run_files, xs, ys, points, survey, ed_kwargs, max_bytes,
+           max_saturated_fraction, sample_id, note, sample_source, elements, run,
+           parameters) -> tuple[_Scan, list[tuple[int, tuple[int, int]]]]:
+    """A fresh scan: first pattern, size check, cube, and that pattern stored."""
+    r0, c0 = points[0]
+    microscope.park_beam((float(xs[r0]), float(ys[c0])))
+    t0 = time.monotonic()
+    frame0 = np.asarray(microscope.acquire_ed(**ed_kwargs).image)
+    cube_bytes = len(xs) * len(ys) * frame0.nbytes
+    if cube_bytes > max_bytes:
+        raise ValueError(
+            f"this scan would store {cube_bytes / 1e9:.2f} GB "
+            f"({len(xs)}x{len(ys)} patterns of {frame0.shape} {frame0.dtype}); "
+            f"the limit is {max_bytes / 1e9:.2f} GB. Bin or crop the camera, or scan "
+            "fewer points."
         )
+    _check_saturation(frame0, max_saturated_fraction, 0)
+    disc = measure_disc(frame0)
+
+    metadata = acquisition_metadata(microscope, sample_id=sample_id, note=note,
+                                    sample_source=sample_source, elements=elements,
+                                    parameters=parameters)
+    dtype = str(frame0.dtype) if frame0.dtype.kind in "ui" else "float32"
+    writer = DatacubeWriter.create(run_files.sink, 0, metadata, scan_axes_m=(xs, ys),
+                                   frame_shape=frame0.shape, dtype=dtype, survey=survey)
+    n_rows, n_cols = len(xs), len(ys)
+    scan = _Scan(
+        writer=writer, xs=xs, ys=ys, reference=np.asarray(survey.image, dtype=np.float32),
+        pixel_size_m=float(survey.pixel_size_m), rot90_k=int(getattr(survey, "rot90_k", 0)),
+        bf_disc=(float(disc.x), float(disc.y), float(disc.diameter_px)),
+        positions=np.full((n_rows, n_cols, 2), np.nan), seconds=np.full((n_rows, n_cols), np.nan),
+        vbf=np.zeros((n_rows, n_cols)), vdf=np.zeros((n_rows, n_cols)), drift_log=[],
+    )
+    scan.store(r0, c0, frame0, (float(xs[r0]), float(ys[c0])), time.monotonic() - t0,
+               scan.bf_mask(frame0.shape))
+    run.step_done()
+    return scan, list(enumerate(points))[1:]
+
+
+def _stored_run_id(store: str | Path) -> str:
+    import zarr
+
+    root = zarr.open_group(str(store), mode="r")
+    run_id = root.attrs.get("run_id")
+    if not run_id:
+        raise ResumeError(f"{store} carries no run id; it is not a nimbus working store")
+    return str(run_id)
+
+
+def _reopen(sink, xs, ys, points, survey, drift_min_confidence, allow_unregistered
+            ) -> tuple[_Scan, list[tuple[int, tuple[int, int]]]]:
+    """An interrupted scan: the same grid, re-registered to the original survey."""
+    try:
+        writer = DatacubeWriter.reopen(sink, 0)
+    except KeyError as exc:
+        raise ResumeError("the store holds no 4D-STEM datacube to resume") from exc
+    stored_xs, stored_ys = writer.read_axis("axis_m"), writer.read_axis("axis_k")
+    if (stored_xs.shape != xs.shape or stored_ys.shape != ys.shape
+            # Picometres, not np.allclose's default atol of 1e-8 -- that is
+            # 10 nm here, and passed a 9 nm grid as the 10 nm one.
+            or not np.allclose(stored_xs, xs, rtol=0, atol=1e-12)
+            or not np.allclose(stored_ys, ys, rtol=0, atol=1e-12)):
+        raise ResumeError(
+            "the requested grid differs from the interrupted scan's; resume with the "
+            "same scan_shape, step_m and centre_m"
+        )
+    done = writer.done_mask()
+    if done.all():
+        raise ResumeError("every point of this scan is already done; nothing to resume")
+
+    meta = writer.read_metadata
+    reference = meta("reference_survey")
+    if reference is None:
+        raise ResumeError("the interrupted scan stored no reference survey to register against")
+    pixel = float(meta("reference_survey_pixel_size_m"))
+    rot = int(meta("reference_survey_rot90_k") or 0)
+
+    # Between the crash and now the specimen moved: register before any pattern.
+    drift = measure_drift(reference, survey.image)
+    registered = drift.confidence >= drift_min_confidence
+    if not registered and not allow_unregistered:
+        raise ResumeError(
+            f"cannot register the new survey to the interrupted scan's (confidence "
+            f"{drift.confidence:.2f} < {drift_min_confidence}): the remaining points would "
+            "land somewhere unrecorded. Check the field, or pass "
+            "allow_unregistered_resume=True to continue without a correction."
+        )
+    correction = _drift_m(drift, pixel, reference.shape, rot) if registered else (0.0, 0.0)
+
+    log_rows = meta("drift_log")
+    drift_log = [tuple(row) for row in np.asarray(log_rows).tolist()] if log_rows is not None \
+        and np.size(log_rows) else []
+    resume_index = next(i for i, p in enumerate(points) if not done[p])
+    drift_log.append((resume_index, drift.d_row, drift.d_col, drift.confidence, registered))
+
+    scan = _Scan(
+        writer=writer, xs=xs, ys=ys, reference=np.asarray(reference, dtype=np.float32),
+        pixel_size_m=pixel, rot90_k=rot,
+        bf_disc=tuple(float(v) for v in meta("bright_field_disc_px")),
+        positions=np.asarray(meta("positions_m"), dtype=float),
+        seconds=np.asarray(meta("seconds_per_point"), dtype=float),
+        vbf=np.asarray(meta("virtual_bright_field"), dtype=float),
+        vdf=np.asarray(meta("virtual_dark_field"), dtype=float),
+        drift_log=drift_log, correction=correction,
+    )
+    sink.record_discontinuity({
+        "resumed": True,
+        "resumed_at_point": int(resume_index),
+        "points_done_before": int(done.sum()),
+        "registered_to_original_survey": bool(registered),
+        "registration_confidence": float(drift.confidence),
+        "registration_shift_px": [float(drift.d_row), float(drift.d_col)],
+        "note": ("This scan was interrupted and resumed. Patterns before and after the "
+                 "seam were taken in separate sessions; positions after it carry the "
+                 "registration shift shown here."),
+    })
+    todo = [(i, p) for i, p in enumerate(points) if not done[p]]
+    return scan, todo

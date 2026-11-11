@@ -579,7 +579,9 @@ def test_an_archive_over_the_upload_limit_is_referenced_not_uploaded(tmp_path, m
     monkeypatch.delenv(HOST_ENV_VAR, raising=False)
     directory = _deposit_fixture(tmp_path)
     size = (directory / storage.ARCHIVE_NAME).stat().st_size
-    monkeypatch.setattr(storage, "MAX_CATALOG_UPLOAD_BYTES", size - 1)
+    from nimbus.catalog import config as catalog_config
+
+    monkeypatch.setattr(catalog_config, "DEFAULT_UPLOAD_MAX_BYTES", size)
     (directory / f"{storage.PREVIEW_STEM}.png").write_bytes(b"png")
 
     catalog = MemoryCatalog()
@@ -597,15 +599,17 @@ def test_an_archive_over_the_upload_limit_is_referenced_not_uploaded(tmp_path, m
     assert any(a["path"].endswith(".png") and not a["external"] for a in catalog.attachments)
 
 
-def test_an_archive_at_the_limit_is_uploaded_as_before(tmp_path, monkeypatch):
+def test_an_archive_below_the_limit_is_uploaded_as_before(tmp_path, monkeypatch):
+    """At or above the limit is external (CatalogConfig.is_external); below uploads."""
     from nimbus.catalog import MemoryCatalog
+    from nimbus.catalog import config as catalog_config
     from nimbus.catalog.config import HOST_ENV_VAR
     from nimbus.runs import storage
 
     monkeypatch.delenv(HOST_ENV_VAR, raising=False)
     directory = _deposit_fixture(tmp_path)
     size = (directory / storage.ARCHIVE_NAME).stat().st_size
-    monkeypatch.setattr(storage, "MAX_CATALOG_UPLOAD_BYTES", size)
+    monkeypatch.setattr(catalog_config, "DEFAULT_UPLOAD_MAX_BYTES", size + 1)
 
     catalog = MemoryCatalog()
     outcome = storage.deposit_run(directory, sample_id="fkf-test-20260808-01",
@@ -616,6 +620,8 @@ def test_an_archive_at_the_limit_is_uploaded_as_before(tmp_path, monkeypatch):
 
 
 def test_the_upload_limit_is_250_mb():
-    from nimbus.runs.storage import MAX_CATALOG_UPLOAD_BYTES
+    from nimbus.catalog.config import DEFAULT_UPLOAD_MAX_BYTES, CatalogConfig
 
-    assert MAX_CATALOG_UPLOAD_BYTES == 250_000_000
+    assert DEFAULT_UPLOAD_MAX_BYTES == 250_000_000
+    assert CatalogConfig(host="h").is_external(250_000_000)
+    assert not CatalogConfig(host="h").is_external(249_999_999)

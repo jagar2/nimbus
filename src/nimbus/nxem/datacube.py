@@ -122,8 +122,26 @@ class DatacubeWriter:
         return np.asarray(self._done[...], dtype=bool)
 
     def add_metadata(self, **fields: Any) -> None:
-        """Per-run arrays and values (positions, drift, timing) into ``acquisition``."""
+        """Per-run arrays and values (positions, drift, timing) into ``acquisition``.
+
+        Rewritten in place: a resumed scan saves the same names again.
+        """
+        target = self._event[CUBE_GROUP].require_group("acquisition")
+        for name in fields:
+            if name in target:
+                del target[name]
+            target.attrs.pop(f"_field_{name}", None)
         group = Group(nx_class="NXcollection")
         coll = collection(**fields)
         group.children.update(coll.children)
-        _write_group(self._event[CUBE_GROUP].require_group("acquisition"), group)
+        _write_group(target, group)
+
+    def read_metadata(self, name: str) -> Any:
+        """A value stored by ``add_metadata``, or None (for a resumed scan)."""
+        target = self._event[CUBE_GROUP]["acquisition"]
+        if name in target:
+            return np.asarray(target[name][...])
+        return target.attrs.get(f"_field_{name}")
+
+    def read_axis(self, name: str) -> np.ndarray:
+        return np.asarray(self._event[CUBE_GROUP]["image_4d"][name][...])

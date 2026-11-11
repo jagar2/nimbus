@@ -270,3 +270,101 @@ def test_only_the_zarr_store_can_hold_a_cube():
 
     with pytest.raises(TypeError, match="Zarr working store"):
         DatacubeWriter.create(MemorySink(), 0, {}, scan_axes_m=([0.0], [0.0]), frame_shape=(4, 4))
+
+
+# --- resume ---------------------------------------------------------------------------
+
+
+def _interrupted(tmp_path, stop_at=40):
+    """A 16x16 scan stopped by a saturating pattern at point ``stop_at``."""
+    scope = _scope()
+    original = scope.acquire_ed
+    count = {"n": 0}
+
+    def flaky(**kwargs):
+        count["n"] += 1
+        if count["n"] == stop_at:
+            scope.specimen.flux_per_s = 4e9
+        return original(**kwargs)
+
+    scope.acquire_ed = flaky
+    with pytest.raises(CameraProtectionStop):
+        _run(scope, tmp_path)
+    scope.acquire_ed = original
+    scope.specimen.flux_per_s = 2e5          # the operator lowered the current
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    return scope, store
+
+
+def test_a_resumed_scan_finishes_the_remaining_points_in_the_same_run(tmp_path):
+    import json
+
+    scope, store = _interrupted(tmp_path)
+    runs_before = list(tmp_path.rglob("run.json"))
+    result = _run(scope, tmp_path, resume_from=store)
+    assert result.resumed
+    assert result.done.all()
+    assert result.points_taken == 16 * 16 - 39
+    # Same run directory, same run id; now complete.
+    assert list(tmp_path.rglob("run.json")) == runs_before
+    manifest = json.loads(runs_before[0].read_text())
+    assert manifest["complete"] is True
+
+
+def test_the_resume_registers_to_the_original_survey_and_records_the_seam(tmp_path):
+    import zarr
+
+    scope, store = _interrupted(tmp_path)
+    scope.specimen.drift_m = (5e-9, -4e-9)    # the specimen moved while it was down
+    result = _run(scope, tmp_path, resume_from=store)
+    registration = [row for row in result.drift_log if row[0] == 39][0]
+    assert bool(registration[4])
+    assert (registration[1], registration[2]) == pytest.approx((-5.0, 4.0), abs=0.6)
+    # Points after the seam were shifted to follow the specimen.
+    xs, ys = scan_grid_m((16, 16), 10e-9)
+    r, c = scan_order((16, 16))[100]
+    assert result.positions_m[r, c][0] == pytest.approx(xs[r] - 5e-9, abs=0.6e-9)
+    root = zarr.open_group(str(store), mode="r")
+    seam = dict(root["entry/nimbus_discontinuity"].attrs)
+    assert seam["resumed"] is True and seam["resumed_at_point"] == 39
+    assert seam["registered_to_original_survey"] is True
+
+
+def test_a_resume_that_cannot_register_is_refused_before_any_pattern(tmp_path):
+    scope, store = _interrupted(tmp_path)
+    scope.specimen = SpecimenPhantom(seed=99)  # a different field altogether
+    calls_before = sum(1 for c in scope.calls if c[0] == "acquire_ed")
+    from nimbus.experiments.pointwise_4dstem.pointwise_4dstem import ResumeError
+
+    with pytest.raises(ResumeError, match="cannot register"):
+        _run(scope, tmp_path, resume_from=store)
+    assert sum(1 for c in scope.calls if c[0] == "acquire_ed") == calls_before
+
+
+def test_the_override_resumes_unregistered_and_says_so(tmp_path):
+    import zarr
+
+    scope, store = _interrupted(tmp_path)
+    scope.specimen = SpecimenPhantom(seed=99)
+    result = _run(scope, tmp_path, resume_from=store, allow_unregistered_resume=True)
+    assert result.done.all()
+    seam = dict(zarr.open_group(str(store), mode="r")["entry/nimbus_discontinuity"].attrs)
+    assert seam["registered_to_original_survey"] is False
+
+
+def test_a_resume_with_a_different_grid_is_refused(tmp_path):
+    from nimbus.experiments.pointwise_4dstem.pointwise_4dstem import ResumeError
+
+    scope, store = _interrupted(tmp_path)
+    with pytest.raises(ResumeError, match="grid differs"):
+        _run(scope, tmp_path, resume_from=store, step_m=9e-9)
+
+
+def test_a_finished_scan_has_nothing_to_resume(tmp_path):
+    from nimbus.experiments.pointwise_4dstem.pointwise_4dstem import ResumeError
+
+    scope = _scope()
+    _run(scope, tmp_path)
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    with pytest.raises(ResumeError, match="already done"):
+        _run(scope, tmp_path, resume_from=store)

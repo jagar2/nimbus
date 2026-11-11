@@ -43,8 +43,43 @@
   `NXcollection`, and `operation_mode`. `current` is deliberately left empty:
   the count is not a calibrated current.
 
+- **The nanobeam alignment, end to end on a simulated column** (not yet run on
+  a microscope): `workflows.observers` (screen camera, HAADF sharpness, the
+  operator; one `Observation` type with a confidence), `alignment_controllers`
+  (centring, tilt via an OLf rock, CL3 focus, stigmation, aperture check),
+  `nanobeam_procedure` (SOP 6.2–6.6 as data, run by `AlignmentEngine`, with an
+  operator-only mode when no camera is configured) and `decision_records` (one
+  JSON-lines record per decision). `OpticsSession.keep()` leaves a completed
+  alignment on the column; an abort still restores.
+- **The screen camera** as the alignment's eyes: `acquire_beam_image`, opened by
+  name from `--beam-camera` / `--beam-camera-package` on the JEOL server (expected
+  `'Screen Camera'` in `PyJEM.detector`). The `beam_camera` capability is False
+  until one is declared; the screen position is recorded before and after each
+  frame, because selecting this camera in TEM Center lowers the screen.
+- **Point-by-point 4D-STEM** (`experiments.pointwise_4dstem`): one survey, then
+  `park_beam` (no raster per point) and a bottom-camera pattern per point into an
+  `image_4d` datacube written pattern by pattern (`nxem.datacube`), with a size
+  check before the scan, a saturation stop that keeps the data, drift
+  re-surveys (`processing.drift`) and `resume_from`, which re-registers to the
+  original survey first. `workflows.nanobeam_capture.align_and_scan` joins the
+  alignment and the scan.
+- **The large tier** (`runs.large_tier`, extra `largetier`): archives at or above
+  the catalog threshold go to S3/MinIO as a multipart upload, hashed while
+  read, length-checked and aborted on failure; the record carries the URI,
+  size and SHA-256. Never yet run against a real MinIO.
+- Simulators for the mock: `microscopes.probe_sim` (the probe as the optics move
+  it) and `microscopes.specimen_sim` (a phantom specimen).
+
 ### Changed
 
+- **Archives of 250 MB and more are no longer uploaded into the catalog.**
+  `CatalogConfig.upload_max_bytes` now defaults to 250 MB (was unset, so
+  everything was uploaded). Such an archive goes to the large tier when one is
+  configured, and is otherwise referenced by local path, size and SHA-256 with
+  a warning. The record and the preview are deposited either way.
+- **OLf may be rocked** through FLC, within `OLF_ROCK_WINDOW` (0x300) of its value
+  at the start of an `OpticsSession`, for the tilt check; it is never used to
+  focus, and the direct `SetOLf`/`SetOLc` stay excluded.
 - `SAFETY.md` documents the condenser setters; `EXCLUDED_CALLS` now also
   covers `Def3.SetScan1/2`, `Def3.SetStemIS`, `Lens3.SetOLc/SetOLf` and the
   bulk calls `SetFLCSwAllLens`, `SetStdFocus` and `SetNtrl`.

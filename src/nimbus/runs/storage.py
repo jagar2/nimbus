@@ -358,14 +358,39 @@ def _finish_run(
         )
 
 
-#: Largest archive uploaded into the catalog itself, in bytes (250 MB,
-#: decimal; user decision 2026-11-11). Above it -- a 4D-STEM datacube, a large
-#: spectrum image -- the archive is recorded as an EXTERNAL payload (path, size,
-#: SHA-256) instead of uploaded: the settled large-tier design puts big
-#: ``.nxs`` files in MinIO with the record pointing at them, and pushing
-#: gigabytes into Kadi would contradict it. The MinIO uploader is not built
-#: yet, so for now the reference is the local path, and the warning says so.
-MAX_CATALOG_UPLOAD_BYTES = 250_000_000
+def _deposit_large(backend: Any, identifier: str, archive_path: Path, size: int, *,
+                   sample_id: str, run_id: str, large_tier: Any, limit_bytes: int) -> str:
+    """An archive over the upload limit: to the large tier, else referenced locally.
+
+    Returns the note that goes into the deposit result.
+    """
+    from .large_tier import LargeTier, object_key
+
+    limit = f"{limit_bytes / 1e6:.0f} MB"
+    failure = None
+    try:
+        tier = large_tier if large_tier is not None else LargeTier.from_env()
+    except ImportError as exc:
+        tier, failure = None, str(exc)
+    if tier is not None:
+        try:
+            uploaded = tier.upload(archive_path, object_key(sample_id, run_id, archive_path.name))
+            backend.attach(identifier, uploaded.uri, external=True,
+                           size_bytes=uploaded.size_bytes, sha256=uploaded.sha256)
+            return (f"archive is {size / 1e6:.0f} MB, over the {limit} catalog upload "
+                    f"limit; uploaded to the large tier as {uploaded.uri} "
+                    f"({uploaded.parts} parts) and referenced with its size and SHA-256.")
+        except Exception as exc:  # noqa: BLE001 - a failed upload must not cost the run
+            failure = f"{type(exc).__name__}: {exc}"
+    # Referenced, not uploaded: path, size and checksum go into the record, so
+    # it still says what the data is and lets a copy be verified later.
+    backend.attach(identifier, str(archive_path.resolve()), external=True)
+    note = (f"archive is {size / 1e6:.0f} MB, over the {limit} catalog upload limit; "
+            "recorded as an external reference (local path, size, SHA-256), not uploaded. ")
+    note += (f"The large-tier upload failed ({failure}); retry with `nimbus deposit`."
+             if failure else "No large tier (MinIO) is configured.")
+    warnings.warn(f"deposited {identifier!r}, but {note}", RuntimeWarning, stacklevel=3)
+    return note
 
 
 def deposit_run(
@@ -374,8 +399,14 @@ def deposit_run(
     sample_id: str,
     run_id: str,
     backend: Any = None,
+    large_tier: Any = None,
 ) -> dict[str, Any] | None:
     """Deposit a finished run into the catalog. ``None`` when none is configured.
+
+    ``large_tier`` (``runs.large_tier.LargeTier``) is where an archive at or
+    above the catalog's ``upload_max_bytes`` goes (``CatalogConfig.is_external``;
+    250 MB by default); read from the environment when not given. Without one, or if its upload fails, the record references the
+    local file instead, with a warning.
 
     **Off unless configured, and that is not a flag.** A lab with no catalog
     runs acquisitions, gets archives, and is never asked about something it
@@ -393,6 +424,9 @@ def deposit_run(
     what makes that retry possible at all: the same function serves the run's
     own teardown and a deposit weeks afterwards.
     """
+    from ..catalog import config as catalog_config
+
+    config = None
     if backend is None:
         from ..catalog import CatalogConfig, KadiCatalog
 
@@ -400,6 +434,11 @@ def deposit_run(
         if config is None:
             return None
         backend = KadiCatalog(config)
+    # One threshold, the catalog's own: a backend passed in directly (tests,
+    # ``nimbus deposit`` with a built backend) uses the configured default.
+    if config is None:
+        config = catalog_config.CatalogConfig(
+            host="", upload_max_bytes=catalog_config.DEFAULT_UPLOAD_MAX_BYTES)
 
     from ..catalog import record_from_tree
     from ..nxem.package import read_store
@@ -415,19 +454,11 @@ def deposit_run(
         external_note = None
         if archive_path.exists():
             size = archive_path.stat().st_size
-            if size > MAX_CATALOG_UPLOAD_BYTES:
-                # Referenced, not uploaded: path, size and checksum go into
-                # the record, so it still says what the data is and lets a
-                # copy be verified later.
-                backend.attach(identifier, str(archive_path.resolve()), external=True)
-                external_note = (
-                    f"archive is {size / 1e6:.0f} MB, over the "
-                    f"{MAX_CATALOG_UPLOAD_BYTES / 1e6:.0f} MB catalog upload limit; "
-                    "recorded as an external reference (local path, size, SHA-256), "
-                    "not uploaded. The large-tier (MinIO) uploader is not built yet."
-                )
-                warnings.warn(f"deposited {identifier!r}, but {external_note}",
-                              RuntimeWarning, stacklevel=2)
+            if config.is_external(size):
+                external_note = _deposit_large(backend, identifier, archive_path, size,
+                                               sample_id=sample_id, run_id=run_id,
+                                               large_tier=large_tier,
+                                               limit_bytes=int(config.upload_max_bytes))
             else:
                 backend.attach(identifier, str(archive_path))
 

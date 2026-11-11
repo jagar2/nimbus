@@ -84,6 +84,10 @@ companion = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
 # microscope PC writes archives and never deposits, and may not be a
 # machine you can pip-install onto freely.
 catalog = ["kadi-apy>=0.51"]
+# The large tier: archives over the catalog upload limit (250 MB) go to an
+# S3-compatible store (MinIO), always as a multipart upload. Optional: only the
+# machine that deposits needs it, never the one attached to the instrument.
+largetier = ["boto3>=1.28"]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
 # NeXus/NXem writing and validation.
