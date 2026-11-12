@@ -199,6 +199,12 @@ def test_invalid_credential_errors_do_not_disclose_tokens(tmp_path):
     [{"name": "reader", "token": "x" * 40, "permissions": ["acquire"]}],
     [{"name": "reader", "token": "x" * 40, "permissions": ["read"], "hardware": True}],
     [{"name": "operator", "token": "x" * 40, "permissions": ["read"]}],
+    [{"name": "reader", "token": "x" * 40, "permissions": ["read"],
+      "model": {"weights_sha256": "not-a-hash"}}],
+    [{"name": "reader", "token": "x" * 40, "permissions": ["read"],
+      "model": {"endpoint": "https://user:pw@example.org/v1"}}],
+    [{"name": "reader", "token": "x" * 40, "permissions": ["read"],
+      "model": {"model_id": "m", "verified": True}}],
     [{"name": "one", "token": "x" * 40, "permissions": ["read"]},
      {"name": "two", "token": "x" * 40, "permissions": ["read"]}],
 ])
@@ -208,3 +214,17 @@ def test_invalid_credentials_fail_before_server_start(tmp_path, agents):
     path.chmod(0o600)
     with pytest.raises(ValueError):
         load_credentials(path)
+
+
+def test_a_declared_model_reaches_the_principal(tmp_path):
+    path = tmp_path / "credentials.json"
+    path.write_text(json.dumps({"agents": [
+        {"name": "local", "token": secrets.token_urlsafe(32), "permissions": ["read", "acquire"],
+         "model": {"model_id": "local-model-7b", "endpoint": "http://127.0.0.1:8080/v1",
+                   "weights_sha256": "ab" * 32}},
+    ]}))
+    path.chmod(0o600)
+    (credential,) = load_credentials(path)
+    model = credential.principal().model
+    assert model.public() == {"model_id": "local-model-7b", "endpoint": "http://127.0.0.1:8080/v1",
+                              "weights_sha256": "ab" * 32}

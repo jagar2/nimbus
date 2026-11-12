@@ -15,7 +15,10 @@ from typing import Callable, Literal, NoReturn
 from uuid import uuid4
 
 
+from .. import __version__ as NIMBUS_VERSION
 from ..experiments.single_frame import run_single_frame
+from ..metadata.operator import current_operator
+from .decision import content_hash, llm_decision_record, utc_now
 from ..metadata.conventions import canonical_sample_id
 from ..microscopes.mock import MockMicroscope
 
@@ -34,9 +37,24 @@ class AgentError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ModelDeclaration:
+    """Which model the operator says is behind a principal. Declared, not verified:
+    an MCP server cannot see who is calling it. Recorded in every decision."""
+
+    model_id: str | None = None
+    endpoint: str | None = None
+    weights_sha256: str | None = None
+    prompt_version: str | None = None
+
+    def public(self) -> dict[str, str]:
+        return {k: v for k, v in vars(self).items() if v}
+
+
+@dataclass(frozen=True)
 class Principal:
     name: str
     permissions: frozenset[Permission]
+    model: ModelDeclaration | None = None
 
     def __post_init__(self) -> None:
         if (not self.name or len(self.name) > 64 or not self.name.isascii()
@@ -81,6 +99,13 @@ class _Action:
     status: Status = "pending"
     artifacts: tuple[str, ...] = ()
     error: str | None = None
+    # The decision record's inputs, captured when the request is made.
+    requested_at: str = ""
+    tool: str = "acquire_single_frame"
+    options: tuple[str, ...] = ()
+    state_seen: dict[str, object] | None = None
+    approved_at: str = ""
+    approved_by: str | None = None
 
     def public(self) -> dict[str, object]:
         return {
@@ -112,6 +137,27 @@ class SimulatorCoordinator:
     MAX_SCAN_SECONDS = 5.0
     WORKFLOWS = {"single_frame": 1, "preview_pair": 2}
 
+    @classmethod
+    def registry(cls) -> dict[str, object]:
+        """Everything that bounds what a request can do. Its hash is the
+        registry version in each decision record, so a changed limit or
+        workflow is visible in the archive without reading the code."""
+        return {
+            "workflows": dict(cls.WORKFLOWS),
+            "parameters": {"size": [64, 128, 256], "dwell_s": [1e-7, 1e-5]},
+            "limits": {"max_frames": cls.MAX_FRAMES,
+                       "max_scan_seconds": cls.MAX_SCAN_SECONDS,
+                       "approval_ttl_s": cls.APPROVAL_TTL_S},
+        }
+
+    def _options(self, principal: Principal) -> tuple[str, ...]:
+        options = []
+        if "acquire" in principal.permissions:
+            options.append("acquire_single_frame")
+        if "workflow" in principal.permissions:
+            options += [f"request_workflow:{name}" for name in self.WORKFLOWS]
+        return tuple(options)
+
     def __init__(
         self,
         directory: Path,
@@ -135,6 +181,10 @@ class SimulatorCoordinator:
         self._scan_seconds_used = 0.0
         self._faulted = False
         self._closed = False
+        self.registry_version = content_hash(self.registry())
+        # The last state each principal read: what the agent had in front of it
+        # when it asked. Captured into the request, not re-read at approval.
+        self._last_state: dict[str, dict[str, object]] = {}
         self._capabilities = {"haadf": True, "beam_blank": True}
         self._scope = self._executor.submit(MockMicroscope).result()
         self._executor.submit(self._scope.set_beam_blanked, True).result()
@@ -189,6 +239,7 @@ class SimulatorCoordinator:
             self._authorize(principal, "read")
             state = self._executor.submit(self._state).result()
             self._record("state_read", principal.name)
+            self._last_state[principal.name] = dict(state)
             return state
 
     def list_workflows(self, principal: Principal) -> list[dict[str, object]]:
@@ -220,6 +271,10 @@ class SimulatorCoordinator:
                 uuid4().hex, principal, parameters, workflow,
                 self.WORKFLOWS[workflow], self._epoch,
                 self._clock() + self.APPROVAL_TTL_S,
+                requested_at=utc_now(),
+                tool="request_workflow" if as_workflow else "acquire_single_frame",
+                options=self._options(principal),
+                state_seen=self._last_state.get(principal.name),
             )
             self._record("requested", principal.name, **action.public())
             self._actions[action.action_id] = action
@@ -280,7 +335,10 @@ class SimulatorCoordinator:
                 self._deny("operator", "not_pending", "action is expired, invalidated or already consumed")
             # Approval binds the entire immutable request; no replacement
             # parameters or caller-supplied approval token can be submitted.
-            self._record("approved", "operator", **action.public())
+            action.approved_at = utc_now()
+            action.approved_by = (current_operator() or {}).get("name")
+            self._record("approved", "operator", decision_id=action.action_id,
+                         approved_by=action.approved_by, **action.public())
             action.status = "running"
             try:
                 artifacts = self._executor.submit(self._execute, action).result()
@@ -320,7 +378,7 @@ class SimulatorCoordinator:
         artifacts: list[str] = []
         try:
             self._scope.set_beam_blanked(False)
-            for _index in range(action.frames):
+            for index in range(action.frames):
                 # The real experiment, not a bare array: snapshot, NXem working
                 # store, a packaged and validated acquisition.nxs, preview and
                 # manifest -- the same record a script would produce. Its
@@ -331,6 +389,7 @@ class SimulatorCoordinator:
                     self._scope, sample_id=parameters.sample_id,
                     dwell=parameters.dwell_s, shape=(parameters.size, parameters.size),
                     data_root=self.directory / "runs",
+                    decisions=[self._decision(action, index)],
                 )
                 if result.archive is None or not Path(result.archive).is_file():
                     raise RuntimeError("the run finished without an archive")
@@ -345,6 +404,26 @@ class SimulatorCoordinator:
                 logger.exception("Blanking failed; simulator coordinator is disabled")
                 raise
         return tuple(artifacts)
+
+    def _decision(self, action: _Action, index: int) -> dict[str, object]:
+        """The ``llm`` decision record for frame ``index`` of an approved action."""
+        principal = action.principal
+        return llm_decision_record(
+            decision_id=action.action_id,
+            requested_at=action.requested_at,
+            principal=principal.name,
+            model=principal.model.public() if principal.model else None,
+            nimbus_version=NIMBUS_VERSION,
+            registry_version=self.registry_version,
+            call={"tool": action.tool, "workflow": action.workflow,
+                  "arguments": action.parameters.public()},
+            options=list(action.options),
+            state_seen=action.state_seen,
+            approved_by=action.approved_by,
+            approved_at=action.approved_at,
+            frame_index=index,
+            frames=action.frames,
+        )
 
     def close(self) -> None:
         with self._lock:

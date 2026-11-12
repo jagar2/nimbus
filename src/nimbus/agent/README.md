@@ -88,7 +88,12 @@ token copied from documentation. Example structure (replace the placeholders):
     {
       "name": "planner",
       "token": "<unique randomly generated token of at least 32 characters>",
-      "permissions": ["read", "acquire", "workflow"]
+      "permissions": ["read", "acquire", "workflow"],
+      "model": {
+        "model_id": "<the provider's exact model id>",
+        "endpoint": "http://127.0.0.1:8080/v1",
+        "prompt_version": "<your label for the system prompt in use>"
+      }
     },
     {
       "name": "observer",
@@ -103,6 +108,12 @@ Agent names use ASCII letters, digits, `_` or `-`; `operator` is reserved.
 Tokens must be URL-safe strings of 32-256 characters. Malformed credential
 errors omit input values to keep tokens out of diagnostic logs.
 
+`model` is optional and is the operator's statement of which model holds the
+token: `model_id`, `endpoint`, `weights_sha256` (64 hex characters, for a
+local model) and `prompt_version`. An MCP server cannot see who is calling
+it, so these are archived as *declared, not verified*; anything left out is
+archived as unavailable, never guessed.
+
 ```bash
 chmod 600 /private/path/nimbus-agents.json
 nimbus agent-simulator --credentials /private/path/nimbus-agents.json \
@@ -114,7 +125,22 @@ there, under directory permissions `0700`: each approved frame is a real
 `run_single_frame` run on the simulated microscope, archived under
 `<session>/runs/` as a NeXus/NXem `acquisition.nxs` with its preview and
 manifest — the same record a script produces. A simulated run is never
-deposited into a catalogue configured on the machine. Run in a local interactive terminal;
+deposited into a catalogue configured on the machine.
+
+Each archive also says **why it exists**: a decision record under
+`entry/nimbus/decisions/decision_<action id>` (an `NXcollection`), written
+before the frame is acquired, so a failed run carries it too. It holds what
+the coordinator observed (the requesting tool and its validated arguments,
+the options that principal was offered, the state it last read, by hash and
+in full, the registry version, and who approved and when), the declared
+model, and an explicit `unavailable` with a reason for what the coordinator
+cannot see. The operator's chat message is one of those: it never reaches the
+coordinator. There is no rationale field. A workflow writes the same decision
+into each of its runs, with the frame index. Read records back with
+`nimbus.agent.decision.read_decisions(path)`. Set `NIMBUS_OPERATOR` (or
+`nimbus login`) before starting, or the approval is recorded without a name.
+
+Run in a local interactive terminal;
 unattended startup is refused. Exit the operator console with `quit` or EOF to
 stop the server. Do not pipe LLM output into the operator terminal.
 

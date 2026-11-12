@@ -18,6 +18,15 @@ reach `main` first.
   the simulated microscope and produces a NeXus/NXem `acquisition.nxs` with
   preview and manifest under the session directory; the agent receives the
   archive URIs, never image data.
+- **Every agent-requested archive records the decision that produced it**
+  (`nimbus.agent.decision`): `entry/nimbus/decisions/decision_<action id>`
+  holds the request and its validated arguments, the options offered, the
+  state the agent last read, the registry version and the operator's
+  approval — written before acquisition, so a failed run keeps it. Model
+  details come from an optional `model` block in the credential file and are
+  marked declared, not verified; what the coordinator cannot see (including
+  the operator's chat message) is recorded as unavailable with a reason.
+  `run_single_frame(decisions=...)` and `ZarrSink.record_decision` carry it.
 - **`nimbus agent-chat`** (`nimbus.agent_app`): connects a replaceable model
   provider to the simulator MCP server.
 - **A sandboxed deployment** (`deployment/openshell/`): the agent runs inside an

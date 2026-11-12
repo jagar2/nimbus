@@ -152,6 +152,28 @@ class ZarrSink:
         for key, value in record.items():
             group.attrs[key] = list(value) if isinstance(value, list) else value
 
+    def record_decision(self, record: dict[str, Any]) -> None:
+        """Write a decision record into ``entry/nimbus/decisions``.
+
+        For *why the run exists* -- an agent request and its approval. Written
+        when the run opens, before anything is acquired, so a run that fails
+        still says who asked for it. Format and meaning are in
+        ``nimbus.agent.decision``.
+        """
+        from ..agent.decision import DECISIONS_PATH, group_name, write_record
+
+        if self._root is None:
+            raise RuntimeError("record_decision() before open()")
+        if self.closed:
+            raise RuntimeError("record_decision() after close() — the run is finished")
+        self._root.require_group("entry/nimbus").attrs["NX_class"] = "NXcollection"
+        parent = self._root.require_group(DECISIONS_PATH)
+        parent.attrs["NX_class"] = "NXcollection"
+        name = group_name(str(record.get("decision_id", "")))
+        if name in parent:
+            raise ValueError(f"decision {record['decision_id']} is already recorded in this run")
+        write_record(parent.create_group(name), record)
+
     def append(self, step_index: int, payload: dict[str, Any]) -> None:
         if self.closed:
             raise RuntimeError("append() after close() — the run is finished")

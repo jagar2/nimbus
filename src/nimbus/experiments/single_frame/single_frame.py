@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
@@ -63,6 +63,7 @@ def run_single_frame(
     sink: Optional[Sink] = None,
     data_root: str | Path | None = None,
     run_id: Optional[str] = None,
+    decisions: Sequence[Mapping[str, Any]] = (),
 ) -> SingleFrameResult:
     """Acquire one HAADF frame and archive it as NXem.
 
@@ -80,6 +81,11 @@ def run_single_frame(
     ``DetectorMechanics``; on an instrument that cannot report or move its
     detector it is silently inapplicable rather than an error, because the
     acquisition may well still work.
+
+    ``decisions`` are records of why this run exists (an agent request and its
+    approval; see ``nimbus.agent.decision``). They are written into the
+    archive when the run opens, before the frame is acquired, so a failed run
+    still carries them. They need a sink that can store them.
     """
     # Before the instrument is touched: a malformed identifier found after an
     # acquisition is an acquisition wasted, and this one also has to be usable
@@ -88,6 +94,12 @@ def run_single_frame(
     # directory, the catalog identifier, the archive -- sees one identity.
     # `AuTeTorpedos` and `autetorpedos` would otherwise be two specimens.
     sample_id = canonical_sample_id(sample_id)
+    decisions = tuple(decisions)
+    if decisions and sink is not None and not hasattr(sink, "record_decision"):
+        raise TypeError(
+            "decision records were passed but this sink cannot store them; "
+            "an agent-requested run must not archive without its decision"
+        )
 
     rows, cols = int(shape[0]), int(shape[1])
     if rows != cols:
@@ -148,6 +160,8 @@ def run_single_frame(
             run_id=run_files.run_id,
             sample_id=sample_id,
         ):
+            for record in decisions:
+                run_files.sink.record_decision(dict(record))
             if controller == "mdp":
                 if not hasattr(microscope, "acquire_haadf_mdp"):
                     raise TypeError(

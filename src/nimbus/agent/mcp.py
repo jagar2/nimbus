@@ -22,9 +22,25 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ContentBlock, Tool
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
-from .control import AgentError, FrameParameters, Principal, SimulatorCoordinator
+from .control import AgentError, FrameParameters, ModelDeclaration, Principal, SimulatorCoordinator
 
 logger = logging.getLogger(__name__)
+
+
+class DeclaredModel(BaseModel):
+    """The operator's statement of which model holds this credential.
+
+    Recorded in every decision record as declared, not verified. All optional:
+    an undeclared field is archived as unavailable, never guessed.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    endpoint: str | None = Field(default=None, min_length=1, max_length=512,
+                                 pattern=r"^https?://[^\s@?#]+$")
+    weights_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    prompt_version: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class Credential(BaseModel):
@@ -35,9 +51,11 @@ class Credential(BaseModel):
     name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     token: str = Field(min_length=32, max_length=256, pattern=r"^[a-zA-Z0-9_-]+$", repr=False)
     permissions: list[Literal["read", "acquire", "workflow"]] = Field(min_length=1, max_length=3)
+    model: DeclaredModel | None = None
 
     def principal(self) -> Principal:
-        return Principal(self.name, frozenset(self.permissions))
+        declared = ModelDeclaration(**self.model.model_dump()) if self.model else None
+        return Principal(self.name, frozenset(self.permissions), declared)
 
 
 class Credentials(BaseModel):

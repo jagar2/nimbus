@@ -424,3 +424,19 @@ def test_a_stated_probe_current_never_loses_its_provenance(tmp_path):
     )
     # And it is nowhere near the emission current it replaced.
     assert dose["probe_current"] < 1e-9
+
+
+def test_decisions_need_a_sink_that_can_store_them():
+    from nimbus.experiments.single_frame import run_single_frame
+    from nimbus.microscopes.mock import MockMicroscope
+
+    class Plain:
+        def open(self, *a): ...
+        def append(self, *a): ...
+        def close(self): ...
+
+    scope = MockMicroscope()
+    with pytest.raises(TypeError, match="cannot store them"):
+        run_single_frame(scope, sample_id="fkf-au-20261008-01", sink=Plain(),
+                         decisions=[{"decision_id": "x"}])
+    assert not any(c[0] == "acquire_haadf" for c in scope.calls)

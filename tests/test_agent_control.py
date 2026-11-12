@@ -392,3 +392,109 @@ def test_close_invalidates_pending_and_is_idempotent(coordinator):
     coordinator.close()
     with pytest.raises(AgentError, match="closed"):
         coordinator.get_state(SCIENTIST)
+
+
+# --- the LLM decision record (step 1b) -------------------------------------------
+
+
+def test_every_archive_says_which_request_and_approval_produced_it(coordinator, monkeypatch):
+    from nimbus.agent.decision import DECISION_SCHEMA, content_hash, read_decisions
+
+    monkeypatch.setenv("NIMBUS_OPERATOR", "Test Operator")
+    seen = coordinator.get_state(SCIENTIST)
+    action_id = request(coordinator, size=64, dwell_s=2e-6)
+    coordinator.approve(action_id)
+    (archive,) = archives(coordinator)
+    (record,) = read_decisions(archive)
+
+    assert record["schema"] == DECISION_SCHEMA and record["decider_kind"] == "llm"
+    assert record["decision_id"] == action_id
+    assert record["decider"]["principal"] == "scientist"
+    assert record["output"] == {"tool": "acquire_single_frame", "workflow": "single_frame",
+                                "arguments": {"sample_id": SAMPLE, "size": 64, "dwell_s": 2e-6}}
+    assert record["options"] == ["acquire_single_frame", "request_workflow:single_frame",
+                                 "request_workflow:preview_pair"]
+    # What the agent had in front of it, by content -- not re-read at approval.
+    assert record["inputs"]["state_read_by_principal"]["sha256"] == content_hash(seen)
+    assert record["approval"]["by"] == "Test Operator"
+    assert record["approval"]["at"] >= record["decided_at"]
+    assert record["policy_version"]["registry"] == coordinator.registry_version
+    assert record["produced"] == {"action_id": action_id, "frame_index": 0, "frames": 1}
+
+
+def test_what_the_coordinator_cannot_see_is_recorded_as_unavailable(coordinator, monkeypatch):
+    from nimbus.agent.decision import read_decisions
+
+    monkeypatch.delenv("NIMBUS_OPERATOR", raising=False)
+    monkeypatch.setattr("nimbus.agent.control.current_operator", lambda: None)
+    coordinator.approve(request(coordinator, size=64))  # no get_state first
+    (record,) = read_decisions(archives(coordinator)[0])
+    assert record["inputs"]["operator_message"]["value"] == "unavailable"
+    assert record["inputs"]["state_read_by_principal"]["value"] == "unavailable"
+    assert record["approval"]["by"]["value"] == "unavailable"
+    for key in ("model_id", "endpoint", "weights_sha256", "prompt_version"):
+        assert record["decider"][key]["value"] == "unavailable"
+        assert record["decider"][key]["reason"]
+    assert "rationale" not in record
+
+
+def test_the_declared_model_is_recorded_as_declared(tmp_path):
+    from nimbus.agent.control import ModelDeclaration
+    from nimbus.agent.decision import read_decisions
+
+    model = ModelDeclaration(model_id="local-model-7b", endpoint="http://127.0.0.1:8080/v1",
+                             prompt_version="nimbus-chat-1")
+    agent = Principal("local", frozenset({"read", "acquire"}), model)
+    with SimulatorCoordinator(tmp_path / "s", (agent,)) as control:
+        control.approve(control.request(agent, FrameParameters(SAMPLE, size=64))["action_id"])
+        (record,) = read_decisions(archives(control)[0])
+    decider = record["decider"]
+    assert decider["source"] == "operator-declared, not verified"
+    assert decider["model_id"] == "local-model-7b" and decider["prompt_version"] == "nimbus-chat-1"
+    assert decider["weights_sha256"]["value"] == "unavailable"
+    # A principal without the workflow permission was offered only the frame.
+    assert record["options"] == ["acquire_single_frame"]
+
+
+def test_a_workflow_writes_the_same_decision_into_each_of_its_runs(coordinator):
+    from nimbus.agent.decision import read_decisions
+
+    action_id = coordinator.request(SCIENTIST, FrameParameters(SAMPLE, size=64),
+                                    workflow="preview_pair", as_workflow=True)["action_id"]
+    coordinator.approve(action_id)
+    records = [read_decisions(a)[0] for a in archives(coordinator)]
+    assert len(records) == 2
+    assert {r["decision_id"] for r in records} == {action_id}
+    assert sorted(r["produced"]["frame_index"] for r in records) == [0, 1]
+    assert all(r["output"]["tool"] == "request_workflow" for r in records)
+
+
+def test_a_failed_run_still_carries_its_decision(coordinator, monkeypatch):
+    from nimbus.agent.decision import read_decisions
+
+    def fail(**kwargs):
+        raise RuntimeError("simulated acquisition failure")
+
+    monkeypatch.setattr(coordinator._scope, "acquire_haadf", fail)
+    action_id = request(coordinator)
+    with pytest.raises(RuntimeError):
+        coordinator.approve(action_id)
+    (archive,) = archives(coordinator)
+    assert read_decisions(archive)[0]["decision_id"] == action_id
+
+
+def test_a_changed_limit_changes_the_registry_version(tmp_path):
+    class Wider(SimulatorCoordinator):
+        MAX_FRAMES = 40
+
+    with SimulatorCoordinator(tmp_path / "a", (SCIENTIST,)) as a, Wider(tmp_path / "b", (SCIENTIST,)) as b:
+        assert a.registry_version != b.registry_version
+        assert a.registry_version.startswith("sha256:")
+
+
+def test_the_audit_names_the_decision_at_approval(coordinator):
+    action_id = request(coordinator, size=64)
+    coordinator.approve(action_id)
+    rows = [json.loads(line) for line in (coordinator.directory / "audit.jsonl").read_text().splitlines()]
+    (approved,) = [r for r in rows if r["event"] == "approved"]
+    assert approved["decision_id"] == action_id
