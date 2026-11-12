@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.2.0 — Unreleased
+
+Follows 2.1.0 (the nanobeam alignment and 4D-STEM work), which is expected to
+reach `main` first.
+
+### Added
+
+- **An operator-approved agent interface, simulator only** (`nimbus.agent`,
+  `nimbus agent-simulator`): an MCP server through which a configured agent
+  may read state and *request* an acquisition. Nothing runs until the operator
+  approves that exact request at a local console; approvals expire, are
+  consumed once, and are bound to the request and an ownership epoch. Every
+  event goes to an fsync'd audit log. Session limits on frames and simulated
+  scan time are scan-time limits, not dose limits.
+- **Approved frames are real archived runs.** Each runs `run_single_frame` on
+  the simulated microscope and produces a NeXus/NXem `acquisition.nxs` with
+  preview and manifest under the session directory; the agent receives the
+  archive URIs, never image data.
+- **`nimbus agent-chat`** (`nimbus.agent_app`): connects a replaceable model
+  provider to the simulator MCP server.
+- **A sandboxed deployment** (`deployment/openshell/`): the agent runs inside an
+  OpenShell sandbox and reaches the coordinator only through a restricted TLS
+  bridge; the coordinator, console, credentials and archives stay outside.
+- Extras `mcp` and `agent-app`.
+
+### Fixed
+
+- **A simulated run is never deposited into a configured catalogue.** With
+  `NIMBUS_CATALOG_HOST` set, any run — a demo, a test, an agent session —
+  deposited at teardown, mock data included. A run whose instrument model is
+  `mock` is now skipped by the automatic deposit, with the reason recorded; an
+  explicitly passed catalogue backend still deposits.
+
 ## 2.0.0 — 2026-10-27
 
 The package was renamed from `fourdstem_eds` to `nimbus`, and the thing it

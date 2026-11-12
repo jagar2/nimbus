@@ -252,7 +252,7 @@ def test_real_tls_bridge_preserves_simulator_approval_boundary(tmp_path):
                                 })
                                 action_id = action.structuredContent["action_id"]
                                 assert action.structuredContent["status"] == "pending"
-                                assert not list(coordinator.directory.glob("*.npy"))
+                                assert not list(coordinator.directory.rglob("acquisition.nxs"))
                                 tools = await session.list_tools()
                                 assert "approve" not in {t.name for t in tools.tools}
                                 coordinator.approve(action_id)

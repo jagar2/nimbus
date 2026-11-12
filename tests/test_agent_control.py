@@ -5,7 +5,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 
-import numpy as np
 import pytest
 
 from nimbus.agent.control import AgentError, FrameParameters, Principal, SimulatorCoordinator
@@ -24,6 +23,20 @@ def coordinator(tmp_path):
 
 def request(control, principal=SCIENTIST, **kwargs):
     return control.request(principal, FrameParameters(SAMPLE, **kwargs))["action_id"]
+
+
+def archives(control):
+    """Every packaged archive the session wrote (one run per frame)."""
+    return sorted(control.directory.rglob("acquisition.nxs"))
+
+
+def complete_archives(control):
+    found = []
+    for archive in archives(control):
+        manifest = json.loads((archive.parent / "run.json").read_text())
+        if manifest.get("complete"):
+            found.append(archive)
+    return found
 
 
 @pytest.mark.parametrize("size", [True, 63, 512, 128.0, "128"])
@@ -77,7 +90,7 @@ def test_request_does_not_execute_without_operator(coordinator):
     action_id = request(coordinator)
     assert coordinator.get_action(SCIENTIST, action_id)["status"] == "pending"
     assert not any(name == "acquire_haadf" for name, _ in coordinator._scope.calls)
-    assert not list(coordinator.directory.glob("*.npy"))
+    assert not complete_archives(coordinator)
 
 
 def test_approval_consumed_once_and_artifact_bounded(coordinator):
@@ -86,13 +99,20 @@ def test_approval_consumed_once_and_artifact_bounded(coordinator):
     assert result["status"] == "completed"
     assert result["parameters"] == {"sample_id": SAMPLE, "size": 64, "dwell_s": 1e-6}
     assert len(result["artifacts"]) == 1
-    image = np.load(coordinator.directory / f"{action_id}-0.npy", allow_pickle=False)
-    assert image.shape == (64, 64)
+    # The artifact is an archived NXem run, not a bare array.
+    (archive,) = archives(coordinator)
+    assert result["artifacts"] == [archive.as_uri()]
+    import h5py
+
+    with h5py.File(archive) as f:
+        assert f["/entry/definition"][()] == b"NXem"
+        assert f["/entry/measurement/event_00000/image/image_2d/real"].shape == (64, 64)
+    assert json.loads((archive.parent / "run.json").read_text())["complete"] is True
     assert coordinator.get_state(SCIENTIST)["beam_blanked"] is True
     with pytest.raises(AgentError, match="not_pending"):
         coordinator.approve(action_id)
     assert sum(name == "acquire_haadf" for name, _ in coordinator._scope.calls) == 1
-    assert not list(coordinator.directory.glob("*.partial"))
+    assert len(archives(coordinator)) == 1
 
 
 def test_agent_cannot_read_or_cancel_another_agents_action(coordinator):
@@ -149,7 +169,7 @@ def test_unknown_or_missing_capability_fails_closed(coordinator, capability):
     with pytest.raises(AgentError, match="capability_unavailable"):
         coordinator.approve(action_id)
     assert coordinator.get_action(SCIENTIST, action_id)["status"] == "failed"
-    assert not list(coordinator.directory.glob("*.npy"))
+    assert not complete_archives(coordinator)
 
 
 def test_prepared_state_checked_at_execution_not_only_submission(coordinator):
@@ -194,11 +214,11 @@ def test_actual_twentieth_frame_allowed_and_twenty_first_refused(coordinator):
     for index in range(20):
         principal = SCIENTIST if index % 2 == 0 else SECOND
         coordinator.approve(request(coordinator, principal, size=64))
-    assert len(list(coordinator.directory.glob("*.npy"))) == 20
+    assert len(complete_archives(coordinator)) == 20
     with pytest.raises(AgentError, match="exposure_limit"):
         coordinator.approve(request(coordinator, SECOND, size=64))
     assert coordinator.get_state(SCIENTIST)["frames_remaining"] == 0
-    assert len(list(coordinator.directory.glob("*.npy"))) == 20
+    assert len(complete_archives(coordinator)) == 20
 
 
 def test_actual_scan_time_never_crosses_five_seconds(coordinator):
@@ -210,7 +230,41 @@ def test_actual_scan_time_never_crosses_five_seconds(coordinator):
     with pytest.raises(AgentError, match="exposure_limit"):
         coordinator.approve(request(coordinator, SECOND, size=256, dwell_s=1e-5))
     assert coordinator._scan_seconds_used <= 5.0
-    assert len(list(coordinator.directory.glob("*.npy"))) == 7
+    assert len(complete_archives(coordinator)) == 7
+
+
+def test_a_failed_acquisition_leaves_an_archive_marked_incomplete(coordinator, monkeypatch):
+    """The package's rule: an interrupted run is archived and says so."""
+    def fail(**kwargs):
+        raise RuntimeError("simulated acquisition failure")
+
+    monkeypatch.setattr(coordinator._scope, "acquire_haadf", fail)
+    with pytest.raises(RuntimeError):
+        coordinator.approve(request(coordinator))
+    assert archives(coordinator) and not complete_archives(coordinator)
+
+
+def test_a_simulated_run_is_never_deposited_into_a_configured_catalog(coordinator, monkeypatch):
+    monkeypatch.setenv("NIMBUS_CATALOG_HOST", "https://kadi.invalid")
+    monkeypatch.setenv("NIMBUS_CATALOG_PAT", "not-a-real-token")
+    coordinator.approve(request(coordinator, size=64))
+    (archive,) = archives(coordinator)
+    manifest = json.loads((archive.parent / "run.json").read_text())
+    assert manifest["deposit"]["identifier"] is None
+    assert "simulated run" in manifest["deposit"]["skipped"]
+
+
+def test_the_archive_validates_against_nxem(coordinator):
+    pytest.importorskip("pynxtools", reason="validation needs the nxem extra")
+    from nimbus.nxem import validate, validation_findings
+
+    coordinator.approve(request(coordinator, size=64))
+    (archive,) = archives(coordinator)
+    _valid, report = validate(archive)
+    unexplained = [f for f in validation_findings(report)
+                   if "AXISNAME_indices" not in f and "is NOT valid" not in f
+                   and "atom_types" not in f and "preparation_date" not in f]
+    assert not unexplained, unexplained
 
 
 def test_failure_blanks_and_does_not_refund_budget(coordinator, monkeypatch):
@@ -226,20 +280,18 @@ def test_failure_blanks_and_does_not_refund_budget(coordinator, monkeypatch):
     assert coordinator._frames_used == 1
 
 
-def test_artifact_failure_is_not_success_and_partial_file_is_removed(coordinator, monkeypatch):
-    def fail(stream, array, **kwargs):
-        stream.write(b"unfinished")
-        raise OSError("artifact disk unavailable")
+def test_a_run_without_an_archive_is_not_success(coordinator, monkeypatch):
+    """Packaging that produced nothing must not read as a completed action."""
+    from types import SimpleNamespace
 
-    monkeypatch.setattr("nimbus.agent.control.np.save", fail)
+    monkeypatch.setattr("nimbus.agent.control.run_single_frame",
+                        lambda *a, **k: SimpleNamespace(archive=None))
     action_id = request(coordinator)
-    with pytest.raises(OSError, match="artifact disk unavailable"):
+    with pytest.raises(RuntimeError, match="without an archive"):
         coordinator.approve(action_id)
     result = coordinator.get_action(SCIENTIST, action_id)
     assert result["status"] == "failed"
     assert result["artifacts"] == []
-    assert not list(coordinator.directory.glob("*.npy"))
-    assert not list(coordinator.directory.glob("*.partial"))
     assert coordinator.get_state(SCIENTIST)["beam_blanked"] is True
     assert coordinator._frames_used == 1
 

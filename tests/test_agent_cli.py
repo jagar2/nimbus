@@ -203,7 +203,7 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
         audit = [json.loads(line) for line in (directory / "audit.jsonl").read_text().splitlines()]
         assert audit[-1]["event"] == "closed"
         assert token not in (directory / "audit.jsonl").read_text()
-        assert len(list(directory.glob("*.npy"))) == 1
+        assert len(list(directory.rglob("acquisition.nxs"))) == 1
     finally:
         if process.poll() is None:
             process.terminate()

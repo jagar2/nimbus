@@ -12,7 +12,7 @@ OpenShell sandbox                     Trusted control/gateway host
 | Agent and model/tool loop |-- HTTPS->| Restricted MCP TLS bridge   |
 | Read-only grounding docs  |         | Loopback Nimbus coordinator |
 | Writable scratch          |         | Independent operator console|
-+-------------+-------------+         | Audit and synthetic artifacts|
++-------------+-------------+         | Audit log and NXem archives |
               |                       +-----------------------------+
        Approved inference                  No hardware in this milestone
        endpoint / credential proxy

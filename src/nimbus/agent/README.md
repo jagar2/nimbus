@@ -109,8 +109,12 @@ nimbus agent-simulator --credentials /private/path/nimbus-agents.json \
     --directory /private/path/new-simulator-session
 ```
 
-The session directory must not exist. Audit and synthetic artifacts are placed
-there, under directory permissions `0700`. Run in a local interactive terminal;
+The session directory must not exist. The audit log and the runs are placed
+there, under directory permissions `0700`: each approved frame is a real
+`run_single_frame` run on the simulated microscope, archived under
+`<session>/runs/` as a NeXus/NXem `acquisition.nxs` with its preview and
+manifest — the same record a script produces. A simulated run is never
+deposited into a catalogue configured on the machine. Run in a local interactive terminal;
 unattended startup is refused. Exit the operator console with `quit` or EOF to
 stop the server. Do not pipe LLM output into the operator terminal.
 
@@ -174,8 +178,9 @@ return `pending`, **not a successful acquisition**.
 1. Run `pending` in the local operator console.
 2. Run `approve <action_id>`. The console displays the exact normalized request.
 3. Type its full ID again to confirm.
-4. The agent polls `get_action_status`; successful completion returns synthetic
-   `.npy` artifact URIs, never full arrays in the model context.
+4. The agent polls `get_action_status`; successful completion returns the
+   `file://` URIs of the archived `acquisition.nxs` files, never array data in
+   the model context.
 
 Approval is bound to the immutable principal, parameters, workflow and ownership
 epoch. It expires 60 seconds after request creation and is consumed once.

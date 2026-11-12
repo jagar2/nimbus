@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--credentials", type=Path, required=True,
                         help="private JSON file of agent tokens and permissions")
     parser.add_argument("--directory", type=Path, required=True,
-                        help="new session directory for audit and synthetic artifacts")
+                        help="new session directory for the audit log and archived runs")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
     if os.name != "posix":

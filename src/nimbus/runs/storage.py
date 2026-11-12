@@ -358,6 +358,17 @@ def _finish_run(
         )
 
 
+def _is_simulated(store_path: Path) -> bool:
+    """Whether a run's store says it came from the mock microscope."""
+    try:
+        from ..nxem.package import read_store
+
+        model = read_store(store_path).get("/entry/measurement/instrument/fabrication/model")
+    except Exception:  # noqa: BLE001 - unreadable is not evidence of a simulation
+        return False
+    return getattr(model, "value", None) == "mock"
+
+
 def deposit_run(
     directory: Path,
     *,
@@ -389,6 +400,16 @@ def deposit_run(
         config = CatalogConfig.from_env()
         if config is None:
             return None
+        # A simulated run never reaches a catalog configured from the
+        # environment. Archives from MockMicroscope say so (fabrication/model
+        # "mock"); without this, a simulator session -- the agent's, a demo, a
+        # test -- on a machine with a catalog configured deposited mock data
+        # into the real one. Checked before any client is built. An explicitly
+        # passed backend still deposits: that is a deliberate choice, and how
+        # the tests exercise this path.
+        if _is_simulated(directory / STORE_NAME):
+            return {"identifier": None, "error": None,
+                    "skipped": "simulated run (instrument model 'mock'); not deposited"}
         backend = KadiCatalog(config)
 
     from ..catalog import record_from_tree

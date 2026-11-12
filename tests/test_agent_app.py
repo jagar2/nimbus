@@ -85,7 +85,7 @@ class FakeSession:
         else:
             value = {"action_id": "action-1", "status": "pending", "simulation": True,
                      "workflow": "single_frame", "frames": 1,
-                     "artifacts": ["file:///private/image.npy"],
+                     "artifacts": ["file:///private/run/acquisition.nxs"],
                      "parameters": {"sample_id": "private-sample"}, "principal": "private-user",
                      "error": "private diagnostic"}
         return CallToolResult(content=[], structuredContent=value, isError=self.failed)

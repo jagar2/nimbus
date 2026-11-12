@@ -181,7 +181,7 @@ def create_server(
 
     @server.tool()
     async def get_action_status(action_id: str) -> dict[str, object]:
-        """Read only your own action status and synthetic artifact references."""
+        """Read only your own action status and the archive URIs of its runs."""
         return await asyncio.to_thread(coordinator.get_action, principal(), action_id)
 
     @server.tool()

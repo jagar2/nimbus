@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Callable, Literal, NoReturn
 from uuid import uuid4
 
-import numpy as np
 
+from ..experiments.single_frame import run_single_frame
 from ..metadata.conventions import canonical_sample_id
 from ..microscopes.mock import MockMicroscope
 
@@ -196,7 +196,8 @@ class SimulatorCoordinator:
             self._authorize(principal, "read")
             return [
                 {"id": name, "frames": frames, "simulation": True,
-                 "effects": ["simulated HAADF scan", "synthetic .npy artifacts"]}
+                 "effects": ["simulated HAADF scan",
+                             "one archived NXem run per frame (acquisition.nxs)"]}
                 for name, frames in self.WORKFLOWS.items()
             ]
 
@@ -319,22 +320,21 @@ class SimulatorCoordinator:
         artifacts: list[str] = []
         try:
             self._scope.set_beam_blanked(False)
-            for index in range(action.frames):
-                frame = self._scope.acquire_haadf(
+            for _index in range(action.frames):
+                # The real experiment, not a bare array: snapshot, NXem working
+                # store, a packaged and validated acquisition.nxs, preview and
+                # manifest -- the same record a script would produce. Its
+                # run directory lives inside this session's directory, and a
+                # simulated run is never deposited into a configured catalog
+                # (``runs.storage.deposit_run``).
+                result = run_single_frame(
+                    self._scope, sample_id=parameters.sample_id,
                     dwell=parameters.dwell_s, shape=(parameters.size, parameters.size),
-                    offset=(0.0, 0.0),
+                    data_root=self.directory / "runs",
                 )
-                target = self.directory / f"{action.action_id}-{index}.npy"
-                partial = target.with_suffix(".partial")
-                try:
-                    with partial.open("xb") as stream:
-                        np.save(stream, frame.image, allow_pickle=False)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    partial.replace(target)
-                finally:
-                    partial.unlink(missing_ok=True)
-                artifacts.append(target.as_uri())
+                if result.archive is None or not Path(result.archive).is_file():
+                    raise RuntimeError("the run finished without an archive")
+                artifacts.append(Path(result.archive).as_uri())
         finally:
             try:
                 self._scope.set_beam_blanked(True)
