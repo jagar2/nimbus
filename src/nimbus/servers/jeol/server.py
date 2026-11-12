@@ -1743,6 +1743,22 @@ class JEOLControl:
             )
         return True
 
+    def get_beam_camera_settings(self):
+        """The screen camera's settings, read WITHOUT starting it.
+
+        For the first session with an unconfirmed camera: what it reports
+        (frame size, data bits, exposure ladder, gain, insertion) before
+        anything is switched on -- starting it may lower the screen.
+        """
+        det, name = self._beam_camera()
+        settings = det.get_detectorsetting() or {}
+        try:
+            inserted = det.get_insert_state()
+        except Exception as exc:  # noqa: BLE001 - recorded, not fatal
+            inserted = "unreadable: %s: %s" % (type(exc).__name__, exc)
+        return {"camera_name": name, "package": getattr(self, "beam_camera_package", None),
+                "settings": settings, "insert_state_raw": repr(inserted)}
+
     def acquire_beam_image(self, exposure_s):
         """One frame from the screen camera: the probe in ALIGN, the disc in MAG.
 
@@ -4542,6 +4558,7 @@ _READ_ONLY = frozenset(
         "get_beam_blanked",
         "get_function_mode",
         "get_optics_state",
+        "get_beam_camera_settings",
         "discover_currents",
         "lock_status",
     }
@@ -4716,6 +4733,8 @@ def _dispatch(microscope, msg, lock=None):
             "reply_message": "ok",
             "reply_data": microscope.park_beam(tuple(msg["beam_m"])),
         }
+    elif instruction == "get_beam_camera_settings":
+        return {"reply_message": "ok", "reply_data": microscope.get_beam_camera_settings()}
     elif instruction == "acquire_beam_image":
         return {
             "reply_message": "ok",

@@ -47,6 +47,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.check_catalog",
         "check a catalog instance behaves the way nimbus assumes",
     ),
+    "nbd-session": (
+        "nimbus.tools.nbd_session",
+        "guided first session for the nanobeam work: API questions, one answer each",
+    ),
     "check-link": (
         "nimbus.tools.check_link",
         "diagnose the link to a microscope, layer by layer",

@@ -508,6 +508,15 @@ class MockMicroscope:
         self.parked_m = (x, y)
         return {"parked_m": self.parked_m}
 
+    def get_beam_camera_settings(self) -> dict:
+        self._record("get_beam_camera_settings")
+        n = self.beam_model.frame
+        return {"camera_name": "mock-screen-camera", "package": "mock",
+                "settings": {"OutputImageInformation": {"DataBits": 16,
+                                                        "ImageSize": {"Width": n, "Height": n}},
+                             "ExposureTimeValue": 10000.0},
+                "insert_state_raw": "'True'"}
+
     def acquire_beam_image(self, exposure_s: float) -> dict:
         """The camera frame for the current optics (BeamImager)."""
         self._record("acquire_beam_image", exposure_s=exposure_s)

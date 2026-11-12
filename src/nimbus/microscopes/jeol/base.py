@@ -1135,6 +1135,11 @@ class JEOLMicroscopeBase:
     # ``workflows.optics_session.OpticsSession``'s job, so workflows go through
     # that rather than calling these directly.
 
+    def get_beam_camera_settings(self) -> dict:
+        """The screen camera's settings, without starting it (read-only)."""
+        self.require_capability("beam_camera", "reading the screen camera")
+        return self._call("get_beam_camera_settings") or {}
+
     def park_beam(self, position_m: tuple[float, float]) -> dict:
         """Move the parked beam within the last survey's field, without a raster.
 
