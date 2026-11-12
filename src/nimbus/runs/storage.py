@@ -211,6 +211,12 @@ def archived_run(
     consolidated store. ``run_context`` closes and consolidates on the failure
     path too, so this holds for a run that raised.
 
+    **A refused run is not a run.** When another client holds the run lock
+    (``InstrumentBusyError``) before any step was written, nothing is packaged,
+    previewed, deposited or described: the directory keeps only its working
+    store, marked incomplete. The refusal itself is reported to whoever asked,
+    which is where it belongs.
+
     **A run that raised is still archived, and says so.** This reverses an
     earlier decision — that a failed run should leave no ``.nxs`` "implying it
     succeeded" — which was right only because completeness did not survive
@@ -230,6 +236,7 @@ def archived_run(
     complete record, and the run id has to stay the same or the resumed steps
     are attributed to a run that never happened.
     """
+    from ..microscopes.tfs.transport import InstrumentBusyError
     from ..nxem.sink import ZarrSink
     from .sink import new_run_id
 
@@ -259,17 +266,27 @@ def archived_run(
             run_id=resolved_run_id,
             directory=directory,
         )
+    refused = False
     try:
         yield archive
+    except InstrumentBusyError:
+        # Another client holds the run lock and nothing was recorded: the
+        # instrument was never touched, so there is no acquisition to archive.
+        # Packaging and depositing it would put a record of a run that did not
+        # happen into the catalog. A lock lost after steps were written is an
+        # interrupted run, and takes the ordinary path below.
+        refused = getattr(archive.sink, "steps_written", None) == 0
+        raise
     finally:
-        _finish_run(
-            archive,
-            directory=directory,
-            experiment=experiment,
-            sample_id=sample_id,
-            preview=preview,
-            resume_from=resume_from,
-        )
+        if not refused:
+            _finish_run(
+                archive,
+                directory=directory,
+                experiment=experiment,
+                sample_id=sample_id,
+                preview=preview,
+                resume_from=resume_from,
+            )
 
 
 @contextlib.contextmanager
@@ -451,7 +468,9 @@ def deposit_run(
         return {"identifier": identifier, "error": None}
     except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
         warnings.warn(
-            f"the run completed and was archived, but depositing it into the "
+            # Neutral about how the run ended, as in _teardown_step: this also
+            # fires for an interrupted run, where "completed" would be false.
+            f"the run was archived, but depositing it into the "
             f"catalog failed: {type(exc).__name__}: {exc}. The archive is at "
             f"{directory}. Retry with: nimbus deposit {directory}",
             RuntimeWarning,

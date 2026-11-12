@@ -170,10 +170,7 @@ def _snapshot(sample_id=SAMPLE):
 
 
 def test_the_archive_packages_after_the_sink_closes(tmp_path, zarr_available):
-    """Ordering matters: packaging reads the store, so it must be consolidated.
-
-    It also means a run that raised leaves no ``.nxs`` implying it succeeded.
-    """
+    """Ordering matters: packaging reads the store, so it must be consolidated."""
     import json
 
     from nimbus.runs import run_context
@@ -193,6 +190,77 @@ def test_the_archive_packages_after_the_sink_closes(tmp_path, zarr_available):
     assert manifest["experiment"] == "demo"
     assert manifest["complete"] is True
     assert manifest["instrument_model"] == "mock"
+
+
+def _deposits(monkeypatch):
+    """Route deposits into memory, with a catalog configured, and count them."""
+    from nimbus.catalog import MemoryCatalog
+    from nimbus.catalog.config import HOST_ENV_VAR
+    from nimbus.runs import storage
+
+    catalog = MemoryCatalog()
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    real_deposit = storage.deposit_run
+    monkeypatch.setattr(
+        storage, "deposit_run",
+        lambda directory, **kw: real_deposit(directory, backend=catalog, **kw),
+    )
+    return catalog
+
+
+def test_a_refused_run_is_not_archived_or_deposited(
+    tmp_path, zarr_available, monkeypatch
+):
+    """The run lock was held elsewhere and the instrument was never touched.
+
+    A record of an acquisition that did not happen is worse than no record:
+    the catalog would list it beside real runs of the same sample. The working
+    store stays, marked incomplete, and nothing claims a run took place.
+    """
+    import zarr
+
+    from nimbus.microscopes.tfs.transport import InstrumentBusyError
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import archived_run
+
+    catalog = _deposits(monkeypatch)
+    snapshot = _snapshot()
+    with pytest.raises(InstrumentBusyError):
+        with archived_run("demo", sample_id=SAMPLE, data_root=tmp_path) as archive:
+            with run_context("demo", sink=archive.sink, snapshot=snapshot):
+                raise InstrumentBusyError("LockError: held by someone else")
+
+    assert archive.archive is None
+    assert not (archive.directory / ARCHIVE_NAME).exists()
+    assert not (archive.directory / MANIFEST_NAME).exists()
+    assert catalog.records == {}
+    root = zarr.open_group(str(archive.directory / STORE_NAME), mode="r")
+    assert root.attrs["complete"] is False
+
+
+def test_a_lock_lost_after_a_step_is_an_interrupted_run(
+    tmp_path, zarr_available, monkeypatch
+):
+    """Data was written, so this is the 08-28 rule: archive it, say it is partial."""
+    import json
+
+    from nimbus.microscopes.tfs.transport import InstrumentBusyError
+    from nimbus.runs import run_context
+    from nimbus.runs.storage import archived_run
+
+    catalog = _deposits(monkeypatch)
+    snapshot = _snapshot()
+    with pytest.raises(InstrumentBusyError):
+        with archived_run("demo", sample_id=SAMPLE, data_root=tmp_path) as archive:
+            archive.snapshot = snapshot
+            with run_context("demo", sink=archive.sink, snapshot=snapshot):
+                archive.sink.append(0, {"metadata": snapshot})
+                raise InstrumentBusyError("LockError: held by someone else")
+
+    assert (archive.directory / ARCHIVE_NAME).is_file()
+    manifest = json.loads((archive.directory / MANIFEST_NAME).read_text())
+    assert manifest["complete"] is False
+    assert len(catalog.records) == 1
 
 
 def test_many_events_land_in_one_run(tmp_path, zarr_available):
