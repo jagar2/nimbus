@@ -212,7 +212,9 @@ result = align_and_scan(
 
 The scan checks the full datacube size before taking its second pattern,
 stops (keeping what it has) if a pattern saturates the camera, re-surveys for
-drift, and can be resumed with `resume_from=<store>`. Every alignment decision
+drift, and can be resumed with `resume_from=<store>`. It moves the HAADF itself
+— in for each survey, out for the patterns, back where it was at the end —
+because the camera cannot see past it. Every alignment decision
 is written beside the archive as `alignment_decisions.jsonl`. **None of this
 has run on a microscope yet; read `SAFETY.md` first** — the optics setters and
 step caps are listed there.

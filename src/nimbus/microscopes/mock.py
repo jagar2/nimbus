@@ -590,3 +590,54 @@ class MockMicroscope:
     def get_screen_position(self) -> ScreenPosition:
         self._record("get_screen_position")
         return self._screen
+
+
+class DetectorMockMicroscope(MockMicroscope):
+    """A ``MockMicroscope`` whose HAADF is in or out of the beam path, as on the F200.
+
+    The plain mock has no detector mechanics, which is how a 4D-STEM scan that
+    asked the camera for a pattern with the HAADF still inserted passed every
+    test: on the F200 the camera cannot see past an inserted HAADF, and the JEOL
+    client refuses. This one enforces both halves -- a camera frame is refused
+    while the HAADF is in, and a HAADF frame is blank while it is out -- so a
+    workflow has to sequence them, as it will on the column.
+
+    A separate class rather than new methods on ``MockMicroscope``: adding
+    ``DetectorMechanics`` there would change what every other experiment does
+    in its tests (``single_frame`` inserts the detector when it can).
+    """
+
+    def __init__(self, *args, haadf_inserted: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.haadf_inserted = bool(haadf_inserted)
+
+    def get_detector_inserted(self) -> bool:
+        self._record("get_detector_inserted")
+        return self.haadf_inserted
+
+    def insert_detector(self) -> bool:
+        self._record("insert_detector")
+        self.haadf_inserted = True
+        return self.haadf_inserted
+
+    def retract_detector(self) -> bool:
+        self._record("retract_detector")
+        self.haadf_inserted = False
+        return self.haadf_inserted
+
+    def acquire_ed(self, *args, **kwargs):
+        if self.haadf_inserted:
+            raise RuntimeError(
+                "the HAADF is inserted and the camera cannot see past it "
+                "(as the JEOL client refuses)"
+            )
+        return super().acquire_ed(*args, **kwargs)
+
+    def acquire_haadf(self, *args, **kwargs):
+        frame = super().acquire_haadf(*args, **kwargs)
+        if not self.haadf_inserted:
+            from dataclasses import replace
+
+            blank = self._rng.normal(0.0, 0.01, size=frame.image.shape).astype(np.float32)
+            frame = replace(frame, image=blank)
+        return frame

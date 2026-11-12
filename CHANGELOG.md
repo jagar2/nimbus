@@ -61,8 +61,10 @@
   `image_4d` datacube written pattern by pattern (`nxem.datacube`), with a size
   check before the scan, a saturation stop that keeps the data, drift
   re-surveys (`processing.drift`) and `resume_from`, which re-registers to the
-  original survey first. `workflows.nanobeam_capture.align_and_scan` joins the
-  alignment and the scan.
+  original survey first. The HAADF is moved by the scan — in for every survey,
+  out for the patterns, restored at the end — because the camera cannot see past
+  it; every move is read back and logged. `workflows.nanobeam_capture.align_and_scan`
+  joins the alignment and the scan.
 - **The large tier** (`runs.large_tier`, extra `largetier`): archives at or above
   the catalog threshold go to S3/MinIO as a multipart upload, hashed while
   read, length-checked and aborted on failure; the record carries the URI,

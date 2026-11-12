@@ -22,6 +22,13 @@ What keeps it honest:
 - **A live check.** A virtual bright-field and dark-field image are built as
   patterns arrive (inside / outside the transmitted disc found on the first
   pattern), stored with the cube, and returned.
+- **The HAADF is moved by nimbus** (user decision 2026-11-11): on the F200 the
+  camera cannot see past an inserted HAADF, and a survey needs it in. So on an
+  instrument with ``DetectorMechanics`` the HAADF goes in for every survey and
+  out for the patterns, each move checked by read-back, logged with its reason
+  and time in the archive, and the starting position restored at the end --
+  on a stop too. ``move_haadf=False`` leaves it to the operator (and the
+  camera then refuses while it is in).
 - **Resume.** ``resume_from=<store>`` continues an interrupted scan in the same
   run directory: the done map says which points remain. Between the crash and
   the restart the specimen has moved, so a resumed scan surveys again and
@@ -48,7 +55,12 @@ import numpy as np
 
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
-from ...microscopes.capabilities import BeamParker, Diffractor, STEMImager
+from ...microscopes.capabilities import (
+    BeamParker,
+    DetectorMechanics,
+    Diffractor,
+    STEMImager,
+)
 from ...microscopes.geometry import pixel_to_beam_position_m
 from ...microscopes.types import HAADFFrame
 from ...nxem.datacube import DatacubeWriter
@@ -133,6 +145,45 @@ def _check_saturation(frame: np.ndarray, limit: float, index: int) -> None:
         )
 
 
+class _HaadfPath:
+    """Puts the HAADF where the next acquisition needs it, and back at the end."""
+
+    def __init__(self, microscope: Any, *, enabled: bool, settle_s: float):
+        self.microscope = microscope
+        self.enabled = bool(enabled) and isinstance(microscope, DetectorMechanics)
+        self.settle_s = float(settle_s)
+        self.moves: list[tuple[str, str, float]] = []
+        self.initially_inserted: bool | None = (
+            bool(microscope.get_detector_inserted()) if self.enabled else None)
+
+    def put(self, inserted: bool, why: str) -> None:
+        if not self.enabled:
+            return
+        if bool(self.microscope.get_detector_inserted()) == inserted:
+            return
+        state = self.microscope.insert_detector() if inserted else self.microscope.retract_detector()
+        if bool(state) != inserted:
+            raise RuntimeError(
+                f"asked the HAADF to go {'in' if inserted else 'out'} for {why}; it reports "
+                f"{'in' if state else 'out'}. Stopped rather than acquire through it."
+            )
+        if self.settle_s:
+            time.sleep(self.settle_s)
+        self.moves.append((why, "in" if inserted else "out", time.time()))
+
+    def restore(self) -> None:
+        """Back to where it was found. Never raises: it runs on the failure path."""
+        if not self.enabled or self.initially_inserted is None:
+            return
+        try:
+            self.put(self.initially_inserted, "restore the starting position")
+        except Exception as exc:  # noqa: BLE001
+            import warnings
+
+            warnings.warn(f"could not put the HAADF back: {type(exc).__name__}: {exc}. "
+                          "Check it at the console.", RuntimeWarning, stacklevel=2)
+
+
 @dataclass
 class _Scan:
     """Everything the point loop reads and writes; shared by fresh and resumed scans."""
@@ -165,7 +216,14 @@ class _Scan:
         self.vbf[r, c] = float(frame[mask].sum())
         self.vdf[r, c] = total - self.vbf[r, c]
 
-    def save(self, **extra: Any) -> None:
+    def save(self, haadf: _HaadfPath | None = None, **extra: Any) -> None:
+        if haadf is not None and haadf.enabled:
+            extra["haadf_moves"] = (np.array([[m[2], 1.0 if m[1] == "in" else 0.0]
+                                              for m in haadf.moves]) if haadf.moves
+                                    else np.zeros((0, 2)))
+            extra["haadf_moves_columns"] = "unix_time, inserted (1) / retracted (0)"
+            extra["haadf_move_reasons"] = [m[0] for m in haadf.moves] or ["none"]
+            extra["haadf_initially_inserted"] = bool(haadf.initially_inserted)
         self.writer.add_metadata(
             positions_m=self.positions, seconds_per_point=self.seconds,
             virtual_bright_field=self.vbf, virtual_dark_field=self.vdf,
@@ -206,6 +264,8 @@ def run_pointwise_4dstem(
     note: str | None = None,
     resume_from: str | Path | None = None,
     allow_unregistered_resume: bool = False,
+    move_haadf: bool = True,
+    detector_settle_s: float = 0.0,
 ) -> Pointwise4DResult:
     for protocol, name in ((STEMImager, "STEMImager"), (BeamParker, "BeamParker"),
                            (Diffractor, "Diffractor")):
@@ -231,71 +291,93 @@ def run_pointwise_4dstem(
                       resume_from=resume_from) as run_files:
         with run_context("pointwise_4dstem", sink=run_files.sink, run_id=run_files.run_id,
                          sample_id=sample_id) as run:
-            survey = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
-            run_files.offer_preview(survey.image, survey.pixel_size_m)
-
-            # The grid must lie inside the surveyed field: park_beam addresses it.
-            half_x = survey_shape[0] * survey.pixel_size_m / 2
-            half_y = survey_shape[1] * survey.pixel_size_m / 2
-            if np.max(np.abs(xs)) > half_x or np.max(np.abs(ys)) > half_y:
-                raise ValueError(
-                    f"the scan grid reaches {np.max(np.abs(xs)):.3g} x {np.max(np.abs(ys)):.3g} m "
-                    f"from the centre; the survey field is ±{half_x:.3g} x ±{half_y:.3g} m"
-                )
-
-            if resume_from is not None:
-                scan, todo = _reopen(run_files.sink, xs, ys, points, survey,
-                                     drift_min_confidence, allow_unregistered_resume)
-                taken = 0
-            else:
-                scan, todo = _start(microscope, run_files, xs, ys, points, survey, ed_kwargs,
-                                    max_bytes, max_saturated_fraction, sample_id, note,
-                                    sample_source, elements, run, {
-                                        "scan_shape": list(scan_shape), "step_m": step_m,
-                                        "centre_m": list(centre_m), "order": order,
-                                        "ed_exposure_s": ed_exposure,
-                                        "ed_image_size": ed_image_size,
-                                        "ed_binning": ed_binning,
-                                        "survey_dwell_s": survey_dwell,
-                                        "survey_shape": list(survey_shape),
-                                        "drift_every": drift_every,
-                                        "drift_min_confidence": drift_min_confidence,
-                                        "max_saturated_fraction": max_saturated_fraction,
-                                    })
-                taken = 1
-
-            mask = scan.bf_mask(scan.writer.shape[2:])
+            haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
             try:
-                for index, (r, c) in todo:
-                    if drift_every and index % drift_every == 0:
-                        again = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
-                        drift = measure_drift(scan.reference, again.image)
-                        used = drift.confidence >= drift_min_confidence
-                        if used:
-                            scan.correction = _drift_m(drift, scan.pixel_size_m,
-                                                       scan.reference.shape, scan.rot90_k)
-                        scan.drift_log.append((index, drift.d_row, drift.d_col,
-                                               drift.confidence, used))
-                    target = (float(xs[r]) + scan.correction[0], float(ys[c]) + scan.correction[1])
-                    t0 = time.monotonic()
-                    microscope.park_beam(target)
-                    frame = np.asarray(microscope.acquire_ed(**ed_kwargs).image)
-                    _check_saturation(frame, max_saturated_fraction, index)
-                    scan.store(r, c, frame, target, time.monotonic() - t0, mask)
-                    taken += 1
-                    run.step_done()
+                return _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs,
+                             survey_dwell, survey_shape, max_bytes, max_saturated_fraction,
+                             drift_every, drift_min_confidence, resume_from,
+                             allow_unregistered_resume, sample_id, note, sample_source,
+                             elements, {
+                                 "scan_shape": list(scan_shape), "step_m": step_m,
+                                 "centre_m": list(centre_m), "order": order,
+                                 "ed_exposure_s": ed_exposure, "ed_image_size": ed_image_size,
+                                 "ed_binning": ed_binning, "survey_dwell_s": survey_dwell,
+                                 "survey_shape": list(survey_shape),
+                                 "drift_every": drift_every,
+                                 "drift_min_confidence": drift_min_confidence,
+                                 "max_saturated_fraction": max_saturated_fraction,
+                                 "move_haadf": bool(haadf.enabled),
+                                 "detector_settle_s": detector_settle_s,
+                             })
             finally:
-                # Whatever was taken is described, including on a stop.
-                scan.save()
+                haadf.restore()
 
-            return Pointwise4DResult(
-                survey=survey, cube_shape=scan.writer.shape, done=scan.writer.done_mask(),
-                positions_m=scan.positions, virtual_bf=scan.vbf, virtual_df=scan.vdf,
-                drift_log=scan.drift_log, seconds_per_point=scan.seconds,
-                run_id=run_files.run_id, points_taken=taken,
-                resumed=resume_from is not None,
-                directory=getattr(run_files, "directory", None),
-            )
+
+def _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs, survey_dwell,
+          survey_shape, max_bytes, max_saturated_fraction, drift_every, drift_min_confidence,
+          resume_from, allow_unregistered_resume, sample_id, note, sample_source, elements,
+          parameters) -> Pointwise4DResult:
+    haadf.put(True, "survey")
+    survey = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
+    run_files.offer_preview(survey.image, survey.pixel_size_m)
+
+    # The grid must lie inside the surveyed field: park_beam addresses it.
+    half_x = survey_shape[0] * survey.pixel_size_m / 2
+    half_y = survey_shape[1] * survey.pixel_size_m / 2
+    if np.max(np.abs(xs)) > half_x or np.max(np.abs(ys)) > half_y:
+        raise ValueError(
+            f"the scan grid reaches {np.max(np.abs(xs)):.3g} x {np.max(np.abs(ys)):.3g} m "
+            f"from the centre; the survey field is ±{half_x:.3g} x ±{half_y:.3g} m"
+        )
+
+    if resume_from is not None:
+        scan, todo = _reopen(run_files.sink, xs, ys, points, survey,
+                             drift_min_confidence, allow_unregistered_resume)
+        haadf.put(False, "patterns")
+        taken = 0
+    else:
+        haadf.put(False, "patterns")
+        scan, todo = _start(microscope, run_files, xs, ys, points, survey, ed_kwargs,
+                            max_bytes, max_saturated_fraction, sample_id, note,
+                            sample_source, elements, run, parameters)
+        taken = 1
+
+    mask = scan.bf_mask(scan.writer.shape[2:])
+    try:
+        for index, (r, c) in todo:
+            if drift_every and index % drift_every == 0:
+                haadf.put(True, f"drift re-survey at point {index}")
+                again = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
+                haadf.put(False, "patterns")
+                drift = measure_drift(scan.reference, again.image)
+                used = drift.confidence >= drift_min_confidence
+                if used:
+                    scan.correction = _drift_m(drift, scan.pixel_size_m,
+                                               scan.reference.shape, scan.rot90_k)
+                scan.drift_log.append((index, drift.d_row, drift.d_col,
+                                       drift.confidence, used))
+            target = (float(xs[r]) + scan.correction[0], float(ys[c]) + scan.correction[1])
+            t0 = time.monotonic()
+            microscope.park_beam(target)
+            frame = np.asarray(microscope.acquire_ed(**ed_kwargs).image)
+            _check_saturation(frame, max_saturated_fraction, index)
+            scan.store(r, c, frame, target, time.monotonic() - t0, mask)
+            taken += 1
+            run.step_done()
+    finally:
+        # Whatever was taken is described, including on a stop, and the
+        # HAADF is back where it was before the description is written.
+        haadf.restore()
+        scan.save(haadf)
+
+    return Pointwise4DResult(
+        survey=survey, cube_shape=scan.writer.shape, done=scan.writer.done_mask(),
+        positions_m=scan.positions, virtual_bf=scan.vbf, virtual_df=scan.vdf,
+        drift_log=scan.drift_log, seconds_per_point=scan.seconds,
+        run_id=run_files.run_id, points_taken=taken,
+        resumed=resume_from is not None,
+        directory=getattr(run_files, "directory", None),
+    )
 
 
 def _start(microscope, run_files, xs, ys, points, survey, ed_kwargs, max_bytes,

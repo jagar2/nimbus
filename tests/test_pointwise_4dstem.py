@@ -28,7 +28,10 @@ def _no_catalog(monkeypatch):
 
 
 def _scope(**phantom):
-    scope = MockMicroscope()
+    """The F200's sequencing: the camera refuses while the HAADF is in."""
+    from nimbus.microscopes.mock import DetectorMockMicroscope
+
+    scope = DetectorMockMicroscope()
     scope.specimen = SpecimenPhantom(**phantom)
     return scope
 
@@ -368,3 +371,76 @@ def test_a_finished_scan_has_nothing_to_resume(tmp_path):
     (store,) = list(tmp_path.rglob("*.zarr"))
     with pytest.raises(ResumeError, match="already done"):
         _run(scope, tmp_path, resume_from=store)
+
+
+
+# --- the HAADF, moved by nimbus -------------------------------------------------------
+
+
+def _moves(scope):
+    return [c[0] for c in scope.calls if c[0] in ("insert_detector", "retract_detector")]
+
+
+def test_the_haadf_is_in_for_surveys_out_for_patterns_and_back_at_the_end(tmp_path):
+    import zarr
+
+    scope = _scope()                       # HAADF starts inserted
+    _run(scope, tmp_path, scan_shape=(8, 8), drift_every=20)
+    # out for the patterns; in/out for each of the 3 re-surveys (points 20, 40, 60);
+    # back in at the end because that is where it started
+    assert _moves(scope) == ["retract_detector"] + ["insert_detector", "retract_detector"] * 3 \
+        + ["insert_detector"]
+    assert scope.haadf_inserted is True
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    acq = zarr.open_group(str(store), mode="r")[
+        "entry/measurement/event_00000/diffraction_4d/acquisition"]
+    assert acq["haadf_moves"].shape == (8, 2)
+    assert acq.attrs["_field_haadf_initially_inserted"] is True
+
+
+def test_every_survey_was_taken_with_the_haadf_in_and_every_pattern_with_it_out(tmp_path):
+    scope = _scope()
+    states = []
+    survey, pattern = scope.acquire_haadf, scope.acquire_ed
+
+    def watched_survey(*a, **k):
+        states.append(("survey", scope.haadf_inserted))
+        return survey(*a, **k)
+
+    def watched_pattern(*a, **k):
+        states.append(("pattern", scope.haadf_inserted))
+        return pattern(*a, **k)
+
+    scope.acquire_haadf, scope.acquire_ed = watched_survey, watched_pattern
+    _run(scope, tmp_path, scan_shape=(6, 6), drift_every=10)
+    assert all(inserted for kind, inserted in states if kind == "survey")
+    assert not any(inserted for kind, inserted in states if kind == "pattern")
+
+
+def test_a_haadf_found_retracted_is_left_retracted(tmp_path):
+    from nimbus.microscopes.mock import DetectorMockMicroscope
+
+    scope = DetectorMockMicroscope(haadf_inserted=False)
+    scope.specimen = SpecimenPhantom()
+    _run(scope, tmp_path, scan_shape=(4, 4))
+    assert _moves(scope) == ["insert_detector", "retract_detector"]
+    assert scope.haadf_inserted is False
+
+
+def test_the_haadf_is_put_back_after_a_camera_protection_stop(tmp_path):
+    scope, _store = _interrupted(tmp_path)
+    assert scope.haadf_inserted is True
+
+
+def test_a_move_that_does_not_take_stops_the_scan_before_any_pattern(tmp_path):
+    scope = _scope()
+    scope.retract_detector = lambda: True    # reports still inserted
+    with pytest.raises(RuntimeError, match="reports in"):
+        _run(scope, tmp_path, scan_shape=(4, 4))
+    assert not any(c[0] == "acquire_ed" for c in scope.calls)
+
+
+def test_without_moving_the_haadf_the_camera_refuses_as_on_the_f200(tmp_path):
+    scope = _scope()
+    with pytest.raises(RuntimeError, match="camera cannot see past it"):
+        _run(scope, tmp_path, scan_shape=(4, 4), move_haadf=False)

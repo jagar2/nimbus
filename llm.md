@@ -259,7 +259,10 @@ column; not yet run on the microscope.**
 - **Capture**: `experiments/pointwise_4dstem` (survey → `park_beam` + pattern
   per point; size checked before the scan; saturation stops it keeping the
   data; drift re-surveys; `resume_from` re-registers to the original survey
-  first) and `nanobeam_capture.align_and_scan` (scan only after a completed
+  first; **the HAADF is moved by nimbus** — in for every survey, out for the
+  patterns, restored at the end — because the F200 camera cannot see past it.
+  Test with `DetectorMockMicroscope`, which enforces that; the plain mock has
+  no detector mechanics and let the conflict through) and `nanobeam_capture.align_and_scan` (scan only after a completed
   alignment and the operator's "scan"; decisions written beside the archive).
 
 ### `Sink` — `runs/sink.py`

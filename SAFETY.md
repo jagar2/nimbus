@@ -46,6 +46,20 @@ diffraction default is spot 9 rather than the spot 3 used for STEM and
 spectroscopy. For any camera acquisition, confirm the beam and exposure are
 appropriate for the specimen and sensor.
 
+### Point-by-point 4D-STEM (`experiments.pointwise_4dstem`, `workflows.nanobeam_capture`)
+
+Fires the bottom camera (TVCAM_B on the F200) at every scan point with a parked
+beam, and **moves the HAADF detector** (user decision 2026-11-11): in for the
+survey and for every drift re-survey, out for the patterns, and back to where it
+was found at the end, including after a stop. That is
+`2 + 2 × (points / drift_every)` motions per scan. Each is checked by read-back
+(a move that does not take stops the scan before any pattern), logged in the
+archive with its reason and time, and done through the existing
+`insert_detector` / `retract_detector`. Keep the path below the specimen clear,
+and stay with the instrument: no safe exposure for TVCAM_B under a parked
+quasi-parallel beam has been measured yet. The scan stops on saturation, keeping
+what it took. `move_haadf=False` leaves the detector to the operator.
+
 ## Operations the abstraction never performs
 
 ### Thermo Fisher — COM calls not exposed

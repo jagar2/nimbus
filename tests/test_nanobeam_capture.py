@@ -19,7 +19,9 @@ def _no_catalog(monkeypatch):
 
 
 def _scope():
-    scope = MockMicroscope()
+    from nimbus.microscopes.mock import DetectorMockMicroscope
+
+    scope = DetectorMockMicroscope()
     scope.specimen = SpecimenPhantom()
     scope.select_function_mode("Alignment")
     scope.set_deflector("BA1", 0x7800 + 0x200, 0x7EE0 - 0x100)

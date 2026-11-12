@@ -7,10 +7,11 @@ joins them with the three things the join itself needs:
 1. **No alignment, no scan.** The scan runs only if the alignment completed;
    an aborted or failed alignment has already been restored by its session.
 2. **The operator confirms before the camera fires.** The alignment ends with
-   the probe on the screen; the capture needs the screen up, the HAADF out of
-   the camera's path and the camera length set for diffraction -- all of which
-   are the operator's (nimbus never moves the screen or a detector). The
-   workflow says what it needs and waits for "scan".
+   the probe on the screen; the capture needs the screen up and the camera
+   length set -- both the operator's (nimbus never moves the screen). The
+   HAADF is moved by the scan itself, in for surveys and out for patterns
+   (user decision 2026-11-11). The workflow says what it needs and waits for
+   "scan".
 3. **The alignment's decision records go with the capture**, as
    ``alignment_decisions.jsonl`` in the scan's run directory, so the data and
    the record of how its probe was made sit together. (The optics state
@@ -70,8 +71,9 @@ def align_and_scan(
     shape = scan.get("scan_shape")
     prompt = (
         f"Alignment complete. Before the {shape[0]}x{shape[1]} point scan: raise the "
-        "screen, retract the HAADF from the camera's path if it blocks it, and set the "
-        "camera length for diffraction. Type 'scan' to start, or 'abort': "
+        "screen and set the camera length. nimbus moves the HAADF itself -- in for "
+        "each survey, out for the patterns -- so the path below the specimen must be "
+        "clear for it to move. Type 'scan' to start, or 'abort': "
         if shape else "Alignment complete. Type 'scan' to start the capture, or 'abort': "
     )
     reply = ""
