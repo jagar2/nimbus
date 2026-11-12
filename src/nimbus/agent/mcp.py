@@ -20,9 +20,10 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ContentBlock, Tool
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, create_model
 
 from .control import AgentError, FrameParameters, ModelDeclaration, Principal, SimulatorCoordinator
+from .registry import EXPERIMENTS, Experiment, Param
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,40 @@ class FrameInput(BaseModel):
 
     def parameters(self) -> FrameParameters:
         return FrameParameters(self.sample_id, self.size, self.dwell_s)
+
+
+def _field(param: Param) -> tuple[Any, Any]:
+    """One registry parameter as a strict pydantic field, bounds included."""
+    if param.choices:
+        kind: Any = Literal[param.choices]  # type: ignore[valid-type]
+    else:
+        kind = {"integer": int, "number": float, "string": str}[param.kind]
+    constraints: dict[str, Any] = {"description": param.describe()}
+    if param.minimum is not None:
+        constraints["ge"] = param.minimum
+    if param.maximum is not None:
+        constraints["le"] = param.maximum
+    if param.kind == "number":
+        constraints["allow_inf_nan"] = False
+    if param.kind == "string":
+        constraints["max_length"] = 96
+    default = ... if param.required else param.default
+    return kind, Field(default, **constraints)
+
+
+def experiment_input(entry: Experiment) -> type[BaseModel]:
+    """The tool's argument model, generated from the registry entry.
+
+    The schema carries the interface's bounds so a malformed call is refused
+    at the transport. Instrument ceilings are *not* in it: the coordinator
+    applies them, so a refusal names the measurement behind it and is audited.
+    """
+    name = "".join(part.title() for part in entry.id.split("_")) + "Input"
+    return create_model(  # type: ignore[call-overload]
+        name,
+        __config__=ConfigDict(extra="forbid", strict=True),
+        **{param.name: _field(param) for param in entry.params},
+    )
 
 
 def load_credentials(path: Path) -> tuple[Credential, ...]:
@@ -197,6 +232,15 @@ def create_server(
             workflow=workflow, as_workflow=True,
         )
 
+    # One tool per registered experiment beyond the fixed frame workflows,
+    # generated rather than written, so the tool and the validator cannot
+    # disagree about a parameter.
+    for entry in EXPERIMENTS.values():
+        if entry.id in coordinator.WORKFLOWS:
+            continue
+        server.add_tool(_experiment_tool(coordinator, entry, principal),
+                        name=entry.tool, description=entry.describe(coordinator.profile))
+
     @server.tool()
     async def get_action_status(action_id: str) -> dict[str, object]:
         """Read only your own action status and the archive URIs of its runs."""
@@ -208,3 +252,24 @@ def create_server(
         return await asyncio.to_thread(coordinator.cancel, principal(), action_id)
 
     return server
+
+
+def _experiment_tool(coordinator: SimulatorCoordinator, entry: Experiment, principal):
+    import inspect
+
+    model = experiment_input(entry)
+
+    async def tool(parameters) -> dict[str, object]:
+        return await asyncio.to_thread(
+            coordinator.request_experiment, principal(), entry.id,
+            parameters.model_dump(),
+        )
+
+    tool.__name__ = entry.tool
+    tool.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        [inspect.Parameter("parameters", inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           annotation=model)],
+        return_annotation=dict[str, object],
+    )
+    tool.__annotations__ = {"parameters": model, "return": dict[str, object]}
+    return tool

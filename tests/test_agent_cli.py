@@ -120,7 +120,7 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         tools = await session.list_tools()
-                        assert len(tools.tools) == 6
+                        assert len(tools.tools) == 8
                         from nimbus.agent_app.bridge import OpenAICompatible, run
 
                         model_requests = []

@@ -172,8 +172,10 @@ unchanged, defaults to read-only tools and has no operator approval authority.
 |---|---|---|
 | `get_state` | `read` | Fresh scalar simulated state and remaining budget |
 | `acquire_single_frame` | `acquire` | Create a pending single-frame request |
-| `list_approved_workflows` | `read` | List fixed workflow IDs and effects |
+| `list_approved_workflows` | `read` | List what this agent may request (parameters, effects, instrument limits) and what is withheld, with the reason |
 | `request_workflow` | `workflow` | Create a pending `single_frame` or two-frame `preview_pair` |
+| `request_point_eds` | `acquire` | Create a pending point EDS: survey, beam parked, one spectrum |
+| `request_eds_map` | `acquire` | Create a pending native EDS map over a rows x cols grid |
 | `get_action_status` | `read` | Read only that agent's action |
 | `cancel_action` | `read` | Cancel only that agent's unstarted action |
 
@@ -199,6 +201,38 @@ are rejected. A workflow additionally supplies its fixed `workflow` ID.
 Tools return structured status with `simulation: true`; acquisition requests
 return `pending`, **not a successful acquisition**.
 
+### The experiment registry
+
+What an agent may request is `nimbus.agent.registry.EXPERIMENTS`: one entry
+per experiment, holding its entry point, parameters with bounds, required
+instrument methods, physical effects, reversibility class and permission. The
+`request_*` tools are generated from it, so a tool and the validator cannot
+disagree about a parameter. Every run goes through `archived_run` and carries
+its decision record.
+
+Limits come in two kinds, kept apart:
+
+- **Bounds** are this interface's policy and are in the tool schema, the same
+  on every instrument. A 5 s map dwell is refused at the transport.
+- **Instrument ceilings** come from the session's limits profile
+  (`--profile`, default `jeol-f200`, the instrument the simulator stands in
+  for) and name the measurement behind them. On the F200 a map dwell is at
+  most 0.09 s, because FEMTUS accepts more and then collects nothing. A
+  refusal says so, and is audited with the code `instrument_limit`.
+
+A profile only narrows the bounds. The shared experiment layer still imposes
+no vendor ceiling on scripts; this applies to agents only.
+
+Point EDS takes its position as fractions of the survey field from the centre
+(`row_fraction`, `col_fraction` in [-0.95, 0.95]). On the simulator they are
+converted with the mock's fixed 1 nm pixel; a hardware adapter will need the
+survey's real calibration. Diffraction, tilt series, the particle loop and the
+nanobeam alignment are withheld and listed with their reasons.
+
+The session's beam-time budget defaults to 120 simulated seconds: a 16×16 map
+at the F200's 90 ms ceiling with four sweeps, plus a survey. Change it with
+`--max-scan-seconds`. It is a scan-time estimate, not a dose.
+
 ## Operator approval and deterministic controls
 
 1. Run `pending` in the local operator console.
@@ -214,8 +248,8 @@ epoch. It expires 60 seconds after request creation and is consumed once.
 Capability and prepared-state checks run immediately before execution.
 Whole workflows execute on one client thread without interleaving.
 
-The shared session permits at most 20 frames and 5 seconds of **simulated scan
-time** (`size * size * dwell_s`, summed across agents). These are not measured
+The shared session permits at most 20 frames and 120 seconds of **simulated scan
+time** (each experiment's estimate, e.g. `size * size * dwell_s` for a frame, summed across agents). These are not measured
 dose limits or wall-clock deadlines. The full workflow budget is charged before
 execution and is not refunded after failure. Up to 32 requests can be pending;
 256 action records per session bound memory. An operator intentionally starting

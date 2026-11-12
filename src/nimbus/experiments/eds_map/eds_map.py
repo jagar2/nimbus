@@ -14,7 +14,7 @@ optionally persists the result, and is the recommended entry point.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
@@ -111,6 +111,7 @@ def run_eds_map(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
+    decisions: Sequence[Mapping[str, Any]] = (),
 ) -> EDSMap:
     """Acquire an EDS map and optionally save it.
 
@@ -243,6 +244,7 @@ def run_eds_map(
         run_id=run_id,
         data_root=data_root,
         sink=sink,
+        decisions=decisions,
     ) as run_files:
         sink = run_files.sink
 

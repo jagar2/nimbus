@@ -199,7 +199,8 @@ def test_scan_time_limit_is_cumulative_across_agents(coordinator):
     with pytest.raises(AgentError, match="exposure_limit"):
         coordinator.approve(second)
     assert coordinator._frames_used == 1
-    assert coordinator._scan_seconds_used == pytest.approx(4.9 + 256**2 * 1e-6)
+    assert coordinator._scan_seconds_used == pytest.approx(
+        coordinator.MAX_SCAN_SECONDS - 0.1 + 256**2 * 1e-6)
 
 
 def test_frame_count_limit_is_cumulative(coordinator):
@@ -221,7 +222,13 @@ def test_actual_twentieth_frame_allowed_and_twenty_first_refused(coordinator):
     assert len(complete_archives(coordinator)) == 20
 
 
-def test_actual_scan_time_never_crosses_five_seconds(coordinator):
+def test_actual_scan_time_never_crosses_five_seconds(tmp_path):
+    with SimulatorCoordinator(tmp_path / "s", (SCIENTIST, SECOND),
+                              max_scan_seconds=5) as coordinator:
+        _never_crosses_five_seconds(coordinator)
+
+
+def _never_crosses_five_seconds(coordinator):
     # Seven 256-square scans at 10 us consume 4.58752 s; the eighth
     # would cross 5 s, even though the 20-frame limit has not been reached.
     for _ in range(7):
@@ -282,10 +289,13 @@ def test_failure_blanks_and_does_not_refund_budget(coordinator, monkeypatch):
 
 def test_a_run_without_an_archive_is_not_success(coordinator, monkeypatch):
     """Packaging that produced nothing must not read as a completed action."""
-    from types import SimpleNamespace
+    import dataclasses
 
-    monkeypatch.setattr("nimbus.agent.control.run_single_frame",
-                        lambda *a, **k: SimpleNamespace(archive=None))
+    from nimbus.agent import registry
+
+    entry = registry.EXPERIMENTS["single_frame"]
+    monkeypatch.setitem(registry.EXPERIMENTS, "single_frame",
+                        dataclasses.replace(entry, runner=lambda *a, **k: None))
     action_id = request(coordinator)
     with pytest.raises(RuntimeError, match="without an archive"):
         coordinator.approve(action_id)
@@ -410,10 +420,11 @@ def test_every_archive_says_which_request_and_approval_produced_it(coordinator, 
     assert record["schema"] == DECISION_SCHEMA and record["decider_kind"] == "llm"
     assert record["decision_id"] == action_id
     assert record["decider"]["principal"] == "scientist"
-    assert record["output"] == {"tool": "acquire_single_frame", "workflow": "single_frame",
+    assert record["output"] == {"tool": "acquire_single_frame", "experiment": "single_frame",
                                 "arguments": {"sample_id": SAMPLE, "size": 64, "dwell_s": 2e-6}}
     assert record["options"] == ["acquire_single_frame", "request_workflow:single_frame",
-                                 "request_workflow:preview_pair"]
+                                 "request_workflow:preview_pair", "request_point_eds",
+                                 "request_eds_map"]
     # What the agent had in front of it, by content -- not re-read at approval.
     assert record["inputs"]["state_read_by_principal"]["sha256"] == content_hash(seen)
     assert record["approval"]["by"] == "Test Operator"
@@ -452,8 +463,8 @@ def test_the_declared_model_is_recorded_as_declared(tmp_path):
     assert decider["source"] == "operator-declared, not verified"
     assert decider["model_id"] == "local-model-7b" and decider["prompt_version"] == "nimbus-chat-1"
     assert decider["weights_sha256"]["value"] == "unavailable"
-    # A principal without the workflow permission was offered only the frame.
-    assert record["options"] == ["acquire_single_frame"]
+    # A principal without the workflow permission was offered no workflows.
+    assert record["options"] == ["acquire_single_frame", "request_point_eds", "request_eds_map"]
 
 
 def test_a_workflow_writes_the_same_decision_into_each_of_its_runs(coordinator):

@@ -55,8 +55,18 @@ KNOWN_PAYLOAD_KEYS = frozenset(
 class ZarrSink:
     """Writes an NXem-layout Zarr store, one event group per acquisition."""
 
-    def __init__(self, store_dir: str | Path, *, resume: bool = False):
+    def __init__(
+        self,
+        store_dir: str | Path,
+        *,
+        resume: bool = False,
+        decisions: "tuple[dict[str, Any], ...]" = (),
+    ):
         self.path = Path(store_dir)
+        #: Records of why this run exists, written as soon as the store opens --
+        #: before anything is acquired, so a run that fails still carries them.
+        #: See ``nimbus.agent.decision``.
+        self.decisions = tuple(decisions)
         #: Reopen an existing store and continue it, rather than starting over.
         #: Separate from ``open()`` because the Sink protocol is fixed and this
         #: is a property of *this* sink, not of the run.
@@ -101,6 +111,7 @@ class ZarrSink:
             self._root.attrs["complete"] = False
             self._root.attrs["resumed_run_id"] = run_id
             self._static_written = True   # already on disk from the first run
+            self._write_pending_decisions()
             return
 
         self.steps_written = 0
@@ -123,6 +134,19 @@ class ZarrSink:
         # not oblige every experiment to pre-build one.
         self._static_written = False
         self._write_static_half(snapshot)
+        self._write_pending_decisions()
+
+    def _write_pending_decisions(self) -> None:
+        from ..agent.decision import DECISIONS_PATH, group_name
+
+        for record in self.decisions:
+            name = group_name(str(record.get("decision_id", "")))
+            try:
+                if name in self._root[DECISIONS_PATH]:
+                    continue  # a resumed run keeps the record it opened with
+            except KeyError:
+                pass
+            self.record_decision(dict(record))
 
     def _write_static_half(
         self, snapshot: dict[str, Any] | None, *, force: bool = False

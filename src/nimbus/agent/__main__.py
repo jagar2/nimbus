@@ -67,6 +67,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--directory", type=Path, required=True,
                         help="new session directory for the audit log and archived runs")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--profile", default="jeol-f200",
+                        help="instrument limits the simulator stands in for "
+                             "(jeol-f200, unprofiled); default jeol-f200")
+    parser.add_argument("--max-scan-seconds", type=float, default=None,
+                        help="session beam-time budget in simulated seconds "
+                             f"(default {SimulatorCoordinator.MAX_SCAN_SECONDS:g}); "
+                             "Not a dose limit")
     args = parser.parse_args(argv)
     if os.name != "posix":
         parser.error("this simulator milestone requires a macOS/Linux operator terminal")
@@ -84,7 +91,10 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO)
     try:
         credentials = load_credentials(args.credentials)
-        with SimulatorCoordinator(args.directory, tuple(c.principal() for c in credentials)) as coordinator:
+        with SimulatorCoordinator(
+            args.directory, tuple(c.principal() for c in credentials),
+            profile=args.profile, max_scan_seconds=args.max_scan_seconds,
+        ) as coordinator:
             mcp = create_server(coordinator, credentials, port=args.port)
             server = uvicorn.Server(uvicorn.Config(
                 mcp.streamable_http_app(), host="127.0.0.1", port=args.port,

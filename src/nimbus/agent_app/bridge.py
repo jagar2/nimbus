@@ -129,7 +129,13 @@ class OpenAICompatible:
 
 
 READ_TOOLS = frozenset({"get_state", "list_approved_workflows"})
-SIMULATOR_TOOLS = frozenset({"acquire_single_frame", "request_workflow", "get_action_status"})
+#: Tools that ask for an acquisition. Named here on purpose: this side is a
+#: separate trust domain and does not take the server's word for which of its
+#: tools change the instrument.
+ACQUISITION_TOOLS = frozenset({
+    "acquire_single_frame", "request_workflow", "request_point_eds", "request_eds_map",
+})
+SIMULATOR_TOOLS = ACQUISITION_TOOLS | {"get_action_status"}
 STATE_FIELDS = frozenset({
     "instrument", "simulation", "hardware_enabled", "observed_at_ns", "ownership_epoch",
     "beam_blanked", "imaging_mode", "capabilities", "frames_remaining", "scan_seconds_remaining",
@@ -163,7 +169,7 @@ def filtered_result(name: str, value: dict[str, object]) -> dict[str, object]:
         if not isinstance(workflows, list) or any(not isinstance(w, dict) for w in workflows):
             raise BridgeError("invalid workflow list from Nimbus")
         return {"workflows": [
-            {key: w[key] for key in ("id", "frames", "simulation") if key in w}
+            {key: w[key] for key in ("id", "frames", "available", "simulation") if key in w}
             for w in workflows
         ]}
     fields = STATE_FIELDS if name == "get_state" else ACTION_FIELDS
@@ -240,7 +246,7 @@ async def run(
                 jsonschema.validate(arguments, selected[call.function.name].inputSchema)
             except (ValueError, jsonschema.ValidationError, jsonschema.SchemaError):
                 raise BridgeError("invalid tool arguments; no calls in this batch executed") from None
-            if call.function.name in {"acquire_single_frame", "request_workflow"}:
+            if call.function.name in ACQUISITION_TOOLS:
                 mutations += 1
             if call.function.name == "get_action_status" and arguments.get("action_id") not in owned_actions:
                 raise BridgeError("status is limited to actions requested in this run")
@@ -253,13 +259,13 @@ async def run(
         messages.append(reply.model_dump(exclude_none=True))
         for call, arguments in planned:
             name = call.function.name
-            acquisition_used |= name in {"acquire_single_frame", "request_workflow"}
+            acquisition_used |= name in ACQUISITION_TOOLS
             calls_used += 1
             result = await session.call_tool(name, arguments)
             if result.isError or result.structuredContent is None:
                 raise BridgeError("Nimbus tool failed; not retried; inspect local Nimbus logs")
             filtered = filtered_result(name, result.structuredContent)
-            if name in {"acquire_single_frame", "request_workflow"}:
+            if name in ACQUISITION_TOOLS:
                 action_id = filtered.get("action_id")
                 if not isinstance(action_id, str) or filtered.get("status") != "pending":
                     raise BridgeError("unexpected acquisition outcome; do not retry")

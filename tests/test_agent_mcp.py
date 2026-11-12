@@ -76,10 +76,15 @@ def test_schema_is_small_strict_and_contains_no_approval_or_vendor_tools(service
     assert {t["name"] for t in tools} == {
         "get_state", "acquire_single_frame", "list_approved_workflows",
         "request_workflow", "get_action_status", "cancel_action",
+        "request_point_eds", "request_eds_map",
     }
     for entry in tools:
         assert entry["inputSchema"]["additionalProperties"] is False
-        assert len(entry["description"]) < 140
+        # Hand-written tools stay terse. Generated experiment tools also carry
+        # their physical effects and the instrument ceiling -- grounding the
+        # model needs before it asks -- and are bounded separately.
+        limit = 400 if entry["name"] in {"request_point_eds", "request_eds_map"} else 140
+        assert len(entry["description"]) < limit
     frame_schema = next(t for t in tools if t["name"] == "acquire_single_frame")["inputSchema"]
     assert frame_schema["$defs"]["FrameInput"]["additionalProperties"] is False
 
@@ -228,3 +233,66 @@ def test_a_declared_model_reaches_the_principal(tmp_path):
     model = credential.principal().model
     assert model.public() == {"model_id": "local-model-7b", "endpoint": "http://127.0.0.1:8080/v1",
                               "weights_sha256": "ab" * 32}
+
+
+# --- tools generated from the experiment registry ----------------------------------
+
+
+def test_generated_tools_match_the_registry(service):
+    from nimbus.agent.registry import EXPERIMENTS
+
+    _, client, credentials = service
+    tools = {t["name"]: t for t in rpc(client, credentials[0].token, "tools/list")
+             .json()["result"]["tools"]}
+    for name in ("point_eds", "eds_map"):
+        entry = EXPERIMENTS[name]
+        schema = tools[entry.tool]["inputSchema"]
+        model = next(iter(schema["$defs"].values()))
+        assert set(model["properties"]) == {p.name for p in entry.params}
+        assert model["additionalProperties"] is False
+        for param in entry.params:
+            prop = model["properties"][param.name]
+            if param.maximum is not None:
+                assert prop["maximum"] == param.maximum
+            if param.minimum is not None:
+                assert prop["minimum"] == param.minimum
+    # The model is told the instrument ceiling before it asks.
+    assert "at most 0.09 s" in tools["request_eds_map"]["description"]
+
+
+def test_a_five_second_map_dwell_is_refused_at_the_transport(service):
+    control, client, credentials = service
+    result = tool(client, credentials[0], "request_eds_map",
+                  {"parameters": {"sample_id": SAMPLE, "dwell_per_pixel_s": 5.0}})
+    assert result["isError"] is True and "invalid_parameters" in result["content"][0]["text"]
+    assert control.pending() == []
+
+
+def test_an_over_ceiling_map_dwell_is_refused_with_its_source(service):
+    control, client, credentials = service
+    result = tool(client, credentials[0], "request_eds_map",
+                  {"parameters": {"sample_id": SAMPLE, "dwell_per_pixel_s": 0.5}})
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "instrument_limit" in text and "JEM-F200" in text
+    assert control.pending() == []
+    journal = (control.directory / "audit.jsonl").read_text()
+    assert '"code": "instrument_limit"' in journal
+
+
+def test_a_point_eds_request_through_mcp_is_pending_until_approved(service):
+    control, client, credentials = service
+    result = tool(client, credentials[0], "request_point_eds",
+                  {"parameters": {"sample_id": SAMPLE, "eds_dwell_s": 0.5,
+                                  "row_fraction": 0.25, "survey_size": 64}})
+    action = result["structuredContent"]
+    assert action["status"] == "pending" and action["workflow"] == "point_eds"
+    assert action["parameters"]["col_fraction"] == 0.0  # the default, made explicit
+    assert not any(name == "acquire_eds" for name, _ in control._scope.calls)
+
+
+def test_an_observer_cannot_request_an_experiment(service):
+    _, client, credentials = service
+    result = tool(client, credentials[1], "request_point_eds",
+                  {"parameters": {"sample_id": SAMPLE, "eds_dwell_s": 0.5}})
+    assert result["isError"] is True and "forbidden" in result["content"][0]["text"]

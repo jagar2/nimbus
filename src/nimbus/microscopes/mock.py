@@ -35,6 +35,12 @@ class MockMicroscope:
     #: NXem fabrication/model.
     MODEL_NAME: str = "mock"
 
+    #: Every synthetic HAADF frame has this pixel size, whatever the
+    #: magnification. Named so code that has to turn a survey position into
+    #: metres before the survey exists (the agent's point EDS) reads it here
+    #: rather than repeating the number.
+    HAADF_PIXEL_SIZE_M: float = 1e-9
+
     #: Declared the way every real client declares them, so an experiment can
     #: ask the instrument what it defaults to instead of carrying a constant
     #: of its own. These match this class's own method signatures; they were
@@ -203,7 +209,7 @@ class MockMicroscope:
         )
         return HAADFFrame(
             image=image,
-            pixel_size_m=1e-9,
+            pixel_size_m=self.HAADF_PIXEL_SIZE_M,
             unit="m",
             rot90_k=int(getattr(self, "HAADF_ROT90_K", 0)),
         )

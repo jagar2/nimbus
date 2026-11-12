@@ -85,7 +85,7 @@ def run_single_frame(
     ``decisions`` are records of why this run exists (an agent request and its
     approval; see ``nimbus.agent.decision``). They are written into the
     archive when the run opens, before the frame is acquired, so a failed run
-    still carries them. They need a sink that can store them.
+    still carries them. They need the default sink, not a caller-supplied one.
     """
     # Before the instrument is touched: a malformed identifier found after an
     # acquisition is an acquisition wasted, and this one also has to be usable
@@ -95,10 +95,12 @@ def run_single_frame(
     # `AuTeTorpedos` and `autetorpedos` would otherwise be two specimens.
     sample_id = canonical_sample_id(sample_id)
     decisions = tuple(decisions)
-    if decisions and sink is not None and not hasattr(sink, "record_decision"):
+    if decisions and sink is not None:
+        # Checked before the detector moves, not left to archived_run.
         raise TypeError(
-            "decision records were passed but this sink cannot store them; "
-            "an agent-requested run must not archive without its decision"
+            "decision records were passed with a caller-supplied sink, which "
+            "cannot store them; an agent-requested run must not archive "
+            "without its decision"
         )
 
     rows, cols = int(shape[0]), int(shape[1])
@@ -150,6 +152,7 @@ def run_single_frame(
         data_root=data_root,
         sink=sink,
         preview=preview,
+        decisions=decisions,
     ) as run_files:
         run_files.snapshot = metadata
 
@@ -160,8 +163,6 @@ def run_single_frame(
             run_id=run_files.run_id,
             sample_id=sample_id,
         ):
-            for record in decisions:
-                run_files.sink.record_decision(dict(record))
             if controller == "mdp":
                 if not hasattr(microscope, "acquire_haadf_mdp"):
                     raise TypeError(

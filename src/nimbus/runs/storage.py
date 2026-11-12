@@ -32,7 +32,7 @@ import os
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping, Sequence
 
 from ..metadata.conventions import validate_sample_id
 from ..metadata.operator import operator_directory
@@ -189,6 +189,7 @@ def archived_run(
     sink: Any = None,
     preview: str | None = "png",
     resume_from: str | Path | None = None,
+    decisions: "Sequence[Mapping[str, Any]]" = (),
 ) -> "Iterator[RunArchive]":
     """Open a run directory and a sink; package and describe it on exit.
 
@@ -240,7 +241,18 @@ def archived_run(
     from ..nxem.sink import ZarrSink
     from .sink import new_run_id
 
+    decisions = tuple(dict(record) for record in decisions)
     if sink is not None:
+        if decisions:
+            # A caller-supplied sink is opened by someone else, so there is no
+            # moment at which this function could write the records before the
+            # acquisition. Refused rather than dropped: an agent-requested run
+            # must not archive without the decision that produced it.
+            raise TypeError(
+                "decision records were passed with a caller-supplied sink, "
+                "which cannot store them; an agent-requested run must not "
+                "archive without its decision"
+            )
         yield RunArchive(sink=sink, run_id=run_id or new_run_id())
         return
 
@@ -250,7 +262,7 @@ def archived_run(
         store = Path(resume_from)
         directory = store.parent
         archive = RunArchive(
-            sink=ZarrSink(store, resume=True),
+            sink=ZarrSink(store, resume=True, decisions=decisions),
             run_id=run_id or "",
             directory=directory,
         )
@@ -262,7 +274,7 @@ def archived_run(
             sample_id, resolved_run_id, root=data_root, create=True
         )
         archive = RunArchive(
-            sink=ZarrSink(directory / STORE_NAME),
+            sink=ZarrSink(directory / STORE_NAME, decisions=decisions),
             run_id=resolved_run_id,
             directory=directory,
         )

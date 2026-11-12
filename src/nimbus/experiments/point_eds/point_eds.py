@@ -27,7 +27,7 @@ safety.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
@@ -103,6 +103,7 @@ def _run_point(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
+    decisions: Sequence[Mapping[str, Any]] = (),
 ) -> PointEDSResult:
     """The shared core. Callers use the three named entry points below.
 
@@ -190,6 +191,7 @@ def _run_point(
         run_id=run_id,
         data_root=data_root,
         sink=sink,
+        decisions=decisions,
     ) as run_files:
         sink = run_files.sink
 
@@ -399,6 +401,7 @@ def run_point_eds(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
+    decisions: Sequence[Mapping[str, Any]] = (),
 ) -> PointEDSResult:
     """HAADF survey, beam parked, then **one EDS spectrum**. No diffraction.
 
@@ -415,7 +418,7 @@ def run_point_eds(
         eds_dwell_time_raw=eds_dwell_time_raw, dispersion_index=dispersion_index,
         spot_size=spot_size, run_ed=False, save_dir=save_dir,
         data_root=data_root, save_basename=save_basename, sink=sink,
-        run_id=run_id, elements=elements,
+        run_id=run_id, elements=elements, decisions=decisions,
     )
 
 

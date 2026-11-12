@@ -27,6 +27,18 @@ reach `main` first.
   marked declared, not verified; what the coordinator cannot see (including
   the operator's chat message) is recorded as unavailable with a reason.
   `run_single_frame(decisions=...)` and `ZarrSink.record_decision` carry it.
+- **An experiment registry for agents** (`nimbus.agent.registry`): single
+  frame, preview pair, point EDS and native EDS map, each with strict bounded
+  parameters, effects, required capabilities and permission. The
+  `request_point_eds` and `request_eds_map` MCP tools are generated from it.
+  Requests are checked against a per-instrument limits profile whose ceilings
+  name their measurement (`jeol-f200`: map dwell at most 0.09 s); withheld
+  experiments are listed with the reason. `nimbus agent-simulator` gains
+  `--profile` and `--max-scan-seconds`. The session's simulated beam-time
+  budget rises from 5 s to 120 s, enough for a 16×16 F200 map.
+- `archived_run(decisions=...)` and `ZarrSink(decisions=...)`: any experiment
+  can carry decision records, written when the store opens. `run_point_eds`
+  and `run_eds_map` take `decisions` too.
 - **`nimbus agent-chat`** (`nimbus.agent_app`): connects a replaceable model
   provider to the simulator MCP server.
 - **A sandboxed deployment** (`deployment/openshell/`): the agent runs inside an

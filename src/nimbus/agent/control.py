@@ -16,9 +16,11 @@ from uuid import uuid4
 
 
 from .. import __version__ as NIMBUS_VERSION
-from ..experiments.single_frame import run_single_frame
 from ..metadata.operator import current_operator
+from ..runs.sink import new_run_id
+from ..runs.storage import ARCHIVE_NAME, run_directory
 from .decision import content_hash, llm_decision_record, utc_now
+from .registry import EXCLUDED, EXPERIMENTS, PROFILES, Experiment, Refusal
 from ..metadata.conventions import canonical_sample_id
 from ..microscopes.mock import MockMicroscope
 
@@ -91,7 +93,7 @@ class FrameParameters:
 class _Action:
     action_id: str
     principal: Principal
-    parameters: FrameParameters
+    arguments: dict[str, object]
     workflow: str
     frames: int
     epoch: int
@@ -114,7 +116,7 @@ class _Action:
             "simulation": True,
             "principal": self.principal.name,
             "workflow": self.workflow,
-            "parameters": self.parameters.public(),
+            "parameters": dict(self.arguments),
             "frames": self.frames,
             "ownership_epoch": self.epoch,
             "artifacts": list(self.artifacts),
@@ -128,34 +130,45 @@ class SimulatorCoordinator:
     This class constructs its own exact MockMicroscope. It cannot accept a
     hardware client or workflow callback. Limits are simulated scan-time
     limits, NOT calibrated specimen-dose limits.
+
+    What may be requested is the experiment registry (``registry.EXPERIMENTS``),
+    validated against the bounds there and the ceilings of ``profile`` -- the
+    instrument this simulator stands in for. ``max_scan_seconds`` overrides the
+    session's beam-time budget, which defaults to the class value.
     """
 
     APPROVAL_TTL_S = 60.0
     MAX_PENDING = 32
     MAX_ACTIONS = 256
     MAX_FRAMES = 20
-    MAX_SCAN_SECONDS = 5.0
+    #: A 16 x 16 map at the F200's 90 ms ceiling with four sweeps, plus a survey.
+    MAX_SCAN_SECONDS = 120.0
+    #: The fixed frame workflows ``request_workflow`` offers, by run count.
     WORKFLOWS = {"single_frame": 1, "preview_pair": 2}
 
-    @classmethod
-    def registry(cls) -> dict[str, object]:
+    def registry(self) -> dict[str, object]:
         """Everything that bounds what a request can do. Its hash is the
-        registry version in each decision record, so a changed limit or
-        workflow is visible in the archive without reading the code."""
+        registry version in each decision record, so a changed bound, ceiling,
+        experiment or session limit is visible in the archive without reading
+        the code."""
         return {
-            "workflows": dict(cls.WORKFLOWS),
-            "parameters": {"size": [64, 128, 256], "dwell_s": [1e-7, 1e-5]},
-            "limits": {"max_frames": cls.MAX_FRAMES,
-                       "max_scan_seconds": cls.MAX_SCAN_SECONDS,
-                       "approval_ttl_s": cls.APPROVAL_TTL_S},
+            "experiments": [e.public(self.profile) for e in EXPERIMENTS.values()],
+            "excluded": dict(EXCLUDED),
+            "profile": self.profile.public(),
+            "limits": {"max_frames": self.MAX_FRAMES,
+                       "max_scan_seconds": self.max_scan_seconds,
+                       "approval_ttl_s": self.APPROVAL_TTL_S},
         }
 
     def _options(self, principal: Principal) -> tuple[str, ...]:
+        """The tools this principal was offered, as the MCP server names them."""
         options = []
         if "acquire" in principal.permissions:
             options.append("acquire_single_frame")
         if "workflow" in principal.permissions:
             options += [f"request_workflow:{name}" for name in self.WORKFLOWS]
+        options += [e.tool for e in EXPERIMENTS.values()
+                    if e.id not in self.WORKFLOWS and e.permission in principal.permissions]
         return tuple(options)
 
     def __init__(
@@ -164,10 +177,21 @@ class SimulatorCoordinator:
         principals: tuple[Principal, ...],
         *,
         clock: Callable[[], float] = time.monotonic,
+        profile: str = "jeol-f200",
+        max_scan_seconds: float | None = None,
     ):
         if len({p.name for p in principals}) != len(principals) or not principals:
             raise ValueError("configure at least one uniquely named principal")
         self._principals = {p.name: p for p in principals}
+        if profile not in PROFILES:
+            raise ValueError(f"unknown limits profile {profile!r}; known: {sorted(PROFILES)}")
+        self.profile = PROFILES[profile]
+        if max_scan_seconds is None:
+            max_scan_seconds = self.MAX_SCAN_SECONDS
+        if (type(max_scan_seconds) not in (int, float) or not math.isfinite(max_scan_seconds)
+                or not 0 < max_scan_seconds <= 3600):
+            raise ValueError("max_scan_seconds must be a finite number in (0, 3600]")
+        self.max_scan_seconds = float(max_scan_seconds)
         self.directory = Path(directory).resolve()
         # A fresh directory prevents accidental overwrite or budget reuse.
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -231,7 +255,8 @@ class SimulatorCoordinator:
             "imaging_mode": state["imaging_mode"],
             "capabilities": dict(self._capabilities),
             "frames_remaining": self.MAX_FRAMES - self._frames_used,
-            "scan_seconds_remaining": self.MAX_SCAN_SECONDS - self._scan_seconds_used,
+            "scan_seconds_remaining": self.max_scan_seconds - self._scan_seconds_used,
+            "limits_profile": self.profile.id,
         }
 
     def get_state(self, principal: Principal) -> dict[str, object]:
@@ -243,42 +268,75 @@ class SimulatorCoordinator:
             return state
 
     def list_workflows(self, principal: Principal) -> list[dict[str, object]]:
+        """What this principal may request, and what nimbus has but withholds."""
         with self._lock:
             self._authorize(principal, "read")
-            return [
-                {"id": name, "frames": frames, "simulation": True,
-                 "effects": ["simulated HAADF scan",
-                             "one archived NXem run per frame (acquisition.nxs)"]}
-                for name, frames in self.WORKFLOWS.items()
+            offered = [
+                {"id": e.id, "frames": e.runs, "simulation": True, **e.public(self.profile)}
+                for e in EXPERIMENTS.values() if e.permission in principal.permissions
             ]
+            withheld = [{"id": name, "available": False, "reason": reason, "simulation": True}
+                        for name, reason in EXCLUDED.items()]
+            return offered + withheld
 
     def request(
         self, principal: Principal, parameters: FrameParameters,
         *, workflow: str = "single_frame", as_workflow: bool = False,
     ) -> dict[str, object]:
+        """The frame tools: ``acquire_single_frame`` and ``request_workflow``."""
         with self._lock:
             self._authorize(principal, "workflow" if as_workflow else "acquire")
             if type(parameters) is not FrameParameters:
                 self._deny(principal.name, "invalid_parameters", "use validated frame parameters")
             if workflow not in self.WORKFLOWS or not as_workflow and workflow != "single_frame":
                 self._deny(principal.name, "unknown_workflow", "workflow is not approved")
-            self._expire()
-            if len(self._actions) >= self.MAX_ACTIONS:
-                self._deny(principal.name, "session_limit", "start a new simulator session")
-            if sum(a.status == "pending" for a in self._actions.values()) >= self.MAX_PENDING:
-                self._deny(principal.name, "queue_full", "pending action limit reached")
-            action = _Action(
-                uuid4().hex, principal, parameters, workflow,
-                self.WORKFLOWS[workflow], self._epoch,
-                self._clock() + self.APPROVAL_TTL_S,
-                requested_at=utc_now(),
-                tool="request_workflow" if as_workflow else "acquire_single_frame",
-                options=self._options(principal),
-                state_seen=self._last_state.get(principal.name),
-            )
-            self._record("requested", principal.name, **action.public())
-            self._actions[action.action_id] = action
-            return action.public()
+            tool = "request_workflow" if as_workflow else "acquire_single_frame"
+            return self._enqueue(principal, EXPERIMENTS[workflow], parameters.public(), tool)
+
+    def request_experiment(
+        self, principal: Principal, experiment: str, arguments: dict[str, object],
+    ) -> dict[str, object]:
+        """Any registered experiment, by id, with arguments the registry validates."""
+        with self._lock:
+            self._authorize(principal, "read")
+            entry = EXPERIMENTS.get(experiment) if isinstance(experiment, str) else None
+            if entry is None or entry.id in self.WORKFLOWS:
+                reason = EXCLUDED.get(experiment) if isinstance(experiment, str) else None
+                self._deny(principal.name, "unknown_experiment",
+                           f"not available to agents: {reason}" if reason
+                           else "experiment is not registered")
+            self._authorize(principal, entry.permission)
+            return self._enqueue(principal, entry, arguments, entry.tool)
+
+    def _enqueue(
+        self, principal: Principal, entry: Experiment, arguments: dict[str, object], tool: str,
+    ) -> dict[str, object]:
+        """Validate and queue one request. Called with the lock held."""
+        try:
+            validated = entry.validate(arguments, self.profile)
+        except Refusal as refusal:
+            self._deny(principal.name, refusal.code, str(refusal))
+        missing = [name for name in entry.requires if not callable(getattr(self._scope, name, None))]
+        if missing:
+            self._deny(principal.name, "capability_unavailable",
+                       f"this instrument cannot {', '.join(missing)}")
+        self._expire()
+        if len(self._actions) >= self.MAX_ACTIONS:
+            self._deny(principal.name, "session_limit", "start a new simulator session")
+        if sum(a.status == "pending" for a in self._actions.values()) >= self.MAX_PENDING:
+            self._deny(principal.name, "queue_full", "pending action limit reached")
+        action = _Action(
+            uuid4().hex, principal, validated, entry.id,
+            entry.runs, self._epoch,
+            self._clock() + self.APPROVAL_TTL_S,
+            requested_at=utc_now(),
+            tool=tool,
+            options=self._options(principal),
+            state_seen=self._last_state.get(principal.name),
+        )
+        self._record("requested", principal.name, **action.public())
+        self._actions[action.action_id] = action
+        return action.public()
 
     def _expire(self) -> None:
         for action in self._actions.values():
@@ -364,10 +422,11 @@ class SimulatorCoordinator:
         state = self._state()
         if state["imaging_mode"] != "STEM" or state["beam_blanked"] is not True:
             raise AgentError("not_prepared", "simulator must be in STEM with beam blanked")
-        parameters = action.parameters
-        scan_seconds = parameters.size ** 2 * parameters.dwell_s * action.frames
+        entry = EXPERIMENTS[action.workflow]
+        arguments = action.arguments
+        scan_seconds = entry.beam_seconds(arguments) * action.frames
         if (self._frames_used + action.frames > self.MAX_FRAMES
-                or self._scan_seconds_used + scan_seconds > self.MAX_SCAN_SECONDS):
+                or self._scan_seconds_used + scan_seconds > self.max_scan_seconds):
             raise AgentError("exposure_limit", "session frame or simulated scan-time budget exceeded")
         # Charge the whole workflow before starting and never refund failures:
         # an uncertain acquisition must not free budget for an automatic retry.
@@ -378,22 +437,25 @@ class SimulatorCoordinator:
         artifacts: list[str] = []
         try:
             self._scope.set_beam_blanked(False)
+            data_root = self.directory / "runs"
             for index in range(action.frames):
                 # The real experiment, not a bare array: snapshot, NXem working
                 # store, a packaged and validated acquisition.nxs, preview and
                 # manifest -- the same record a script would produce. Its
                 # run directory lives inside this session's directory, and a
                 # simulated run is never deposited into a configured catalog
-                # (``runs.storage.deposit_run``).
-                result = run_single_frame(
-                    self._scope, sample_id=parameters.sample_id,
-                    dwell=parameters.dwell_s, shape=(parameters.size, parameters.size),
-                    data_root=self.directory / "runs",
+                # (``runs.storage.deposit_run``). The run id is chosen here so
+                # the archive can be found whatever the experiment returns.
+                run_id = new_run_id()
+                entry.runner(
+                    self._scope, arguments, index, data_root=data_root, run_id=run_id,
                     decisions=[self._decision(action, index)],
                 )
-                if result.archive is None or not Path(result.archive).is_file():
+                archive = run_directory(
+                    str(arguments["sample_id"]), run_id, root=data_root) / ARCHIVE_NAME
+                if not archive.is_file():
                     raise RuntimeError("the run finished without an archive")
-                artifacts.append(Path(result.archive).as_uri())
+                artifacts.append(archive.as_uri())
         finally:
             try:
                 self._scope.set_beam_blanked(True)
@@ -415,8 +477,8 @@ class SimulatorCoordinator:
             model=principal.model.public() if principal.model else None,
             nimbus_version=NIMBUS_VERSION,
             registry_version=self.registry_version,
-            call={"tool": action.tool, "workflow": action.workflow,
-                  "arguments": action.parameters.public()},
+            call={"tool": action.tool, "experiment": action.workflow,
+                  "arguments": dict(action.arguments)},
             options=list(action.options),
             state_seen=action.state_seen,
             approved_by=action.approved_by,
