@@ -114,8 +114,11 @@ session would otherwise write subtly wrong metadata into every archive.
 nimbus check-link --port 7002
 ```
 
-Walks the layers — NIC, firewall, server responding, capabilities declared — so
-a failure names one thing rather than "connection refused".
+Walks the layers — NIC, firewall, server responding, capabilities declared, and
+whether the server is the same build as this client — so a failure names one
+thing rather than "connection refused". A server staged from older code is
+reported with both revisions; the client also refuses, before sending, any
+instruction the server does not handle. Re-stage with `nimbus stage-server`.
 
 ### 3. Say who is at the microscope
 

@@ -33,7 +33,7 @@ import sys
 import zmq
 
 from ..lutscan import point_lut
-from ..runlock import RunLock
+from ..runlock import RunLock, dispatch_routes, server_build
 
 #: Seconds before a PyJEM HTTP call to TEM Center gives up.
 #:
@@ -338,6 +338,10 @@ class JEOLControl:
             "ed_camera_name": self.ed_camera_name,
             "beam_camera_name": getattr(self, "beam_camera_name", None),
             "beam_camera_package": getattr(self, "beam_camera_package", None),
+            # Which build this is, and what it can do, so a current client can
+            # tell it is talking to a stale server (see servers/runlock.py).
+            "server_build": server_build(),
+            "routes": dispatch_routes(_dispatch),
             "capabilities": self.capabilities(),
         }
 

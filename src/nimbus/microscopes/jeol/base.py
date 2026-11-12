@@ -442,6 +442,11 @@ class JEOLMicroscopeBase:
         reports failure as data, and a caller that ignores it — committed by
         nimbus itself rather than by the vendor.
         """
+        # A server that does not handle this instruction is older than this
+        # client: refused here, before anything reaches the instrument.
+        build = getattr(self, "server_build", None)
+        if build is not None:
+            build.require(msg_type)
         reply = self._transport.send({"type": msg_type, **kwargs})
         message = str(reply.get("reply_message") or "")
         if message.startswith("error"):
@@ -495,6 +500,11 @@ class JEOLMicroscopeBase:
             )
 
         info = self._call("identify") or {}
+        # Which build the server is, before anything else is believed about it.
+        from ..server_build import read_server_build, warn_if_stale
+
+        self.server_build = read_server_build(info)
+        warn_if_stale(self.server_build)
         server_model = info.get("model")
         gun_type = info.get("gun_type")
         self.offline = bool(info.get("offline"))

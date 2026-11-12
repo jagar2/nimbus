@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover — server is Windows-only
 
 import zmq
 
-from ..runlock import RunLock
+from ..runlock import RunLock, dispatch_routes, server_build
 
 
 # --- Instrument-state field set ------------------------------------------
@@ -921,6 +921,7 @@ class TIAControl:
 _READ_ONLY = frozenset(
     {
         "ping",
+        "identify",
         "get_stage_pos",
         "get_screen_position",
         "get_defocus",
@@ -952,6 +953,17 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
 
     if instruction == "ping":
         return {"reply_message": "pinged", "reply_data": None}
+    elif instruction == "identify":
+        # Which build this server is, and what it handles, so a current client
+        # can tell it is talking to a stale one (see servers/runlock.py).
+        return {
+            "reply_message": "ok",
+            "reply_data": {
+                "vendor": "tfs",
+                "server_build": server_build(),
+                "routes": dispatch_routes(_dispatch),
+            },
+        }
     elif instruction == "get_stage_pos":
         return {"reply_message": "ok", "reply_data": microscope.get_stage_pos()}
     elif instruction == "HAADF":

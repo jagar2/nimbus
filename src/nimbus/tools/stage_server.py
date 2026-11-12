@@ -304,6 +304,38 @@ def _ed_camera_flag(camera: str | None) -> str:
     return f" --ed-camera {camera}"
 
 
+def _write_build_stamp(server_root: Path, vendor: str) -> Path:
+    """``BUILD.json`` beside ``servers/runlock.py``: version, revision, when staged.
+
+    A ``-dirty`` revision is staged as it is -- the stamp must say what the
+    bundle actually contains -- but warned about, because nobody can rebuild
+    that bundle from the repository afterwards.
+    """
+    import json
+    from datetime import datetime, timezone
+
+    from ..metadata.provenance import program_version, source_revision
+    from ..servers.runlock import BUILD_FILE
+
+    revision = source_revision()
+    stamp = {
+        "version": program_version(),
+        "revision": revision,
+        "staged_utc": datetime.now(timezone.utc).isoformat(),
+        "vendor": vendor,
+    }
+    if revision is None:
+        print("[WARN] no git revision: the bundle is stamped with the version only, "
+              "so a stale server can be recognised by version alone.")
+    elif revision.endswith("-dirty"):
+        print(f"[WARN] staging from a modified source tree ({revision}): this bundle "
+              "cannot be rebuilt from the repository. Commit first if it will be used "
+              "for more than a test.")
+    path = server_root / "servers" / BUILD_FILE
+    path.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def stage(
     dest: Path,
     *,
@@ -360,6 +392,11 @@ def stage(
         # and __pycache__ is never copied because only these five paths are.
         shutil.copy(source, target)
         written.append(target)
+
+    # Which build this bundle is. The server reports it in ``identify`` and the
+    # client compares it with its own: until this existed nothing detected a
+    # stale server, and re-staging every session was the only defence.
+    written.append(_write_build_stamp(server_root, vendor))
 
     deps = bundle / "deps"
     deps.mkdir(parents=True, exist_ok=True)

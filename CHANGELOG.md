@@ -67,6 +67,12 @@
   the catalog threshold go to S3/MinIO as a multipart upload, hashed while
   read, length-checked and aborted on failure; the record carries the URI,
   size and SHA-256. Never yet run against a real MinIO.
+- **A stale instrument server is detected.** `stage-server` stamps the bundle
+  (`BUILD.json`: version, revision, time); both servers report it and the
+  instructions they handle in `identify` (the TFS server gains an `identify`
+  route). The client warns at connect when the server is older or a different
+  revision, and refuses an instruction the server does not handle before it is
+  sent (`StaleServerError`). `nimbus check-link` reports both revisions.
 - Simulators for the mock: `microscopes.probe_sim` (the probe as the optics move
   it) and `microscopes.specimen_sim` (a phantom specimen).
 

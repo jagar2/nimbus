@@ -63,6 +63,18 @@ control side, which is the half you are permitted to change.
 The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 7002, TFS to 7001.
 
+**A copied server can go stale**, and until 2026-11-12 nothing noticed: a fix
+touching both halves reached the control PC with `git pull` and never reached
+the microscope PC. Now `stage-server` writes `BUILD.json` (version, git
+revision, time staged) into the bundle; both servers report it with the
+instructions they handle (`servers/runlock.py`: `server_build`,
+`dispatch_routes`, read from `_dispatch`'s own source so the list cannot be
+forgotten), in `identify`. The client (`microscopes/server_build.py`) warns at
+connect when the server predates this or runs a different revision, and
+**refuses an instruction the server does not handle before sending it**
+(`StaleServerError`). `nimbus check-link` shows both revisions. A test asserts
+statically that every instruction each client sends is handled by its server.
+
 ---
 
 ## 3. Package map
