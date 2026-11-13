@@ -183,11 +183,7 @@ def create_server(
     url = AnyHttpUrl(f"http://127.0.0.1:{port}/mcp")
     server = _StrictFastMCP(
         "Nimbus simulator",
-        instructions=(
-            "Simulation only; no microscope is connected. Acquisition tools "
-            "request operator approval and return pending actions. Poll status; "
-            "never retry an uncertain acquisition automatically."
-        ),
+        instructions=coordinator.instructions(),
         host="127.0.0.1", port=port, stateless_http=True, json_response=True,
         token_verifier=_Verifier(credentials, str(url)),
         auth=AuthSettings(
@@ -221,6 +217,12 @@ def create_server(
     async def list_approved_workflows() -> list[dict[str, object]]:
         """List fixed simulator workflows and their physical-effect descriptions."""
         return await asyncio.to_thread(coordinator.list_workflows, principal())
+
+    @server.tool()
+    async def describe_experiment(experiment: str = Field(max_length=64)) -> dict[str, object]:
+        """Read one experiment's parameters, bounds, effects and instrument
+        ceilings, or why it is withheld from agents."""
+        return await asyncio.to_thread(coordinator.describe_experiment, principal(), experiment)
 
     @server.tool()
     async def request_workflow(

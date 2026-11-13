@@ -20,6 +20,7 @@ from ..metadata.operator import current_operator
 from ..runs.sink import new_run_id
 from ..runs.storage import ARCHIVE_NAME, run_directory
 from .decision import content_hash, llm_decision_record, utc_now
+from .grounding import server_instructions
 from .registry import EXCLUDED, EXPERIMENTS, PROFILES, Experiment, Refusal
 from ..metadata.conventions import canonical_sample_id
 from ..microscopes.mock import MockMicroscope
@@ -160,6 +161,14 @@ class SimulatorCoordinator:
                        "approval_ttl_s": self.APPROVAL_TTL_S},
         }
 
+    def instructions(self) -> str:
+        """What a model is told at connection, generated from :meth:`registry`."""
+        return server_instructions(
+            EXPERIMENTS.values(), EXCLUDED, self.profile,
+            max_frames=self.MAX_FRAMES, max_scan_seconds=self.max_scan_seconds,
+            approval_ttl_s=self.APPROVAL_TTL_S,
+        )
+
     def _options(self, principal: Principal) -> tuple[str, ...]:
         """The tools this principal was offered, as the MCP server names them."""
         options = []
@@ -278,6 +287,21 @@ class SimulatorCoordinator:
             withheld = [{"id": name, "available": False, "reason": reason, "simulation": True}
                         for name, reason in EXCLUDED.items()]
             return offered + withheld
+
+    def describe_experiment(self, principal: Principal, experiment: str) -> dict[str, object]:
+        """One registry entry in full, or why it is withheld. Reads nothing
+        from the instrument."""
+        with self._lock:
+            self._authorize(principal, "read")
+            entry = EXPERIMENTS.get(experiment) if isinstance(experiment, str) else None
+            if entry is not None:
+                return {"simulation": True,
+                        "available": entry.permission in principal.permissions,
+                        **entry.public(self.profile)}
+            if isinstance(experiment, str) and experiment in EXCLUDED:
+                return {"simulation": True, "id": experiment, "available": False,
+                        "reason": EXCLUDED[experiment]}
+            self._deny(principal.name, "unknown_experiment", "experiment is not registered")
 
     def request(
         self, principal: Principal, parameters: FrameParameters,

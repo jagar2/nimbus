@@ -36,6 +36,15 @@ reach `main` first.
   experiments are listed with the reason. `nimbus agent-simulator` gains
   `--profile` and `--max-scan-seconds`. The session's simulated beam-time
   budget rises from 5 s to 120 s, enough for a 16×16 F200 map.
+- **Grounding generated from the registry** (`nimbus.agent.grounding`): the
+  MCP server's `instructions` now state the experiments and the tool for each,
+  the profile's ceilings with their measurement, what is withheld and why,
+  the session budget and the refusal codes. A new read-only
+  `describe_experiment` tool gives one entry in full. `nimbus agent-chat`
+  forwards both to the model; the documentation is not sent.
+- The workflow listing names the tool that requests each experiment. It used
+  to give `request_single_frame` and `request_preview_pair`, which do not
+  exist.
 - `archived_run(decisions=...)` and `ZarrSink(decisions=...)`: any experiment
   can carry decision records, written when the store opens. `run_point_eds`
   and `run_eds_map` take `decisions` too.

@@ -172,7 +172,8 @@ unchanged, defaults to read-only tools and has no operator approval authority.
 |---|---|---|
 | `get_state` | `read` | Fresh scalar simulated state and remaining budget |
 | `acquire_single_frame` | `acquire` | Create a pending single-frame request |
-| `list_approved_workflows` | `read` | List what this agent may request (parameters, effects, instrument limits) and what is withheld, with the reason |
+| `list_approved_workflows` | `read` | List what this agent may request (parameters, effects, instrument limits, which tool to call) and what is withheld, with the reason |
+| `describe_experiment` | `read` | One experiment's full registry entry, or why it is withheld; reads nothing from the instrument |
 | `request_workflow` | `workflow` | Create a pending `single_frame` or two-frame `preview_pair` |
 | `request_point_eds` | `acquire` | Create a pending point EDS: survey, beam parked, one spectrum |
 | `request_eds_map` | `acquire` | Create a pending native EDS map over a rows x cols grid |
@@ -232,6 +233,31 @@ nanobeam alignment are withheld and listed with their reasons.
 The session's beam-time budget defaults to 120 simulated seconds: a 16×16 map
 at the F200's 90 ms ceiling with four sweeps, plus a survey. Change it with
 `--max-scan-seconds`. It is a scan-time estimate, not a dose.
+
+### What the model is told
+
+An MCP client receives the server's `instructions` when it connects. Nimbus
+generates them (`nimbus.agent.grounding`) from the same registry entries,
+limits profile and session limits the coordinator enforces:
+
+- that the session is a simulation, and how approval, polling and the budget
+  work;
+- each experiment and the exact tool that requests it;
+- each instrument ceiling with the measurement behind it;
+- what is withheld, and why;
+- the refusal codes and what each means;
+- to ask the scientist for a missing required value rather than choose one,
+  and to report a refusal rather than work around it.
+
+The text is not written by hand and is not taken from the project's
+documentation, which is written for people, changes on its own schedule and
+would be sent to the model provider. A changed bound, ceiling or budget
+changes the text and the registry version together, and the tests check that
+every tool and refusal code it names is real. It describes the controls; it is
+not one of them. A model that ignores it is refused the same way.
+
+`describe_experiment` gives one entry in full when the model needs it, so
+the description itself stays short (about 3,000 characters).
 
 ## Operator approval and deterministic controls
 

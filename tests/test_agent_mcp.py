@@ -76,7 +76,7 @@ def test_schema_is_small_strict_and_contains_no_approval_or_vendor_tools(service
     assert {t["name"] for t in tools} == {
         "get_state", "acquire_single_frame", "list_approved_workflows",
         "request_workflow", "get_action_status", "cancel_action",
-        "request_point_eds", "request_eds_map",
+        "request_point_eds", "request_eds_map", "describe_experiment",
     }
     for entry in tools:
         assert entry["inputSchema"]["additionalProperties"] is False
@@ -296,3 +296,34 @@ def test_an_observer_cannot_request_an_experiment(service):
     result = tool(client, credentials[1], "request_point_eds",
                   {"parameters": {"sample_id": SAMPLE, "eds_dwell_s": 0.5}})
     assert result["isError"] is True and "forbidden" in result["content"][0]["text"]
+
+
+def test_the_generated_description_is_served_at_connection(service):
+    control, client, credentials = service
+    response = rpc(client, credentials[0].token, "initialize", {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"},
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["instructions"] == control.instructions()
+
+
+def test_every_route_the_model_is_told_about_is_a_real_tool(service):
+    control, client, credentials = service
+    served = {t["name"] for t in rpc(client, credentials[0].token, "tools/list")
+              .json()["result"]["tools"]}
+    for entry in control.list_workflows(control._principals["scientist"]):
+        for route in entry.get("tools", ()):
+            assert route.split("(")[0] in served, route
+            if "(" in route:
+                assert route.split('"')[1] in control.WORKFLOWS
+
+
+def test_describe_experiment_through_mcp(service):
+    _, client, credentials = service
+    result = tool(client, credentials[1], "describe_experiment", {"experiment": "eds_map"})
+    assert not result.get("isError")
+    assert result["structuredContent"]["available"] is False  # the observer
+    assert result["structuredContent"]["instrument_limits"][0]["maximum"] == 0.09
+    refused = tool(client, credentials[0], "describe_experiment", {"experiment": "x" * 65})
+    assert refused.get("isError")

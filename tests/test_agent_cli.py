@@ -118,9 +118,9 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
                     f"http://127.0.0.1:{port}/mcp", http_client=client,
                 ) as (read, write, _):
                     async with ClientSession(read, write) as session:
-                        await session.initialize()
+                        initialized = await session.initialize()
                         tools = await session.list_tools()
-                        assert len(tools.tools) == 8
+                        assert len(tools.tools) == 9
                         from nimbus.agent_app.bridge import OpenAICompatible, run
 
                         model_requests = []
@@ -147,12 +147,16 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
                             provider = OpenAICompatible(
                                 model_client, "http://127.0.0.1:8000/v1", "test-model", "",
                             )
-                            answer = await run(session, provider, "List workflows.")
+                            answer = await run(session, provider, "List workflows.",
+                                               instructions=initialized.instructions)
                         assert answer == "Simulator workflows available."
                         assert {t["function"]["name"] for t in model_requests[0]["tools"]} == {
-                            "get_state", "list_approved_workflows",
+                            "get_state", "list_approved_workflows", "describe_experiment",
                         }
                         assert "preview_pair" in model_requests[1]["messages"][-1]["content"]
+                        # The real server's generated description reached the model.
+                        assert "dwell_per_pixel_s is at most 0.09 s" in (
+                            model_requests[0]["messages"][1]["content"])
                         assert token not in json.dumps(model_requests)
                         model_requests.clear()
 

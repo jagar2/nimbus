@@ -157,10 +157,20 @@ class Experiment:
     beam_seconds: Callable[[Mapping[str, Any]], float] = field(repr=False, compare=False)
     #: How many archived runs one request produces.
     runs: int = 1
+    #: How an agent asks for it, when not through its generated tool: the
+    #: frame experiments predate the registry and keep their hand-written
+    #: tools. Empty means the generated ``request_<id>``.
+    via: tuple[str, ...] = ()
 
     @property
     def tool(self) -> str:
+        """The name of the tool generated for this entry."""
         return f"request_{self.id}"
+
+    @property
+    def tools(self) -> tuple[str, ...]:
+        """Every way an agent can request it, as it would call it."""
+        return self.via or (self.tool,)
 
     def validate(self, arguments: Mapping[str, Any], profile: Profile) -> dict[str, Any]:
         if not isinstance(arguments, Mapping):
@@ -211,7 +221,7 @@ class Experiment:
 
     def public(self, profile: Profile) -> dict[str, Any]:
         return {
-            "id": self.id, "tool": self.tool, "doc": self.doc,
+            "id": self.id, "tools": list(self.tools), "doc": self.doc,
             "permission": self.permission, "runs": self.runs,
             "effects": list(self.effects), "reversibility": self.reversibility,
             "requires": list(self.requires),
@@ -314,6 +324,7 @@ EXPERIMENTS: dict[str, Experiment] = {e.id: e for e in (
         reversibility="beam",
         runner=_run_frame,
         beam_seconds=lambda a: _frame_seconds(a["size"], a["dwell_s"]),
+        via=("acquire_single_frame", 'request_workflow(workflow="single_frame")'),
     ),
     Experiment(
         id="preview_pair",
@@ -326,6 +337,7 @@ EXPERIMENTS: dict[str, Experiment] = {e.id: e for e in (
         runner=_run_frame,
         beam_seconds=lambda a: _frame_seconds(a["size"], a["dwell_s"]),
         runs=2,
+        via=('request_workflow(workflow="preview_pair")',),
     ),
     Experiment(
         id="point_eds",

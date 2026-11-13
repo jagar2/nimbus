@@ -100,10 +100,11 @@ def main(argv: list[str] | None = None) -> int:
                     ) as (read, write, _):
                         async with ClientSession(read, write) as session:
                             phase = "local Nimbus MCP initialization"
-                            await session.initialize()
+                            initialized = await session.initialize()
                             phase = "model/tool conversation"
                             return await run(
                                 session, provider, prompt,
+                                instructions=initialized.instructions,
                                 allow_acquisition=args.allow_simulator_acquisition,
                                 max_rounds=args.max_rounds,
                             )

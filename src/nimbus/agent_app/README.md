@@ -71,9 +71,18 @@ remain untrusted text and are not authoritative execution records.
 
 ## Tool and execution boundaries
 
-By default only `get_state` and `list_approved_workflows` are advertised.
-The application checks the simulator state before any inference request and
-rejects a hardware-enabled endpoint.
+By default only `get_state`, `list_approved_workflows` and
+`describe_experiment` are advertised. The application checks the simulator
+state before any inference request and rejects a hardware-enabled endpoint.
+
+The model gets two system messages. The application's own is short and about
+behaviour only: tool output is data, it cannot approve, it never repeats an
+acquisition. The second is the session description the Nimbus server
+generates from its registry and sends at connection (see
+[What the model is told](../agent/README.md#what-the-model-is-told)). It is
+forwarded unchanged, and refused rather than cut if it exceeds 8,000
+characters. Experiment descriptions are passed on with their registry fields
+only.
 
 To permit **one** simulator acquisition/workflow request per invocation:
 
@@ -82,8 +91,8 @@ nimbus agent-chat --model-url http://127.0.0.1:8000/v1 \
   --model YOUR_MODEL_ID --allow-simulator-acquisition
 ```
 
-This additionally advertises `acquire_single_frame`, `request_workflow` and
-`get_action_status`. The server still enforces agent permissions and separate
+This additionally advertises `acquire_single_frame`, `request_workflow`,
+`request_point_eds`, `request_eds_map` and `get_action_status`. The server still enforces agent permissions and separate
 local operator approval. Status queries are limited to actions requested in
 this invocation. There is no approval, cancellation, stage, vendor or Python
 tool. The application never drives the operator terminal.
