@@ -395,3 +395,17 @@ def test_the_readme_is_written_for_every_vendor(tmp_path):
         readme = target / "nimbus" / "README.txt"
         assert readme.exists(), f"{vendor} bundle has no README"
         assert "{" not in readme.read_text(), "an unfilled placeholder survived"
+
+
+def test_staging_works_on_a_share_that_refuses_chmod(tmp_path, monkeypatch):
+    """The bundle goes to an SMB share the Windows microscope PC mounts, and
+    such a share refuses chmod (EOPNOTSUPP). Staging copies contents only."""
+    import errno
+    import os
+
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(os, "chmod", refuse)
+    stage(tmp_path)
+    assert (tmp_path / "nimbus" / "server").is_dir()

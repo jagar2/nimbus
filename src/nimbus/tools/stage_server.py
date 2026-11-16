@@ -388,9 +388,12 @@ def stage(
             raise FileNotFoundError(f"{source} is missing from the installed package")
         target = server_root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        # copy, not copy2: mtimes from a build machine are noise on the target,
-        # and __pycache__ is never copied because only these five paths are.
-        shutil.copy(source, target)
+        # copyfile: contents only. Not copy2 -- mtimes from a build machine are
+        # noise on the target -- and not copy either: its chmod is refused by
+        # an SMB share (EOPNOTSUPP), which is exactly where a bundle is staged
+        # for a Windows microscope PC, and permission bits mean nothing there.
+        # __pycache__ is never copied because only these paths are.
+        shutil.copyfile(source, target)
         written.append(target)
 
     # Which build this bundle is. The server reports it in ``identify`` and the
