@@ -110,10 +110,69 @@ def test_the_server_parks_without_a_raster_and_checks_both_returns():
         control.park_beam((0.0, 0.0))
     control._last_survey_shape = (100, 100)
     reply = control.park_beam((10e-9, -20e-9))
-    assert reply == {"row": 60, "col": 30, "survey_shape": [100, 100]}
+    assert reply == {"row": 60, "col": 30, "survey_shape": [100, 100],
+                     "reentered_through_scan": False}
     assert calls == [("scanmode", 1), ("spot", 30, 60)]
     with pytest.raises(ValueError, match="outside"):
         control.park_beam((80e-9, 0.0))
+
+
+def _f200_scan_handle(calls, haadf_in=True):
+    """The F200's HAADF scan handle as measured 2026-11-16: the imaging area
+    only in Scan mode, Spot -> Spot refused, every scan setter refused with
+    the HAADF retracted."""
+
+    class _Det:
+        mode = 0
+
+        def set_scanmode(self, mode):
+            calls.append(("scanmode", mode))
+            if not haadf_in or (mode == 1 and self.mode == 1):
+                return {"status": "FAILED"}
+            self.mode = mode
+            return {"status": "OK"}
+
+        def set_spotposition(self, X, Y):  # noqa: N803
+            calls.append(("spot", X, Y))
+            return {"status": "OK"} if haadf_in and self.mode == 1 else {"status": "FAILED"}
+
+        def set_imaging_area(self, Width, Height):  # noqa: N803
+            calls.append(("area", Width, Height))
+            return {"status": "OK"} if haadf_in and self.mode == 0 else {"status": "FAILED"}
+
+    return _Det()
+
+
+def test_a_second_park_reenters_spot_through_scan():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    calls = []
+    det = _f200_scan_handle(calls)
+    control = JEOLControl.__new__(JEOLControl)
+    control._haadf = lambda: (det, "HAADF")
+    control._pixel_size_m = lambda shape: 1e-9
+    control._last_survey_shape = (100, 100)
+
+    first = control.park_beam((0.0, 0.0))
+    second = control.park_beam((10e-9, 0.0))
+
+    assert first["reentered_through_scan"] is False
+    assert second["reentered_through_scan"] is True
+    assert calls[-4:] == [("scanmode", 1), ("scanmode", 0), ("scanmode", 1), ("spot", 50, 60)]
+
+
+def test_parking_with_the_haadf_retracted_is_refused_not_ignored():
+    from nimbus.servers.jeol.server import JEOLControl
+
+    calls = []
+    control = JEOLControl.__new__(JEOLControl)
+    control._haadf = lambda: (_f200_scan_handle(calls, haadf_in=False), "HAADF")
+    control._pixel_size_m = lambda shape: 1e-9
+    control._last_survey_shape = (100, 100)
+
+    with pytest.raises(RuntimeError, match="HAADF is retracted"):
+        control.park_beam((0.0, 0.0))
+    assert not any(c[0] == "spot" for c in calls)
 
 
 # --- the scan ---------------------------------------------------------------------------

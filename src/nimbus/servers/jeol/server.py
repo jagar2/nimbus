@@ -813,9 +813,12 @@ class JEOLControl:
             status = str(result.get("status", "")).upper()
             if status and status != "OK":
                 raise RuntimeError(
-                    "%s was refused by the instrument: %r. The scan is most "
-                    "likely in Ronchigram mode, where the imaging area cannot "
-                    "be set; switch it to Scan. Continuing would block on "
+                    "%s was refused by the instrument: %r. The refusal carries "
+                    "no reason. Known causes on the F200: the scan is in Spot "
+                    "or Ronchigram mode (the imaging area can only be set in "
+                    "Scan); the HAADF is retracted (its handle's scan setters "
+                    "are refused); a mode change the instrument will not make "
+                    "from its current state. Continuing would block on "
                     "snapshot_rawdata with no raster configured." % (call, result)
                 )
         return result
@@ -1506,6 +1509,12 @@ class JEOLControl:
         # Same defect class as snapshot_rawdata's error envelope, and the same
         # remedy: this API reports failure as data, so a return value that is
         # ignored is an error that is ignored.
+        # **Scan mode first, then the imaging area** (F200, 2026-11-16). The
+        # area is refused unless the scan is in Scan mode, and a previous
+        # park_beam leaves it in Spot: every survey after a park failed here
+        # with {'status': 'FAILED'} until the order was swapped. (The same
+        # refusal in Ronchigram mode, 2026-08-17, is this rule too.)
+        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
         self._require_ok(
             det.set_imaging_area(Width=cols, Height=rows),
             "set_imaging_area(%d, %d)" % (cols, rows),
@@ -1529,8 +1538,8 @@ class JEOLControl:
         # normally) — the semantics are 'image, then park the beam for a
         # follow-up', not 'acquire HAADF with beam parked'." The two servers
         # must mean the same thing by the same argument, or an experiment that
-        # works on one silently misbehaves on the other.
-        self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+        # works on one silently misbehaves on the other. (Scan mode was set
+        # above, before the imaging area.)
 
         # Unblank only if blanked, and restore afterwards. A HAADF cannot be
         # acquired through a blanked beam, and a frame of noise archives
@@ -1584,12 +1593,35 @@ class JEOLControl:
                 "(pixel %d, %d)" % (tuple(beam_m), rows, cols, row, col)
             )
         det, _name = self._haadf()
-        self._require_ok(det.set_scanmode(1), "set_scanmode(1)")  # 1 = Spot
+        # **Spot -> Spot is refused** (F200, 2026-11-16): with the scan already
+        # parked, set_scanmode(1) answered FAILED at +0, +2 and +5 s with the
+        # HAADF in, while Scan -> Spot succeeded. So a refused entry is retried
+        # once through Scan. That costs a moment of raster, and is recorded.
+        # A refusal through Scan as well is final: the other known cause is a
+        # retracted HAADF, whose handle refuses every scan setter.
+        via_scan = False
+        result = det.set_scanmode(1)  # 1 = Spot
+        if self._refused(result):
+            via_scan = True
+            print("[INFO] park_beam: Spot refused from the current mode; "
+                  "re-entering through Scan")
+            self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+            result = det.set_scanmode(1)
+        self._require_ok(result, "set_scanmode(1)")
         self._require_ok(
             det.set_spotposition(X=col, Y=row),
             "set_spotposition(X=%d, Y=%d)" % (col, row),
         )
-        return {"row": row, "col": col, "survey_shape": [rows, cols]}
+        return {"row": row, "col": col, "survey_shape": [rows, cols],
+                "reentered_through_scan": via_scan}
+
+    @staticmethod
+    def _refused(result):
+        """True when a detector setter answered a non-OK status in band."""
+        if isinstance(result, dict):
+            status = str(result.get("status", "")).upper()
+            return bool(status) and status != "OK"
+        return False
 
     # --- EDS ------------------------------------------------------------
 
