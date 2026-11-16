@@ -80,6 +80,55 @@ def s_to_us(value: float) -> float:
     return float(value) * _US_PER_S
 
 
+#: Server read name (vendor unit) -> the state field it becomes.
+_RAW_STATE_KEYS = {
+    "camera_length_nm": "camera_length",
+    "field_of_view_nm": "field_of_view",
+    "dwell_time_us": "dwell_time",
+    "rotation_deg": "rotation",
+    "emission_current_ua": "emission_current",
+    "defocus_raw": "defocus",
+    "probe_mode_raw": "probe_mode",
+}
+
+
+def _interpret_probe_mode(state: dict, reply: dict, unavailable: dict) -> None:
+    """Fill ``probe_mode`` only where the reading has an established meaning.
+
+    The server sends ``GetProbeMode()`` verbatim as ``probe_mode_raw``. In TEM
+    its name is the illumination (TEM / EDS / NBD / CBD) and is archived. In
+    STEM it is not: on the F200 it read ``[0, 'TEM']`` while
+    ``GetTemStemMode`` said STEM (2026-08-11), and nothing has established
+    whether it describes STEM illumination. So it is recorded as unavailable,
+    **with the raw reading in the reason** -- the evidence is kept, labelled,
+    and a reader cannot mistake it for a measured value.
+    """
+    if "probe_mode" in unavailable:
+        return  # the read itself failed; that reason stands
+    raw = reply.get("probe_mode_raw")
+    if raw is None:
+        if "probe_mode_raw" not in reply:
+            unavailable["probe_mode"] = (
+                "the instrument server predates probe-mode reporting; re-stage it"
+            )
+        return
+    name = str(raw[1]) if isinstance(raw, (list, tuple)) and len(raw) > 1 else None
+    mode = state.get("imaging_mode")
+    if mode == "TEM" and name:
+        state["probe_mode"] = name
+    elif mode == "STEM":
+        unavailable["probe_mode"] = (
+            "GetProbeMode() read %r in STEM, where its meaning is unestablished "
+            "(it read [0, 'TEM'] in STEM on the F200, 2026-08-11); not archived "
+            "as a value" % (raw,)
+        )
+    else:
+        unavailable["probe_mode"] = (
+            "GetProbeMode() read %r but the imaging mode is unknown, so it "
+            "cannot be interpreted" % (raw,)
+        )
+
+
 __all__ = [
     "CapabilityUnavailableError",
     "GunMismatchError",
@@ -706,6 +755,16 @@ class JEOLMicroscopeBase:
         unavailable = dict(reply.pop("_unavailable", {}) or {})
 
         state.update({k: v for k, v in reply.items() if k in state})
+
+        # The server keys a failed read by the name it read under, which for
+        # these carries a vendor unit. The archive looks reasons up by field
+        # name, so without this every failure of these reads was archived as
+        # "no reason reported" -- the reason was collected and then lost.
+        for raw_key, field in _RAW_STATE_KEYS.items():
+            if raw_key in unavailable:
+                unavailable.setdefault(field, unavailable.pop(raw_key))
+
+        _interpret_probe_mode(state, reply, unavailable)
 
         # Vendor units -> nimbus units.
         state["camera_length"] = nm_to_m(reply.get("camera_length_nm"))

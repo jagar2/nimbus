@@ -83,6 +83,7 @@ _INSTRUMENT_STATE_FIELDS = (
     "rotation",
     "imaging_mode",
     "function_mode",
+    "probe_mode",
     "high_tension",
     "screen_current",
     "dwell_time",
@@ -359,6 +360,9 @@ class TIAControl:
             "eds_output_count_rate",
         ):
             unavailable[field] = "not yet mapped to a TIA accessor"
+        # The Thermo Fisher counterpart (micro/nanoprobe) is not read yet;
+        # mapping it is its own change, checked on an instrument.
+        unavailable["probe_mode"] = "not yet read on Thermo Fisher instruments"
 
         state["_unavailable"] = unavailable
         return state

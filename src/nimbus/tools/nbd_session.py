@@ -205,13 +205,30 @@ def s04_camera_frame(s: Session) -> dict:
     }
 
 
+def _mode_readouts(m: Any) -> dict:
+    """What the archive would record for the mode-dependent fields, and why.
+
+    Answers two open questions per mode: whether ALIGN's magnification and
+    camera length are kept out of the record, and what GetProbeMode reads in
+    STEM (quoted in the probe_mode reason, since it is not archived there).
+    """
+    if not hasattr(m, "get_instrument_state"):
+        return {"status": "no instrument state"}
+    state = m.get_instrument_state()
+    why = state.get("_unavailable") or {}
+    fields = ("imaging_mode", "function_mode", "probe_mode", "magnification", "camera_length")
+    return {f: {"value": state.get(f), "unavailable": why.get(f)} for f in fields}
+
+
 def s05_mode_switch(s: Session) -> dict:
     m = s.microscope
     trips = []
     for name in ("Alignment", "MAG", "Alignment"):
         t0 = time.monotonic()
         reply = m.select_function_mode(name, settle_s=0.0)
-        trips.append({"to": name, "reply": reply, "seconds": round(time.monotonic() - t0, 3)})
+        seconds = round(time.monotonic() - t0, 3)
+        trips.append({"to": name, "reply": reply, "seconds": seconds,
+                      "readouts": _mode_readouts(m)})
     settle = s.text("By eye, how many seconds until the probe/image stopped changing after a switch?", "")
     return {"switches": trips, "operator_settle_s": settle}
 

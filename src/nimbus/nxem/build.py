@@ -542,6 +542,9 @@ def build_nxem_tree(
         # in TEM mode, where it means nothing.
         imaging_mode=state.get("imaging_mode"),
         function_mode=state.get("function_mode"),
+        # Illumination mode, likewise without an NXem term; null in STEM, where
+        # GetProbeMode's meaning is unestablished (see metadata/fields.py).
+        probe_mode=state.get("probe_mode"),
         # The honest-nulls record. Kept in the file, not only in the log,
         # because a reader years later needs to distinguish "not measured"
         # from "not recorded".

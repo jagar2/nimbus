@@ -237,6 +237,7 @@ _INSTRUMENT_STATE_FIELDS = (
     "rotation",
     "imaging_mode",
     "function_mode",
+    "probe_mode",
     "high_tension",
     "screen_current",
     "dwell_time",
@@ -246,6 +247,32 @@ _INSTRUMENT_STATE_FIELDS = (
     "eds_input_count_rate",
     "eds_output_count_rate",
 )
+
+
+def _is_stem_align(imaging_mode, function_index):
+    """True in STEM ALIGN, False where another mode is established, None
+    where the mode could not be read.
+
+    By index, because the name varies (PyJEM documents ``Align``, the F200
+    reports ``Alignment``) while index 0 in STEM is ALIGN in both. The index
+    means ALIGN only in STEM -- 0 is ``MAG`` in TEM -- so an unknown imaging
+    mode is unknown, not "not ALIGN".
+    """
+    if imaging_mode == "TEM":
+        return False
+    if imaging_mode != "STEM" or function_index is None:
+        return None
+    return int(function_index) == 0
+
+
+def _read_stem_align(eos):
+    """``_is_stem_align`` from a fresh read; None when either read fails."""
+    try:
+        imaging_mode = ("TEM", "STEM")[int(eos.GetTemStemMode())]
+        index = int(eos.GetFunctionMode()[0])
+    except Exception:
+        return None
+    return _is_stem_align(imaging_mode, index)
 
 
 class JEOLControl:
@@ -590,7 +617,6 @@ class JEOLControl:
             except Exception as exc:
                 unavailable[field] = "%s: %s" % (type(exc).__name__, exc)
 
-        read("magnification", lambda: float(self._eos.GetMagValue()[0]))
         read("probe", lambda: int(self._eos.GetSpotSize()))
         read("high_tension", lambda: float(self._ht.GetHtValue()))
 
@@ -611,10 +637,54 @@ class JEOLControl:
             "imaging_mode",
             lambda: ("TEM", "STEM")[int(self._eos.GetTemStemMode())],
         )
-        read("function_mode", lambda: str(self._eos.GetFunctionMode()[1]))
+        function_index = []
 
-        # Vendor units, converted client-side.
-        read("camera_length_nm", lambda: float(self._eos.GetStemCamValue()[0]) * 1e6)
+        def _function_mode():
+            raw = self._eos.GetFunctionMode()
+            function_index.append(int(raw[0]))
+            return str(raw[1])
+
+        read("function_mode", _function_mode)
+
+        # Probe mode, VERBATIM and uninterpreted: [index, name] from one table
+        # (0 TEM, 1 EDS, 2 NBD, 3 CBD). The client decides what may be archived
+        # from it, because on the F200 in STEM it returned [0, 'TEM'] while
+        # GetTemStemMode said STEM (2026-08-11), and whether that value
+        # describes STEM illumination at all is unestablished.
+        read(
+            "probe_mode_raw",
+            lambda: [int(v) if i == 0 else str(v)
+                     for i, v in enumerate(self._eos.GetProbeMode()[:2])],
+        )
+
+        # **In STEM ALIGN, magnification and camera length read nonsense.** On
+        # the F200 (2026-11-09) GetMagValue read x150M and GetStemCamValue
+        # 'x20k' in ALIGN: the panel shows the probe, not an image, and these
+        # readouts describe no image and no collection geometry. Recorded as
+        # unavailable with what was read, never archived as values -- x150M
+        # is a plausible-looking magnification, and the pixel size derived
+        # from it (~2.6 pm) passes the plausibility bounds.
+        in_align = _is_stem_align(
+            state.get("imaging_mode"),
+            function_index[0] if function_index else None,
+        )
+        if in_align:
+            for field, getter in (
+                ("magnification", lambda: self._eos.GetMagValue()),
+                ("camera_length", lambda: self._eos.GetStemCamValue()),
+            ):
+                try:
+                    shown = getter()
+                except Exception as exc:
+                    shown = "%s: %s" % (type(exc).__name__, exc)
+                unavailable[field] = (
+                    "column in STEM ALIGN, where the %s readout describes no "
+                    "image (read %r); not archived as a value" % (field, shown)
+                )
+        else:
+            read("magnification", lambda: float(self._eos.GetMagValue()[0]))
+            # Vendor units, converted client-side.
+            read("camera_length_nm", lambda: float(self._eos.GetStemCamValue()[0]) * 1e6)
         read("rotation_deg", lambda: float(self._scan.GetRotationAngleEx()))
         read("defocus_raw", lambda: int(self._eos.GetDefocus()))
         # EMISSION current, and named as such.
@@ -1257,6 +1327,22 @@ class JEOLControl:
             # A vendor transport error is a missing value here, not a crash.
             print("[WARN] no pixel size: %s: %s" % (type(exc).__name__, exc))
             return None
+
+        # In STEM ALIGN, GetMagValue reads x150M on the F200 (2026-11-09) and
+        # describes no image; 1/(2560 x 1.5e8) = 2.6 pm passes the bounds
+        # below, so the refusal has to be explicit. Only an *established*
+        # ALIGN refuses: an unreadable mode is logged and the derivation goes
+        # on as before, because the mode reads have never failed on the F200
+        # while refusing on them would stop every frame if one ever did.
+        in_align = _read_stem_align(self._eos)
+        if in_align:
+            print(
+                "[WARN] no pixel size: the column is in STEM ALIGN, where "
+                "magnification %r describes no image" % (magnification,)
+            )
+            return None
+        if in_align is None:
+            print("[INFO] pixel size: function mode unreadable; ALIGN not excluded")
 
         if horizontal <= 0 or magnification <= 0:
             print(

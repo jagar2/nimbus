@@ -56,6 +56,12 @@ def test_a_full_rehearsal_answers_every_step(tmp_path):
     failed = {k: v for k, v in results.items() if v["status"] != "done"}
     assert not failed, failed
     assert results["s07_flc_per_mode"]["per_mode"] is True
+    # Each mode switch records what the archive would say about the
+    # mode-dependent readouts (ALIGN guard, GetProbeMode in STEM).
+    trips = results["s05_mode_switch"]["switches"]
+    assert [t["to"] for t in trips] == ["Alignment", "MAG", "Alignment"]
+    assert all({"probe_mode", "magnification", "camera_length"} <= set(t["readouts"])
+               for t in trips)
     assert results["s06_flc_writes"]["CL3"]["back_to_start"] is True
     assert results["s06_flc_writes"]["OLf"]["release_returns_to_panel_value"] is True
     assert results["s10_haadf"]["ended_as_started"] is True
