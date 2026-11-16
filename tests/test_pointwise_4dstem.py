@@ -111,7 +111,7 @@ def test_the_server_parks_without_a_raster_and_checks_both_returns():
     control._last_survey_shape = (100, 100)
     reply = control.park_beam((10e-9, -20e-9))
     assert reply == {"row": 60, "col": 30, "survey_shape": [100, 100],
-                     "reentered_through_scan": False}
+                     "reentered_through_scan": False, "position_only": False}
     assert calls == [("scanmode", 1), ("spot", 30, 60)]
     with pytest.raises(ValueError, match="outside"):
         control.park_beam((80e-9, 0.0))
@@ -143,7 +143,7 @@ def _f200_scan_handle(calls, haadf_in=True):
     return _Det()
 
 
-def test_a_second_park_reenters_spot_through_scan():
+def test_a_second_park_moves_the_position_only_without_a_raster():
     from nimbus.servers.jeol.server import JEOLControl
 
     calls = []
@@ -156,9 +156,80 @@ def test_a_second_park_reenters_spot_through_scan():
     first = control.park_beam((0.0, 0.0))
     second = control.park_beam((10e-9, 0.0))
 
-    assert first["reentered_through_scan"] is False
-    assert second["reentered_through_scan"] is True
-    assert calls[-4:] == [("scanmode", 1), ("scanmode", 0), ("scanmode", 1), ("spot", 50, 60)]
+    assert first["position_only"] is False
+    assert second["position_only"] is True and second["reentered_through_scan"] is False
+    assert calls[-2:] == [("scanmode", 1), ("spot", 50, 60)]
+    assert ("scanmode", 0) not in calls
+
+
+def test_spot_left_by_someone_else_is_reentered_through_scan():
+    """Spot set outside this server (TEM Center): not ``_parked``, so no
+    position-only move; Spot is re-entered through Scan."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    calls = []
+    det = _f200_scan_handle(calls)
+    det.mode = 1
+    control = JEOLControl.__new__(JEOLControl)
+    control._haadf = lambda: (det, "HAADF")
+    control._pixel_size_m = lambda shape: 1e-9
+    control._last_survey_shape = (100, 100)
+
+    reply = control.park_beam((10e-9, 0.0))
+
+    assert reply["reentered_through_scan"] is True
+    assert calls == [("scanmode", 1), ("scanmode", 0), ("scanmode", 1), ("spot", 50, 60)]
+
+
+def test_a_parked_beam_moves_by_position_only_after_the_haadf_retracts():
+    """The one-survey 4D scan: park with the HAADF in, retract once, then move.
+    Modelled on the hypothesis under test: the retracted handle refuses the
+    MODE change but accepts a POSITION while the beam is already parked."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    calls = []
+
+    class _Det:
+        mode, haadf_in = 0, True
+
+        def set_scanmode(self, mode):
+            calls.append(("scanmode", mode))
+            if not self.haadf_in or (mode == 1 and self.mode == 1):
+                return {"status": "FAILED"}
+            self.mode = mode
+            return {"status": "OK"}
+
+        def set_spotposition(self, X, Y):  # noqa: N803
+            calls.append(("spot", X, Y))
+            return {"status": "OK"} if self.mode == 1 else {"status": "FAILED"}
+
+    det = _Det()
+    control = JEOLControl.__new__(JEOLControl)
+    control._haadf = lambda: (det, "HAADF")
+    control._pixel_size_m = lambda shape: 1e-9
+    control._last_survey_shape = (100, 100)
+
+    assert control.park_beam((0.0, 0.0))["position_only"] is False
+    det.haadf_in = False
+    reply = control.park_beam((10e-9, 0.0))
+    assert reply["position_only"] is True
+    assert calls[-2:] == [("scanmode", 1), ("spot", 50, 60)]
+
+
+def test_position_only_is_never_tried_unless_this_server_parked_the_beam():
+    """A raster may be running; an accepted position would fake a park."""
+    from nimbus.servers.jeol.server import JEOLControl
+
+    calls = []
+    control = JEOLControl.__new__(JEOLControl)
+    control._haadf = lambda: (_f200_scan_handle(calls, haadf_in=False), "HAADF")
+    control._pixel_size_m = lambda shape: 1e-9
+    control._last_survey_shape = (100, 100)
+    control._parked = False
+
+    with pytest.raises(RuntimeError, match="refused"):
+        control.park_beam((0.0, 0.0))
+    assert not any(c[0] == "spot" for c in calls)
 
 
 def test_parking_with_the_haadf_retracted_is_refused_not_ignored():

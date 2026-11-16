@@ -1515,6 +1515,7 @@ class JEOLControl:
         # with {'status': 'FAILED'} until the order was swapped. (The same
         # refusal in Ronchigram mode, 2026-08-17, is this rule too.)
         self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+        self._parked = False
         self._require_ok(
             det.set_imaging_area(Width=cols, Height=rows),
             "set_imaging_area(%d, %d)" % (cols, rows),
@@ -1557,6 +1558,7 @@ class JEOLControl:
             # from wherever the beam happened to be, and nothing in the archive
             # says so.
             self._require_ok(det.set_scanmode(1), "set_scanmode(1)")  # 1 = Spot
+            self._parked = True
             self._require_ok(
                 det.set_spotposition(X=col, Y=row),
                 "set_spotposition(X=%d, Y=%d)" % (col, row),
@@ -1595,25 +1597,44 @@ class JEOLControl:
         det, _name = self._haadf()
         # **Spot -> Spot is refused** (F200, 2026-11-16): with the scan already
         # parked, set_scanmode(1) answered FAILED at +0, +2 and +5 s with the
-        # HAADF in, while Scan -> Spot succeeded. So a refused entry is retried
-        # once through Scan. That costs a moment of raster, and is recorded.
-        # A refusal through Scan as well is final: the other known cause is a
-        # retracted HAADF, whose handle refuses every scan setter.
-        via_scan = False
+        # HAADF in, while Scan -> Spot succeeded. And with the HAADF retracted
+        # the mode change is refused too -- yet a parked beam STAYS parked
+        # when the HAADF retracts (observed the same day).
+        #
+        # So when the mode change is refused and this server itself parked the
+        # beam (``_parked``: set on a Scan -> Spot entry, cleared by every
+        # survey), the beam is already in Spot and only the POSITION is sent.
+        # That is the one-survey 4D scan: park, retract the HAADF once, then
+        # move point to point. Without ``_parked`` a position-only move is
+        # never tried -- a raster could be running, and an accepted position
+        # would claim a park that never happened. Then Spot is re-entered
+        # through Scan (a moment of raster, recorded); a refusal there is
+        # final.
+        via_scan = position_only = False
         result = det.set_scanmode(1)  # 1 = Spot
+        if self._refused(result) and getattr(self, "_parked", False):
+            moved = det.set_spotposition(X=col, Y=row)
+            if not self._refused(moved):
+                position_only = True
+                print("[INFO] park_beam: already parked; position only "
+                      "(Spot mode change refused, as from Spot)")
+                return {"row": row, "col": col, "survey_shape": [rows, cols],
+                        "reentered_through_scan": False, "position_only": True}
         if self._refused(result):
             via_scan = True
             print("[INFO] park_beam: Spot refused from the current mode; "
                   "re-entering through Scan")
             self._require_ok(det.set_scanmode(0), "set_scanmode(0)")  # 0 = Scan
+            self._parked = False
             result = det.set_scanmode(1)
         self._require_ok(result, "set_scanmode(1)")
+        self._parked = True
         self._require_ok(
             det.set_spotposition(X=col, Y=row),
             "set_spotposition(X=%d, Y=%d)" % (col, row),
         )
         return {"row": row, "col": col, "survey_shape": [rows, cols],
-                "reentered_through_scan": via_scan}
+                "reentered_through_scan": via_scan, "position_only": position_only}
 
     @staticmethod
     def _refused(result):
