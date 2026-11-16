@@ -2070,20 +2070,61 @@ class JEOLControl:
                 )
 
             output = settings.get("OutputImageInformation") or {}
-            size = output.get("ImageSize") or {}
-            width, height = size.get("Width"), size.get("Height")
-            if not width or not height:
-                raise RuntimeError(
-                    "OutputImageInformation.ImageSize absent from "
-                    "get_detectorsetting(): %r. The frame cannot be reshaped "
-                    "from the STEM imaging area — that is a different detector."
-                    % (settings,)
-                )
-
             raw = det.snapshot_rawdata()
 
+        width, height, source = self._camera_frame_geometry(raw, settings)
+        if source != "ImageSize":
+            print(
+                "[INFO] %r frame shaped %dx%d from %s: ImageSize reports %r"
+                % (name, width, height, source, output.get("ImageSize"))
+            )
         image = self._decode_camera_frame(raw, width, height)
-        return image, settings, actual_us, output
+        return image, settings, actual_us, {**output, "frame_geometry_source": source}
+
+    @staticmethod
+    def _camera_frame_geometry(raw, settings):
+        """``(width, height, source)`` for a camera frame, from what it reported.
+
+        **Which field is the read-out differs per camera.** TVCAM_B reports its
+        read-out (a 2048x2048 centred crop) in
+        ``OutputImageInformation.ImageSize``. The Screen Camera does not: on the
+        F200 (2026-11-16) ``ImageSize`` read the full 1072x1072 sensor while
+        the frame was the 512x512 ``ImagingArea`` -- 524,288 bytes.
+
+        So ``ImageSize`` is tried first and ``ImagingArea`` (as reported, then
+        divided by ``BinningSize``) second, and a candidate is taken **only when
+        the byte count matches it exactly**. Nothing is guessed: a frame that
+        matches neither still reaches ``_decode_camera_frame`` and is refused.
+        The STEM imaging area is never consulted -- that is another detector.
+        """
+        settings = settings or {}
+        output = settings.get("OutputImageInformation") or {}
+        size = output.get("ImageSize") or {}
+        candidates = []
+        if size.get("Width") and size.get("Height"):
+            candidates.append((int(size["Width"]), int(size["Height"]), "ImageSize"))
+        area = settings.get("ImagingArea") or {}
+        if area.get("Width") and area.get("Height"):
+            w, h = int(area["Width"]), int(area["Height"])
+            candidates.append((w, h, "ImagingArea"))
+            binning = (settings.get("BinningSize") or {})
+            bw, bh = binning.get("Width"), binning.get("Height")
+            if bw and bh and (int(bw), int(bh)) != (1, 1):
+                candidates.append((w // int(bw), h // int(bh), "ImagingArea/BinningSize"))
+        if not candidates:
+            raise RuntimeError(
+                "neither OutputImageInformation.ImageSize nor ImagingArea in "
+                "get_detectorsetting(): %r. The frame cannot be reshaped from "
+                "the STEM imaging area -- that is a different detector."
+                % (settings,)
+            )
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            for width, height, source in candidates:
+                if width * height * 2 == len(raw):
+                    return width, height, source
+        # No exact match (or not bytes): hand back the primary geometry so the
+        # decoder raises its specific refusal.
+        return candidates[0]
 
     def _diffraction_reply(self, name, image, settings, actual_us, output):
         """What a diffraction pattern is archived with."""

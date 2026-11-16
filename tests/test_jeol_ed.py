@@ -418,13 +418,25 @@ def test_a_missing_readback_is_refused_rather_than_falling_back():
         _control(camera).acquire_ed(0.1)
 
 
-def test_a_missing_image_size_is_refused():
-    """The STEM imaging area describes a different detector."""
+def test_a_camera_reporting_no_geometry_is_refused():
+    """Neither of the camera's own geometry fields: nothing to shape from.
+    The STEM imaging area describes a different detector and is never used."""
+    settings = _settings()
+    del settings["OutputImageInformation"]["ImageSize"]
+    del settings["ImagingArea"]
+    camera = _FakeCamera(raw=b"", settings=settings)
+
+    with pytest.raises(RuntimeError, match="neither OutputImageInformation.ImageSize nor ImagingArea"):
+        _control(camera).acquire_ed(0.1)
+
+
+def test_a_missing_image_size_with_a_mismatched_frame_is_refused():
+    """ImagingArea is a fallback only on an exact byte match."""
     settings = _settings()
     del settings["OutputImageInformation"]["ImageSize"]
     camera = _FakeCamera(raw=b"", settings=settings)
 
-    with pytest.raises(RuntimeError, match="ImageSize absent"):
+    with pytest.raises(RuntimeError, match="Refusing to reshape"):
         _control(camera).acquire_ed(0.1)
 
 
@@ -569,3 +581,51 @@ def test_an_inserted_haadf_refuses_rather_than_retracting():
 
     with pytest.raises(RuntimeError, match="HAADF is inserted"):
         mic.acquire_ed(0.1)
+
+
+# --- which field is the read-out -------------------------------------------
+
+
+def _screen_camera_settings(**binning):
+    """The Screen Camera as it reported itself on the F200, 2026-11-16."""
+    settings = {
+        "OutputImageInformation": {"ImageSize": {"Width": 1072, "Height": 1072}},
+        "ImagingArea": {"X": 280, "Y": 280, "Width": 512, "Height": 512},
+        "BinningSize": {"Width": 1, "Height": 1},
+    }
+    if binning:
+        settings["BinningSize"] = binning
+    return settings
+
+
+def test_the_screen_camera_frame_is_shaped_from_its_imaging_area():
+    """ImageSize read the 1072 sensor; the frame was 512x512 = 524,288 bytes."""
+    raw = np.zeros((512, 512), dtype="<u2").tobytes()
+    assert len(raw) == 524288
+    geometry = JEOLControl._camera_frame_geometry(raw, _screen_camera_settings())
+    assert geometry == (512, 512, "ImagingArea")
+
+
+def test_a_binned_imaging_area_is_divided_by_the_binning():
+    raw = np.zeros((256, 256), dtype="<u2").tobytes()
+    geometry = JEOLControl._camera_frame_geometry(
+        raw, _screen_camera_settings(Width=2, Height=2))
+    assert geometry == (256, 256, "ImagingArea/BinningSize")
+
+
+def test_image_size_still_wins_when_it_matches():
+    """TVCAM_B: its read-out is ImageSize, and that must not change."""
+    settings = {
+        "OutputImageInformation": {"ImageSize": {"Width": 2048, "Height": 2048}},
+        "ImagingArea": {"X": 1820, "Y": 644, "Width": 2048, "Height": 2048},
+    }
+    raw = np.zeros((2048, 2048), dtype="<u2").tobytes()
+    assert JEOLControl._camera_frame_geometry(raw, settings)[2] == "ImageSize"
+
+
+def test_a_frame_matching_neither_geometry_is_still_refused():
+    """Nothing is guessed: no exact match, and the decoder refuses."""
+    raw = np.zeros(1000, dtype="<u2").tobytes()
+    width, height, _ = JEOLControl._camera_frame_geometry(raw, _screen_camera_settings())
+    with pytest.raises(RuntimeError, match="Refusing to reshape"):
+        JEOLControl._decode_camera_frame(raw, width, height)
