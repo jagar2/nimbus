@@ -618,6 +618,17 @@ class JEOLControl:
                 unavailable[field] = "%s: %s" % (type(exc).__name__, exc)
 
         read("probe", lambda: int(self._eos.GetSpotSize()))
+        # CL1/CL2 FLC state, VERBATIM ([state, value] per lens): the spot size
+        # is an index into the preset table for these two lenses, so while
+        # either is under FLC the index no longer describes the illumination
+        # (F200, 2026-11-16). The client decides what that means for ``probe``.
+        read(
+            "condenser_flc_raw",
+            lambda: dict(
+                (lens, [int(v) for v in list(self._lens.GetFLCInfo(lens_id))[:2]])
+                for lens, lens_id in (("CL1", 0), ("CL2", 1))
+            ),
+        )
         read("high_tension", lambda: float(self._ht.GetHtValue()))
 
         # Mode, and why both halves are needed.
@@ -2106,14 +2117,7 @@ class JEOLControl:
             det.set_exposuretime_value(requested_us)
 
             settings = det.get_detectorsetting() or {}
-            actual_us = settings.get("ExposureTimeValue")
-            if actual_us is None:
-                raise RuntimeError(
-                    "ExposureTimeValue absent from get_detectorsetting(): %r. "
-                    "Without the read-back the archive could only claim the "
-                    "requested exposure, which this camera does not honour."
-                    % (settings,)
-                )
+            actual_us = self._exposure_readback_us(settings, name)
             if abs(float(actual_us) - requested_us) > 0.01 * requested_us:
                 print(
                     "[INFO] exposure quantised: asked %.0f us, got %.0f us "
@@ -2178,6 +2182,63 @@ class JEOLControl:
         # No exact match (or not bytes): hand back the primary geometry so the
         # decoder raises its specific refusal.
         return candidates[0]
+
+    #: ``ExposureTimeString`` units -> microseconds.
+    _EXPOSURE_UNITS_US = {"usec": 1.0, "us": 1.0, "µsec": 1.0, "msec": 1e3,
+                          "ms": 1e3, "sec": 1e6, "s": 1e6}
+
+    @classmethod
+    def _exposure_readback_us(cls, settings, name="camera"):
+        """The exposure the camera reports it used, in microseconds.
+
+        **``ExposureTimeValue`` has no fixed unit across JEOL cameras.**
+        TVCAM_B reports microseconds (103327.9 beside ``"103.328 msec"``); the
+        Screen Camera reports milliseconds (20.0 beside ``"20 msec"``, F200
+        2026-11-16). Read as microseconds, a 10 ms Screen Camera frame was
+        archived as 10 us -- 1000x short, present, typed and plausible.
+
+        ``ExposureTimeString`` carries its unit but is rounded, so it decides
+        the **unit** and the value keeps its **precision**: the value is
+        scaled by whichever of 1 (us) or 1000 (ms) agrees with the string.
+        If neither agrees, or there is no value, the string is archived. With
+        no parseable string the value is taken as microseconds, as before,
+        and that is said out loud.
+        """
+        import re
+
+        value = settings.get("ExposureTimeValue")
+        text = str(settings.get("ExposureTimeString") or "").strip()
+        match = re.match(r"^\s*([0-9]*\.?[0-9]+)\s*([A-Za-zµ]+)\s*$", text)
+        unit = cls._EXPOSURE_UNITS_US.get(match.group(2).lower()) if match else None
+        if unit is not None:
+            from_text = float(match.group(1)) * unit
+            if value is None:
+                return from_text
+            v = float(value)
+            # Tolerance: the string's own rounding (half its last digit) + 1%.
+            decimals = len(match.group(1).partition(".")[2])
+            slack = 0.5 * 10 ** -decimals * unit + 0.01 * from_text
+            for factor in (1.0, 1e3):
+                if abs(v * factor - from_text) <= slack:
+                    return v * factor
+            print(
+                "[WARN] %r: ExposureTimeValue %r matches ExposureTimeString %r "
+                "neither in us nor in ms; archiving the string" % (name, value, text)
+            )
+            return from_text
+        if value is None:
+            raise RuntimeError(
+                "ExposureTimeValue absent from get_detectorsetting(), and no "
+                "parseable ExposureTimeString: %r. Without the read-back the "
+                "archive could only claim the requested exposure, which this "
+                "camera does not honour." % (settings,)
+            )
+        print(
+            "[WARN] %r: ExposureTimeString %r unparseable; taking "
+            "ExposureTimeValue %r as microseconds (true for TVCAM_B, NOT for "
+            "the Screen Camera)" % (name, text, value)
+        )
+        return float(value)
 
     def _diffraction_reply(self, name, image, settings, actual_us, output):
         """What a diffraction pattern is archived with."""

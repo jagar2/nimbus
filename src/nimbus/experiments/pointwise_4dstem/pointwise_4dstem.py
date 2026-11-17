@@ -145,6 +145,13 @@ def _check_saturation(frame: np.ndarray, limit: float, index: int) -> None:
         )
 
 
+
+#: Margin after each HAADF insert/retract, seconds. On the F200 (2026-11-16)
+#: both calls block until the motion is done (~5 s each, read-back already
+#: correct on return; operator's settle ~= call time), so this is a margin,
+#: not the motion time.
+HAADF_SETTLE_S = 0.5
+
 class _HaadfPath:
     """Puts the HAADF where the next acquisition needs it, and back at the end."""
 
@@ -265,7 +272,7 @@ def run_pointwise_4dstem(
     resume_from: str | Path | None = None,
     allow_unregistered_resume: bool = False,
     move_haadf: bool = True,
-    detector_settle_s: float = 0.0,
+    detector_settle_s: float = HAADF_SETTLE_S,
 ) -> Pointwise4DResult:
     for protocol, name in ((STEMImager, "STEMImager"), (BeamParker, "BeamParker"),
                            (Diffractor, "Diffractor")):

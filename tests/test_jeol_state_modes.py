@@ -199,3 +199,46 @@ def test_the_align_reasons_reach_the_snapshot():
     assert "x150M" in unavailable_reason(snapshot, "instrument_state.magnification")
     assert "x20k" in unavailable_reason(snapshot, "instrument_state.camera_length")
     assert "[0, 'TEM']" in unavailable_reason(snapshot, "instrument_state.probe_mode")
+
+
+# --- spot size under FLC (F200, 2026-11-16) ------------------------------------
+
+
+class _Lens3:
+    def __init__(self, flc):
+        self.flc = flc  # lens id -> [state, value]
+
+    def GetFLCInfo(self, lens_id):  # noqa: N802
+        return list(self.flc.get(lens_id, [0, 0]))
+
+
+def test_the_server_sends_the_condenser_flc_state_verbatim():
+    control = _server(_EOS(imaging=1, index=0))
+    control._lens = _Lens3({0: [1, 0x67C0], 1: [0, 0x8515]})
+    state = control.get_instrument_state()
+    assert state["condenser_flc_raw"] == {"CL1": [1, 0x67C0], "CL2": [0, 0x8515]}
+
+
+def test_spot_size_under_flc_is_unavailable_with_the_index_and_lenses_quoted():
+    """The kept alignment of 2026-11-16: spot 1 (index 0), CL1/CL2 under FLC."""
+    state = _f200({"imaging_mode": "STEM", "probe_mode_raw": [0, "TEM"], "probe": 0,
+                   "condenser_flc_raw": {"CL1": [1, 0x67C0], "CL2": [1, 0x8515]}}
+                  ).get_instrument_state()
+    assert state["probe"] is None
+    why = state["_unavailable"]["probe"]
+    assert "index 0" in why and "CL1/CL2 under FLC" in why
+    assert "0x67c0" in why and "0x8515" in why
+
+
+def test_spot_size_off_flc_is_archived_as_read():
+    state = _f200({"imaging_mode": "STEM", "probe_mode_raw": [0, "TEM"], "probe": 9,
+                   "condenser_flc_raw": {"CL1": [0, 0xFFFF], "CL2": [0, 0x68F6]}}
+                  ).get_instrument_state()
+    assert state["probe"] == 9
+    assert "probe" not in state.get("_unavailable", {})
+
+
+def test_an_older_server_leaves_spot_size_as_read():
+    state = _f200({"imaging_mode": "STEM", "probe_mode_raw": [0, "TEM"], "probe": 9}
+                  ).get_instrument_state()
+    assert state["probe"] == 9

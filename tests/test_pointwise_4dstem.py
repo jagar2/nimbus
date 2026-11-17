@@ -39,7 +39,7 @@ def _scope(**phantom):
 def _run(scope, tmp_path, **kwargs):
     args = dict(sample_id=SAMPLE, scan_shape=(16, 16), step_m=10e-9, ed_exposure=0.05,
                 survey_dwell=1e-6, survey_shape=(200, 200), ed_image_size=3, ed_binning=2,
-                data_root=tmp_path)
+                data_root=tmp_path, detector_settle_s=0.0)
     args.update(kwargs)
     return run_pointwise_4dstem(scope, **args)
 

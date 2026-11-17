@@ -61,6 +61,14 @@ from typing import Any
 #: about 0xFF8; if 0x300 shows no tilt on the column, widen it then.
 OLF_ROCK_WINDOW = 0x0300
 
+#: Wait after a function-mode switch, seconds, before the session goes on.
+#: Measured on the F200 (STEM ALIGN <-> MAG, 2026-11-16): the call returns in
+#: ~0.5 s with the read-back already right, but the image takes ~2 s more to
+#: settle by eye. A camera frame taken inside that window is of a moving beam.
+#: Waited on the instrument server, so a simulator pays nothing for it. Pass
+#: ``settle_s=0`` where only DAC values are read.
+MODE_SETTLE_S = 2.5
+
 #: Largest single write per knob, in DAC counts. **First-run values**, one tenth
 #: of the largest step logged by hand on 2026-11-05 (rounded down to 0x10):
 #: CM 0x1000, CL1 0x1840 (67C0 -> 8000), CL3 0x12B0 (B6C0 -> A410),
@@ -369,9 +377,11 @@ class OpticsSession:
         self._record("release_lens_flc", name, why, reply)
         return reply
 
-    def select_function_mode(self, name: str, settle_s: float = 0.0, why: str = "") -> dict:
+    def select_function_mode(self, name: str, settle_s: float | None = None, why: str = "") -> dict:
         """Switch mode and, on the first visit, record that mode's baseline."""
         self._require_entered()
+        if settle_s is None:
+            settle_s = MODE_SETTLE_S
         reply = self.microscope.select_function_mode(name, settle_s=settle_s)
         self.events.append({"action": "select_function_mode", "name": str(name), "why": why})
         self._remember(self._snapshot_for_baseline())

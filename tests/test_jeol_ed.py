@@ -55,7 +55,8 @@ def _settings(exposure_us=103327.87586206899, index=6, width=2048, height=2048):
         "CanOffset": False,
         "ExposureTimeIndex": index,
         "ExposureTimeValue": exposure_us,
-        "ExposureTimeString": "103.328 msec",
+        # TVCAM_B: value in us, string in ms rounded to 3 decimals.
+        "ExposureTimeString": "%.3f msec" % (exposure_us / 1000.0),
         "GainIndexMaximum": 0,
         "OutputImageInformation": {
             "DataBits": 16,
@@ -412,10 +413,38 @@ def test_a_missing_readback_is_refused_rather_than_falling_back():
     does not honour."""
     settings = _settings()
     del settings["ExposureTimeValue"]
+    del settings["ExposureTimeString"]
     camera = _FakeCamera(raw=b"", settings=settings)
 
     with pytest.raises(RuntimeError, match="ExposureTimeValue absent"):
         _control(camera).acquire_ed(0.1)
+
+
+# --- the exposure unit differs per camera (F200, 2026-11-16) ----------------
+
+
+def test_tvcam_b_exposure_value_is_microseconds_and_keeps_its_precision():
+    settings = {"ExposureTimeValue": 103327.87586206899, "ExposureTimeString": "103.328 msec"}
+    assert JEOLControl._exposure_readback_us(settings) == pytest.approx(103327.87586206899)
+
+
+def test_the_screen_camera_exposure_value_is_milliseconds():
+    """Archived as 10 us for a 10 ms frame until the unit came from the string."""
+    for value, text, us in ((10, "10 msec", 10_000.0), (20.0, "20 msec", 20_000.0)):
+        settings = {"ExposureTimeValue": value, "ExposureTimeString": text}
+        assert JEOLControl._exposure_readback_us(settings) == pytest.approx(us)
+
+
+def test_a_value_that_matches_its_string_in_no_unit_archives_the_string(capsys):
+    settings = {"ExposureTimeValue": 7.0, "ExposureTimeString": "20 msec"}
+    assert JEOLControl._exposure_readback_us(settings) == pytest.approx(20_000.0)
+    assert "neither in us nor in ms" in capsys.readouterr().out
+
+
+def test_without_a_parseable_string_the_value_is_microseconds_and_says_so(capsys):
+    settings = {"ExposureTimeValue": 5000.0, "ExposureTimeString": ""}
+    assert JEOLControl._exposure_readback_us(settings) == pytest.approx(5000.0)
+    assert "NOT for the Screen Camera" in capsys.readouterr().out
 
 
 def test_a_camera_reporting_no_geometry_is_refused():

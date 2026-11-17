@@ -129,6 +129,39 @@ def _interpret_probe_mode(state: dict, reply: dict, unavailable: dict) -> None:
         )
 
 
+def _interpret_spot_size(state: dict, reply: dict, unavailable: dict) -> None:
+    """``probe`` (the spot-size index) only where it governs the illumination.
+
+    The spot size picks CL1 and CL2 from the preset table. While either is
+    under FLC its value is whatever was typed, not the table's, and pressing
+    probe size leaves the FLC values in place (F200, 2026-11-16). The index
+    is then a panel setting that describes nothing about the beam, so it is
+    recorded as unavailable **with the index and the lens values quoted** --
+    kept as evidence, never mistakable for a measured value.
+
+    The server's ``condenser_flc_raw`` is ``{"CL1": [state, value], ...}``.
+    Absent (an older server) or unreadable: ``probe`` stands as read.
+    """
+    unavailable.pop("condenser_flc_raw", None)
+    raw = reply.get("condenser_flc_raw")
+    if not isinstance(raw, dict) or state.get("probe") is None:
+        return
+    under = {
+        lens: int(info[1]) for lens, info in raw.items()
+        if isinstance(info, (list, tuple)) and len(info) >= 2 and int(info[0])
+    }
+    if not under:
+        return
+    index = state["probe"]
+    state["probe"] = None
+    unavailable["probe"] = (
+        "spot size index %r does not govern the illumination: %s under FLC "
+        "(%s); the condenser lens values describe the probe, not the index"
+        % (index, "/".join(sorted(under)),
+           ", ".join("%s %#06x" % (k, v) for k, v in sorted(under.items())))
+    )
+
+
 __all__ = [
     "CapabilityUnavailableError",
     "GunMismatchError",
@@ -765,6 +798,7 @@ class JEOLMicroscopeBase:
                 unavailable.setdefault(field, unavailable.pop(raw_key))
 
         _interpret_probe_mode(state, reply, unavailable)
+        _interpret_spot_size(state, reply, unavailable)
 
         # Vendor units -> nimbus units.
         state["camera_length"] = nm_to_m(reply.get("camera_length_nm"))
