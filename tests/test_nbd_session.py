@@ -55,7 +55,7 @@ def test_a_full_rehearsal_answers_every_step(tmp_path):
     assert [k for k in results] == [s[0] for s in STEPS]
     failed = {k: v for k, v in results.items() if v["status"] != "done"}
     assert not failed, failed
-    assert results["s07_flc_per_mode"]["per_mode"] is True
+    assert results["s07_flc_per_mode"]["model"] == "shared"  # as on the F200, 2026-11-16
     # Each mode switch records what the archive would say about the
     # mode-dependent readouts (ALIGN guard, GetProbeMode in STEM).
     trips = results["s05_mode_switch"]["switches"]

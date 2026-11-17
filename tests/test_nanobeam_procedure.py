@@ -187,3 +187,31 @@ def test_abort_on_an_operator_step_stops_at_once_and_is_not_re_asked():
                              camera=_camera(scope)).run(nanobeam_procedure(target_cm=0x1000))
     assert not result.completed and result.stopped_at == "align_start"
     assert len(prompts) == 1
+
+
+def test_copy_to_mag_pins_in_align_and_writes_nothing_in_mag():
+    """FLC is global (F200, 2026-11-16): CL3/CM moved through FLC are already in
+    MAG; CL1/CL2 still on their presets are pinned at their ALIGN value -- a
+    zero-size write -- so MAG needs no writes at all. The old step moved them
+    in MAG in capped writes from MAG's own preset: ~3 minutes on the column."""
+    scope = _misaligned()
+    scope.set_lens_flc("CL3", 0xA119)
+    scope.set_lens_flc("CM", 0x4000)
+    procedure = [
+        StepSpec("copy_to_mag", "6.5", "copy_to_mag", "Alignment"),
+        StepSpec("round_trip", "6.5", "round_trip", None),
+    ]
+    align = scope.get_optics_state()["lenses"]
+    engine = AlignmentEngine(scope, ask=lambda p: "done", camera=_camera(scope))
+    scope.calls.clear()
+    result = engine.run(procedure)
+    assert result.completed, result.reason
+    writes = [kw["name"] for name, kw in scope.calls if name == "set_lens_flc"]
+    assert writes == ["CL1", "CL2"]  # the pins, in ALIGN
+    scope.select_function_mode("MAG")
+    mag = scope.get_optics_state()["lenses"]
+    for name in ("CL1", "CL2", "CL3", "CM"):
+        assert mag[name] == {"value": align[name]["value"], "flc": True}
+    copy = next(r for r in result.log.records if r.step == "copy_to_mag" and r.decided_by == "engine"
+                and r.decision != "step done")
+    assert copy.decision == "condenser already shared with MAG"

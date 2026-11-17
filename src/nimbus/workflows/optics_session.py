@@ -9,21 +9,37 @@ place a workflow does that, so that three things are true of every run:
    step made by hand on the F200 on 2026-11-05 -- to be revisited after the
    first runs on the instrument. They are caps per write, not limits on where a
    knob may end up: a larger move is several writes, each read back.
-2. **The column is put back** when the session ends, however it ends. Lenses
-   are released from FLC (the dialogue's Reset), which returns them to their
-   preset without needing any remembered value; deflectors are written back to
-   what was read at the start.
+2. **The column is put back** when the session ends, however it ends. A lens
+   that started off FLC is released (the dialogue's Reset), which returns it to
+   its preset without needing any remembered value; a lens that started under
+   FLC is written back to its starting FLC value; deflectors are written back
+   to what was read at the start.
 3. **Every write is recorded** -- before, after, and the caller's reason -- so
    a run can be reconstructed afterwards.
 
-Why per-mode baselines
-----------------------
-Measured on the F200, 2026-11-09: the CL stigmator, PLA and every FLC lens value
-are stored separately for MAG and ALIGN, while Beam Align 1 and 2 are shared.
-So restoring means visiting every mode the run touched and restoring *that
-mode's* registers from the state it was in when the session first entered it;
-the shared BA1/BA2 come from the very first snapshot, never from a later mode's,
-because a later snapshot may already contain this run's changes.
+What is per mode, and what is not
+---------------------------------
+Measured on the F200:
+
+* **CL stigmator and PLA** keep a value per function mode (2026-11-09, and
+  CL stig ALIGN 8E31/789A vs MAG 8B61/7B8A on 2026-11-16). Restored by
+  visiting every mode the run touched and writing back *that mode's*
+  baseline.
+* **BA1 and BA2** are shared between modes. Restored once, from the very first
+  snapshot -- never from a later mode's, which may already contain this run's
+  changes.
+* **FLC lens state is GLOBAL** (2026-11-16, CM and CL3 tested directly, then
+  all four condenser lenses in a real alignment): one FLC switch and one
+  value per lens, used in every mode. FLC off, each mode falls back to its own
+  preset; releasing in one mode releases in all. So lenses are restored
+  **once, from the first snapshot**, like BA1/BA2.
+
+  This corrects the model this module was first built on ("every FLC lens
+  value is stored separately for MAG and ALIGN", 2026-11-09). That was
+  harmless while every session started with all lenses off FLC -- releasing
+  is right in any mode -- but wrong the moment a session starts with a kept
+  alignment under FLC: restoring mode by mode wrote each mode's snapshot of
+  the *same* register in turn, and the last mode visited won.
 
 Mode switches must go through :meth:`OpticsSession.select_function_mode` for
 this to hold: a mode entered behind the session's back has no baseline.
@@ -328,16 +344,23 @@ class OpticsSession:
         """Rock OLf by ``delta`` counts from its reference, and always put it back.
 
         For the tilt check (SOP 6.2): observe inside the ``with`` block. On
-        leaving -- normally or not -- OLf is released from FLC, which returns
-        it to its non-FLC value, i.e. the reference.
+        leaving -- normally or not -- OLf goes back to how the session found
+        it: released if it started off FLC (back to the panel focus, which is
+        the reference), or written back to its starting FLC value if it
+        started under FLC. A plain release in the second case would drop the
+        lens to its preset, not to the reference.
         """
         self._require_entered()
-        reference = self._initial["lenses"]["OLf"]["value"]
+        start = self._initial["lenses"]["OLf"]
+        reference = start["value"]
         self.set_lens("OLf", reference + int(delta), why=why or f"rock OLf {int(delta):+#x}")
         try:
             yield
         finally:
-            self.release_lens("OLf", why="end of OLf rock")
+            if start["flc"]:
+                self.set_lens("OLf", reference, why="end of OLf rock")
+            else:
+                self.release_lens("OLf", why="end of OLf rock")
 
     def release_lens(self, name: str, why: str = "") -> dict:
         """Release from FLC: the lens returns to its preset (no step cap applies)."""
@@ -357,26 +380,52 @@ class OpticsSession:
     # --- restore -----------------------------------------------------------
 
     def restore(self) -> RestoreReport:
-        """Put every touched mode back, then return to the starting mode. Never raises."""
+        """Put the column back, ending in the starting mode. Never raises.
+
+        Per-mode deflectors in every mode the run touched (other modes first);
+        then, in the starting mode, the global state once: lenses (FLC) and
+        BA1/BA2, all from the first snapshot. Then every touched mode is read
+        back and compared -- a per-mode register can only be checked in its
+        own mode.
+        """
         report = RestoreReport()
         if self._initial is None:
             return report
         start_key = self._visit_order[0]
-        # Other modes first, the starting mode last, so the column ends where
-        # the session found it.
         for key in self._visit_order[1:] + [start_key]:
             baseline = self._baselines[key]
             try:
                 self._go_to(baseline, report)
-                self._restore_mode(baseline, report, shared=(key == start_key))
+                self._restore_per_mode(baseline, report)
             except Exception as exc:  # noqa: BLE001 - restore must not raise
                 report.errors.append(f"mode {key}: {type(exc).__name__}: {exc}")
         try:
+            self._restore_global(report)
+        except Exception as exc:  # noqa: BLE001
+            report.errors.append(f"global optics: {type(exc).__name__}: {exc}")
+        self._verify(report)
+        return report
+
+    def _verify(self, report: RestoreReport) -> None:
+        """Read back every touched mode; end in the starting mode."""
+        start_key = self._visit_order[0]
+        for key in self._visit_order[1:]:
+            baseline = self._baselines[key]
+            try:
+                self._go_to(baseline, report)
+                here = self.microscope.get_optics_state()
+                for name in PER_MODE_DEFLECTORS:
+                    want, have = baseline["deflectors"][name], here["deflectors"].get(name)
+                    if want != have:
+                        report.mismatches[f"deflector:{name}@{key}"] = {"start": want, "end": have}
+            except Exception as exc:  # noqa: BLE001
+                report.errors.append(f"read-back in mode {key}: {type(exc).__name__}: {exc}")
+        try:
+            self._go_to(self._baselines[start_key], report)
             final = self.microscope.get_optics_state()
-            report.mismatches = _differences(self._initial, final)
+            report.mismatches.update(_differences(self._initial, final))
         except Exception as exc:  # noqa: BLE001
             report.errors.append(f"final read-back: {type(exc).__name__}: {exc}")
-        return report
 
     def _go_to(self, baseline: dict, report: RestoreReport) -> None:
         here = mode_key(self.microscope.get_function_mode())
@@ -386,24 +435,30 @@ class OpticsSession:
         self.microscope.select_function_mode(name)
         report.actions.append({"action": "select_function_mode", "name": name})
 
-    def _restore_mode(self, baseline: dict, report: RestoreReport, shared: bool) -> None:
+    def _restore_global(self, report: RestoreReport) -> None:
+        """FLC lenses and BA1/BA2, once, from the first snapshot."""
         now = self.microscope.get_optics_state()
         for name in WRITABLE_LENSES:
-            want, have = baseline["lenses"][name], now["lenses"].get(name)
+            want, have = self._initial["lenses"][name], now["lenses"].get(name)
             try:
                 if not want["flc"] and (have is None or have["flc"]):
                     self.microscope.release_lens_flc(name)
                     report.actions.append({"action": "release_lens_flc", "name": name})
                 elif want["flc"] and have != want:
+                    # One register for every mode: written once, here.
                     self.microscope.set_lens_flc(name, want["value"])
                     report.actions.append({"action": "set_lens_flc", "name": name, "value": want["value"]})
             except Exception as exc:  # noqa: BLE001
                 report.errors.append(f"lens {name}: {type(exc).__name__}: {exc}")
-        names = PER_MODE_DEFLECTORS + (SHARED_DEFLECTORS if shared else ())
+        self._write_deflectors(SHARED_DEFLECTORS, self._initial, now, report)
+
+    def _restore_per_mode(self, baseline: dict, report: RestoreReport) -> None:
+        """CL stig and PLA, from this mode's own baseline."""
+        now = self.microscope.get_optics_state()
+        self._write_deflectors(PER_MODE_DEFLECTORS, baseline, now, report)
+
+    def _write_deflectors(self, names, origin: dict, now: dict, report: RestoreReport) -> None:
         for name in names:
-            # Shared deflectors come from the session's first snapshot: a
-            # later mode's baseline may already hold this run's changes.
-            origin = self._initial if name in SHARED_DEFLECTORS else baseline
             want = origin["deflectors"][name]
             if now["deflectors"].get(name) == want:
                 continue

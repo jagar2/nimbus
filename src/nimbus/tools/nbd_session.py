@@ -261,24 +261,36 @@ def s06_flc_writes(s: Session) -> dict:
 
 
 def s07_flc_per_mode(s: Session) -> dict:
+    """Is a lens's FLC value shared by ALIGN and MAG, or kept per mode?
+
+    Answered on the F200 on 2026-11-16: **shared** (one register per lens).
+    Kept so the question can be re-asked on another instrument; the step
+    reports the model it observes rather than passing or failing on one.
+    """
     if not s.yes("Test whether FLC values are per mode (CM +0x10 in ALIGN, +0x20 in MAG)?"):
         return {"status": "skipped by operator"}
     with _session(s.microscope) as optics:
         optics.select_function_mode("Alignment")
+        start = optics.state()["lenses"]["CM"]["value"]
         optics.nudge_lens("CM", 0x10)
         optics.select_function_mode("MAG")
-        mag_before = _hex_lens(optics.state(), "CM")
+        mag_after_align_write = _hex_lens(optics.state(), "CM")
         optics.nudge_lens("CM", 0x20)
         optics.select_function_mode("Alignment")
-        align_still = _hex_lens(optics.state(), "CM")
+        align_after_mag_write = _hex_lens(optics.state(), "CM")
         optics.release_lens("CM")
         optics.select_function_mode("MAG")
         mag_after_align_release = _hex_lens(optics.state(), "CM")
-    return {"mag_untouched_by_align_write": mag_before,
-            "align_kept_its_value": align_still,
-            "mag_after_releasing_align": mag_after_align_release,
-            "per_mode": (align_still == {"value": "0x10", "flc": True}
-                         and mag_after_align_release == {"value": "0x20", "flc": True}),
+    shared = (mag_after_align_write == {"value": hex(start + 0x10), "flc": True}
+              and align_after_mag_write == {"value": hex(start + 0x30), "flc": True}
+              and not mag_after_align_release["flc"])
+    per_mode = (not mag_after_align_write["flc"]
+                and align_after_mag_write == {"value": hex(start + 0x10), "flc": True}
+                and mag_after_align_release["flc"])
+    return {"mag_after_align_write": mag_after_align_write,
+            "align_after_mag_write": align_after_mag_write,
+            "mag_after_align_release": mag_after_align_release,
+            "model": "shared" if shared else "per_mode" if per_mode else "neither",
             "restore_complete": optics.restore_report.complete}
 
 

@@ -245,15 +245,38 @@ class AlignmentEngine:
     # --- deterministic steps -----------------------------------------------------------
 
     def _copy_to_mag(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
-        """SOP 6.5: set CL1, CL2, CL3 and CM in MAG to the values reached in ALIGN."""
+        """SOP 6.5: MAG gets the condenser reached in ALIGN.
+
+        **FLC is global on the F200** (measured 2026-11-16): a lens under FLC
+        has one value in every mode, so CL3 and CM -- moved through FLC in the
+        CM ramp -- are already in MAG. A lens still off FLC (CL1, CL2 when only
+        the probe size set them) reads its *own* preset in each mode, so it is
+        **pinned** first: put under FLC at the value it already has in ALIGN.
+        That is a zero-size write -- nothing on the beam changes -- and it makes
+        the ALIGN value the MAG value too. Then MAG is read back.
+
+        If MAG still disagrees -- an instrument where FLC is per mode after
+        all -- the lens is moved in MAG in capped writes, as this step used to
+        do, and the record says so.
+        """
         align = optics.state()
         values = {n: align["lenses"][n]["value"] for n in COPIED_LENSES}
-        optics.select_function_mode("MAG", why="copy the condenser into MAG")
+        pinned = [n for n in COPIED_LENSES if not align["lenses"][n]["flc"]]
+        for name in pinned:
+            optics.set_lens(name, values[name], why=f"{spec.name}: pin {name} under FLC in ALIGN")
+        optics.select_function_mode("MAG", why="check the condenser in MAG")
+        mag = optics.state()["lenses"]
+        moved = []
         for name, value in values.items():
-            optics.move_lens(name, value, why=f"{spec.name}: copy {name} from ALIGN")
+            if mag[name] != {"value": value, "flc": True}:
+                moved.append(name)
+                optics.move_lens(name, value, why=f"{spec.name}: MAG disagreed; copy {name} from ALIGN")
         self._copied = values
-        self._engine(optics, spec.name, "copied the condenser into MAG",
-                     values={k: hex(v) for k, v in values.items()})
+        decision = ("condenser already shared with MAG" if not moved
+                    else "MAG disagreed; copied the condenser into MAG")
+        self._engine(optics, spec.name, decision,
+                     values={k: hex(v) for k, v in values.items()},
+                     pinned_in_align=pinned, moved_in_mag=moved)
         return "ok", ""
 
     def _round_trip(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:

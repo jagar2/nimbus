@@ -1,8 +1,9 @@
 """OpticsSession: step caps, per-mode baselines, and putting the column back.
 
-Run against ``MockMicroscope``, whose optics reproduce the F200 on 2026-11-09:
-BA1/BA2 shared between MAG and ALIGN; CL stigmator, PLA and FLC lens values
-per mode; release from FLC returns a lens to its preset.
+Run against ``MockMicroscope``, whose optics reproduce the F200 as measured:
+BA1/BA2 shared between MAG and ALIGN; CL stigmator and PLA per mode
+(2026-11-09); **FLC global** -- one switch and one value per lens, used in
+every mode, each mode on its own preset when released (2026-11-16).
 """
 
 from __future__ import annotations
@@ -264,3 +265,84 @@ def test_moves_to_a_target_are_split_into_capped_writes():
         writes = [c for c in scope.calls if c[0] == "set_lens_flc" and c[1]["name"] == "CM"]
         assert len(writes) == -(-0x1000 // STEP_CAPS["CM"])
         assert scope.get_optics_state()["lenses"]["CM"]["value"] == 0x1000
+
+
+# --- FLC is global (F200, 2026-11-16) ---------------------------------------------
+
+
+def test_the_mock_flc_is_one_register_shared_by_every_mode():
+    """What the F200 showed for CM and CL3 on 2026-11-16."""
+    scope = _scope("Alignment")
+    assert scope.get_optics_state()["lenses"]["CL3"] == {"value": 0xB6C0, "flc": False}
+    scope.set_lens_flc("CL3", 0xB6D0)
+    scope.select_function_mode("MAG")
+    assert scope.get_optics_state()["lenses"]["CL3"] == {"value": 0xB6D0, "flc": True}
+    scope.release_lens_flc("CL3")  # released in MAG ...
+    assert scope.get_optics_state()["lenses"]["CL3"] == {"value": 0xAC00, "flc": False}
+    scope.select_function_mode("Alignment")  # ... released in ALIGN too
+    assert scope.get_optics_state()["lenses"]["CL3"] == {"value": 0xB6C0, "flc": False}
+
+
+def _kept_alignment():
+    """The column as left on 2026-11-16: the alignment kept under FLC."""
+    scope = _scope("Alignment")
+    for name, value in {"CL1": 0x67C0, "CL2": 0x8515, "CL3": 0xA419, "CM": 0x4000}.items():
+        scope.set_flc_for_test(name, value)
+    return scope
+
+
+def test_a_session_that_starts_under_flc_puts_the_flc_values_back():
+    scope = _kept_alignment()
+    start = scope.get_optics_state()
+    scope.select_function_mode("MAG")
+    mag_pla = scope.get_optics_state()["deflectors"]["PLA"]
+    scope.select_function_mode("Alignment")
+    with OpticsSession(scope) as optics:
+        optics.nudge_lens("CM", 0x100)
+        optics.nudge_deflector("CL_STIG", dx=0x20)
+        optics.select_function_mode("MAG")
+        optics.nudge_lens("CL3", -0x40)
+        optics.nudge_deflector("PLA", dx=0x30)
+    assert optics.restore_report.complete, optics.restore_report
+    assert scope.get_function_mode()["index"] == 0
+    assert scope.get_optics_state()["lenses"] == start["lenses"]
+    assert scope.get_optics_state()["deflectors"] == start["deflectors"]
+    scope.select_function_mode("MAG")
+    mag = scope.get_optics_state()
+    assert mag["lenses"]["CM"] == {"value": 0x4000, "flc": True}
+    assert mag["lenses"]["CL3"] == {"value": 0xA419, "flc": True}
+    assert mag["deflectors"]["PLA"] == mag_pla
+
+
+def test_restore_writes_each_lens_once_and_never_replays_a_mid_run_value():
+    """The old per-mode restore wrote MAG's baseline -- taken after this run had
+    already moved CM in ALIGN -- before ALIGN's: a mid-run value briefly back on
+    the column, and two writes to one register."""
+    scope = _kept_alignment()
+    with OpticsSession(scope) as optics:
+        optics.nudge_lens("CM", 0x100)
+        optics.select_function_mode("MAG")
+        scope.calls.clear()
+    writes = [kw for name, kw in scope.calls if name == "set_lens_flc"]
+    assert writes == [{"name": "CM", "value": 0x4000}]
+
+
+def test_olf_rocked_from_an_flc_reference_goes_back_to_that_value_not_the_preset():
+    scope = _scope("Alignment")
+    scope.set_flc_for_test("OLf", 0x7ECF)  # rocked by hand, left under FLC
+    with OpticsSession(scope) as optics:
+        with optics.olf_rocked(+0x40):
+            assert scope.get_optics_state()["lenses"]["OLf"]["value"] == 0x7F0F
+        assert scope.get_optics_state()["lenses"]["OLf"] == {"value": 0x7ECF, "flc": True}
+    assert optics.restore_report.complete, optics.restore_report
+
+
+def test_a_per_mode_deflector_left_wrong_in_another_mode_is_reported():
+    """Read back in its own mode: the start mode alone cannot see it."""
+    scope = _scope("Alignment")
+    with pytest.warns(RuntimeWarning, match="NOT fully restored"):
+        with OpticsSession(scope) as optics:
+            optics.select_function_mode("MAG")
+            optics.nudge_deflector("PLA", dx=0x30)
+            scope.optics_drop_writes.add("PLA")
+    assert any(k.startswith("deflector:PLA@") for k in optics.restore_report.mismatches)

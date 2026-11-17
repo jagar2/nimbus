@@ -103,9 +103,16 @@ class MockMicroscope:
         self._screen = ScreenPosition.UP
         self._function_mode = "SM-MAG"
         #: Condenser optics, per function mode, created on first visit from
-        #: the presets the F200 reported on 2026-11-09. BA1/BA2 are shared
-        #: between modes, as on the instrument; everything else is per mode.
+        #: the presets the F200 reported on 2026-11-09: each mode's own
+        #: (panel) lens values and its CL stig / PLA. BA1/BA2 are shared
+        #: between modes, as on the instrument.
         self._optics_modes: dict[str, dict] = {}
+        #: **FLC is global, not per mode** (measured on the F200 2026-11-16,
+        #: CM and CL3, then all four condenser lenses in a real alignment):
+        #: one switch and one value per lens. Under FLC a lens reads that
+        #: value in every mode; released, each mode falls back to its own
+        #: value. ``None`` = FLC off.
+        self._flc: dict[str, int | None] = {}
         self._shared_deflectors = {
             name: list(xy) for name, xy in self.SHARED_DEFLECTOR_PRESET.items()
         }
@@ -448,11 +455,11 @@ class MockMicroscope:
             "deflectors": {},
             "unavailable": {},
         }
-        for name, lens in here["lenses"].items():
+        for name in here["lenses"]:
             if name in self.optics_fail_reads:
                 state["unavailable"]["lens:" + name] = "TEMError: injected"
             else:
-                state["lenses"][name] = dict(lens)
+                state["lenses"][name] = self._lens_view(name)
         names = list(self._shared_deflectors) + list(here["deflectors"])
         for name in names:
             if name in self.optics_fail_reads:
@@ -460,6 +467,14 @@ class MockMicroscope:
             else:
                 state["deflectors"][name] = list(self._deflector_ref(name))
         return state
+
+    def _lens_view(self, name: str) -> dict:
+        """What a lens reads in the current mode: the global FLC value if
+        FLC is on, else this mode's own value."""
+        flc = self._flc.get(name)
+        if flc is not None:
+            return {"value": int(flc), "flc": True}
+        return {"value": int(self._optics_here()["lenses"][name]["value"]), "flc": False}
 
     @staticmethod
     def _dac(value, what: str) -> int:
@@ -486,11 +501,10 @@ class MockMicroscope:
         if name not in self.WRITABLE_LENSES:
             raise ValueError(f"{name!r} is not a lens this microscope writes.")
         value = self._dac(value, name)
-        lens = self._optics_here()["lenses"][name]
-        before = dict(lens)
+        before = self._lens_view(name)
         if name not in self.optics_drop_writes:
-            lens.update(value=value, flc=True)
-        after = dict(lens)
+            self._flc[name] = value  # one register, every mode
+        after = self._lens_view(name)
         if after != {"value": value, "flc": True}:
             raise RuntimeError(f"set_lens_flc {name} did not take: reads {after}")
         return {"name": name, "before": before, "after": after}
@@ -528,23 +542,30 @@ class MockMicroscope:
         }
 
     def set_lens_for_test(self, name: str, value: int) -> None:
-        """Set any lens directly, bypassing FLC. **Mock only.**
+        """Set a lens's own value in the current mode, bypassing FLC. **Mock only.**
 
         The real server never writes OLf (it is on EXCLUDED_CALLS); tests need
-        it to reproduce the operator rocking focus by hand.
+        it to reproduce the operator turning a knob by hand. While the lens is
+        under FLC the FLC value still wins, as on the instrument.
         """
         self._optics_here()["lenses"][name]["value"] = int(value)
+
+    def set_flc_for_test(self, name: str, value: int | None) -> None:
+        """Put a lens under FLC (or release it) without a recorded call. **Mock only.**
+
+        For tests that need a session to *start* with a lens already under
+        FLC -- as the F200 did on 2026-11-16, when an alignment was kept.
+        """
+        self._flc[name] = None if value is None else int(value)
 
     def release_lens_flc(self, name: str) -> dict:
         self._record("release_lens_flc", name=name)
         if name not in self.WRITABLE_LENSES:
             raise ValueError(f"{name!r} is not a lens this microscope writes.")
-        here = self._optics_here()
-        lens = here["lenses"][name]
-        before = dict(lens)
+        before = self._lens_view(name)
         if name not in self.optics_drop_writes:
-            lens.update(value=here["preset"]["lenses"][name], flc=False)
-        after = dict(lens)
+            self._flc[name] = None  # released in every mode at once
+        after = self._lens_view(name)
         if after["flc"]:
             raise RuntimeError(f"release_lens_flc {name} did not release it: {after}")
         return {"name": name, "before": before, "after": after}
