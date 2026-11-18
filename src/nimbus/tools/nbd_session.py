@@ -7,6 +7,14 @@ back -- and records one answer per step, so a booking produces answers rather
 than improvisation.
 
     nimbus nbd-session --host <microscope-pc> [--out <dir>]
+    nimbus nbd-session --plan next --kept-alignment <alignment_decisions.jsonl> \
+        --baseline <normal_stem_baseline.json | earlier session.json> [--out <dir>]
+
+``--plan first`` (default) is the 2026-11-16 session: the API questions, then
+the recorded manual alignment. ``--plan next`` is the booking after it: read
+back the alignment kept on the column, aligned-probe camera frames, one
+camera-driven centring, the probe-size follow-up, return to normal STEM, and
+a fresh normal-STEM baseline.
 
 **Run with the operator at the console.** Every write asks first and goes
 through ``OpticsSession``, so the step caps apply and the column is restored
@@ -36,6 +44,13 @@ ROUTES_USED = frozenset({
     "get_function_mode", "select_function_mode", "get_screen_position",
     "get_beam_camera_settings", "acquire_beam_image", "get_detector_inserted",
     "insert_detector", "retract_detector", "acquire_haadf", "park_beam", "acquire_ed",
+})
+
+#: Routes the ``next`` plan uses.
+ROUTES_USED_NEXT = frozenset({
+    "get_optics_state", "set_lens_flc", "release_lens_flc", "set_deflector",
+    "get_function_mode", "select_function_mode", "get_screen_position",
+    "acquire_beam_image", "get_instrument_state",
 })
 
 
@@ -132,12 +147,12 @@ def _session(m: Any):
 # --- the steps, in a safe order ---------------------------------------------------------
 
 
-def s00_server(s: Session) -> dict:
+def s00_server(s: Session, routes: frozenset = ROUTES_USED) -> dict:
     build = getattr(s.microscope, "server_build", None)
     if build is None:
         return {"server_build": None, "note": "not a remote server (no build reported)"}
     problems = build.problems()
-    missing = sorted(ROUTES_USED - build.routes) if build.routes else ["(no route list)"]
+    missing = sorted(routes - build.routes) if build.routes else ["(no route list)"]
     entry = {"server_revision": build.server_revision, "client_revision": build.client_revision,
              "problems": problems, "missing_routes": missing}
     if missing:
@@ -407,6 +422,202 @@ def s13_tiny_scan(s: Session) -> dict:
             "run_directory": str(result.directory), "drift_log": result.drift_log}
 
 
+# --- the next booking (after 2026-11-16) ---------------------------------------------
+#
+# The column was left in quasi-parallel STEM with the alignment kept under FLC.
+# Settings the next steps need are on the Session as ``options`` (from the CLI).
+
+
+def _options(s: Session) -> dict:
+    return getattr(s, "options", {}) or {}
+
+
+def n00_server(s: Session) -> dict:
+    return s00_server(s, routes=ROUTES_USED_NEXT)
+
+
+def _expected_from_decisions(path: str | Path) -> dict | None:
+    """The optics at the end of a recorded alignment (its ``end`` record)."""
+    end = None
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            record = json.loads(line)
+            if record.get("step") == "end":
+                end = record
+    return (end or {}).get("state_before")
+
+
+def _compare(expected: dict, now: dict) -> dict:
+    out = {}
+    for name, want in (expected.get("lenses") or {}).items():
+        have = (now.get("lenses") or {}).get(name)
+        if have != want:
+            out["lens:" + name] = {"kept": _hex_dict(want), "now": _hex_dict(have)}
+    for name, want in (expected.get("deflectors") or {}).items():
+        have = (now.get("deflectors") or {}).get(name)
+        if list(have or []) != list(want):
+            out["deflector:" + name] = {"kept": [hex(v) for v in want],
+                                        "now": [hex(v) for v in (have or [])]}
+    return out
+
+
+def _hex_dict(lens: dict | None) -> dict | None:
+    return None if lens is None else {"value": hex(lens["value"]), "flc": lens["flc"]}
+
+
+def n01_kept_alignment(s: Session) -> dict:
+    """Read the alignment left on the column and compare it with how it was left."""
+    m = s.microscope
+    m.select_function_mode("Alignment", settle_s=0.0)
+    align = m.get_optics_state()
+    m.select_function_mode("MAG", settle_s=0.0)
+    mag = m.get_optics_state()
+    m.select_function_mode("Alignment", settle_s=0.0)
+    entry = {"optics": align, "optics_mag": mag,
+             "under_flc": sorted(n for n, lens in align["lenses"].items() if lens.get("flc"))}
+    path = _options(s).get("kept_alignment")
+    if not path:
+        entry["compared"] = "no --kept-alignment given"
+        return entry
+    expected = _expected_from_decisions(path)
+    if not expected:
+        entry["compared"] = f"no 'end' record in {path}"
+        return entry
+    differences = _compare(expected, align)
+    entry.update(compared=str(path), differences=differences,
+                 alignment_intact=not any(k.startswith("lens:") for k in differences))
+    if differences:
+        s.say("  differences from the kept alignment: " + ", ".join(sorted(differences)))
+    return entry
+
+
+def n02_aligned_probe_frames(s: Session) -> dict:
+    """Screen Camera frames of the aligned probe: ground truth for the observer."""
+    m = s.microscope
+    from ..processing.probe_metrics import locate_spot
+
+    s.ready("STEM ALIGN, HAADF out, the probe on the LOWERED screen.")
+    m.select_function_mode("Alignment", settle_s=2.5)
+    exposures = [float(v) for v in s.text("Exposures in ms?", "10,50,200").split(",") if v.strip()]
+    frames = {}
+    for ms in exposures:
+        reply = m.acquire_beam_image(ms / 1000.0)
+        image = np.asarray(reply["image"])
+        spot = locate_spot(image)
+        full = np.iinfo(image.dtype).max if image.dtype.kind in "ui" else None
+        frames[f"{ms:g}ms"] = {
+            "frame": s.save_frame(f"aligned_probe_{ms:g}ms", image),
+            "exposure_readback_s": reply.get("exposure_s"),
+            "max": float(image.max()),
+            "saturated_fraction": float(np.mean(image >= full)) if full else None,
+            "probe": {"x": spot.x, "y": spot.y, "sigma_major": spot.sigma_major,
+                      "ellipticity": spot.ellipticity, "confidence": spot.confidence},
+        }
+    # The longest exposure that neither saturates nor loses the probe: the
+    # most signal the camera observer can use.
+    usable = [k for k in frames if not frames[k]["saturated_fraction"]
+              and frames[k]["probe"]["confidence"] >= 0.5]
+    best = max(usable, key=lambda k: float(k[:-2])) if usable else None
+    return {"frames": frames, "suggested_probe_exposure": best}
+
+
+def n03_camera_centre(s: Session) -> dict:
+    """One camera-driven step: centre the probe with BA1 (SOP 6.2 / 6.4)."""
+    if not s.yes("Centre the probe with BA1 from the camera (nimbus measures and writes)?"):
+        return {"status": "skipped by operator"}
+    from ..workflows.alignment_controllers import centre
+    from ..workflows.decision_records import DecisionLog
+    from ..workflows.observers import CameraObserver
+
+    m = s.microscope
+    exposure = float(s.text("Probe exposure in s?", "0.05"))
+    log = DecisionLog()
+    with _session(m) as optics:
+        optics.select_function_mode("Alignment", why="camera-driven centring")
+        result = centre(optics, CameraObserver(m, exposure_s={"probe": exposure}), log)
+        keep = result.converged and s.yes(
+            f"{result.reason}. Keep the centred position (n = restore BA1)?")
+        if keep:
+            optics.keep()
+    path = log.write_jsonl(s.out / "camera_centre_decisions.jsonl")
+    return {"converged": result.converged, "iterations": result.iterations,
+            "reason": result.reason, "handover": result.handover, "kept": keep,
+            "decisions": path.name,
+            "restore_complete": bool(optics.restore_report and optics.restore_report.complete)}
+
+
+def n04_probe_size_follow_up(s: Session) -> dict:
+    """What pressing probe size does while CL1/CL2 are under FLC.
+
+    2026-11-16: after pressing and returning, CL1/CL2 read their FLC values,
+    yet the probe visibly changed during the press. Read *at* the other size.
+    """
+    m = s.microscope
+    names = ("CL1", "CL2", "CL3", "CM")
+
+    def read():
+        state = m.get_optics_state()
+        out = {n: _hex_lens(state, n) for n in names}
+        out["SPOT_A"] = [hex(v) for v in state["deflectors"].get("SPOT_A", [])]
+        out["spot_size_index"] = state.get("spot_size_index")
+        return out
+
+    if not s.yes("Read the condenser before, AT another probe size, and after returning?"):
+        return {"status": "skipped by operator"}
+    m.select_function_mode("Alignment", settle_s=0.0)
+    before = read()
+    original = s.text("Which probe size is set now (panel number)?", "1")
+    s.ready("Press probe size to a different value and LEAVE it there.")
+    at_other = read()
+    seen = s.text("What did the probe do on the screen?", "")
+    s.ready(f"Set probe size back to {original}.")
+    after = read()
+    changed = sorted(k for k in before if before[k] != at_other[k])
+    return {"before": before, "at_other_size": at_other, "after_return": after,
+            "changed_at_other_size": changed, "back_as_before": after == before,
+            "operator_saw": seen}
+
+
+def n05_return_to_normal(s: Session) -> dict:
+    """SOP 6.11: release FLC, deflectors to the normal-STEM baseline."""
+    from ..workflows.normal_stem import load_baseline, return_to_normal_stem
+
+    path = _options(s).get("baseline")
+    if not path:
+        return {"status": "no --baseline given; nothing to return to"}
+    baseline = load_baseline(path)
+    s.say(f"  baseline from {baseline.get('source')}; modes {sorted(baseline.get('modes', {}))}")
+    if not s.yes("Return to normal STEM now (releases the alignment)?"):
+        return {"status": "skipped by operator"}
+    report = return_to_normal_stem(s.microscope, baseline, ask=s.ask)
+    return {"baseline_source": baseline.get("source"), **report}
+
+
+def n06_record_baseline(s: Session) -> dict:
+    """A full normal-STEM baseline, both modes, for every later return."""
+    from ..workflows.normal_stem import capture_baseline, save_baseline
+
+    if not s.yes("Is the column in normal STEM (nothing under FLC, normal aperture)?"):
+        return {"status": "skipped: not in normal STEM"}
+    baseline = capture_baseline(s.microscope, source=f"nbd-session {s.out}")
+    path = save_baseline(baseline, s.out / "normal_stem_baseline.json")
+    return {"file": path.name, "warnings": baseline.get("warnings", []),
+            "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()}}
+
+
+NEXT_STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
+    ("n00_server", "Is the server the build this session expects?", n00_server),
+    ("n01_kept_alignment", "Read back the alignment kept on the column", n01_kept_alignment),
+    ("n02_aligned_probe_frames", "Screen Camera frames of the aligned probe", n02_aligned_probe_frames),
+    ("n03_camera_centre", "One camera-driven step: BA1 centring", n03_camera_centre),
+    ("n04_probe_size_follow_up", "Probe size under FLC: read AT the other size", n04_probe_size_follow_up),
+    ("n05_return_to_normal", "Return to normal STEM (SOP 6.11)", n05_return_to_normal),
+    ("n06_record_baseline", "Record a normal-STEM baseline (both modes)", n06_record_baseline),
+]
+
+PLANS = {"first": None, "next": NEXT_STEPS}
+
+
 STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
     ("s00_server", "Is the server the build this session expects?", s00_server),
     ("s01_snapshot", "Read everything, write nothing", s01_snapshot),
@@ -426,9 +637,11 @@ STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
 
 
 def run_session(microscope: Any, *, ask: Callable[[str], str], out: str | Path,
-                steps: list[tuple[str, str, Callable[[Session], dict]]] | None = None) -> Session:
+                steps: list[tuple[str, str, Callable[[Session], dict]]] | None = None,
+                options: dict | None = None) -> Session:
     """Walk the steps; record each answer; never ask a finished step again."""
     session = Session(microscope, ask, Path(out))
+    session.options = dict(options or {})
     for step_id, title, run in steps or STEPS:
         if session.results.get(step_id, {}).get("status") == "done":
             session.say(f"[{step_id}] already answered; skipping")
@@ -453,7 +666,34 @@ def run_session(microscope: Any, *, ask: Callable[[str], str], out: str | Path,
             session.say(f"[{step_id}] failed: {type(exc).__name__}: {exc}")
             continue
         session.record(step_id, {"status": "done", **entry})
+        session.say(f"[{step_id}] done: {summarise(entry)}")
     return session
+
+
+def summarise(entry: dict, width: int = 200) -> str:
+    """One line: the step's short scalar answers, so a pass is visible at once.
+
+    The full answer is in ``session.json``; this only saves opening it after
+    every step (2026-11-16: steps printed nothing on success).
+    """
+    parts = []
+    for key, value in entry.items():
+        if key in ("recorded_utc",):
+            continue
+        if isinstance(value, (bool, int, float, str)) or value is None:
+            text = f"{key}={value}"
+        elif isinstance(value, (list, tuple)) and len(value) <= 4 and all(
+                isinstance(v, (int, float, str)) for v in value):
+            text = f"{key}={list(value)}"
+        elif isinstance(value, dict) and value and all(
+                isinstance(v, (bool, int, float, str)) or v is None for v in value.values()) \
+                and len(value) <= 4:
+            text = f"{key}={value}"
+        else:
+            continue
+        parts.append(text)
+    line = "; ".join(parts) or "(see session.json)"
+    return line if len(line) <= width else line[: width - 3] + "..."
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -462,13 +702,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=7002)
     parser.add_argument("--out", default=f"nbd_session_{datetime.now():%Y%m%d_%H%M%S}")
+    parser.add_argument("--plan", choices=sorted(PLANS), default="first",
+                        help="first: the 2026-11-16 API session; next: the booking after it")
+    parser.add_argument("--kept-alignment", default=None,
+                        help="alignment_decisions.jsonl of the alignment left on the column")
+    parser.add_argument("--baseline", default=None,
+                        help="normal-STEM baseline: a normal_stem_baseline.json, or an "
+                             "earlier session.json (its s01 snapshot, one mode)")
     args = parser.parse_args(argv)
 
     from ..microscopes.jeol import F200Microscope
 
     microscope = F200Microscope.connect(host=args.host, port=args.port)
     try:
-        run_session(microscope, ask=input, out=args.out)
+        run_session(microscope, ask=input, out=args.out, steps=PLANS[args.plan],
+                    options={"kept_alignment": args.kept_alignment, "baseline": args.baseline})
     finally:
         microscope.close()
     print(f"\nanswers in {Path(args.out) / 'session.json'}")

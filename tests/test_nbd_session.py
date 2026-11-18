@@ -124,3 +124,72 @@ def test_the_cli_knows_the_command():
     from nimbus.tools.__main__ import COMMANDS
 
     assert COMMANDS["nbd-session"][0] == "nimbus.tools.nbd_session"
+
+
+# --- the next booking ----------------------------------------------------------------
+
+
+def test_the_next_plan_rehearses_from_a_kept_alignment(tmp_path):
+    from nimbus.tools.nbd_session import NEXT_STEPS
+    from nimbus.workflows.normal_stem import capture_baseline, save_baseline
+
+    baseline = save_baseline(capture_baseline(_scope()), tmp_path / "normal_stem_baseline.json")
+    scope = _scope()
+    # A kept alignment: the condenser under FLC, as left on 2026-11-16 -- at
+    # values the probe simulator renders on screen (it is calibrated around
+    # the presets; the real CM 4000 values put its probe off the frame).
+    preset = scope.get_optics_state()["lenses"]
+    for name in ("CL1", "CL2", "CL3", "CM"):
+        scope.set_flc_for_test(name, preset[name]["value"])
+    scope.set_deflector("BA1", 0x7800 + 0x180, 0x7EE0 - 0x100)  # probe off centre
+    kept = scope.get_optics_state()
+    decisions = tmp_path / "alignment_decisions.jsonl"
+    decisions.write_text(json.dumps({"step": "end", "state_before": {
+        "lenses": {n: kept["lenses"][n] for n in ("CL1", "CL2", "CL3", "CM", "OLf")},
+        "deflectors": {n: kept["deflectors"][n] for n in ("BA1", "BA2", "CL_STIG", "PLA")},
+    }}) + "\n")
+
+    out = tmp_path / "next"
+    ask, asked = _operator({"Keep the centred position": "n", "Probe exposure": "0.02"})
+    run_session(scope, ask=ask, out=out, steps=NEXT_STEPS,
+                options={"kept_alignment": str(decisions), "baseline": str(baseline)})
+    results = json.loads((out / "session.json").read_text())
+
+    assert [k for k in results] == [s[0] for s in NEXT_STEPS]
+    failed = {k: v for k, v in results.items() if v["status"] != "done"}
+    assert not failed, failed
+    assert results["n01_kept_alignment"]["alignment_intact"] is True
+    assert results["n01_kept_alignment"]["under_flc"] == ["CL1", "CL2", "CL3", "CM"]
+    frames = results["n02_aligned_probe_frames"]
+    assert set(frames["frames"]) == {"10ms", "50ms", "200ms"}
+    assert frames["suggested_probe_exposure"] is not None
+    centring = results["n03_camera_centre"]
+    assert centring["converged"] is True, centring
+    assert centring["kept"] is False and centring["restore_complete"] is True
+    assert results["n05_return_to_normal"]["complete"] is True
+    assert sorted(results["n05_return_to_normal"]["released"]) == ["CL1", "CL2", "CL3", "CM"]
+    assert (out / "normal_stem_baseline.json").exists()
+    assert results["n06_record_baseline"]["warnings"] == []
+
+
+def test_a_changed_kept_alignment_is_reported(tmp_path):
+    from nimbus.tools.nbd_session import n01_kept_alignment, Session
+
+    scope = _scope()
+    scope.set_flc_for_test("CM", 0x4000)
+    decisions = tmp_path / "d.jsonl"
+    decisions.write_text(json.dumps({"step": "end", "state_before": {
+        "lenses": {"CM": {"value": 0x4000, "flc": True}, "CL3": {"value": 0xA419, "flc": True}},
+        "deflectors": {}}}) + "\n")
+    session = Session(scope, lambda p: "", tmp_path / "o")
+    session.options = {"kept_alignment": str(decisions)}
+    entry = n01_kept_alignment(session)
+    assert entry["alignment_intact"] is False
+    assert "lens:CL3" in entry["differences"]
+
+
+def test_every_done_step_prints_a_summary(tmp_path, capsys):
+    ask, _ = _operator()
+    run_session(_scope(), ask=ask, out=tmp_path, steps=STEPS[:2])
+    out = capsys.readouterr().out
+    assert "[s01_snapshot] done:" in out
