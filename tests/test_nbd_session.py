@@ -135,13 +135,12 @@ def test_the_next_plan_rehearses_from_a_kept_alignment(tmp_path):
 
     baseline = save_baseline(capture_baseline(_scope()), tmp_path / "normal_stem_baseline.json")
     scope = _scope()
-    # A kept alignment: the condenser under FLC, as left on 2026-11-16 -- at
-    # values the probe simulator renders on screen (it is calibrated around
-    # the presets; the real CM 4000 values put its probe off the frame).
-    preset = scope.get_optics_state()["lenses"]
-    for name in ("CL1", "CL2", "CL3", "CM"):
-        scope.set_flc_for_test(name, preset[name]["value"])
-    scope.set_deflector("BA1", 0x7800 + 0x180, 0x7EE0 - 0x100)  # probe off centre
+    # The alignment kept on the column on 2026-11-16, at its real values: the
+    # simulator is anchored on that recorded alignment, so it renders them.
+    for name, value in (("CL1", 0x67C0), ("CL2", 0x8515), ("CL3", 0xA419), ("CM", 0x4000)):
+        scope.set_flc_for_test(name, value)
+    scope.set_deflector("BA2", 0x6405, 0x83BC)
+    scope.set_deflector("BA1", 0x7DD2 + 0x180, 0x74E0 - 0x100)  # probe off centre
     kept = scope.get_optics_state()
     decisions = tmp_path / "alignment_decisions.jsonl"
     decisions.write_text(json.dumps({"step": "end", "state_before": {

@@ -168,3 +168,73 @@ def test_in_mag_pla_moves_the_disc_and_cm_shrinks_it():
     _ramp_lens(scope, "CM", 0x4000)
     smaller = measure_disc(scope.acquire_beam_image(0.5)["image"])
     assert smaller.diameter_px < 0.5 * d0.diameter_px
+
+
+# --- anchored on the recorded alignment (2026-11-16) ------------------------------
+
+
+def _kept(scope):
+    """The quasi-parallel alignment left on the column, 2026-11-16."""
+    for name, value in (("CL1", 0x67C0), ("CL2", 0x8515), ("CL3", 0xA419), ("CM", 0x4000)):
+        scope.set_flc_for_test(name, value)
+    scope.set_deflector("BA1", 0x7DD2, 0x74E0)
+    scope.set_deflector("BA2", 0x6405, 0x83BC)
+    return scope
+
+
+def _detector_scope():
+    from nimbus.microscopes.mock import DetectorMockMicroscope
+
+    scope = DetectorMockMicroscope()
+    scope.select_function_mode("Alignment")
+    return scope
+
+
+def test_the_kept_cm_4000_alignment_shows_a_centred_round_probe():
+    scope = _kept(_detector_scope())
+    truth = scope.beam_model.truth(scope.get_optics_state())
+    centre = (scope.beam_model.frame - 1) / 2
+    assert (truth["x"], truth["y"]) == pytest.approx((centre, centre), abs=0.5)
+    assert truth["ellipticity"] < 0.01
+    assert abs(truth["defocus"]) < 0.2         # A419 is focus with the small CA in
+
+
+def test_the_recorded_ba2_is_tilt_free_at_cm_4000():
+    scope = _kept(_detector_scope())
+    model, optics = scope.beam_model, scope.get_optics_state()
+    assert model.tilt_free_ba2(optics) == pytest.approx((0x6405, 0x83BC))
+
+
+def test_every_recorded_cm_step_is_centred_at_the_logged_ba1():
+    from nimbus.microscopes.probe_sim import BA1_CL1_67C0
+
+    scope = _kept(_detector_scope())
+    for cm, x, y in BA1_CL1_67C0[:5]:
+        scope.set_flc_for_test("CM", cm)
+        assert scope.beam_model.centring_ba1(scope.get_optics_state()) == pytest.approx((x, y))
+
+
+def test_the_logged_cl1_step_moves_the_centring_ba1_by_the_logged_amount():
+    scope = _kept(_detector_scope())
+    model = scope.beam_model
+    scope.set_flc_for_test("CM", 0x8000)
+    at_67c0 = model.centring_ba1(scope.get_optics_state())
+    scope.set_flc_for_test("CL1", 0x8000)
+    at_8000 = model.centring_ba1(scope.get_optics_state())
+    assert (at_8000[0] - at_67c0[0], at_8000[1] - at_67c0[1]) == pytest.approx((0x1D40, -0x2D30))
+
+
+def test_the_preset_anchor_is_unchanged():
+    scope = _detector_scope()
+    optics = scope.get_optics_state()
+    assert optics["lenses"]["CL1"]["value"] == 0xE000
+    assert scope.beam_model.centring_ba1(optics) == pytest.approx((0x7800, 0x7EE0))
+
+
+def test_after_the_alignment_pla_centres_the_disc_in_mag():
+    scope = _kept(_detector_scope())
+    scope.select_function_mode("MAG")
+    scope.set_deflector("PLA", 0x7F86, 0x8039)
+    truth = scope.beam_model.truth(scope.get_optics_state())
+    centre = (scope.beam_model.frame - 1) / 2
+    assert (truth["x"], truth["y"]) == pytest.approx((centre, centre), abs=0.5)

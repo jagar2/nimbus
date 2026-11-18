@@ -4,16 +4,26 @@ Not physics: a small, explicit model whose *behaviour* matches what was logged
 on the F200 on 2026-11-05 and 2026-11-09, so the alignment controllers can be
 developed and tested without the instrument. Every coefficient below names the
 log entry it came from, and every one is a guess about magnitude even where the
-direction is measured. Replace them with fitted values once a recorded manual
-alignment exists.
+direction is measured.
+
+**Anchored on the recorded alignment of 2026-11-16** (CL1 67C0, CM 0 -> 4000):
+the centring BA1, the tilt-free BA2 and the MAG PLA are the operator's logged
+values at each CM step, interpolated, and the 2026-11-05 CL1 67C0 -> 8000 step
+is applied on top. So the state left on the column renders as a centred, round,
+tilt-free probe -- the simulator reproduces the real alignment, not only the
+presets. The preset anchor (CL1 E000) keeps the original law. What is still a
+guess: the pixel scale per count, the probe size and convergence laws, and
+anything between CL1 8000 and E000, where nothing was measured.
 
 What it reproduces, in the camera's own pixels (frame centre = optical axis):
 
 **ALIGN** (real-space image of the probe):
 
 - **Beam Align 1 moves the probe.** The BA1 value that centres it is not
-  fixed: it walks as CM rises (BA1 Y fell about 0x3A0 per 0x1000 of CM) and
-  jumps when CL1 changes (67C0 -> 8000 needed BA1 +0x1D40 / -0x2D30).
+  fixed: it walks as CM rises (logged per CM step on 2026-11-16) and jumps
+  when CL1 changes (67C0 -> 8000 needed BA1 +0x1D40 / -0x2D30, 2026-11-05).
+- **The tilt-free BA2 walks with CM too** (2026-11-16: X 6BC3 -> 6405 from
+  CM 0 to 4000).
 - **Focus is set by CL3, and its best value follows CM**: B6C0 at CM 0, A410
   at 3000, A3B0 at 5000, A210 at 8000. OLf also defocuses (it was the focus
   knob in plain STEM).
@@ -49,13 +59,41 @@ def _interp(x: float, points: tuple[tuple[float, float], ...]) -> float:
     return float(np.interp(x, xs, ys))
 
 
+#: A measured trajectory: ``(CM, X, Y)`` rows, CM ascending.
+Trajectory = tuple[tuple[int, int, int], ...]
+
+#: **The 2026-11-16 recorded alignment** (``f200-session-20261116.md``, s12),
+#: ALIGN, CL1 67C0 / CL2 8515 (spot 1). The operator's centred BA1 and tilted
+#: BA2 at each CM step. The CM 4000 BA1 is the FINAL centre, with the small CA
+#: in (7DD2/74E0) -- the state left on the column; before the CA it was
+#: 7C22/7A20. The CA is not a knob in this model, so the column's state is the
+#: one it reproduces. Rows above CM 4000 are extrapolated with the 2026-11-05
+#: drift (BA1 X +0xA0, Y -0x3A0 per 0x1000 of CM); BA2 is held at its last value.
+BA1_CL1_67C0: Trajectory = (
+    (0x0000, 0x8092, 0x7AD0), (0x1000, 0x80A2, 0x81F0), (0x2000, 0x7F32, 0x7CA0),
+    (0x3000, 0x7F42, 0x7CE0), (0x4000, 0x7DD2, 0x74E0),
+    (0x8000, 0x7DD2 + 4 * 0xA0, 0x74E0 - 4 * 0x3A0),
+)
+BA2_CL1_67C0: Trajectory = (
+    (0x0000, 0x6BC3, 0x855C), (0x1000, 0x6705, 0x882C), (0x2000, 0x65B5, 0x878C),
+    (0x3000, 0x6525, 0x862C), (0x4000, 0x6405, 0x83BC),
+)
+#: PLA that centres the disc in MAG after the 2026-11-16 alignment (CM 4000).
+PLA_CL1_67C0: Trajectory = ((0x4000, 0x7F86, 0x8039),)
+
+#: **CL1 67C0 -> 8000 needed BA1 +0x1D40 / -0x2D30** (2026-11-05, ALIGN, at CM
+#: 8000). Applied as a constant offset to the 67C0 trajectory: the one CL1 step
+#: ever measured, and only over that range.
+BA1_CL1_STEP_8000: tuple[int, int] = (0x1D40, -0x2D30)
+
+
 @dataclass
 class ProbeOpticsModel:
     frame: int = 256
 
     # --- centring: Beam Align 1 -----------------------------------------
-    #: BA1 that centres the probe at CM 0 with the ALIGN preset CL1 (F200,
-    #: 2026-11-09).
+    #: BA1 that centres the probe at CM 0 with the ALIGN preset CL1 E000 (F200,
+    #: 2026-11-09). With ``cm_ba1_drift`` it is the preset anchor's trajectory.
     ideal_ba1: tuple[int, int] = (0x7800, 0x7EE0)
     #: Image pixels per BA1 count, and the rotation between BA1 axes and the
     #: camera's. Magnitude guessed; the rotation exists on every column.
@@ -64,10 +102,23 @@ class ProbeOpticsModel:
     #: Change in the centring BA1 per CM count (2026-11-05: X +0xA0, Y -0x3A0
     #: per 0x1000 while focus was chased with OLf).
     cm_ba1_drift: tuple[float, float] = (0xA0 / 0x1000, -0x3A0 / 0x1000)
-    #: Change in the centring BA1 per CL1 count (67C0 -> 8000 needed
-    #: +0x1D40 / -0x2D30).
-    cl1_ba1_drift: tuple[float, float] = (0x1D40 / 0x1840, -0x2D30 / 0x1840)
-    cl1_ref: int = 0xE000
+    #: **Measured trajectories by CL1** (CL1 -> ``Trajectory``), added to the
+    #: preset anchor built from ``ideal_ba1``/``ideal_ba2``/``ideal_pla``. The
+    #: model interpolates in CM along each, then linearly in CL1 between them,
+    #: and holds the nearest outside the measured range. It used to extrapolate
+    #: one CL1 slope from the preset (E000) to any CL1: at the real spot-1 CL1
+    #: (67C0) that put the centring BA1 ~0x9000 counts away and the probe far
+    #: off the frame. Between 8000 and E000 nothing was measured: the line
+    #: between the two anchors is a guess and says so.
+    ba1_by_cl1: dict[int, Trajectory] = field(default_factory=lambda: {
+        0x67C0: BA1_CL1_67C0,
+        0x8000: tuple((cm, x + BA1_CL1_STEP_8000[0], y + BA1_CL1_STEP_8000[1])
+                      for cm, x, y in BA1_CL1_67C0),
+    })
+    ba2_by_cl1: dict[int, Trajectory] = field(default_factory=lambda: {0x67C0: BA2_CL1_67C0})
+    pla_by_cl1: dict[int, Trajectory] = field(default_factory=lambda: {0x67C0: PLA_CL1_67C0})
+    #: The ALIGN preset CL1 the ``ideal_*`` anchors were read at.
+    cl1_preset: int = 0xE000
 
     # --- tilt: Beam Align 2 -----------------------------------------------
     ideal_ba2: tuple[int, int] = (0x6A90, 0x854C)
@@ -125,14 +176,40 @@ class ProbeOpticsModel:
     def cl3_focus(self, cm: float) -> float:
         return _interp(cm, self.cl3_focus_points)
 
+    @staticmethod
+    def _along(trajectory: Trajectory, cm: float) -> tuple[float, float]:
+        cms = [row[0] for row in trajectory]
+        return (float(np.interp(cm, cms, [row[1] for row in trajectory])),
+                float(np.interp(cm, cms, [row[2] for row in trajectory])))
+
+    def _anchored(self, measured: dict[int, Trajectory], preset: Trajectory,
+                  cl1: float, cm: float) -> tuple[float, float]:
+        """CM along each CL1's trajectory, then linear in CL1 between them."""
+        anchors = sorted({**measured, self.cl1_preset: preset}.items())
+        cl1s = [c for c, _ in anchors]
+        at_cm = [self._along(t, cm) for _, t in anchors]
+        return (float(np.interp(cl1, cl1s, [v[0] for v in at_cm])),
+                float(np.interp(cl1, cl1s, [v[1] for v in at_cm])))
+
+    def _preset_ba1(self) -> Trajectory:
+        x0, y0 = self.ideal_ba1
+        return ((0, x0, y0), (0x8000, round(x0 + self.cm_ba1_drift[0] * 0x8000),
+                              round(y0 + self.cm_ba1_drift[1] * 0x8000)))
+
     def centring_ba1(self, optics: dict) -> tuple[float, float]:
         """The BA1 that would put the probe on the optical axis right now."""
-        cm = self._lens(optics, "CM")
-        cl1 = self._lens(optics, "CL1")
-        return (
-            self.ideal_ba1[0] + self.cm_ba1_drift[0] * cm + self.cl1_ba1_drift[0] * (cl1 - self.cl1_ref),
-            self.ideal_ba1[1] + self.cm_ba1_drift[1] * cm + self.cl1_ba1_drift[1] * (cl1 - self.cl1_ref),
-        )
+        return self._anchored(self.ba1_by_cl1, self._preset_ba1(),
+                              self._lens(optics, "CL1"), self._lens(optics, "CM"))
+
+    def tilt_free_ba2(self, optics: dict) -> tuple[float, float]:
+        """The BA2 at which rocking OLf leaves the probe in place."""
+        return self._anchored(self.ba2_by_cl1, ((0,) + tuple(self.ideal_ba2),),
+                              self._lens(optics, "CL1"), self._lens(optics, "CM"))
+
+    def centring_pla(self, optics: dict) -> tuple[float, float]:
+        """The PLA that centres the transmitted disc in MAG."""
+        return self._anchored(self.pla_by_cl1, ((0,) + tuple(self.ideal_pla),),
+                              self._lens(optics, "CL1"), self._lens(optics, "CM"))
 
     def truth(self, optics: dict) -> dict[str, Any]:
         """The probe (ALIGN) or disc (MAG) the camera would see, without noise."""
@@ -150,8 +227,9 @@ class ProbeOpticsModel:
         convergence = self.convergence0 / (1.0 + cm / self.convergence_halving_cm)
 
         if mode.get("index") != 0:
-            dx = (defl["PLA"][0] - self.ideal_pla[0]) * self.pla_px_per_count
-            dy = (defl["PLA"][1] - self.ideal_pla[1]) * self.pla_px_per_count
+            pla = self.centring_pla(optics)
+            dx = (defl["PLA"][0] - pla[0]) * self.pla_px_per_count
+            dy = (defl["PLA"][1] - pla[1]) * self.pla_px_per_count
             radius = self.disc_radius0_px * convergence / self.convergence0
             return {"kind": "disc", "x": centre + dx, "y": centre + dy, "radius": radius}
 
@@ -165,8 +243,9 @@ class ProbeOpticsModel:
 
         # Tilt shows only through OLf defocus; an off-centre aperture only
         # through CL3 defocus. That separation is SOP 6.6's diagnostic.
-        tx = (defl["BA2"][0] - self.ideal_ba2[0]) * self.tilt_px_per_count_per_defocus * defocus_olf
-        ty = (defl["BA2"][1] - self.ideal_ba2[1]) * self.tilt_px_per_count_per_defocus * defocus_olf
+        ba2 = self.tilt_free_ba2(optics)
+        tx = (defl["BA2"][0] - ba2[0]) * self.tilt_px_per_count_per_defocus * defocus_olf
+        ty = (defl["BA2"][1] - ba2[1]) * self.tilt_px_per_count_per_defocus * defocus_olf
         ax = self.aperture_offset[0] * defocus_cl3
         ay = self.aperture_offset[1] * defocus_cl3
 
