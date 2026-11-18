@@ -175,6 +175,20 @@ class TEMCameraFrame:
     camera_name: str | None = None
 
 
+@dataclass(slots=True)
+class HeldBeamPattern:
+    """A diffraction pattern taken with the beam held at an MDP LUT position.
+
+    ``beam`` is what the server could see of where the beam was: ``requested``
+    (normalised ``[x, y]``), ``signal`` (detector mean at the point just before
+    the exposure), ``lut_position_before`` / ``lut_position_after`` (the
+    controller's own read-back either side of it) and timing.
+    """
+
+    frame: DiffractionFrame
+    beam: dict
+
+
 class ScreenPosition(str, Enum):
     UP = "up"
     DOWN = "down"

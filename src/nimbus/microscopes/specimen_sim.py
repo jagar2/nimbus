@@ -86,6 +86,15 @@ class SpecimenPhantom:
             image += 1.0 / (1.0 + np.exp((d - p.radius_m) / 0.8e-9))
         return (image + 0.02 * rng.standard_normal(shape)).astype(np.float32)
 
+    def haadf_at(self, x_m: float, y_m: float) -> float:
+        """The noiseless HAADF signal at one beam position (same model as ``haadf``)."""
+        x, y = x_m + self.drift_m[0], y_m + self.drift_m[1]
+        value = 0.2 + 0.03 * math.sin(x / 7e-9) * math.cos(y / 9e-9)
+        for p in self.particles:
+            d = math.hypot(x - p.x_m, y - p.y_m)
+            value += 1.0 / (1.0 + math.exp(min((d - p.radius_m) / 0.8e-9, 700.0)))
+        return float(value)
+
     # --- diffraction ----------------------------------------------------------------
 
     def pattern(self, x_m: float, y_m: float, n: int, exposure_s: float,

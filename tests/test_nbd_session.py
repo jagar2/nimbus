@@ -166,6 +166,11 @@ def test_the_next_plan_rehearses_from_a_kept_alignment(tmp_path):
     centring = results["n03_camera_centre"]
     assert centring["converged"] is True, centring
     assert centring["kept"] is False and centring["restore_complete"] is True
+    lut = results["n07_lut_hold"]
+    assert lut["targeting"]["passed"] is True and lut["held"] is True, lut
+    assert set(lut["patterns"]) == {"bright", "dark"}
+    assert lut["df_ratio_bright_over_dark"] > 1.0
+    assert scope.haadf_inserted              # back as it started
     assert results["n05_return_to_normal"]["complete"] is True
     assert sorted(results["n05_return_to_normal"]["released"]) == ["CL1", "CL2", "CL3", "CM"]
     assert (out / "normal_stem_baseline.json").exists()

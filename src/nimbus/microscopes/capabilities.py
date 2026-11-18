@@ -7,6 +7,7 @@ from .types import (
     EDSMap,
     EDSSpectrum,
     HAADFFrame,
+    HeldBeamPattern,
     ScreenPosition,
     StagePosition,
     TEMCameraFrame,
@@ -118,6 +119,28 @@ class Diffractor(Protocol):
         binning: int = ...,
         spot_size: int = ...,
     ) -> DiffractionFrame: ...
+
+
+@runtime_checkable
+class LUTPositioner(Protocol):
+    """Beam placed by an external scan controller's lookup table (JEOL MDP).
+
+    Positions are normalised ``[-1, 1]`` in the field of the MDP survey, so a
+    survey pixel becomes a beam position through ``pixel_to_normalised`` with
+    no pixel calibration in between.
+    """
+
+    def acquire_haadf_mdp(self, dwell: float, shape: tuple[int, int] = ...) -> HAADFFrame: ...
+
+    def acquire_signal_at(
+        self, positions: list[tuple[float, float]], dwell: float = ...,
+        samples_per_point: int = ...,
+    ) -> list[float]: ...
+
+    def acquire_ed_at(
+        self, position: tuple[float, float], exposure: float, image_size: int | None = ...,
+        binning: int | None = ...,
+    ) -> HeldBeamPattern: ...
 
 
 @runtime_checkable

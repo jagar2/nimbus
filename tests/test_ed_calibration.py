@@ -256,11 +256,16 @@ class _FakeJEOL:
     def has_capability(self, *a, **k):
         return False
 
+    def require_capability(self, *a, **k):
+        pass
+
 
 def _bind(fake):
     from nimbus.microscopes.jeol.base import JEOLMicroscopeBase
 
     fake.acquire_ed = JEOLMicroscopeBase.acquire_ed.__get__(fake)
+    fake.acquire_ed_at = JEOLMicroscopeBase.acquire_ed_at.__get__(fake)
+    fake._diffraction_frame = JEOLMicroscopeBase._diffraction_frame.__get__(fake)
     fake._refuse_camera_behind_haadf = (
         JEOLMicroscopeBase._refuse_camera_behind_haadf.__get__(fake)
     )
@@ -387,3 +392,40 @@ def test_acquire_ed_refuses_to_apply_across_a_binning_change():
     assert ed.pixel_to_inv_nm is None, "a 1x1 scale must not reach a 2x2 pattern"
     assert ed.binning == (2, 2), "but the archive still records what it was"
     assert any("binning 2x2" in str(w.message) for w in caught)
+
+
+# --- a pattern at an MDP LUT position ------------------------------------------
+
+
+class _HeldJEOL(_FakeJEOL):
+    """``acquire_ed_at`` replies like ``acquire_ed`` plus the ``beam`` block."""
+
+    def _call(self, name, **kw):
+        self.sent = (name, kw)
+        reply = super()._call(name, **kw)
+        reply["beam"] = {"requested": [kw["x"], kw["y"]], "signal": 93.0,
+                         "lut_position_before": [[kw["x"], kw["y"]]] * 2,
+                         "lut_position_after": [[kw["x"], kw["y"]]] * 2}
+        return reply
+
+
+def test_acquire_ed_at_sends_the_position_and_returns_the_frame_and_the_beam():
+    _store(sensor_pitch_m=4.6155e-6, image_shape=(2048, 2048))
+    scope = _bind(_HeldJEOL(0.3))
+    held = scope.acquire_ed_at((0.25, -0.5), exposure=0.1, samples=4)
+    name, kw = scope.sent
+    assert name == "acquire_ed_at"
+    assert (kw["x"], kw["y"], kw["samples"]) == (0.25, -0.5, 4)
+    assert kw["dwell_us"] == pytest.approx(30.0)
+    # Same frame building as acquire_ed: the calibration applies.
+    assert held.frame.pixel_to_inv_nm == pytest.approx(0.00614)
+    assert held.beam["requested"] == [0.25, -0.5]
+
+
+def test_acquire_ed_at_refuses_behind_an_inserted_haadf():
+    scope = _bind(_HeldJEOL(0.3))
+    scope.declared_capabilities = {"detector_mechanics": True}
+    scope.get_detector_inserted = lambda: True
+    with pytest.raises(RuntimeError, match="cannot see past it"):
+        scope.acquire_ed_at((0.0, 0.0), exposure=0.1)
+    assert not hasattr(scope, "sent")

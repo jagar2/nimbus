@@ -637,9 +637,82 @@ class DetectorMockMicroscope(MockMicroscope):
     in its tests (``single_frame`` inserts the detector when it can).
     """
 
+    #: The MDP survey's pixel size, metres. The real MDP's is an open question
+    #: (the 2.5x discrepancy); the LUT route does not need it.
+    MDP_PIXEL_M = 1e-9
+    #: HAADF counts per unit of phantom signal, and the retracted baseline
+    #: (F200 2026-11-16: ~12 000 bright / ~250 dark in, ~93 out).
+    MDP_GAIN = 10_000.0
+    MDP_BASELINE = 93.0
+
     def __init__(self, *args, haadf_inserted: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self.haadf_inserted = bool(haadf_inserted)
+        #: The last MDP survey's (shape, pixel size): the field LUT positions address.
+        self._mdp_field: tuple[tuple[int, int], float] | None = None
+        #: Fault injection: the beam drifts this far (metres, x/y) off its LUT
+        #: position during an exposure -- a beam that does not hold.
+        self.lut_hold_offset_m: tuple[float, float] = (0.0, 0.0)
+        #: Fault injection: the MDP lands this far (metres) off every target --
+        #: a wrong survey-to-beam mapping.
+        self.lut_targeting_offset_m: tuple[float, float] = (0.0, 0.0)
+
+    # --- the MDP lookup-table route (LUTPositioner) -------------------------
+
+    def acquire_haadf_mdp(self, dwell: float, shape: tuple[int, int] = (512, 512)):
+        self._record("acquire_haadf_mdp", dwell=dwell, shape=shape)
+        frame = self.acquire_haadf(dwell=dwell, shape=shape)
+        self.calls.pop()  # recorded as the MDP survey, not a TEM raster
+        self._mdp_field = (tuple(int(v) for v in shape), self.MDP_PIXEL_M)
+        return frame
+
+    def _lut_to_m(self, position) -> tuple[float, float]:
+        """Normalised ``(x, y)`` -> phantom metres. x runs along columns, y along rows."""
+        if self._mdp_field is None:
+            raise RuntimeError("no MDP survey yet: a LUT position addresses its field")
+        (rows, cols), pixel = self._mdp_field
+        nx, ny = float(position[0]), float(position[1])
+        if not (-4.0 <= nx <= 4.0 and -4.0 <= ny <= 4.0):
+            raise ValueError(f"LUT position {position} outside the controller's range")
+        return (ny * rows * pixel / 2 + self.lut_targeting_offset_m[0],
+                nx * cols * pixel / 2 + self.lut_targeting_offset_m[1])
+
+    def _signal_m(self, x_m: float, y_m: float) -> float:
+        if not self.haadf_inserted:
+            return float(self.MDP_BASELINE + self._rng.normal(0.0, 3.0))
+        level = self.specimen.haadf_at(x_m, y_m) if self.specimen is not None else 1.0
+        return float(self.MDP_GAIN * level + self._rng.normal(0.0, 20.0))
+
+    def acquire_signal_at(self, positions, dwell: float = 3e-5, samples_per_point: int = 8):
+        self._record("acquire_signal_at", positions=list(positions), dwell=dwell,
+                     samples_per_point=samples_per_point)
+        return [self._signal_m(*self._lut_to_m(p)) for p in positions]
+
+    def acquire_ed_at(self, position, exposure: float, image_size=None, binning=None,
+                      camera_name=None, dwell: float = 3e-5, samples: int = 8):
+        from .types import HeldBeamPattern
+
+        self._record("acquire_ed_at", position=tuple(position), exposure=exposure)
+        if self.haadf_inserted:
+            raise RuntimeError("the HAADF is inserted and the camera cannot see past it "
+                               "(as the JEOL client refuses)")
+        x_m, y_m = self._lut_to_m(position)
+        signal = self._signal_m(x_m, y_m)
+        self.parked_m = (x_m + self.lut_hold_offset_m[0], y_m + self.lut_hold_offset_m[1])
+        kwargs = {}
+        if image_size is not None:
+            kwargs["image_size"] = image_size
+        if binning is not None:
+            kwargs["binning"] = binning
+        frame = MockMicroscope.acquire_ed(self, exposure, **kwargs)
+        self.calls.pop()
+        point = [[float(position[0]), float(position[1])]] * 2
+        return HeldBeamPattern(frame=frame, beam={
+            "requested": [float(position[0]), float(position[1])], "signal": signal,
+            "samples": int(samples), "dwell_us": dwell * 1e6,
+            "lut_position_before": point, "lut_position_after": point,
+            "camera_call_s": float(exposure),
+        })
 
     def get_detector_inserted(self) -> bool:
         self._record("get_detector_inserted")

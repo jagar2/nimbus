@@ -1,0 +1,221 @@
+"""4D-STEM with the beam placed by the MDP lookup table, on the phantom specimen."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from nimbus.experiments.lut_4dstem import (
+    TargetingError,
+    grid_px,
+    lut_position,
+    run_lut_4dstem,
+)
+from nimbus.experiments.pointwise_4dstem import CameraProtectionStop
+from nimbus.experiments.pointwise_4dstem.pointwise_4dstem import ResumeError
+from nimbus.microscopes.mock import DetectorMockMicroscope, MockMicroscope
+from nimbus.microscopes.specimen_sim import SpecimenPhantom
+
+SAMPLE = "fkf-au-20261118-01"
+
+
+def _scope(**phantom) -> DetectorMockMicroscope:
+    scope = DetectorMockMicroscope()
+    scope.specimen = SpecimenPhantom(**phantom)
+    return scope
+
+
+def _run(scope, tmp_path, **kwargs):
+    args = dict(sample_id=SAMPLE, scan_shape=(12, 12), ed_exposure=0.05, survey_dwell=1e-6,
+                survey_shape=(200, 200), ed_image_size=3, ed_binning=2, data_root=tmp_path,
+                detector_settle_s=0.0)
+    args.update(kwargs)
+    return run_lut_4dstem(scope, **args)
+
+
+def _names(scope):
+    return [name for name, _ in scope.calls]
+
+
+# --- grid and coordinates --------------------------------------------------------
+
+
+def test_the_grid_is_cell_centres_of_the_region():
+    rows, cols = grid_px((2, 4), (10, 20, 40, 80), (200, 200))
+    assert rows == pytest.approx([19.5, 39.5])
+    assert cols == pytest.approx([29.5, 49.5, 69.5, 89.5])
+
+
+def test_a_region_outside_the_survey_is_refused():
+    with pytest.raises(ValueError, match="not inside"):
+        grid_px((4, 4), (150, 0, 100, 100), (200, 200))
+
+
+def test_a_survey_pixel_maps_to_the_lut_the_server_uses():
+    # The centre of a 200-pixel field is the LUT origin; the first pixel is -1.
+    assert lut_position(100, 100, (200, 200), 0) == pytest.approx((0.0, 0.0))
+    assert lut_position(0, 0, (200, 200), 0) == pytest.approx((-1.0, -1.0))
+
+
+# --- the run -----------------------------------------------------------------------
+
+
+def test_one_survey_then_every_pattern_with_the_haadf_moved_once(tmp_path):
+    scope = _scope()
+    result = _run(scope, tmp_path)
+    names = _names(scope)
+    assert result.done.all() and result.cube_shape[:2] == (12, 12)
+    assert names.count("acquire_haadf_mdp") == 1
+    assert names.count("acquire_ed_at") == 144
+    assert names.count("retract_detector") == 1
+    # No TEM-side scan or park on this route.
+    assert "park_beam" not in names and "acquire_haadf" not in names
+    # Out before the first pattern, back in (as found) at the end.
+    assert names.index("retract_detector") < names.index("acquire_ed_at")
+    assert scope.haadf_inserted
+
+
+def test_the_targeting_check_runs_before_any_pattern_and_passes(tmp_path):
+    scope = _scope()
+    result = _run(scope, tmp_path)
+    names = _names(scope)
+    assert names.index("acquire_signal_at") < names.index("retract_detector")
+    before = result.targeting_before
+    assert before["passed"] and before["ratio"] >= 2.0
+    assert before["signal_bright"] > before["signal_dark"]
+
+
+def test_the_targeting_is_checked_again_when_the_haadf_ends_in(tmp_path):
+    result = _run(_scope(), tmp_path)
+    assert result.targeting_after is not None and result.targeting_after["passed"]
+
+
+def test_no_after_check_when_the_haadf_started_out(tmp_path):
+    scope = _scope()
+    scope.haadf_inserted = False
+    result = _run(scope, tmp_path)
+    assert result.targeting_after is None
+    assert not scope.haadf_inserted          # put back where it was found
+
+
+def test_a_held_beam_correlates_with_the_survey(tmp_path, recwarn):
+    result = _run(_scope(), tmp_path)
+    assert result.hold_correlation > 0.8
+    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)
+                and "correlates" in str(w.message)]
+
+
+def test_a_beam_that_does_not_hold_is_flagged(tmp_path):
+    scope = _scope()
+    scope.lut_hold_offset_m = (40e-9, 40e-9)
+    with pytest.warns(RuntimeWarning, match="correlates with the survey"):
+        result = _run(scope, tmp_path)
+    assert result.hold_correlation < 0.5
+    assert any("correlates" in n for n in result.notes)
+
+
+def test_a_wrong_mapping_is_refused_before_any_pattern(tmp_path):
+    scope = _scope()
+    scope.lut_targeting_offset_m = (500e-9, 500e-9)   # lands off the specimen
+    with pytest.raises(TargetingError, match="Nothing was acquired"):
+        _run(scope, tmp_path)
+    assert "acquire_ed_at" not in _names(scope)
+    assert scope.haadf_inserted
+
+
+def test_the_override_continues_after_a_failed_targeting_check_and_says_so(tmp_path):
+    scope = _scope()
+    scope.lut_targeting_offset_m = (500e-9, 500e-9)
+    with pytest.warns(RuntimeWarning):
+        result = _run(scope, tmp_path, allow_failed_targeting=True)
+    assert not result.targeting_before["passed"]
+    assert any("allow_failed_targeting" in n for n in result.notes)
+
+
+def test_drift_correction_is_refused_until_it_is_built(tmp_path):
+    with pytest.raises(NotImplementedError, match="drift"):
+        _run(_scope(), tmp_path, drift_every=10)
+
+
+def test_a_microscope_without_the_lut_is_refused(tmp_path):
+    with pytest.raises(TypeError, match="lookup table"):
+        _run(MockMicroscope(), tmp_path)
+
+
+def test_every_pattern_records_where_the_beam_was(tmp_path):
+    result = _run(_scope(), tmp_path)
+    assert np.isfinite(result.positions_lut).all()
+    assert np.abs(result.positions_lut).max() <= 1.0
+    assert not result.lut_moved.any()
+    assert np.isfinite(result.seconds_per_point).all()
+
+
+# --- resume ------------------------------------------------------------------------
+
+
+def _interrupted(tmp_path, stop_at=40):
+    """A 12x12 scan stopped by a saturating pattern at pattern ``stop_at``."""
+    scope = _scope()
+    original = scope.acquire_ed_at
+    count = {"n": 0}
+
+    def flaky(position, exposure, **kwargs):
+        count["n"] += 1
+        if count["n"] == stop_at:
+            scope.specimen.flux_per_s = 4e9
+        return original(position, exposure, **kwargs)
+
+    scope.acquire_ed_at = flaky
+    with pytest.raises(CameraProtectionStop):
+        _run(scope, tmp_path)
+    scope.acquire_ed_at = original
+    scope.specimen.flux_per_s = 2e5          # the operator lowered the current
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    return scope, store
+
+
+def test_a_stopped_scan_keeps_its_patterns_and_puts_the_haadf_back(tmp_path):
+    import zarr
+
+    scope, store = _interrupted(tmp_path)
+    assert scope.haadf_inserted
+    done = zarr.open_group(str(store), mode="r")[
+        "entry/measurement/event_00000/diffraction_4d/acquisition/points_done"][...]
+    assert done.sum() == 39
+
+
+def test_a_resumed_scan_finishes_in_the_same_run(tmp_path):
+    scope, store = _interrupted(tmp_path)
+    runs_before = list(tmp_path.rglob("run.json"))
+    result = _run(scope, tmp_path, resume_from=store)
+    assert result.resumed and result.done.all()
+    assert result.points_taken == 144 - 39
+    assert list(tmp_path.rglob("run.json")) == runs_before
+
+
+def test_the_resume_registers_to_the_original_survey_and_records_the_seam(tmp_path):
+    import zarr
+
+    scope, store = _interrupted(tmp_path)
+    scope.specimen.drift_m = (5e-9, -4e-9)    # the specimen moved while it was down
+    result = _run(scope, tmp_path, resume_from=store)
+    seam = dict(zarr.open_group(str(store), mode="r")["entry/nimbus_discontinuity"].attrs)
+    assert seam["resumed"] is True and seam["registered_to_original_survey"] is True
+    assert seam["registration_shift_px"] == pytest.approx([-5.0, 4.0], abs=0.6)
+    # The points after the seam followed the specimen: the hold still correlates.
+    assert result.hold_correlation > 0.6
+
+
+def test_a_resume_that_cannot_register_is_refused_before_any_pattern(tmp_path):
+    scope, store = _interrupted(tmp_path)
+    scope.specimen = SpecimenPhantom(seed=99)   # a different field
+    taken = _names(scope).count("acquire_ed_at")
+    with pytest.raises(ResumeError, match="cannot register"):
+        _run(scope, tmp_path, resume_from=store, drift_min_confidence=0.9)
+    assert _names(scope).count("acquire_ed_at") == taken
+
+
+def test_a_resume_with_a_different_grid_is_refused(tmp_path):
+    scope, store = _interrupted(tmp_path)
+    with pytest.raises(ResumeError, match="grid differs"):
+        _run(scope, tmp_path, resume_from=store, scan_shape=(10, 10))

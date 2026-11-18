@@ -3290,6 +3290,98 @@ class JEOLControl:
         )
         return [float(v) for v in means]
 
+    def acquire_ed_at(self, x, y, exposure_s, image_size=None, binning=None,
+                      camera_name=None, dwell_us=30.0, samples=8):
+        """One diffraction pattern with the beam held at ``(x, y)`` by the MDP.
+
+        The 4D-STEM primitive (user decision 2026-11-16: the beam is placed by
+        the MDP lookup table, not ``park_beam``, whose handle refuses every
+        setter once the HAADF is out). ``(x, y)`` is normalised ``[-1, 1]``,
+        the space an MDP survey's pixels map to through
+        ``pixel_to_normalised``.
+
+        **One call, one MDP session, the exposure inside it.** Closing the
+        session hands the scan back to TEM Center, so the camera frame is read
+        after the point table has run and *before* ``livestop`` -- the beam is
+        still held by the controller that put it there. The operator confirmed
+        on the F200 that the beam stays at the LUT position through a TVCAM_B
+        exposure (2026-11-18); the reply carries what this call can see of
+        that, so every pattern says where the beam was asked to be:
+
+        - ``signal``: the detector mean over the ``samples`` repeats at the
+          point, read just before the exposure (a baseline with the HAADF out);
+        - ``lut_position_before`` / ``lut_position_after``: the controller's
+          own ``Position`` read-back either side of the exposure. A change is
+          a beam that moved during the pattern.
+
+        Nothing is inserted or retracted; the client refuses while the HAADF
+        is in.
+        """
+        import time as _time
+
+        from ..lutscan import lut_scan_settings
+
+        table = point_lut(float(x), float(y), int(samples))
+        ext = self._detectorext()
+        cam, cam_name = self._ed_camera(camera_name)
+        print("[INFO] camera %r, beam at LUT (%.4f, %.4f)" % (cam_name, x, y))
+
+        with self._beam_unblanked(), self._mdp_session() as det:
+            self._reassert_unblanked("before the held-beam pattern")
+            self._require_ok(
+                det.set_exposuretime_value(float(dwell_us)),
+                "set_exposuretime_value(%r)" % (dwell_us,),
+            )
+            self._require_ok(
+                ext.set_LUTscansetting(lut_scan_settings(table)),
+                "set_LUTscansetting(%d points)" % (len(table),),
+            )
+            self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+            det.livestart()
+            try:
+                self._wait_for_mdp_scan(det, len(table), dwell_us)
+                raw = det.get_selectdata(0, len(table) - 1)
+                before = self._lut_position(ext)
+                t0 = _time.monotonic()
+                image, settings, actual_us, output = self._read_camera_frame(
+                    cam, cam_name, exposure_s, image_size=image_size,
+                    binning=binning)
+                exposed_s = _time.monotonic() - t0
+                after = self._lut_position(ext)
+            finally:
+                try:
+                    det.livestop()
+                except Exception as exc:
+                    print("[WARN] livestop after the held-beam pattern failed: "
+                          "%s: %s" % (type(exc).__name__, exc))
+
+        import numpy as np
+
+        values = self._decode_mdp_samples(raw, len(table), det)
+        reply = self._diffraction_reply(cam_name, image, settings, actual_us, output)
+        reply["beam"] = {
+            "requested": [float(x), float(y)],
+            "signal": float(np.mean(np.asarray(values, dtype=float))),
+            "samples": int(samples),
+            "dwell_us": float(dwell_us),
+            "lut_position_before": before,
+            "lut_position_after": after,
+            "camera_call_s": float(exposed_s),
+        }
+        return reply
+
+    def _lut_position(self, ext):
+        """The controller's ``Position`` read-back, or None if it cannot say."""
+        try:
+            setting = ext.get_LUTscansetting() or {}
+            inner = setting.get("LUTScanSetting", setting)
+            position = inner.get("Position")
+            return None if position is None else [[float(v) for v in p] for p in position]
+        except Exception as exc:
+            print("[WARN] could not read the LUT position: %s: %s"
+                  % (type(exc).__name__, exc))
+            return None
+
     def _mdp_lut_scan(self, det, table, dwell_us):
         """Run one pass of ``table`` and return a value per entry.
 
@@ -4851,6 +4943,18 @@ def _dispatch(microscope, msg, lock=None):
             msg["positions"],
             msg.get("dwell_us", 30.0),
             msg.get("samples_per_point", 8),
+        )
+        return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "acquire_ed_at":
+        data = microscope.acquire_ed_at(
+            msg["x"],
+            msg["y"],
+            msg["exposure_s"],
+            image_size=msg.get("image_size"),
+            binning=msg.get("binning"),
+            camera_name=msg.get("camera_name"),
+            dwell_us=msg.get("dwell_us", 30.0),
+            samples=msg.get("samples", 8),
         )
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "release_mdp":

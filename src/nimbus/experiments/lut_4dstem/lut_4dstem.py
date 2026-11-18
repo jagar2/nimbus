@@ -1,0 +1,531 @@
+"""4D-STEM with the beam placed by the MDP lookup table (the F200 route).
+
+User decisions (2026-11-16, 2026-11-18):
+
+- **One HAADF survey, then every pattern.** The HAADF goes in once for an
+  MDP survey and out once for the patterns. No re-surveys during the run.
+- **The beam is placed by the MDP LUT**, not ``park_beam``: with the HAADF out
+  the TEM scan handle refuses every setter, and the MDP does not. The survey is
+  rastered by the same controller, so a survey pixel IS a beam position
+  (``pixel_to_normalised``) with no pixel calibration in between.
+- **The beam holds the LUT position during a TVCAM_B exposure** (operator,
+  2026-11-18). It is still confirmed, three ways, all recorded:
+
+  1. *Targeting, before the patterns*: the brightest and darkest point of the
+     scan region in the survey are probed with ``acquire_signal_at``; the run
+     refuses unless the bright point reads ``min_targeting_ratio`` times the
+     dark one (F200 2026-11-16: 12 010 vs 253).
+  2. *Targeting, after*: if the HAADF is back in at the end, the same two
+     points are probed again -- the mapping held over the run.
+  3. *Hold, over the whole scan*: the virtual dark field built from the
+     patterns is correlated with the survey at the grid points. A beam that
+     was not where it was asked to be during the exposures decorrelates it.
+
+- **No drift correction yet.** ``drift_every`` is the seam: later the user
+  says after how many frames drift is measured. Today it is refused.
+
+Resume: ``resume_from=<store>`` takes one new MDP survey (the HAADF goes in
+once more), registers it to the original and shifts the remaining points;
+it refuses if the registration is not confident.
+
+Safety: this fires the bottom camera at every point. Run it with a scientist
+present (SAFETY.md).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ...metadata.sample import SampleSource
+from ...metadata.snapshot import acquisition_metadata
+from ...microscopes.capabilities import LUTPositioner
+from ...microscopes.geometry import pixel_to_normalised
+from ...microscopes.types import HAADFFrame
+from ...nxem.datacube import DatacubeWriter
+from ...processing.drift import measure_drift
+from ...processing.probe_metrics import measure_disc
+from ...runs import Sink, run_context
+from ...runs.storage import archived_run
+from ..pointwise_4dstem.pointwise_4dstem import (
+    HAADF_SETTLE_S,
+    CameraProtectionStop,  # noqa: F401 - re-exported
+    ResumeError,
+    _check_saturation,
+    _HaadfPath,
+    _stored_run_id,
+    scan_order,
+)
+
+
+class TargetingError(RuntimeError):
+    """The MDP did not land where the survey says: bright and dark read alike."""
+
+
+# --- grid ---------------------------------------------------------------------
+
+
+def grid_px(scan_shape: tuple[int, int], region_px: tuple[int, int, int, int] | None,
+            survey_shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Survey-pixel coordinates of the scan points: cell centres of the region.
+
+    ``region_px`` is ``(top, left, height, width)`` in the displayed survey;
+    ``None`` is the whole field.
+    """
+    rows, cols = (int(v) for v in scan_shape)
+    if rows < 1 or cols < 1:
+        raise ValueError(f"scan_shape must be positive, got {scan_shape}")
+    top, left, height, width = region_px or (0, 0, survey_shape[0], survey_shape[1])
+    if (top < 0 or left < 0 or height <= 0 or width <= 0
+            or top + height > survey_shape[0] or left + width > survey_shape[1]):
+        raise ValueError(f"region {region_px} is not inside the {survey_shape} survey")
+    r = top + (np.arange(rows) + 0.5) * height / rows - 0.5
+    c = left + (np.arange(cols) + 0.5) * width / cols - 0.5
+    return r, c
+
+
+def lut_position(row_px: float, col_px: float, shape: tuple[int, int], rot90_k: int
+                 ) -> tuple[float, float]:
+    """A (fractional) displayed survey pixel -> normalised LUT ``(x, y)``."""
+    return tuple(float(v) for v in pixel_to_normalised((row_px, col_px), shape, rot90_k))
+
+
+def _smoothed(image: np.ndarray) -> np.ndarray:
+    from scipy.ndimage import gaussian_filter
+
+    return gaussian_filter(np.asarray(image, dtype=float), 2.0)
+
+
+def _sample(image: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """The image at the grid points (nearest pixel), shape (len(rows), len(cols))."""
+    ri = np.clip(np.rint(rows).astype(int), 0, image.shape[0] - 1)
+    ci = np.clip(np.rint(cols).astype(int), 0, image.shape[1] - 1)
+    return np.asarray(image, dtype=float)[np.ix_(ri, ci)]
+
+
+# --- the confirmations ----------------------------------------------------------
+
+
+def pick_targets(survey: HAADFFrame, rows: np.ndarray, cols: np.ndarray
+                 ) -> dict[str, Any]:
+    """The brightest and darkest grid point in the (smoothed) survey."""
+    values = _sample(_smoothed(survey.image), rows, cols)
+    bright = np.unravel_index(int(np.argmax(values)), values.shape)
+    dark = np.unravel_index(int(np.argmin(values)), values.shape)
+    shape = np.asarray(survey.image).shape
+    k = int(getattr(survey, "rot90_k", 0))
+    out = {}
+    for label, (i, j) in (("bright", bright), ("dark", dark)):
+        px = (float(rows[i]), float(cols[j]))
+        out[label] = {"grid_index": [int(i), int(j)], "survey_px": list(px),
+                      "survey_value": float(values[i, j]),
+                      "lut": list(lut_position(*px, shape, k))}
+    return out
+
+
+def targeting_check(microscope: Any, targets: dict[str, Any], *, min_ratio: float,
+                    dwell: float, samples: int) -> dict[str, Any]:
+    """Probe the bright and the dark point; pass if bright >= min_ratio x dark."""
+    bright, dark = microscope.acquire_signal_at(
+        [tuple(targets["bright"]["lut"]), tuple(targets["dark"]["lut"])],
+        dwell=dwell, samples_per_point=samples)
+    ratio = float(bright / dark) if dark > 0 else float("inf") if bright > 0 else 0.0
+    return {"signal_bright": float(bright), "signal_dark": float(dark), "ratio": ratio,
+            "min_ratio": float(min_ratio), "passed": bool(bright > dark and ratio >= min_ratio),
+            "time_unix": time.time()}
+
+
+def hold_correlation(survey: np.ndarray, rows: np.ndarray, cols: np.ndarray,
+                     vdf: np.ndarray, done: np.ndarray) -> float | None:
+    """Pearson r between the survey at the grid points and the virtual dark field.
+
+    None when there are too few points or no contrast to correlate.
+    """
+    ref = _sample(_smoothed(survey), rows, cols)[done]
+    got = np.asarray(vdf, dtype=float)[done]
+    if ref.size < 4 or np.std(ref) == 0 or np.std(got) == 0:
+        return None
+    return float(np.corrcoef(ref, got)[0, 1])
+
+
+# --- the scan -------------------------------------------------------------------
+
+
+@dataclass
+class LUT4DResult:
+    survey: HAADFFrame
+    #: (scan_rows, scan_cols, det_rows, det_cols), as stored.
+    cube_shape: tuple[int, ...]
+    done: np.ndarray
+    #: Normalised LUT (x, y) each pattern was taken at, (rows, cols, 2).
+    positions_lut: np.ndarray
+    virtual_bf: np.ndarray
+    virtual_df: np.ndarray
+    targeting_before: dict[str, Any]
+    #: None when the HAADF did not end inserted (nothing to probe with).
+    targeting_after: dict[str, Any] | None
+    #: Survey vs virtual dark field at the grid points; None if no contrast.
+    hold_correlation: float | None
+    #: Points whose LUT read-back changed during the exposure.
+    lut_moved: np.ndarray
+    seconds_per_point: np.ndarray
+    run_id: str | None = None
+    points_taken: int = 0
+    resumed: bool = False
+    directory: Path | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Cube:
+    writer: DatacubeWriter
+    rows_px: np.ndarray
+    cols_px: np.ndarray
+    reference: np.ndarray
+    rot90_k: int
+    pixel_size_m: float
+    bf_disc: tuple[float, float, float]
+    positions: np.ndarray
+    signal: np.ndarray
+    seconds: np.ndarray
+    lut_moved: np.ndarray
+    vbf: np.ndarray
+    vdf: np.ndarray
+    shift_px: tuple[float, float] = (0.0, 0.0)
+
+    def position(self, r: int, c: int) -> tuple[float, float]:
+        return lut_position(self.rows_px[r] + self.shift_px[0], self.cols_px[c] + self.shift_px[1],
+                            self.reference.shape, self.rot90_k)
+
+    def bf_mask(self, shape: tuple[int, int]) -> np.ndarray:
+        x, y, diameter = self.bf_disc
+        yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
+        return np.hypot(xx - x, yy - y) <= max(diameter / 2, 1.0) * 1.2
+
+    def store(self, r: int, c: int, frame: np.ndarray, pos: tuple[float, float],
+              beam: dict, dt: float, mask: np.ndarray) -> None:
+        self.writer.write(r, c, frame)
+        self.positions[r, c] = pos
+        self.signal[r, c] = float(beam.get("signal", np.nan))
+        before, after = beam.get("lut_position_before"), beam.get("lut_position_after")
+        self.lut_moved[r, c] = before is not None and after is not None and before != after
+        self.seconds[r, c] = dt
+        self.vbf[r, c] = float(frame[mask].sum())
+        self.vdf[r, c] = float(frame.sum()) - self.vbf[r, c]
+
+    def save(self, haadf: _HaadfPath, **extra: Any) -> None:
+        import json
+
+        if haadf.enabled:
+            extra["haadf_moves"] = json.dumps(
+                [{"why": w, "to": s, "time_unix": t} for w, s, t in haadf.moves])
+        for key, value in list(extra.items()):
+            if isinstance(value, (dict, list)) or value is None:
+                extra[key] = json.dumps(value)
+        self.writer.add_metadata(
+            positions_lut=self.positions, beam_signal=self.signal,
+            lut_moved_during_exposure=self.lut_moved.astype(np.uint8),
+            seconds_per_point=self.seconds,
+            virtual_bright_field=self.vbf, virtual_dark_field=self.vdf,
+            bright_field_disc_px=list(self.bf_disc),
+            grid_rows_px=self.rows_px, grid_cols_px=self.cols_px,
+            reference_survey=self.reference,
+            reference_survey_pixel_size_m=self.pixel_size_m,
+            reference_survey_rot90_k=self.rot90_k,
+            positions_note=("normalised MDP lookup-table (x, y), [-1, 1] over the MDP "
+                            "survey field; x along columns, y along rows"),
+            scan_axes_note=("metres from the MDP survey's pixel size, which is not "
+                            "independently calibrated on the F200"),
+            **extra,
+        )
+
+
+def run_lut_4dstem(
+    microscope: Any,
+    *,
+    sample_id: str,
+    scan_shape: tuple[int, int],
+    ed_exposure: float,
+    survey_dwell: float,
+    survey_shape: tuple[int, int] = (256, 256),
+    region_px: tuple[int, int, int, int] | None = None,
+    ed_image_size: int | None = None,
+    ed_binning: int | None = None,
+    order: str = "serpentine",
+    beam_dwell: float = 3e-5,
+    beam_samples: int = 8,
+    min_targeting_ratio: float = 2.0,
+    allow_failed_targeting: bool = False,
+    min_hold_correlation: float = 0.5,
+    drift_every: int | None = None,
+    drift_min_confidence: float = 0.5,
+    max_saturated_fraction: float = 1e-4,
+    max_bytes: float = 4e9,
+    run_id: str | None = None,
+    data_root: Any = None,
+    sink: Sink | None = None,
+    sample_source: SampleSource | None = None,
+    elements: list[str] | str | None = None,
+    note: str | None = None,
+    resume_from: str | Path | None = None,
+    allow_unregistered_resume: bool = False,
+    move_haadf: bool = True,
+    detector_settle_s: float = HAADF_SETTLE_S,
+) -> LUT4DResult:
+    """One MDP survey, a targeting check, the HAADF out once, a pattern per point."""
+    if not isinstance(microscope, LUTPositioner):
+        raise TypeError("LUT 4D-STEM needs a microscope with an MDP lookup table "
+                        "(acquire_haadf_mdp, acquire_signal_at, acquire_ed_at).")
+    if drift_every is not None:
+        raise NotImplementedError(
+            "drift correction during a LUT 4D-STEM run is not built yet: run without "
+            "drift_every. (The seam: every drift_every frames, measure and shift.)")
+    if min_targeting_ratio <= 1.0:
+        raise ValueError("min_targeting_ratio must be above 1: bright has to beat dark")
+
+    parameters = {
+        "scan_shape": list(scan_shape), "region_px": list(region_px) if region_px else None,
+        "order": order, "ed_exposure_s": ed_exposure, "ed_image_size": ed_image_size,
+        "ed_binning": ed_binning, "survey_dwell_s": survey_dwell,
+        "survey_shape": list(survey_shape), "beam_dwell_s": beam_dwell,
+        "beam_samples": beam_samples, "min_targeting_ratio": min_targeting_ratio,
+        "allow_failed_targeting": allow_failed_targeting,
+        "min_hold_correlation": min_hold_correlation, "drift_every": None,
+        "max_saturated_fraction": max_saturated_fraction, "move_haadf": move_haadf,
+        "detector_settle_s": detector_settle_s, "beam_positioning": "MDP lookup table",
+    }
+    ed_kwargs: dict[str, Any] = {"exposure": ed_exposure, "dwell": beam_dwell,
+                                 "samples": beam_samples}
+    if ed_image_size is not None:
+        ed_kwargs["image_size"] = ed_image_size
+    if ed_binning is not None:
+        ed_kwargs["binning"] = ed_binning
+    stored_run_id = _stored_run_id(resume_from) if resume_from is not None else None
+
+    with archived_run("lut_4dstem", sample_id=sample_id, run_id=stored_run_id or run_id,
+                      data_root=data_root, sink=sink, resume_from=resume_from) as run_files:
+        with run_context("lut_4dstem", sink=run_files.sink, run_id=run_files.run_id,
+                         sample_id=sample_id) as run:
+            haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
+            try:
+                return _scan(microscope, run_files, run, haadf, locals_=dict(
+                    scan_shape=scan_shape, region_px=region_px, order=order,
+                    survey_dwell=survey_dwell, survey_shape=survey_shape,
+                    ed_kwargs=ed_kwargs, beam_dwell=beam_dwell, beam_samples=beam_samples,
+                    min_targeting_ratio=min_targeting_ratio,
+                    allow_failed_targeting=allow_failed_targeting,
+                    min_hold_correlation=min_hold_correlation,
+                    drift_min_confidence=drift_min_confidence,
+                    max_saturated_fraction=max_saturated_fraction, max_bytes=max_bytes,
+                    resume_from=resume_from, allow_unregistered_resume=allow_unregistered_resume,
+                    sample_id=sample_id, note=note, sample_source=sample_source,
+                    elements=elements, parameters=parameters))
+            finally:
+                haadf.restore()
+
+
+def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
+    a = locals_
+    haadf.put(True, "the one MDP survey")
+    survey = microscope.acquire_haadf_mdp(dwell=a["survey_dwell"], shape=a["survey_shape"])
+    run_files.offer_preview(survey.image, survey.pixel_size_m)
+    shape = np.asarray(survey.image).shape
+    rows_px, cols_px = grid_px(a["scan_shape"], a["region_px"], shape)
+    points = scan_order(a["scan_shape"], a["order"])
+    notes: list[str] = []
+
+    if a["resume_from"] is not None:
+        cube, todo = _reopen(run_files.sink, rows_px, cols_px, points, survey,
+                             a["drift_min_confidence"], a["allow_unregistered_resume"])
+    else:
+        cube, todo = None, list(enumerate(points))
+    shift = cube.shift_px if cube is not None else (0.0, 0.0)
+
+    targets = pick_targets(survey, rows_px + shift[0], cols_px + shift[1])
+    before = {**targets, **targeting_check(microscope, targets, min_ratio=a["min_targeting_ratio"],
+                                           dwell=a["beam_dwell"], samples=a["beam_samples"])}
+    if not before["passed"]:
+        message = (f"targeting check failed: bright {before['signal_bright']:.0f} vs dark "
+                   f"{before['signal_dark']:.0f} (ratio {before['ratio']:.2f}, need "
+                   f"{a['min_targeting_ratio']}). The MDP is not landing where the survey "
+                   "says, or the region has no contrast.")
+        if not a["allow_failed_targeting"]:
+            raise TargetingError(message + " Nothing was acquired.")
+        notes.append(message + " Continued: allow_failed_targeting.")
+
+    haadf.put(False, "all patterns")
+    taken = 0
+    if cube is None:
+        cube = _start(microscope, run_files, run, rows_px, cols_px, points, survey, a)
+        todo, taken = todo[1:], 1
+
+    mask = cube.bf_mask(cube.writer.shape[2:])
+    after = None
+    try:
+        for index, (r, c) in todo:
+            pos = cube.position(r, c)
+            t0 = time.monotonic()
+            held = microscope.acquire_ed_at(pos, **a["ed_kwargs"])
+            frame = np.asarray(held.frame.image)
+            _check_saturation(frame, a["max_saturated_fraction"], index)
+            cube.store(r, c, frame, pos, held.beam, time.monotonic() - t0, mask)
+            taken += 1
+            run.step_done()
+    finally:
+        haadf.restore()
+        after = _targeting_after(microscope, haadf, targets, a, notes)
+        done = cube.writer.done_mask()
+        r_hold = hold_correlation(cube.reference, cube.rows_px + cube.shift_px[0],
+                                  cube.cols_px + cube.shift_px[1], cube.vdf, done)
+        _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
+        cube.save(haadf, targeting_before=before, targeting_after=after,
+                  hold_correlation=r_hold if r_hold is not None else float("nan"),
+                  notes=notes)
+
+    return LUT4DResult(
+        survey=survey, cube_shape=cube.writer.shape, done=done, positions_lut=cube.positions,
+        virtual_bf=cube.vbf, virtual_df=cube.vdf, targeting_before=before,
+        targeting_after=after, hold_correlation=r_hold, lut_moved=cube.lut_moved,
+        seconds_per_point=cube.seconds, run_id=run_files.run_id, points_taken=taken,
+        resumed=a["resume_from"] is not None,
+        directory=getattr(run_files, "directory", None), notes=notes,
+    )
+
+
+def _judge_hold(r_hold, minimum, lut_moved, notes) -> None:
+    """Warn -- never refuse, the patterns are taken -- when the hold looks wrong."""
+    import warnings
+
+    problems = []
+    if r_hold is not None and r_hold < minimum:
+        problems.append(
+            f"the virtual dark field correlates with the survey at r = {r_hold:.2f} "
+            f"(expected >= {minimum}): the beam may not have been where it was asked "
+            "to be during the exposures")
+    if lut_moved.any():
+        problems.append(f"the LUT read-back changed during {int(lut_moved.sum())} "
+                        "exposure(s): see lut_moved_during_exposure")
+    for problem in problems:
+        notes.append(problem)
+        warnings.warn(problem, RuntimeWarning, stacklevel=3)
+
+
+def _targeting_after(microscope, haadf, targets, a, notes) -> dict[str, Any] | None:
+    """Probe the two points again if the HAADF ended inserted. Never raises."""
+    try:
+        if not (haadf.enabled and microscope.get_detector_inserted()):
+            return None
+        return targeting_check(microscope, targets, min_ratio=a["min_targeting_ratio"],
+                               dwell=a["beam_dwell"], samples=a["beam_samples"])
+    except Exception as exc:  # noqa: BLE001 - runs on the failure path
+        notes.append(f"targeting check after the run failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _empty(n_rows: int, n_cols: int) -> dict[str, np.ndarray]:
+    return dict(positions=np.full((n_rows, n_cols, 2), np.nan),
+                signal=np.full((n_rows, n_cols), np.nan),
+                seconds=np.full((n_rows, n_cols), np.nan),
+                lut_moved=np.zeros((n_rows, n_cols), dtype=bool),
+                vbf=np.zeros((n_rows, n_cols)), vdf=np.zeros((n_rows, n_cols)))
+
+
+def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _Cube:
+    """A fresh scan: first pattern, size check, the cube, that pattern stored."""
+    shape = np.asarray(survey.image).shape
+    k = int(getattr(survey, "rot90_k", 0))
+    r0, c0 = points[0]
+    pos0 = lut_position(rows_px[r0], cols_px[c0], shape, k)
+    t0 = time.monotonic()
+    held = microscope.acquire_ed_at(pos0, **a["ed_kwargs"])
+    frame0 = np.asarray(held.frame.image)
+    n_rows, n_cols = len(rows_px), len(cols_px)
+    cube_bytes = n_rows * n_cols * frame0.nbytes
+    if cube_bytes > a["max_bytes"]:
+        raise ValueError(
+            f"this scan would store {cube_bytes / 1e9:.2f} GB ({n_rows}x{n_cols} patterns of "
+            f"{frame0.shape} {frame0.dtype}); the limit is {a['max_bytes'] / 1e9:.2f} GB. "
+            "Bin or crop the camera, or scan fewer points.")
+    _check_saturation(frame0, a["max_saturated_fraction"], 0)
+    disc = measure_disc(frame0)
+
+    metadata = acquisition_metadata(microscope, sample_id=a["sample_id"], note=a["note"],
+                                    sample_source=a["sample_source"], elements=a["elements"],
+                                    parameters=a["parameters"])
+    pixel = float(survey.pixel_size_m)
+    axes = ((rows_px - shape[0] / 2.0) * pixel, (cols_px - shape[1] / 2.0) * pixel)
+    dtype = str(frame0.dtype) if frame0.dtype.kind in "ui" else "float32"
+    writer = DatacubeWriter.create(run_files.sink, 0, metadata, scan_axes_m=axes,
+                                   frame_shape=frame0.shape, dtype=dtype, survey=survey)
+    cube = _Cube(writer=writer, rows_px=np.asarray(rows_px, dtype=float),
+                 cols_px=np.asarray(cols_px, dtype=float),
+                 reference=np.asarray(survey.image, dtype=np.float32), rot90_k=k,
+                 pixel_size_m=pixel,
+                 bf_disc=(float(disc.x), float(disc.y), float(disc.diameter_px)),
+                 **_empty(n_rows, n_cols))
+    cube.store(r0, c0, frame0, pos0, held.beam, time.monotonic() - t0,
+               cube.bf_mask(frame0.shape))
+    run.step_done()
+    return cube
+
+
+def _reopen(sink, rows_px, cols_px, points, survey, min_confidence, allow_unregistered
+            ) -> tuple[_Cube, list[tuple[int, tuple[int, int]]]]:
+    """An interrupted scan: the same grid, registered to the original survey."""
+    try:
+        writer = DatacubeWriter.reopen(sink, 0)
+    except KeyError as exc:
+        raise ResumeError("the store holds no 4D-STEM datacube to resume") from exc
+    meta = writer.read_metadata
+    stored_r, stored_c = meta("grid_rows_px"), meta("grid_cols_px")
+    if (stored_r is None or np.shape(stored_r) != rows_px.shape
+            or np.shape(stored_c) != cols_px.shape
+            or not np.allclose(stored_r, rows_px) or not np.allclose(stored_c, cols_px)):
+        raise ResumeError("the requested grid differs from the interrupted scan's; resume "
+                          "with the same scan_shape, region_px and survey_shape")
+    done = writer.done_mask()
+    if done.all():
+        raise ResumeError("every point of this scan is already done; nothing to resume")
+    reference = meta("reference_survey")
+    if reference is None or np.shape(reference) != np.shape(survey.image):
+        raise ResumeError("the interrupted scan has no reference survey of this shape")
+
+    drift = measure_drift(reference, survey.image)
+    registered = drift.confidence >= min_confidence
+    if not registered and not allow_unregistered:
+        raise ResumeError(
+            f"cannot register the new survey to the interrupted scan's (confidence "
+            f"{drift.confidence:.2f} < {min_confidence}): the remaining points would land "
+            "somewhere unrecorded. Check the field, or pass allow_unregistered_resume=True.")
+    shift = (float(drift.d_row), float(drift.d_col)) if registered else (0.0, 0.0)
+
+    n_rows, n_cols = len(rows_px), len(cols_px)
+    arrays = _empty(n_rows, n_cols)
+    for key, name in (("positions", "positions_lut"), ("signal", "beam_signal"),
+                      ("seconds", "seconds_per_point"), ("vbf", "virtual_bright_field"),
+                      ("vdf", "virtual_dark_field"), ("lut_moved", "lut_moved_during_exposure")):
+        value = meta(name)
+        if value is not None:
+            arrays[key] = np.asarray(value, dtype=arrays[key].dtype)
+    cube = _Cube(writer=writer, rows_px=np.asarray(rows_px, dtype=float),
+                 cols_px=np.asarray(cols_px, dtype=float),
+                 reference=np.asarray(reference, dtype=np.float32),
+                 rot90_k=int(meta("reference_survey_rot90_k") or 0),
+                 pixel_size_m=float(meta("reference_survey_pixel_size_m")),
+                 bf_disc=tuple(float(v) for v in meta("bright_field_disc_px")),
+                 shift_px=shift, **arrays)
+    resume_index = next(i for i, p in enumerate(points) if not done[p])
+    sink.record_discontinuity({
+        "resumed": True, "resumed_at_point": int(resume_index),
+        "points_done_before": int(done.sum()),
+        "registered_to_original_survey": bool(registered),
+        "registration_confidence": float(drift.confidence),
+        "registration_shift_px": list(shift),
+        "note": ("Interrupted and resumed. One new MDP survey was taken and registered to "
+                 "the original; positions after the seam carry this shift."),
+    })
+    return cube, [(i, p) for i, p in enumerate(points) if not done[p]]

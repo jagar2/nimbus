@@ -51,6 +51,9 @@ ROUTES_USED_NEXT = frozenset({
     "get_optics_state", "set_lens_flc", "release_lens_flc", "set_deflector",
     "get_function_mode", "select_function_mode", "get_screen_position",
     "acquire_beam_image", "get_instrument_state",
+    # n07: the 4D-STEM route
+    "acquire_haadf_mdp", "acquire_signal_at", "acquire_ed_at",
+    "get_detector_inserted", "insert_detector", "retract_detector",
 })
 
 
@@ -605,12 +608,81 @@ def n06_record_baseline(s: Session) -> dict:
             "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()}}
 
 
+def n07_lut_hold(s: Session) -> dict:
+    """The 4D-STEM route on the column: survey, targeting, a held pattern at two points.
+
+    One MDP survey with the HAADF in, the bright/dark targeting check
+    (2026-11-16: 12 010 vs 253), then the HAADF out and one TVCAM_B pattern
+    with the beam held by the LUT at the bright point and at the dark one.
+    The two patterns must differ the way the survey says, and the LUT
+    read-back must not change during either exposure.
+    """
+    m = s.microscope
+    if not hasattr(m, "acquire_ed_at"):
+        return {"status": "this client has no acquire_ed_at"}
+    if not s.yes("Check the 4D route: a 128x128 MDP survey, probe a bright and a dark "
+                 "point, retract the HAADF, one TVCAM_B pattern at each?"):
+        return {"status": "skipped by operator"}
+    from ..experiments.lut_4dstem import grid_px, pick_targets, targeting_check
+    from ..processing.probe_metrics import measure_disc
+
+    s.ready("STEM MAG, a field with contrast (particle and support), screen UP, "
+            "beam current safe for TVCAM_B.")
+    exposure = float(s.text("TVCAM_B exposure, seconds?", "0.1"))
+    started_in = bool(m.get_detector_inserted())
+    if not started_in:
+        m.insert_detector()
+    survey = m.acquire_haadf_mdp(dwell=float(s.text("Survey dwell, seconds?", "2e-5")),
+                                 shape=(128, 128))
+    shape = np.asarray(survey.image).shape
+    rows, cols = grid_px((16, 16), None, shape)
+    targets = pick_targets(survey, rows, cols)
+    check = targeting_check(m, targets, min_ratio=2.0, dwell=3e-5, samples=8)
+    out: dict[str, Any] = {"survey": s.save_frame("lut_survey", survey.image),
+                           "targets": targets, "targeting": check, "patterns": {}}
+    m.retract_detector()
+    try:
+        mask = None
+        for label in ("bright", "dark"):
+            held = m.acquire_ed_at(tuple(targets[label]["lut"]), exposure)
+            image = np.asarray(held.frame.image)
+            full = np.iinfo(image.dtype).max if image.dtype.kind in "ui" else None
+            saturated = float(np.mean(image >= full)) if full else 0.0
+            if mask is None:
+                disc = measure_disc(image)
+                yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
+                mask = np.hypot(xx - disc.x, yy - disc.y) <= max(disc.diameter_px / 2, 1.0) * 1.2
+            beam = held.beam
+            out["patterns"][label] = {
+                "frame": s.save_frame(f"lut_pattern_{label}", image),
+                "exposure_readback_s": held.frame.exposure_s,
+                "saturated_fraction": saturated,
+                "virtual_df": float(image[~mask].sum()), "virtual_bf": float(image[mask].sum()),
+                "beam": beam,
+                "lut_moved": (beam.get("lut_position_before") is not None
+                              and beam.get("lut_position_before") != beam.get("lut_position_after")),
+            }
+            if saturated > 1e-4:
+                out["stopped"] = f"{label} pattern saturated {saturated:.2%}: second skipped"
+                break
+    finally:
+        if bool(m.get_detector_inserted()) != started_in:
+            (m.insert_detector if started_in else m.retract_detector)()
+    pats = out["patterns"]
+    if "bright" in pats and "dark" in pats:
+        out["df_ratio_bright_over_dark"] = (pats["bright"]["virtual_df"]
+                                            / max(pats["dark"]["virtual_df"], 1.0))
+    out["held"] = bool(check["passed"]) and not any(p["lut_moved"] for p in pats.values())
+    return out
+
+
 NEXT_STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
     ("n00_server", "Is the server the build this session expects?", n00_server),
     ("n01_kept_alignment", "Read back the alignment kept on the column", n01_kept_alignment),
     ("n02_aligned_probe_frames", "Screen Camera frames of the aligned probe", n02_aligned_probe_frames),
     ("n03_camera_centre", "One camera-driven step: BA1 centring", n03_camera_centre),
     ("n04_probe_size_follow_up", "Probe size under FLC: read AT the other size", n04_probe_size_follow_up),
+    ("n07_lut_hold", "4D route: MDP survey, targeting, a held TVCAM_B pattern at two points", n07_lut_hold),
     ("n05_return_to_normal", "Return to normal STEM (SOP 6.11)", n05_return_to_normal),
     ("n06_record_baseline", "Record a normal-STEM baseline (both modes)", n06_record_baseline),
 ]

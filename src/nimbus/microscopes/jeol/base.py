@@ -44,6 +44,7 @@ from ..types import (
     EDSMap,
     EDSSpectrum,
     HAADFFrame,
+    HeldBeamPattern,
     ScreenPosition,
     StagePosition,
     TEMCameraFrame,
@@ -1073,6 +1074,49 @@ class JEOLMicroscopeBase:
             binning=None if binning is None else int(binning),
             camera_name=camera_name,
         )
+        return self._diffraction_frame(data)
+
+    def acquire_ed_at(
+        self,
+        position: tuple[float, float],
+        exposure: float,
+        image_size: int | None = None,
+        binning: int | None = None,
+        camera_name: str | None = None,
+        dwell: float = 3e-5,
+        samples: int = 8,
+    ) -> HeldBeamPattern:
+        """One pattern with the beam held at ``position`` by the MDP.
+
+        ``position`` is ``(x, y)`` in normalised ``[-1, 1]`` -- an MDP survey
+        pixel through ``pixel_to_normalised``. The server places the beam with
+        a one-point lookup table and takes the camera frame inside the same MDP
+        session, so the controller that put the beam there still holds it
+        during the exposure. The 4D-STEM route on the F200 (2026-11-16).
+
+        Refused while the HAADF is in, like ``acquire_ed``; nothing is moved.
+        """
+        self.require_capability("external_scan_controller", "a pattern at a LUT position")
+        self.require_capability("ed_camera", "a pattern at a LUT position")
+        self._refuse_camera_behind_haadf()
+        x, y = float(position[0]), float(position[1])
+        data = self._call(
+            "acquire_ed_at",
+            x=x,
+            y=y,
+            exposure_s=float(exposure),
+            image_size=None if image_size is None else int(image_size),
+            binning=None if binning is None else int(binning),
+            camera_name=camera_name,
+            dwell_us=s_to_us(dwell),
+            samples=int(samples),
+        )
+        if not data:
+            raise RuntimeError("the held-beam pattern returned no data -- check the server console.")
+        return HeldBeamPattern(frame=self._diffraction_frame(data), beam=dict(data.get("beam") or {}))
+
+    def _diffraction_frame(self, data: dict) -> DiffractionFrame:
+        """A server diffraction reply -> ``DiffractionFrame`` (shared by both routes)."""
         image = data["image"]
         camera = data.get("camera_name")
         raw_binning = data.get("binning")
