@@ -7,12 +7,16 @@ do not care about.
 
 Tests that *are* about the root — that an unset one refuses — override this
 with ``monkeypatch.delenv``, which takes precedence.
+
+The catalog is switched off for the same reason the session is: a developer
+whose shell configures one would otherwise deposit every test run into it.
 """
 
 from __future__ import annotations
 
 import pytest
 
+from nimbus.catalog import config as catalog_config
 from nimbus.runs.storage import DATA_ROOT_ENV_VAR
 
 
@@ -42,3 +46,23 @@ def _data_root(tmp_path_factory, monkeypatch):
     root = tmp_path_factory.mktemp("nimbus-data")
     monkeypatch.setenv(DATA_ROOT_ENV_VAR, str(root))
     return root
+
+
+@pytest.fixture(autouse=True)
+def _no_catalog(monkeypatch):
+    """No test deposits into whatever catalog this machine is configured for.
+
+    Finishing a run deposits it whenever ``NIMBUS_CATALOG_HOST`` is set, so a
+    developer with a real instance in their shell profile would otherwise push
+    a record per test into it, under fixture sample ids. Tests that exercise
+    the environment set the variables they need with ``monkeypatch.setenv``,
+    which runs after this.
+    """
+    for name in (
+        catalog_config.HOST_ENV_VAR,
+        catalog_config.PAT_ENV_VAR,
+        catalog_config.EXTERNAL_BASE_URI_ENV_VAR,
+        catalog_config.CA_BUNDLE_ENV_VAR,
+        catalog_config.INSECURE_ENV_VAR,
+    ):
+        monkeypatch.delenv(name, raising=False)
