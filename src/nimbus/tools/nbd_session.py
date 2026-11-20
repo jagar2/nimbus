@@ -501,7 +501,7 @@ def n01_kept_alignment(s: Session) -> dict:
 def n02_aligned_probe_frames(s: Session) -> dict:
     """Screen Camera frames of the aligned probe: ground truth for the observer."""
     m = s.microscope
-    from ..processing.probe_metrics import locate_spot
+    from ..processing.probe_metrics import infer_full_scale, locate_spot
 
     s.ready("STEM ALIGN, HAADF out, the probe on the LOWERED screen.")
     m.select_function_mode("Alignment", settle_s=2.5)
@@ -511,21 +511,34 @@ def n02_aligned_probe_frames(s: Session) -> dict:
         reply = m.acquire_beam_image(ms / 1000.0)
         image = np.asarray(reply["image"])
         spot = locate_spot(image)
-        full = np.iinfo(image.dtype).max if image.dtype.kind in "ui" else None
+        full = infer_full_scale(image)
+        readback = reply.get("exposure_s")
+        reached = readback is None or abs(float(readback) * 1000.0 - ms) <= 0.05 * ms
         frames[f"{ms:g}ms"] = {
             "frame": s.save_frame(f"aligned_probe_{ms:g}ms", image),
-            "exposure_readback_s": reply.get("exposure_s"),
+            "exposure_readback_s": readback,
+            # 2026-11-20: 200 ms was asked and 50 ms taken; the request is not
+            # the record, and a suggestion built on it was wrong.
+            "exposure_reached": bool(reached),
             "max": float(image.max()),
-            "saturated_fraction": float(np.mean(image >= full)) if full else None,
+            "full_scale": full,
+            "saturated_fraction": spot.saturated_fraction,
+            "saturated_pixels": int(np.sum(image >= full)) if full else None,
             "probe": {"x": spot.x, "y": spot.y, "sigma_major": spot.sigma_major,
                       "ellipticity": spot.ellipticity, "confidence": spot.confidence},
         }
-    # The longest exposure that neither saturates nor loses the probe: the
-    # most signal the camera observer can use.
-    usable = [k for k in frames if not frames[k]["saturated_fraction"]
+    # The longest exposure that was really taken and neither saturates nor
+    # loses the probe: the most signal the camera observer can use.
+    usable = [k for k in frames if frames[k]["exposure_reached"]
+              and not frames[k]["saturated_pixels"]
               and frames[k]["probe"]["confidence"] >= 0.5]
     best = max(usable, key=lambda k: float(k[:-2])) if usable else None
-    return {"frames": frames, "suggested_probe_exposure": best}
+    out = {"frames": frames, "suggested_probe_exposure": best,
+           "frame_shape": list(np.asarray(reply["image"]).shape) if exposures else None}
+    if best is None:
+        out["advice"] = ("every frame saturated or missed its exposure: try shorter "
+                         "exposures (e.g. 1,2,5 ms) or less current")
+    return out
 
 
 def n03_camera_centre(s: Session) -> dict:
@@ -590,6 +603,10 @@ def n05_return_to_normal(s: Session) -> dict:
     from ..workflows.normal_stem import load_baseline, return_to_normal_stem
 
     path = _options(s).get("baseline")
+    if not path and (s.out / "normal_stem_baseline_start.json").exists():
+        # r01 ran in an earlier invocation of this session: its file is the
+        # baseline (2026-11-20 -- a restarted session skips r01 as done).
+        path = str(s.out / "normal_stem_baseline_start.json")
     if not path:
         return {"status": "no --baseline given; nothing to return to"}
     baseline = load_baseline(path)
@@ -747,10 +764,20 @@ STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
 
 def run_session(microscope: Any, *, ask: Callable[[str], str], out: str | Path,
                 steps: list[tuple[str, str, Callable[[Session], dict]]] | None = None,
-                options: dict | None = None) -> Session:
-    """Walk the steps; record each answer; never ask a finished step again."""
+                options: dict | None = None, redo: tuple[str, ...] = ()) -> Session:
+    """Walk the steps; record each answer; never ask a finished step again.
+
+    ``redo`` names finished steps to ask again; their old answer is kept under
+    ``<step>__previous`` so a redo never loses what the first run measured.
+    """
     session = Session(microscope, ask, Path(out))
     session.options = dict(options or {})
+    known = {step_id for step_id, _, _ in (steps or STEPS)}
+    for step_id in redo:
+        if step_id not in known:
+            raise ValueError(f"--redo {step_id}: not a step of this plan ({sorted(known)})")
+        if step_id in session.results:
+            session.results[f"{step_id}__previous"] = session.results.pop(step_id)
     for step_id, title, run in steps or STEPS:
         if session.results.get(step_id, {}).get("status") == "done":
             session.say(f"[{step_id}] already answered; skipping")
@@ -833,6 +860,9 @@ def main(argv: list[str] | None = None) -> int:
                              "alignment kept; realign: the alignment was lost, align again")
     parser.add_argument("--kept-alignment", default=None,
                         help="alignment_decisions.jsonl of the alignment left on the column")
+    parser.add_argument("--redo", action="append", default=[], metavar="STEP",
+                        help="ask a finished step again (repeatable); its old answer is kept "
+                             "as <step>__previous")
     parser.add_argument("--baseline", default=None,
                         help="normal-STEM baseline: a normal_stem_baseline.json, or an "
                              "earlier session.json (its s01 snapshot, one mode)")
@@ -846,7 +876,8 @@ def main(argv: list[str] | None = None) -> int:
     microscope = F200Microscope.connect(host=args.host, port=args.port)
     try:
         run_session(microscope, ask=input, out=args.out, steps=PLANS[args.plan],
-                    options={"kept_alignment": args.kept_alignment, "baseline": args.baseline})
+                    options={"kept_alignment": args.kept_alignment, "baseline": args.baseline},
+                    redo=tuple(args.redo))
     finally:
         microscope.close()
     print(f"\nanswers in {Path(args.out) / 'session.json'}")

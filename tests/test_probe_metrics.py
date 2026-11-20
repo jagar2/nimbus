@@ -238,3 +238,28 @@ def test_noise_stays_unconfident_across_draws_and_count_levels(level):
 def test_the_noise_estimate_is_unbiased_at_low_counts(level):
     est = [noise_sigma(np.random.default_rng(s).poisson(level, size=(256, 256))) for s in range(40)]
     assert float(np.mean(est)) == pytest.approx(math.sqrt(level), rel=0.04)
+
+
+# --- full scale of a camera that reads out fewer bits than its words (2026-11-20) ----
+
+
+def test_a_12_bit_frame_in_uint16_saturates_at_4095():
+    from nimbus.processing.probe_metrics import infer_full_scale, locate_spot
+
+    image = np.full((64, 64), 20, dtype=np.uint16)
+    yy, xx = np.mgrid[0:64, 0:64]
+    probe = 9000 * np.exp(-((xx - 32) ** 2 + (yy - 32) ** 2) / (2 * 2.0 ** 2))
+    image = np.minimum(image + probe, 4095).astype(np.uint16)   # clipped like the F200
+    assert infer_full_scale(image) == 4095
+    assert locate_spot(image).saturated_fraction > 0
+
+
+def test_an_unclipped_16_bit_frame_keeps_its_dtype_scale():
+    from nimbus.processing.probe_metrics import infer_full_scale
+
+    image = np.zeros((8, 8), dtype=np.uint16)
+    image[0, 0] = 30000
+    assert infer_full_scale(image) == 65535
+    image[0, 0] = 4000                    # below 12-bit full scale: judged at 4095
+    assert infer_full_scale(image) == 4095
+    assert infer_full_scale(image.astype(float)) is None

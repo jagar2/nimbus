@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
+
 import pytest
 
 from nimbus.microscopes.mock import DetectorMockMicroscope
@@ -215,3 +217,56 @@ def test_the_realign_plan_records_normal_stem_aligns_and_returns_to_it(tmp_path)
     assert before["used_by_n05"] is True and set(before["modes"]) == {"Alignment", "MAG"}
     assert (out / "normal_stem_baseline_start.json").exists()
     assert results["n05_return_to_normal"]["baseline_source"].endswith("(before aligning)")
+
+
+def _clipped_camera(scope, cap_s=0.05):
+    """The F200 Screen Camera of 2026-11-20: 12-bit, clipped; exposures above 50 ms not taken."""
+    original = scope.acquire_beam_image
+
+    def acquire(exposure_s):
+        reply = dict(original(min(exposure_s, cap_s)))
+        reply["image"] = np.minimum(np.asarray(reply["image"]).astype(np.int64) * 50,
+                                    4095).astype(np.uint16)
+        reply["exposure_s"] = min(exposure_s, cap_s)
+        return reply
+
+    scope.acquire_beam_image = acquire
+
+
+def test_n02_sees_a_12_bit_camera_clip_and_an_exposure_it_did_not_get(tmp_path):
+    from nimbus.tools.nbd_session import Session, n02_aligned_probe_frames
+
+    scope = _scope()
+    _clipped_camera(scope)
+    ask, _ = _operator()
+    result = n02_aligned_probe_frames(Session(scope, ask, tmp_path))
+    frames = result["frames"]
+    assert all(f["full_scale"] == 4095 and f["saturated_pixels"] > 0 for f in frames.values())
+    assert frames["200ms"]["exposure_reached"] is False
+    assert result["suggested_probe_exposure"] is None and "shorter" in result["advice"]
+
+
+def test_redo_asks_a_finished_step_again_and_keeps_the_old_answer(tmp_path):
+    from nimbus.tools.nbd_session import REALIGN_STEPS
+
+    out = tmp_path / "s"
+    ask, _ = _operator()
+    steps = REALIGN_STEPS[:2]                     # n00, r01
+    run_session(_scope(), ask=ask, out=out, steps=steps, options={})
+    first = json.loads((out / "session.json").read_text())["r01_baseline_before"]
+    run_session(_scope(), ask=ask, out=out, steps=steps, options={},
+                redo=("r01_baseline_before",))
+    results = json.loads((out / "session.json").read_text())
+    assert results["r01_baseline_before__previous"]["recorded_utc"] == first["recorded_utc"]
+    assert results["r01_baseline_before"]["recorded_utc"] != first["recorded_utc"]
+
+
+def test_n05_finds_the_r01_baseline_after_a_restart(tmp_path):
+    from nimbus.tools.nbd_session import Session, n05_return_to_normal, r01_baseline_before
+
+    scope = _scope()
+    ask, _ = _operator()
+    r01_baseline_before(Session(scope, ask, tmp_path))
+    restarted = Session(scope, ask, tmp_path)          # a new invocation: no options
+    result = n05_return_to_normal(restarted)
+    assert result.get("baseline_source", "").endswith("(before aligning)")

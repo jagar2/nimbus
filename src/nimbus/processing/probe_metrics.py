@@ -176,6 +176,36 @@ def _significance_confidence(peak_snr: float, n_pixels: int) -> tuple[float, str
 # --- the probe ----------------------------------------------------------------
 
 
+#: Read-out depths of cameras that deliver their counts in wider words. The
+#: F200 Screen Camera is 12-bit in uint16: a focused probe topped out at
+#: exactly 4095 in every frame (2026-11-20), which the dtype's 65535 never
+#: flagged.
+READOUT_BITS = (12, 14)
+
+
+def infer_full_scale(image: np.ndarray) -> float | None:
+    """The detector's full-scale count, inferred from the frame.
+
+    The smallest of 12, 14 and the dtype's own depth whose full scale the
+    frame does not exceed. A frame whose maximum is *exactly* 2^n - 1 is
+    therefore treated as clipped at n bits -- the safe reading: a 16-bit
+    camera hitting 4095 exactly is unlikely, a 12-bit one hitting it is the
+    saturation this exists to catch. ``None`` for a float frame.
+    """
+    raw = np.asarray(image)
+    if not np.issubdtype(raw.dtype, np.integer):
+        return None
+    dtype_max = int(np.iinfo(raw.dtype).max)
+    top = int(raw.max()) if raw.size else 0
+    for bits in READOUT_BITS:
+        full = (1 << bits) - 1
+        if full >= dtype_max:
+            break
+        if top <= full:
+            return float(full)
+    return float(dtype_max)
+
+
 def locate_spot(
     image: np.ndarray,
     *,
@@ -190,15 +220,15 @@ def locate_spot(
     background are ignored, so the background does not pull the centroid
     towards the frame centre.
 
-    ``saturation``: the detector's full-scale count. Defaults to the dtype's
-    maximum for integer frames. Saturated pixels flatten the top of the probe:
+    ``saturation``: the detector's full-scale count. Defaults to
+    ``infer_full_scale`` for integer frames (12-, 14- or 16-bit read-out). Saturated pixels flatten the top of the probe:
     the centre survives, the size does not.
     """
     raw = np.asarray(image)
     if raw.ndim != 2 or min(raw.shape) < 5:
         raise ValueError(f"need a 2-D image at least 5x5, got shape {raw.shape}")
-    if saturation is None and np.issubdtype(raw.dtype, np.integer):
-        saturation = float(np.iinfo(raw.dtype).max)
+    if saturation is None:
+        saturation = infer_full_scale(raw)
     img = raw.astype(float)
     rows, cols = img.shape
     reasons: list[str] = []
