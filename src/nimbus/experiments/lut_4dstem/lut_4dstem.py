@@ -88,6 +88,30 @@ def grid_px(scan_shape: tuple[int, int], region_px: tuple[int, int, int, int] | 
     return r, c
 
 
+def grid_px_from_metres(scan_shape: tuple[int, int], step_m: float,
+                        centre_m: tuple[float, float], survey_shape: tuple[int, int],
+                        pixel_size_m: float) -> tuple[np.ndarray, np.ndarray]:
+    """A metre grid (``run_pointwise_4dstem``'s ``step_m``/``centre_m``) in survey pixels.
+
+    The same points ``scan_grid_m`` gives, expressed in the MDP survey's pixels
+    through its pixel size, so the metre axes archived from them equal that
+    grid exactly. x runs along rows, as in ``scan_grid_m``. Refused when it
+    leaves the survey field.
+    """
+    rows, cols = (int(v) for v in scan_shape)
+    if rows < 1 or cols < 1 or step_m <= 0 or pixel_size_m <= 0:
+        raise ValueError("scan_shape, step_m and the survey pixel size must be positive")
+    step_px = float(step_m) / float(pixel_size_m)
+    r = survey_shape[0] / 2.0 + centre_m[0] / pixel_size_m + (np.arange(rows) - (rows - 1) / 2.0) * step_px
+    c = survey_shape[1] / 2.0 + centre_m[1] / pixel_size_m + (np.arange(cols) - (cols - 1) / 2.0) * step_px
+    if r.min() < -0.5 or c.min() < -0.5 or r.max() > survey_shape[0] - 0.5 or c.max() > survey_shape[1] - 0.5:
+        raise ValueError(
+            f"the scan grid ({rows}x{cols} at {step_m:.3g} m, centre {centre_m}) leaves the "
+            f"survey field of {survey_shape[0] * pixel_size_m:.3g} x "
+            f"{survey_shape[1] * pixel_size_m:.3g} m")
+    return r, c
+
+
 def lut_position(row_px: float, col_px: float, shape: tuple[int, int], rot90_k: int
                  ) -> tuple[float, float]:
     """A (fractional) displayed survey pixel -> normalised LUT ``(x, y)``."""
@@ -163,6 +187,9 @@ class LUT4DResult:
     done: np.ndarray
     #: Normalised LUT (x, y) each pattern was taken at, (rows, cols, 2).
     positions_lut: np.ndarray
+    #: The same positions in metres, (rows, cols, 2), from the MDP survey's
+    #: pixel size (uncalibrated on the F200) -- what ``Pointwise4DResult`` carries.
+    positions_m: np.ndarray
     virtual_bf: np.ndarray
     virtual_df: np.ndarray
     targeting_before: dict[str, Any]
@@ -178,6 +205,9 @@ class LUT4DResult:
     resumed: bool = False
     directory: Path | None = None
     notes: list[str] = field(default_factory=list)
+    #: Always empty: no drift is measured on this route yet. Kept so callers
+    #: written for ``Pointwise4DResult`` read it unchanged.
+    drift_log: list[tuple[int, float, float, float, bool]] = field(default_factory=list)
 
 
 @dataclass
@@ -253,6 +283,8 @@ def run_lut_4dstem(
     survey_dwell: float,
     survey_shape: tuple[int, int] = (256, 256),
     region_px: tuple[int, int, int, int] | None = None,
+    step_m: float | None = None,
+    centre_m: tuple[float, float] = (0.0, 0.0),
     ed_image_size: int | None = None,
     ed_binning: int | None = None,
     order: str = "serpentine",
@@ -275,8 +307,16 @@ def run_lut_4dstem(
     allow_unregistered_resume: bool = False,
     move_haadf: bool = True,
     detector_settle_s: float = HAADF_SETTLE_S,
+    routed_from: str | None = None,
 ) -> LUT4DResult:
-    """One MDP survey, a targeting check, the HAADF out once, a pattern per point."""
+    """One MDP survey, a targeting check, the HAADF out once, a pattern per point.
+
+    The grid is either ``region_px`` (a box in the survey, cells at its centres)
+    or ``step_m`` + ``centre_m`` (the metre grid of ``run_pointwise_4dstem``,
+    converted with the MDP survey's pixel size). Not both.
+    """
+    if region_px is not None and step_m is not None:
+        raise ValueError("give region_px or step_m, not both")
     if not isinstance(microscope, LUTPositioner):
         raise TypeError("LUT 4D-STEM needs a microscope with an MDP lookup table "
                         "(acquire_haadf_mdp, acquire_signal_at, acquire_ed_at).")
@@ -289,6 +329,8 @@ def run_lut_4dstem(
 
     parameters = {
         "scan_shape": list(scan_shape), "region_px": list(region_px) if region_px else None,
+        "step_m": step_m, "centre_m": list(centre_m) if step_m is not None else None,
+        "routed_from": routed_from,
         "order": order, "ed_exposure_s": ed_exposure, "ed_image_size": ed_image_size,
         "ed_binning": ed_binning, "survey_dwell_s": survey_dwell,
         "survey_shape": list(survey_shape), "beam_dwell_s": beam_dwell,
@@ -313,7 +355,8 @@ def run_lut_4dstem(
             haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
             try:
                 return _scan(microscope, run_files, run, haadf, locals_=dict(
-                    scan_shape=scan_shape, region_px=region_px, order=order,
+                    scan_shape=scan_shape, region_px=region_px, step_m=step_m,
+                    centre_m=centre_m, order=order,
                     survey_dwell=survey_dwell, survey_shape=survey_shape,
                     ed_kwargs=ed_kwargs, beam_dwell=beam_dwell, beam_samples=beam_samples,
                     min_targeting_ratio=min_targeting_ratio,
@@ -334,7 +377,11 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
     survey = microscope.acquire_haadf_mdp(dwell=a["survey_dwell"], shape=a["survey_shape"])
     run_files.offer_preview(survey.image, survey.pixel_size_m)
     shape = np.asarray(survey.image).shape
-    rows_px, cols_px = grid_px(a["scan_shape"], a["region_px"], shape)
+    if a["step_m"] is not None:
+        rows_px, cols_px = grid_px_from_metres(a["scan_shape"], a["step_m"], a["centre_m"],
+                                               shape, float(survey.pixel_size_m))
+    else:
+        rows_px, cols_px = grid_px(a["scan_shape"], a["region_px"], shape)
     points = scan_order(a["scan_shape"], a["order"])
     notes: list[str] = []
 
@@ -384,16 +431,33 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
         cube.save(haadf, targeting_before=before, targeting_after=after,
                   hold_correlation=r_hold if r_hold is not None else float("nan"),
-                  notes=notes)
+                  notes=notes, beam_positioning="MDP lookup table",
+                  routed_from=a["parameters"].get("routed_from") or "none",
+                  # The snapshot's ``parameters`` reach no NXem field for a
+                  # datacube run, so what was asked for is kept here.
+                  run_parameters=a["parameters"])
 
     return LUT4DResult(
         survey=survey, cube_shape=cube.writer.shape, done=done, positions_lut=cube.positions,
+        positions_m=_positions_m(cube),
         virtual_bf=cube.vbf, virtual_df=cube.vdf, targeting_before=before,
         targeting_after=after, hold_correlation=r_hold, lut_moved=cube.lut_moved,
         seconds_per_point=cube.seconds, run_id=run_files.run_id, points_taken=taken,
         resumed=a["resume_from"] is not None,
         directory=getattr(run_files, "directory", None), notes=notes,
     )
+
+
+def _positions_m(cube: _Cube) -> np.ndarray:
+    """Metres per point, as the archived axes: (pixel - half the field) x pixel size."""
+    rows, cols = cube.reference.shape
+    out = np.full(cube.positions.shape, np.nan)
+    r = (cube.rows_px + cube.shift_px[0] - rows / 2.0) * cube.pixel_size_m
+    c = (cube.cols_px + cube.shift_px[1] - cols / 2.0) * cube.pixel_size_m
+    taken = np.isfinite(cube.positions[..., 0])
+    grid = np.stack(np.meshgrid(r, c, indexing="ij"), axis=-1)
+    out[taken] = grid[taken]
+    return out
 
 
 def _judge_hold(r_hold, minimum, lut_moved, notes) -> None:

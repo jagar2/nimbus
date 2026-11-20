@@ -51,6 +51,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.nbd_session",
         "guided first session for the nanobeam work: API questions, one answer each",
     ),
+    "lut-4dstem": (
+        "nimbus.tools.lut_4dstem",
+        "point-by-point 4D-STEM on JEOL, beam placed by the MDP lookup table",
+    ),
     "check-link": (
         "nimbus.tools.check_link",
         "diagnose the link to a microscope, layer by layer",

@@ -72,8 +72,9 @@ def align_and_scan(
     prompt = (
         f"Alignment complete. Before the {shape[0]}x{shape[1]} point scan: raise the "
         "screen and set the camera length. nimbus moves the HAADF itself -- in for "
-        "each survey, out for the patterns -- so the path below the specimen must be "
-        "clear for it to move. Type 'scan' to start, or 'abort': "
+        "the survey, out for the patterns (on JEOL: one survey, out once) -- so the "
+        "path below the specimen must be clear for it to move. Type 'scan' to start, "
+        "or 'abort': "
         if shape else "Alignment complete. Type 'scan' to start the capture, or 'abort': "
     )
     reply = ""

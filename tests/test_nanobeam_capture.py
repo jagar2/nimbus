@@ -100,3 +100,22 @@ def test_without_a_camera_the_operator_aligns_and_nimbus_still_scans(tmp_path):
                             procedure=nanobeam_procedure(target_cm=0x1000), scan=_scan(tmp_path))
     assert result.alignment.completed and result.scan.done.all()
     assert any("Beam Align 1" in p for p in prompts)
+
+
+def test_on_jeol_the_capture_after_the_alignment_runs_on_the_mdp_lut(tmp_path):
+    from nimbus.microscopes.mock import DetectorMockMicroscope
+
+    class _JEOL(DetectorMockMicroscope):
+        VENDOR = "jeol"
+
+    scope = _JEOL()
+    scope.specimen = SpecimenPhantom()
+    scope.select_function_mode("Alignment")
+    scope.set_deflector("BA1", 0x7800 + 0x200, 0x7EE0 - 0x100)
+    result = align_and_scan(scope, ask=_operator(scope, []), camera=_camera(scope),
+                            procedure=nanobeam_procedure(target_cm=0x2000), scan=_scan(tmp_path))
+    names = [name for name, _ in scope.calls]
+    assert result.scan is not None and result.scan.done.all()
+    assert "park_beam" not in names and names.count("acquire_haadf_mdp") == 1
+    assert result.scan.targeting_before["passed"]
+    assert (result.scan.directory / "acquisition.nxs").exists()

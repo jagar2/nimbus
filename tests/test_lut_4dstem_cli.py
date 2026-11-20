@@ -1,0 +1,48 @@
+"""``nimbus lut-4dstem``: the plan first, nothing moves without 'scan'."""
+
+from __future__ import annotations
+
+from nimbus.microscopes.mock import DetectorMockMicroscope
+from nimbus.microscopes.specimen_sim import SpecimenPhantom
+from nimbus.tools import lut_4dstem as cli
+
+ARGS = ["--sample-id", "fkf-au-20261119-01", "--scan-shape", "4x4", "--step-m", "10e-9",
+        "--exposure", "0.05", "--survey-shape", "200x200", "--image-size", "3",
+        "--binning", "2"]
+
+
+def _scope():
+    scope = DetectorMockMicroscope()
+    scope.specimen = SpecimenPhantom()
+    return scope
+
+
+def test_the_command_is_registered():
+    from nimbus.tools.__main__ import COMMANDS
+
+    assert COMMANDS["lut-4dstem"][0] == "nimbus.tools.lut_4dstem"
+
+
+def test_nothing_moves_unless_the_operator_types_scan(capsys):
+    scope = _scope()
+    assert cli.main(ARGS, microscope=scope, ask=lambda prompt: "no") == 1
+    assert scope.calls == []
+    out = capsys.readouterr().out
+    assert "16 patterns" in out and "HAADF OUT once" in out and "scientist present" in out
+
+
+def test_a_confirmed_scan_runs_and_reports_its_checks(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
+    scope = _scope()
+    assert cli.main(ARGS, microscope=scope, ask=lambda prompt: "scan") == 0
+    out = capsys.readouterr().out
+    assert "16/16 patterns" in out
+    assert "targeting before" in out and "(pass)" in out
+    assert "hold correlation" in out and "time per point" in out
+
+
+def test_step_and_region_cannot_both_be_given():
+    import pytest
+
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(ARGS + ["--region", "0,0,100,100"])

@@ -40,6 +40,11 @@ Not done here: the dose per point (the probe current is not readable on the
 F200) and the time per point on the real column (measure it on the first
 run; it is recorded per point).
 
+**On JEOL this hands over to ``lut_4dstem.run_lut_4dstem``** (user decision
+2026-11-19): the beam is placed by the MDP lookup table, never through TEM
+Center, because a parked beam there cannot be moved with the HAADF out. The
+park_beam path below is for the other vendors.
+
 Safety: this fires the bottom camera at every point. Run it with a scientist
 present, as for every diffraction acquisition (SAFETY.md).
 """
@@ -274,6 +279,25 @@ def run_pointwise_4dstem(
     move_haadf: bool = True,
     detector_settle_s: float = HAADF_SETTLE_S,
 ) -> Pointwise4DResult:
+    if getattr(microscope, "VENDOR", None) == "jeol":
+        # On JEOL the beam is placed by the MDP lookup table, always (user
+        # decision 2026-11-19). Through TEM Center a parked beam cannot be
+        # moved once the HAADF is out -- every scan setter is refused (F200,
+        # 2026-11-16) -- so this path cannot run there. Same grid, same
+        # archive layout, the LUT route's own checks; see ``lut_4dstem``.
+        from ..lut_4dstem import run_lut_4dstem
+
+        return run_lut_4dstem(
+            microscope, sample_id=sample_id, scan_shape=scan_shape, step_m=step_m,
+            centre_m=centre_m, ed_exposure=ed_exposure, survey_dwell=survey_dwell,
+            survey_shape=survey_shape, ed_image_size=ed_image_size, ed_binning=ed_binning,
+            order=order, drift_every=drift_every, drift_min_confidence=drift_min_confidence,
+            max_saturated_fraction=max_saturated_fraction, max_bytes=max_bytes,
+            run_id=run_id, data_root=data_root, sink=sink, sample_source=sample_source,
+            elements=elements, note=note, resume_from=resume_from,
+            allow_unregistered_resume=allow_unregistered_resume, move_haadf=move_haadf,
+            detector_settle_s=detector_settle_s, routed_from="run_pointwise_4dstem",
+        )
     for protocol, name in ((STEMImager, "STEMImager"), (BeamParker, "BeamParker"),
                            (Diffractor, "Diffractor")):
         if not isinstance(microscope, protocol):

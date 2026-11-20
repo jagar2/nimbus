@@ -417,7 +417,8 @@ def s13_tiny_scan(s: Session) -> dict:
         survey_dwell=float(s.text("Survey dwell (s)?", "2e-6")),
         survey_shape=(256, 256),
         ed_binning=int(s.text("Camera binning?", "2")),
-        drift_every=8,
+        # No drift re-survey: on JEOL the scan runs on the MDP LUT with one
+        # survey (user decision 2026-11-16); drift is not built there yet.
     )
     seconds = result.seconds_per_point[np.isfinite(result.seconds_per_point)]
     return {"done": int(result.done.sum()), "cube_shape": list(result.cube_shape),

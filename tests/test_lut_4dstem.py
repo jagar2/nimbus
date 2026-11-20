@@ -219,3 +219,80 @@ def test_a_resume_with_a_different_grid_is_refused(tmp_path):
     scope, store = _interrupted(tmp_path)
     with pytest.raises(ResumeError, match="grid differs"):
         _run(scope, tmp_path, resume_from=store, scan_shape=(10, 10))
+
+
+# --- on JEOL, point-by-point 4D-STEM is the LUT route ------------------------------
+
+
+class _JEOLMock(DetectorMockMicroscope):
+    VENDOR = "jeol"
+
+
+def _jeol_scope():
+    scope = _JEOLMock()
+    scope.specimen = SpecimenPhantom()
+    return scope
+
+
+def _pointwise(scope, tmp_path, **kwargs):
+    from nimbus.experiments.pointwise_4dstem import run_pointwise_4dstem
+
+    args = dict(sample_id=SAMPLE, scan_shape=(8, 8), step_m=10e-9, ed_exposure=0.05,
+                survey_dwell=1e-6, survey_shape=(200, 200), ed_image_size=3, ed_binning=2,
+                data_root=tmp_path, detector_settle_s=0.0)
+    args.update(kwargs)
+    return run_pointwise_4dstem(scope, **args)
+
+
+def test_on_jeol_the_pointwise_scan_runs_on_the_lut_and_never_parks(tmp_path):
+    scope = _jeol_scope()
+    result = _pointwise(scope, tmp_path)
+    names = _names(scope)
+    assert "park_beam" not in names and "acquire_haadf" not in names
+    assert names.count("acquire_haadf_mdp") == 1 and names.count("acquire_ed_at") == 64
+    assert result.done.all() and result.targeting_before["passed"]
+    assert result.drift_log == []
+
+
+def test_the_routed_scan_visits_the_same_metre_grid(tmp_path):
+    from nimbus.experiments.pointwise_4dstem import scan_grid_m
+
+    result = _pointwise(_jeol_scope(), tmp_path, centre_m=(5e-9, -10e-9))
+    xs, ys = scan_grid_m((8, 8), 10e-9, (5e-9, -10e-9))
+    assert result.positions_m[..., 0] == pytest.approx(np.repeat(xs[:, None], 8, axis=1))
+    assert result.positions_m[..., 1] == pytest.approx(np.repeat(ys[None, :], 8, axis=0))
+
+
+def test_the_archive_says_it_was_routed(tmp_path):
+    import json
+
+    import zarr
+
+    _pointwise(_jeol_scope(), tmp_path)
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    acq = zarr.open_group(str(store), mode="r")[
+        "entry/measurement/event_00000/diffraction_4d/acquisition"]
+
+    def field(name):
+        return acq[name][...] if name in acq else acq.attrs.get(f"_field_{name}")
+
+    assert str(field("beam_positioning")) == "MDP lookup table"
+    assert str(field("routed_from")) == "run_pointwise_4dstem"
+    parameters = json.loads(str(field("run_parameters")))
+    assert parameters["step_m"] == pytest.approx(10e-9)
+
+
+def test_on_jeol_a_drift_request_is_refused_not_dropped(tmp_path):
+    with pytest.raises(NotImplementedError, match="drift"):
+        _pointwise(_jeol_scope(), tmp_path, drift_every=8)
+
+
+def test_a_grid_outside_the_survey_is_refused_on_the_lut_route(tmp_path):
+    with pytest.raises(ValueError, match="leaves the survey field"):
+        _pointwise(_jeol_scope(), tmp_path, step_m=40e-9)
+
+
+def test_other_vendors_keep_park_beam(tmp_path):
+    scope = _scope()                     # no VENDOR: the plain mock
+    _pointwise(scope, tmp_path)
+    assert "park_beam" in _names(scope) and "acquire_ed_at" not in _names(scope)
