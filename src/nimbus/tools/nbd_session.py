@@ -433,7 +433,10 @@ def s13_tiny_scan(s: Session) -> dict:
 
 
 def _options(s: Session) -> dict:
-    return getattr(s, "options", {}) or {}
+    """The session's options, as a dict a step may also write to (r01 does)."""
+    if getattr(s, "options", None) is None:
+        s.options = {}
+    return s.options
 
 
 def n00_server(s: Session) -> dict:
@@ -609,6 +612,29 @@ def n06_record_baseline(s: Session) -> dict:
             "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()}}
 
 
+def r01_baseline_before(s: Session) -> dict:
+    """Record normal STEM before anything is aligned; n05 returns to it.
+
+    The best baseline there is: the column as the facility left it, both modes,
+    nothing under FLC. Saved as ``normal_stem_baseline_start.json`` and used by
+    n05 unless ``--baseline`` names another.
+    """
+    from ..workflows.normal_stem import capture_baseline, save_baseline
+
+    if not s.yes("Is the column in normal STEM now (nothing aligned, normal aperture)?"):
+        return {"status": "skipped: not in normal STEM"}
+    baseline = capture_baseline(s.microscope, source=f"nbd-session {s.out} (before aligning)")
+    path = save_baseline(baseline, s.out / "normal_stem_baseline_start.json")
+    options = _options(s)
+    if not options.get("baseline"):
+        options["baseline"] = str(path)
+    return {"file": path.name, "warnings": baseline.get("warnings", []),
+            "used_by_n05": options["baseline"] == str(path),
+            "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()},
+            "modes": {m: {k: [hex(v) for v in xy] for k, xy in d.items()}
+                      for m, d in baseline["modes"].items()}}
+
+
 def n07_lut_hold(s: Session) -> dict:
     """The 4D-STEM route on the column: survey, targeting, a held pattern at two points.
 
@@ -688,7 +714,17 @@ NEXT_STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
     ("n06_record_baseline", "Record a normal-STEM baseline (both modes)", n06_record_baseline),
 ]
 
-PLANS = {"first": None, "next": NEXT_STEPS}
+#: The booking after the alignment was lost (2026-11-20, a PC restart): record
+#: normal STEM, align again (the recorded alignment of 2026-11-16), then the
+#: next-booking steps without n01's comparison against a kept alignment.
+REALIGN_STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
+    NEXT_STEPS[0],
+    ("r01_baseline_before", "Record normal STEM before aligning (both modes)", r01_baseline_before),
+    ("s12_manual_alignment", "The recorded manual alignment", s12_manual_alignment),
+    *[step for step in NEXT_STEPS if step[0] not in ("n00_server", "n01_kept_alignment")],
+]
+
+PLANS = {"first": None, "next": NEXT_STEPS, "realign": REALIGN_STEPS}
 
 
 STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
@@ -769,20 +805,41 @@ def summarise(entry: dict, width: int = 200) -> str:
     return line if len(line) <= width else line[: width - 3] + "..."
 
 
+def default_out() -> Path:
+    """This login session's ``nbd-session`` folder, or a timestamped one here.
+
+    Inside the session folder when a data root is configured, so a booking's
+    guided-session files sit with its runs instead of loose in the operator's
+    folder (user decision 2026-11-20).
+    """
+    from ..runs.storage import session_output_directory
+
+    try:
+        return session_output_directory("nbd-session", create=False)
+    except RuntimeError:          # no data root configured
+        return Path(f"nbd_session_{datetime.now():%Y%m%d_%H%M%S}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nimbus nbd-session", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=7002)
-    parser.add_argument("--out", default=f"nbd_session_{datetime.now():%Y%m%d_%H%M%S}")
+    parser.add_argument("--out", default=None,
+                        help="where the answers and frames go; default: this login "
+                             "session's folder, <data root>/<operator>/<session>/nbd-session/")
     parser.add_argument("--plan", choices=sorted(PLANS), default="first",
-                        help="first: the 2026-11-16 API session; next: the booking after it")
+                        help="first: the 2026-11-16 API session; next: the booking after it, "
+                             "alignment kept; realign: the alignment was lost, align again")
     parser.add_argument("--kept-alignment", default=None,
                         help="alignment_decisions.jsonl of the alignment left on the column")
     parser.add_argument("--baseline", default=None,
                         help="normal-STEM baseline: a normal_stem_baseline.json, or an "
                              "earlier session.json (its s01 snapshot, one mode)")
     args = parser.parse_args(argv)
+    if args.out is None:
+        args.out = str(default_out())
+    print(f"session files: {args.out}")
 
     from ..microscopes.jeol import F200Microscope
 

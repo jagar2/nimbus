@@ -197,3 +197,21 @@ def test_every_done_step_prints_a_summary(tmp_path, capsys):
     run_session(_scope(), ask=ask, out=tmp_path, steps=STEPS[:2])
     out = capsys.readouterr().out
     assert "[s01_snapshot] done:" in out
+
+
+def test_the_realign_plan_records_normal_stem_aligns_and_returns_to_it(tmp_path):
+    from nimbus.tools.nbd_session import REALIGN_STEPS
+
+    scope = _scope()                       # normal STEM, as after a restart
+    out = tmp_path / "realign"
+    ask, asked = _operator({"Keep the centred position": "n", "Probe exposure": "0.02",
+                            "Target CM": "2000"})
+    run_session(scope, ask=ask, out=out, steps=REALIGN_STEPS, options={})
+    results = json.loads((out / "session.json").read_text())
+
+    assert [k for k in results] == [s[0] for s in REALIGN_STEPS]
+    assert "n01_kept_alignment" not in results
+    before = results["r01_baseline_before"]
+    assert before["used_by_n05"] is True and set(before["modes"]) == {"Alignment", "MAG"}
+    assert (out / "normal_stem_baseline_start.json").exists()
+    assert results["n05_return_to_normal"]["baseline_source"].endswith("(before aligning)")

@@ -10,15 +10,19 @@ installation, and a wrong-but-plausible default is worse than a refusal —
 data written somewhere nobody looks is the storage equivalent of connecting to
 the wrong instrument, in that it looks like success until someone goes looking.
 
-**The layout is sample first**::
+**The layout is session, then sample**::
 
-    <root>/[<operator>/]<sample_id>/<run_id>/
+    <root>/[<operator>/][<session>/]<sample_id>/<run_id>/
                        ├── store.zarr/        working store, resumable
                        ├── acquisition.nxs    the archive
                        └── run.json           enumerable without opening HDF5
 
-Chosen because a catalog record links an acquisition to a *sample*, so a later
-deposition sweep walks samples and then runs. Chronology is not lost: run
+``<session>`` is ``session-YYYYMMDDTHHMM``, from the ``nimbus login`` start
+time (user decision 2026-11-20): one folder per booking, holding its runs and
+the guided-session files (``session_output_directory``), instead of runs and
+session files mixed in the operator's folder. Without a login session there
+is no session level. Within a session the layout is sample first, because a
+catalog record links an acquisition to a *sample*. Chronology is not lost: run
 identifiers are timestamped and lexically sortable
 (``runs/sink.py::new_run_id``), so sorting a sample's runs by name sorts them
 by time.
@@ -74,6 +78,31 @@ def resolve_data_root(root: str | Path | None = None) -> Path:
     return Path(value).expanduser()
 
 
+def session_base(root: str | Path | None = None) -> Path:
+    """``<root>/[<operator>/][<session>/]``: where this session's files go."""
+    from ..metadata.operator import session_directory
+
+    base = resolve_data_root(root)
+    user = operator_directory()
+    if user:
+        base = base / user
+        session = session_directory()
+        if session:
+            base = base / session
+    return base
+
+
+def session_output_directory(name: str, root: str | Path | None = None,
+                             *, create: bool = True) -> Path:
+    """A named folder for a tool's own files in this session (e.g. ``nbd-session``)."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError(f"{name!r} is not usable as a directory name")
+    directory = session_base(root) / name
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
 def run_directory(
     sample_id: str,
     run_id: str,
@@ -111,11 +140,7 @@ def run_directory(
     # Mixed layouts are expected and fine: runs from before this stay where
     # they are, nothing enumerates the root, and both `nimbus deposit` and
     # resume take explicit paths.
-    base = resolve_data_root(root)
-    user = operator_directory()
-    if user:
-        base = base / user
-    directory = base / sample_id / run_id
+    directory = session_base(root) / sample_id / run_id
     if create:
         directory.mkdir(parents=True, exist_ok=True)
     return directory
