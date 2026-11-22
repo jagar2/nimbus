@@ -35,6 +35,7 @@ present (SAFETY.md).
 from __future__ import annotations
 
 import contextlib
+import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -606,8 +607,29 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
                  **_empty(n_rows, n_cols))
     cube.store(r0, c0, frame0, pos0, held.beam, time.monotonic() - t0,
                cube.bf_mask(frame0.shape))
+    # Written now, not at save(): an interrupted scan must still say what camera
+    # length its patterns were taken at, or it cannot be calibrated later
+    # (2026-11-20: the first Au scan archived none of this).
+    writer.add_metadata(pattern_geometry=json.dumps(pattern_geometry(held.frame)))
     run.step_done()
     return cube
+
+
+def pattern_geometry(frame: Any) -> dict[str, Any]:
+    """What a later reciprocal calibration needs to know about the patterns."""
+    binning = getattr(frame, "binning", None)
+    return {
+        "camera_name": getattr(frame, "camera_name", None),
+        "camera_length_m": getattr(frame, "camera_length_m", None),
+        "camera_length_note": "nominal, as the instrument reports it",
+        "sensor_pitch_m": getattr(frame, "sensor_pitch_m", None),
+        "binning": list(binning) if binning else None,
+        "high_tension_v": getattr(frame, "high_tension_v", None),
+        "exposure_s": getattr(frame, "exposure_s", None),
+        "pixel_to_inv_nm": getattr(frame, "pixel_to_inv_nm", None),
+        "calibration_source": getattr(frame, "calibration_source", None),
+        "frame_shape": list(np.asarray(frame.image).shape),
+    }
 
 
 def _reopen(sink, rows_px, cols_px, points, survey, min_confidence, allow_unregistered

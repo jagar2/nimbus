@@ -4,13 +4,14 @@
         --scale 0.000614 --unit 1/A
     nimbus ed-calibration list
     nimbus ed-calibration list --camera TVCAM_B
+    nimbus ed-calibration fit <run dir> [--record]   # measure it from an Au pattern
 
 **The instrument cannot answer this and nimbus will not guess it.** FEMTUS
 draws a scalebar on a diffraction pattern but does not persist the number:
 measured 2026-09-02, its worksheet reports ``{Scale: 216663, Unit: Nanometer}``
 in both MAG and DIFF — the sensor's pixels-per-metre, real space, identical in
 either mode. So the reciprocal scale is measured by the operator against a
-standard and typed in here.
+standard and typed in here -- or fitted from an Au pattern with ``fit``.
 
 **Measure it per camera length.** Camera lengths are discrete lens settings and
 do not scale linearly, so one entry does not cover another. A length with no
@@ -215,7 +216,16 @@ def main(argv: list[str] | None = None) -> int:
     adding.add_argument("--note", default=None,
                         help="what it was measured against, e.g. 'Au(111) ring'")
 
+    fitting = sub.add_parser("fit", help="measure the scale from an Au pattern or 4D scan")
+    from .ed_calibration_fit import add_arguments
+
+    add_arguments(fitting)
+
     args = parser.parse_args(argv)
+    if args.action == "fit":
+        from .ed_calibration_fit import run
+
+        return run(args)
     if args.action == "list":
         return _cmd_list(args.camera)
     return _cmd_add(args)

@@ -28,11 +28,6 @@ import numpy as np
 CUBE = "entry/measurement/event_00000/diffraction_4d"
 
 
-def _text(dataset) -> str:
-    value = dataset[()]
-    return value.decode() if isinstance(value, bytes) else str(value)
-
-
 def _archive(path: str | Path) -> Path:
     path = Path(path)
     if path.is_dir():
@@ -56,28 +51,37 @@ def average_pattern(path: str | Path) -> dict[str, Any]:
         done = (np.asarray(acq["points_done"][()], dtype=bool) if "points_done" in acq
                 else np.ones((rows, cols), bool))
         total = np.zeros(cube.shape[2:], dtype=np.float64)
+        peak = np.zeros(cube.shape[2:], dtype=np.float64)
         n = 0
         for r in range(rows):
             for c in range(cols):
                 if done[r, c]:
-                    total += cube[r, c]
+                    frame = cube[r, c]
+                    total += frame
+                    np.maximum(peak, frame, out=peak)
                     n += 1
 
         def get(name):
             return acq[name][()] if name in acq else None
 
         out = {
-            "path": path, "mean": total / max(n, 1), "n": n, "scan_shape": (rows, cols),
+            "path": path, "mean": total / max(n, 1), "max": peak, "n": n,
+            "scan_shape": (rows, cols),
             "frame_shape": tuple(cube.shape[2:]), "dtype": str(cube.dtype), "done": done,
             "survey": get("reference_survey"), "rows_px": get("grid_rows_px"),
             "cols_px": get("grid_cols_px"), "vbf": get("virtual_bright_field"),
             "vdf": get("virtual_dark_field"), "hold": None, "params": None,
+            "geometry": None,
         }
         if "hold_correlation" in acq:
             out["hold"] = float(acq["hold_correlation"][()])
-        if "run_parameters" in acq:
+        for key in ("run_parameters", "pattern_geometry"):
+            raw = acq[key][()] if key in acq else acq.attrs.get(f"_field_{key}")
+            if raw is None:
+                continue
             try:
-                out["params"] = json.loads(_text(acq["run_parameters"]))
+                out["params" if key == "run_parameters" else "geometry"] = json.loads(
+                    raw.decode() if isinstance(raw, bytes) else str(raw))
             except ValueError:
                 pass
     return out
