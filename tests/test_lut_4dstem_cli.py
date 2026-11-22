@@ -73,3 +73,13 @@ def test_no_mdp_hold_reaches_the_scan(tmp_path, monkeypatch):
     scope = _scope()
     cli.main(ARGS + ["--no-mdp-hold"], microscope=scope, ask=lambda prompt: "scan")
     assert "mdp_hold_begin" not in [name for name, _ in scope.calls]
+
+
+def test_a_bad_sample_id_is_refused_before_the_plan(capsys):
+    scope = _scope()
+    bad = ["--sample-id" if a == "--sample-id" else a for a in ARGS]
+    bad[bad.index("--sample-id") + 1] = "fkf-au-20112026-01"     # DDMMYYYY
+    assert cli.main(bad, microscope=scope, ask=lambda prompt: "scan") == 2
+    out = capsys.readouterr().out
+    assert "invalid preparation date" in out and "LUT 4D-STEM for" not in out
+    assert scope.calls == []

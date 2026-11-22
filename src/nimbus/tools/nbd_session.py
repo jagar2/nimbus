@@ -703,7 +703,7 @@ def n07_lut_hold(s: Session) -> dict:
                  "point, retract the HAADF, one TVCAM_B pattern at each?"):
         return {"status": "skipped by operator"}
     from ..experiments.lut_4dstem import grid_px, pick_targets, targeting_check
-    from ..processing.probe_metrics import measure_disc
+    from ..processing.probe_metrics import infer_full_scale, measure_disc
 
     s.ready("STEM MAG, a field with contrast (particle and support), screen UP, "
             "beam current safe for TVCAM_B.")
@@ -725,8 +725,10 @@ def n07_lut_hold(s: Session) -> dict:
         for label in ("bright", "dark"):
             held = m.acquire_ed_at(tuple(targets[label]["lut"]), exposure)
             image = np.asarray(held.frame.image)
-            full = np.iinfo(image.dtype).max if image.dtype.kind in "ui" else None
+            # The camera's real read-out depth, not the dtype's (2026-11-20).
+            full = infer_full_scale(image)
             saturated = float(np.mean(image >= full)) if full else 0.0
+            readback = held.frame.exposure_s
             if mask is None:
                 disc = measure_disc(image)
                 yy, xx = np.mgrid[0:image.shape[0], 0:image.shape[1]]
@@ -734,7 +736,11 @@ def n07_lut_hold(s: Session) -> dict:
             beam = held.beam
             out["patterns"][label] = {
                 "frame": s.save_frame(f"lut_pattern_{label}", image),
-                "exposure_readback_s": held.frame.exposure_s,
+                "exposure_readback_s": readback,
+                # 2026-11-20: 0.1 s asked, 0.0517 s taken, and nothing said so.
+                "exposure_reached": readback is None
+                or abs(float(readback) - exposure) <= 0.05 * exposure,
+                "full_scale": full,
                 "saturated_fraction": saturated,
                 "virtual_df": float(image[~mask].sum()), "virtual_bf": float(image[mask].sum()),
                 "beam": beam,
@@ -752,6 +758,7 @@ def n07_lut_hold(s: Session) -> dict:
         out["df_ratio_bright_over_dark"] = (pats["bright"]["virtual_df"]
                                             / max(pats["dark"]["virtual_df"], 1.0))
     out["held"] = bool(check["passed"]) and not any(p["lut_moved"] for p in pats.values())
+    out["exposures_reached"] = all(p["exposure_reached"] for p in pats.values())
     return out
 
 

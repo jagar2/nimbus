@@ -106,6 +106,9 @@ nxem = ["pynxtools==0.15.0"]
 # Retained as an alias so `pip install nimbus[zarr]` keeps working; both are
 # core now.
 zarr = ["zarr>=3", "h5py>=3"]
+# `nimbus plot-4d`: the only matplotlib user, imported when it plots, so the
+# acquisition path never depends on a plotting library.
+plot = ["matplotlib>=3.7"]
 
 # The built companion web app is vendored into the wheel: the scope PC has no
 # Node toolchain, so `pip install nimbus[companion]` has to be the whole

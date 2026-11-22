@@ -107,6 +107,17 @@ def _print_progress(done: int, total: int, seconds_per_point: float | None) -> N
 def main(argv: list[str] | None = None, *, microscope: Any = None,
          ask: Callable[[str], str] = input) -> int:
     args = build_parser().parse_args(argv)
+    # Before the plan, not after "scan" (2026-11-20: a DDMMYYYY date was only
+    # noticed by eye). The same check the archive applies.
+    from ..metadata.conventions import validate_sample_id
+
+    try:
+        validate_sample_id(args.sample_id)
+    except ValueError as exc:
+        print(f"refused: {exc}\nSample ids are <institute>-<material>-<YYYYMMDD>-<nn>, the "
+              "date being the PREPARATION date; a new material needs "
+              "`nimbus materials add <name> --elements <symbols>`.")
+        return 2
     print(plan_text(args))
     if str(ask("Type 'scan' to start, anything else to stop: ")).strip().lower() != "scan":
         print("nothing moved")

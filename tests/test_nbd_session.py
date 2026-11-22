@@ -327,3 +327,22 @@ def test_n05_without_a_baseline_stops_the_session_before_n06(tmp_path):
     assert results["n05_return_to_normal"]["status"] == "stopped"
     assert "NOT being returned" in results["n05_return_to_normal"]["why"]
     assert "n06_record_baseline" not in results
+
+
+def test_n07_flags_an_exposure_it_did_not_get(tmp_path):
+    from nimbus.tools.nbd_session import Session, n07_lut_hold
+
+    scope = _scope()
+    original = scope.acquire_ed_at
+
+    def capped(position, exposure, **kwargs):
+        held = original(position, min(exposure, 0.0517), **kwargs)
+        held.frame.exposure_s = 0.0517
+        return held
+
+    scope.acquire_ed_at = capped
+    ask, _ = _operator({"TVCAM_B exposure": "0.1"})
+    out = n07_lut_hold(Session(scope, ask, tmp_path))
+    assert out["exposures_reached"] is False
+    assert all(p["exposure_reached"] is False for p in out["patterns"].values())
+    assert all(p["full_scale"] is not None for p in out["patterns"].values())

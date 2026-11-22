@@ -55,6 +55,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.lut_4dstem",
         "point-by-point 4D-STEM on JEOL, beam placed by the MDP lookup table",
     ),
+    "plot-4d": (
+        "nimbus.tools.plot_4d",
+        "average diffraction pattern, survey and virtual images of a 4D-STEM run",
+    ),
     "check-link": (
         "nimbus.tools.check_link",
         "diagnose the link to a microscope, layer by layer",
