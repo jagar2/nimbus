@@ -354,3 +354,67 @@ def test_the_written_preview_is_not_the_bare_survey(tmp_path):
 
     result = _run(_scope(), tmp_path, scan_shape=(4, 4), region_px=(40, 40, 80, 80))
     assert (result.directory / "preview.png").exists()
+
+
+# --- one MDP session across the patterns (2026-11-22) --------------------------------
+
+
+def test_the_mdp_is_held_once_across_every_pattern(tmp_path):
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4))
+    names = _names(scope)
+    assert names.count("mdp_hold_begin") == 1 and names.count("mdp_hold_end") == 1
+    held = [kw["held"] for name, kw in scope.calls if name == "acquire_ed_at"]
+    assert len(held) == 16 and all(held)
+
+
+def test_the_hold_is_released_before_the_haadf_goes_back_and_the_after_check(tmp_path):
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4))
+    names = _names(scope)
+    end = names.index("mdp_hold_end")
+    assert end < len(names) - 1 - names[::-1].index("insert_detector")
+    assert end < len(names) - 1 - names[::-1].index("acquire_signal_at")
+
+
+def test_a_stopped_scan_still_releases_the_hold(tmp_path):
+    scope = _scope()
+    original = scope.acquire_ed_at
+    count = {"n": 0}
+
+    def flaky(position, exposure, **kwargs):
+        count["n"] += 1
+        if count["n"] == 5:
+            scope.specimen.flux_per_s = 4e9
+        return original(position, exposure, **kwargs)
+
+    scope.acquire_ed_at = flaky
+    with pytest.raises(CameraProtectionStop):
+        _run(scope, tmp_path, scan_shape=(4, 4))
+    assert scope.mdp_held is False and _names(scope).count("mdp_hold_end") == 1
+
+
+def test_an_old_server_without_the_hold_still_scans_one_session_per_point(tmp_path):
+    scope = _scope()
+    scope.supports_mdp_hold = False
+    with pytest.warns(RuntimeWarning, match="no MDP hold"):
+        result = _run(scope, tmp_path, scan_shape=(4, 4))
+    assert result.done.all()
+    assert not any(kw["held"] for name, kw in scope.calls if name == "acquire_ed_at")
+
+
+def test_the_archive_says_how_the_mdp_was_used(tmp_path):
+    import zarr
+
+    _run(_scope(), tmp_path, scan_shape=(4, 4))
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    acq = zarr.open_group(str(store), mode="r")[
+        "entry/measurement/event_00000/diffraction_4d/acquisition"]
+    value = acq["mdp_session"][...] if "mdp_session" in acq else acq.attrs.get("_field_mdp_session")
+    assert str(value) == "held across points"
+
+
+def test_hold_mdp_false_keeps_one_session_per_point(tmp_path):
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4), hold_mdp=False)
+    assert "mdp_hold_begin" not in _names(scope)

@@ -26,6 +26,7 @@ while looking entirely reasonable.
 from __future__ import annotations
 
 import math
+import contextlib
 import warnings
 from typing import Any
 
@@ -1114,6 +1115,43 @@ class JEOLMicroscopeBase:
         if not data:
             raise RuntimeError("the held-beam pattern returned no data -- check the server console.")
         return HeldBeamPattern(frame=self._diffraction_frame(data), beam=dict(data.get("beam") or {}))
+
+    def mdp_hold_begin(self, lease_s: float | None = None) -> dict:
+        """Open one MDP session on the server for the points that follow."""
+        self.require_capability("external_scan_controller", "holding the MDP for a scan")
+        return self._call("mdp_hold_begin", lease_s=None if lease_s is None else float(lease_s)) or {}
+
+    def mdp_hold_end(self) -> dict:
+        """Release the server's held MDP session (a no-op if none is open)."""
+        return self._call("mdp_hold_end") or {}
+
+    @contextlib.contextmanager
+    def held_mdp(self, lease_s: float | None = None):
+        """Hold the MDP across a block of ``acquire_ed_at`` calls; always released.
+
+        Yields True when held, False when the server predates the hold -- the
+        points then run one MDP session each, as before, with a warning.
+        The server releases the hold itself if this process dies (lease).
+        """
+        from ..server_build import StaleServerError
+
+        try:
+            self.mdp_hold_begin(lease_s)
+        except StaleServerError:
+            warnings.warn("this server has no MDP hold (re-stage it): every point opens and "
+                          "releases its own MDP session, ~2.4 s each", RuntimeWarning,
+                          stacklevel=3)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                self.mdp_hold_end()
+            except Exception as exc:  # noqa: BLE001 - the server's lease is the backstop
+                warnings.warn(f"could not release the MDP hold ({type(exc).__name__}: {exc}); "
+                              "the server releases it when its lease expires", RuntimeWarning,
+                              stacklevel=3)
 
     def _diffraction_frame(self, data: dict) -> DiffractionFrame:
         """A server diffraction reply -> ``DiffractionFrame`` (shared by both routes)."""

@@ -155,3 +155,108 @@ def test_the_route_is_dispatched():
                               "exposure_s": 0.05, "samples": 3})
     assert reply["reply_message"] == "ok"
     assert scope.got[0] == (0.1, 0.2, 0.05) and scope.got[1]["samples"] == 3
+
+
+# --- one MDP session across the points of a scan (2026-11-22) ------------------------
+
+
+def test_a_held_session_is_opened_once_for_many_points():
+    control = _control()
+    control.mdp_hold_begin(lease_s=30)
+    for x in (0.1, 0.2, 0.3):
+        reply = control.acquire_ed_at(x, 0.0, 0.05, samples=2)
+        assert reply["beam"]["held_session"] is True
+    assert control.log.count("mdp_on") == 1 and "mdp_off" not in control.log
+    assert control.log.count("camera") == 3 and control.log.count("livestop") == 3
+    assert control.mdp_hold_end()["points"] == 3
+    assert control.log[-1] == "mdp_off"
+
+
+def test_each_point_still_loads_its_own_lut_and_stops_its_scan():
+    control = _control()
+    control.mdp_hold_begin()
+    control.acquire_ed_at(0.25, -0.5, 0.05, samples=4)
+    assert control.ext.table == [[0.25, -0.5]] * 4
+    log = control.log
+    assert log.index("selectdata") < log.index("camera") < log.index("livestop")
+
+
+def test_a_reply_says_how_long_each_phase_took():
+    control = _control()
+    one_off = control.acquire_ed_at(0.0, 0.0, 0.05)["beam"]
+    assert one_off["held_session"] is False
+    assert {"session_open_s", "lut_s", "scan_s", "camera_s", "livestop_s",
+            "session_close_s"} <= set(one_off["timings_s"])
+    control.mdp_hold_begin()
+    held = control.acquire_ed_at(0.0, 0.0, 0.05)["beam"]
+    assert "session_open_s" not in held["timings_s"] and "camera_s" in held["timings_s"]
+
+
+def test_an_expired_lease_releases_the_mdp():
+    import time
+
+    control = _control()
+    control.mdp_hold_begin(lease_s=5)
+    assert control.expire_mdp_hold(now=time.monotonic()) is None        # still leased
+    assert control.expire_mdp_hold(now=time.monotonic() + 6)["reason"] == "lease expired"
+    assert control.log[-1] == "mdp_off" and control._mdp_hold is None
+
+
+def test_every_point_renews_the_lease():
+    import time
+
+    control = _control()
+    control.mdp_hold_begin(lease_s=5)
+    first = control._mdp_hold["deadline"]
+    time.sleep(0.01)
+    control.acquire_ed_at(0.0, 0.0, 0.05)
+    assert control._mdp_hold["deadline"] > first
+
+
+def test_a_failed_exposure_inside_a_hold_stops_the_scan_but_keeps_the_hold():
+    control = _control(camera_fails=True)
+    control.mdp_hold_begin()
+    with pytest.raises(RuntimeError, match="camera timed out"):
+        control.acquire_ed_at(0.0, 0.0, 0.05)
+    assert control.log[-1] == "livestop" and control._mdp_hold is not None
+    control.mdp_hold_end()
+    assert control.log[-1] == "mdp_off"
+
+
+def test_any_other_instruction_ends_the_hold_before_it_runs():
+    control = _control()
+    control.mdp_hold_begin()
+    control.acquire_haadf = lambda *a, **k: control.log.append("tem_raster") or None
+    _dispatch(control, {"type": "acquire_haadf", "dwell_us": 1.0, "shape": (8, 8)})
+    assert control.log.index("mdp_off") < control.log.index("tem_raster")
+    assert control._mdp_hold is None
+
+
+def test_reads_and_the_held_pattern_keep_the_hold():
+    control = _control()
+    control.mdp_hold_begin()
+    _dispatch(control, {"type": "ping"})
+    _dispatch(control, {"type": "acquire_ed_at", "x": 0.1, "y": 0.1, "exposure_s": 0.05})
+    assert control._mdp_hold is not None and "mdp_off" not in control.log
+
+
+def test_the_hold_routes_are_dispatched():
+    control = _control()
+    reply = _dispatch(control, {"type": "mdp_hold_begin", "lease_s": 12})
+    assert reply["reply_data"]["lease_s"] == 12
+    assert _dispatch(control, {"type": "mdp_hold_end"})["reply_data"]["released"] is True
+    assert _dispatch(control, {"type": "mdp_hold_end"})["reply_data"] == {"held": False}
+
+
+def test_a_hold_that_cannot_open_leaves_nothing_held():
+    control = _control()
+
+    @contextlib.contextmanager
+    def broken(channel=1, detector_name=None):
+        raise RuntimeError("no detector on the MDP channel")
+        yield
+
+    control._mdp_session = broken
+    with pytest.raises(RuntimeError, match="no detector"):
+        control.mdp_hold_begin()
+    assert getattr(control, "_mdp_hold", None) is None

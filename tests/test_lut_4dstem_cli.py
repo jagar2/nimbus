@@ -59,3 +59,17 @@ def test_a_scan_shows_its_progress(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
     cli.main(ARGS, microscope=_scope(), ask=lambda prompt: "scan")
     assert "16/16 [" in capsys.readouterr().out
+
+
+def test_the_plan_says_how_the_mdp_will_be_used(capsys):
+    cli.main(ARGS, microscope=_scope(), ask=lambda prompt: "no")
+    assert "held across the scan" in capsys.readouterr().out
+    cli.main(ARGS + ["--no-mdp-hold"], microscope=_scope(), ask=lambda prompt: "no")
+    assert "one session per point" in capsys.readouterr().out
+
+
+def test_no_mdp_hold_reaches_the_scan(tmp_path, monkeypatch):
+    monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
+    scope = _scope()
+    cli.main(ARGS + ["--no-mdp-hold"], microscope=scope, ask=lambda prompt: "scan")
+    assert "mdp_hold_begin" not in [name for name, _ in scope.calls]

@@ -57,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-failed-targeting", action="store_true")
     parser.add_argument("--max-saturated-fraction", type=float, default=1e-4)
     parser.add_argument("--resume-from", default=None, help="the store of an interrupted scan")
+    parser.add_argument("--no-mdp-hold", action="store_true",
+                        help="open and release the MDP at every point (the 2026-11-20 way, "
+                             "~3 s per point) instead of holding one session for the scan")
     parser.add_argument("--note", default=None)
     return parser
 
@@ -73,6 +76,8 @@ def plan_text(args: argparse.Namespace) -> str:
         + ("continue (override)" if args.allow_failed_targeting else "STOP before any pattern"),
         f"  patterns    : TVCAM_B {args.exposure:g} s each, HAADF OUT once; stop above "
         f"{args.max_saturated_fraction:.2%} saturated",
+        "  MDP         : " + ("one session per point" if getattr(args, "no_mdp_hold", False)
+                               else "one session held across the scan (released on every path)"),
         "  drift       : not measured on this route",
         "  before 'scan': camera length set, screen UP, a scientist present",
     ])
@@ -124,6 +129,7 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
             allow_failed_targeting=args.allow_failed_targeting,
             max_saturated_fraction=args.max_saturated_fraction,
             resume_from=args.resume_from, note=args.note, progress=_print_progress,
+            hold_mdp=not args.no_mdp_hold,
         )
     finally:
         if own:

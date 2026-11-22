@@ -328,6 +328,8 @@ class JEOLControl:
         self._tem3 = tem3
         self._detector_mod = det
         self._detectorext_mod = None if offline else detectorext
+        #: An open MDP hold (``mdp_hold_begin``), or None.
+        self._mdp_hold = None
 
         self._stage = tem3.Stage3()
         self._eos = tem3.EOS3()
@@ -3319,41 +3321,32 @@ class JEOLControl:
         """
         import time as _time
 
-        from ..lutscan import lut_scan_settings
-
         table = point_lut(float(x), float(y), int(samples))
         ext = self._detectorext()
         cam, cam_name = self._ed_camera(camera_name)
-        print("[INFO] camera %r, beam at LUT (%.4f, %.4f)" % (cam_name, x, y))
-
-        with self._beam_unblanked(), self._mdp_session() as det:
+        timings = {}
+        hold = getattr(self, "_mdp_hold", None)
+        if hold is not None:
+            # Inside an open hold: no enable/assign/release, only the point.
+            hold["deadline"] = _time.monotonic() + hold["lease_s"]
             self._reassert_unblanked("before the held-beam pattern")
-            self._require_ok(
-                det.set_exposuretime_value(float(dwell_us)),
-                "set_exposuretime_value(%r)" % (dwell_us,),
-            )
-            self._require_ok(
-                ext.set_LUTscansetting(lut_scan_settings(table)),
-                "set_LUTscansetting(%d points)" % (len(table),),
-            )
-            self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
-            det.livestart()
-            try:
-                self._wait_for_mdp_scan(det, len(table), dwell_us)
-                raw = det.get_selectdata(0, len(table) - 1)
-                before = self._lut_position(ext)
-                t0 = _time.monotonic()
-                image, settings, actual_us, output = self._read_camera_frame(
-                    cam, cam_name, exposure_s, image_size=image_size,
-                    binning=binning)
-                exposed_s = _time.monotonic() - t0
-                after = self._lut_position(ext)
-            finally:
-                try:
-                    det.livestop()
-                except Exception as exc:
-                    print("[WARN] livestop after the held-beam pattern failed: "
-                          "%s: %s" % (type(exc).__name__, exc))
+            point = self._lut_point(hold["det"], ext, cam, cam_name, table, exposure_s,
+                                    image_size, binning, dwell_us, timings)
+            hold["points"] += 1
+            hold["deadline"] = _time.monotonic() + hold["lease_s"]
+        else:
+            t_open = _time.monotonic()
+            with self._beam_unblanked(), self._mdp_session() as det:
+                timings["session_open_s"] = _time.monotonic() - t_open
+                self._reassert_unblanked("before the held-beam pattern")
+                point = self._lut_point(det, ext, cam, cam_name, table, exposure_s,
+                                        image_size, binning, dwell_us, timings)
+                t_close = _time.monotonic()
+            timings["session_close_s"] = _time.monotonic() - t_close
+        raw, det, before, after, image, settings, actual_us, output = point
+        print("[INFO] pattern at LUT (%.4f, %.4f)%s: %s" % (
+            x, y, " [held]" if hold is not None else "",
+            ", ".join("%s %.2f" % (k[:-2], v) for k, v in timings.items())))
 
         import numpy as np
 
@@ -3366,9 +3359,124 @@ class JEOLControl:
             "dwell_us": float(dwell_us),
             "lut_position_before": before,
             "lut_position_after": after,
-            "camera_call_s": float(exposed_s),
+            "camera_call_s": float(timings.get("camera_s", float("nan"))),
+            "held_session": hold is not None,
+            "timings_s": {k: float(v) for k, v in timings.items()},
         }
         return reply
+
+    def _lut_point(self, det, ext, cam, cam_name, table, exposure_s, image_size,
+                   binning, dwell_us, timings):
+        """One point inside an MDP session: LUT, run it, the frame, livestop.
+
+        Shared by the one-off and the held path, so they cannot differ in what
+        happens at the point -- only in who opens and closes the session.
+        Each phase is timed into ``timings`` (2026-11-20: 3.2 s per point
+        against a 0.8 s camera call, split unmeasured).
+        """
+        import time as _time
+
+        from ..lutscan import lut_scan_settings
+
+        t = _time.monotonic()
+        self._require_ok(
+            det.set_exposuretime_value(float(dwell_us)),
+            "set_exposuretime_value(%r)" % (dwell_us,),
+        )
+        self._require_ok(
+            ext.set_LUTscansetting(lut_scan_settings(table)),
+            "set_LUTscansetting(%d points)" % (len(table),),
+        )
+        self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+        timings["lut_s"] = _time.monotonic() - t
+        t = _time.monotonic()
+        det.livestart()
+        try:
+            self._wait_for_mdp_scan(det, len(table), dwell_us)
+            raw = det.get_selectdata(0, len(table) - 1)
+            timings["scan_s"] = _time.monotonic() - t
+            before = self._lut_position(ext)
+            t = _time.monotonic()
+            image, settings, actual_us, output = self._read_camera_frame(
+                cam, cam_name, exposure_s, image_size=image_size, binning=binning)
+            timings["camera_s"] = _time.monotonic() - t
+            after = self._lut_position(ext)
+        finally:
+            t = _time.monotonic()
+            try:
+                det.livestop()
+            except Exception as exc:
+                print("[WARN] livestop after the held-beam pattern failed: "
+                      "%s: %s" % (type(exc).__name__, exc))
+            timings["livestop_s"] = _time.monotonic() - t
+        return raw, det, before, after, image, settings, actual_us, output
+
+    # --- a held MDP session (one session across the points of a scan) -------
+
+    #: Release a hold nobody has used for this long. The client's lease is
+    #: renewed by every point; a client that died stops renewing it.
+    MDP_HOLD_LEASE_S = 30.0
+
+    def mdp_hold_begin(self, lease_s=None):
+        """Open ONE MDP session for the points that follow, with a lease.
+
+        2026-11-20: a session opened and released per point cost ~2.4 s of a
+        3.2 s point. Held, each point does only the LUT, the scan and the
+        frame. **Released on every path**: ``mdp_hold_end``; the lease
+        expiring while the server is idle (checked by the serve loop, on this
+        thread -- no second thread touches PyJEM); any other instruction
+        arriving (``_dispatch`` ends the hold first, so a TEM-side
+        acquisition never meets an enabled MDP); lock release; shutdown.
+        """
+        import contextlib as _contextlib
+        import time as _time
+
+        self.mdp_hold_end(reason="a new hold replaces it")
+        lease = float(lease_s if lease_s is not None else self.MDP_HOLD_LEASE_S)
+        if lease <= 0:
+            raise ValueError("lease_s must be positive")
+        stack = _contextlib.ExitStack()
+        t = _time.monotonic()
+        try:
+            stack.enter_context(self._beam_unblanked())
+            det = stack.enter_context(self._mdp_session())
+        except Exception:
+            stack.close()
+            raise
+        opened_s = _time.monotonic() - t
+        self._mdp_hold = {"stack": stack, "det": det, "lease_s": lease,
+                          "deadline": _time.monotonic() + lease, "points": 0,
+                          "opened_at": _time.time()}
+        print("[INFO] MDP held (lease %.0f s; opened in %.2f s)" % (lease, opened_s))
+        return {"held": True, "lease_s": lease, "session_open_s": opened_s}
+
+    def mdp_hold_end(self, reason="closed by the client"):
+        """Release the held MDP session, if there is one. Never raises."""
+        import time as _time
+
+        hold, self._mdp_hold = getattr(self, "_mdp_hold", None), None
+        if hold is None:
+            return {"held": False}
+        t = _time.monotonic()
+        try:
+            hold["stack"].close()
+        except Exception as exc:
+            print("[ERROR] releasing the held MDP failed: %s: %s -- run release_mdp "
+                  "or restart the server" % (type(exc).__name__, exc))
+        closed_s = _time.monotonic() - t
+        print("[INFO] MDP hold released (%s) after %d point(s)" % (reason, hold["points"]))
+        return {"held": False, "released": True, "points": hold["points"],
+                "reason": reason, "session_close_s": closed_s}
+
+    def expire_mdp_hold(self, now=None):
+        """Release a hold whose lease ran out. Called by the serve loop when idle."""
+        import time as _time
+
+        hold = getattr(self, "_mdp_hold", None)
+        if hold is not None and (now if now is not None else _time.monotonic()) > hold["deadline"]:
+            print("[WARN] the MDP hold's lease expired (client gone?); releasing")
+            return self.mdp_hold_end(reason="lease expired")
+        return None
 
     def _lut_position(self, ext):
         """The controller's ``Position`` read-back, or None if it cannot say."""
@@ -4898,9 +5006,23 @@ _READ_ONLY = frozenset(
 )
 
 
+#: Instructions that leave an open MDP hold alone: reads, lock bookkeeping, the
+#: hold's own calls, and the held pattern itself. Anything else ends the hold
+#: FIRST -- a TEM-side acquisition must never meet an enabled MDP (2026-08-19:
+#: that hung snapshot_rawdata on an instrument that looked fine).
+_KEEPS_MDP_HOLD = _READ_ONLY | frozenset({
+    "acquire_ed_at", "mdp_hold_begin", "mdp_hold_end", "acquire_lock",
+    "get_detector_inserted",
+})
+
+
 def _dispatch(microscope, msg, lock=None):
     instruction = msg.get("type")
     client_id = msg.get("client_id")
+
+    if (instruction not in _KEEPS_MDP_HOLD
+            and getattr(microscope, "_mdp_hold", None) is not None):
+        microscope.mdp_hold_end(reason="%r arrived" % (instruction,))
 
     if lock is not None:
         if instruction == "acquire_lock":
@@ -4957,6 +5079,11 @@ def _dispatch(microscope, msg, lock=None):
             samples=msg.get("samples", 8),
         )
         return {"reply_message": "ok", "reply_data": data}
+    elif instruction == "mdp_hold_begin":
+        return {"reply_message": "ok",
+                "reply_data": microscope.mdp_hold_begin(msg.get("lease_s"))}
+    elif instruction == "mdp_hold_end":
+        return {"reply_message": "ok", "reply_data": microscope.mdp_hold_end()}
     elif instruction == "release_mdp":
         return {"reply_message": "ok", "reply_data": microscope.release_mdp()}
     elif instruction == "get_stage_pos":
@@ -5186,6 +5313,7 @@ def main(model, port=7002, offline=False, bind="*", ed_camera=None,
 
     def shutdown(_signum, _frame):
         print("\n[INFO] Shutting down JEOL server.")
+        microscope.mdp_hold_end(reason="server shutting down")
         socket.close(0)
         ctx.term()
         sys.exit(0)
@@ -5194,6 +5322,12 @@ def main(model, port=7002, offline=False, bind="*", ed_camera=None,
     signal.signal(signal.SIGTERM, shutdown)
 
     while True:
+        # Poll rather than block, so a held MDP whose client vanished is
+        # released within a second of its lease expiring -- on this thread,
+        # between requests, never concurrently with a PyJEM call.
+        if not socket.poll(1000):
+            microscope.expire_mdp_hold()
+            continue
         message = pickle.loads(socket.recv())
         try:
             reply = _dispatch(microscope, message, lock)

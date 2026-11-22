@@ -656,10 +656,15 @@ class DetectorMockMicroscope(MockMicroscope):
         #: Fault injection: the MDP lands this far (metres) off every target --
         #: a wrong survey-to-beam mapping.
         self.lut_targeting_offset_m: tuple[float, float] = (0.0, 0.0)
+        #: An open MDP hold (``held_mdp``), as on the server: other MDP calls end it.
+        self.mdp_held = False
+        #: False: behave like a server that predates the hold (no route).
+        self.supports_mdp_hold = True
 
     # --- the MDP lookup-table route (LUTPositioner) -------------------------
 
     def acquire_haadf_mdp(self, dwell: float, shape: tuple[int, int] = (512, 512)):
+        self._end_hold()
         self._record("acquire_haadf_mdp", dwell=dwell, shape=shape)
         frame = self.acquire_haadf(dwell=dwell, shape=shape)
         self.calls.pop()  # recorded as the MDP survey, not a TEM raster
@@ -683,7 +688,32 @@ class DetectorMockMicroscope(MockMicroscope):
         level = self.specimen.haadf_at(x_m, y_m) if self.specimen is not None else 1.0
         return float(self.MDP_GAIN * level + self._rng.normal(0.0, 20.0))
 
+    def mdp_hold_begin(self, lease_s=None):
+        from .server_build import StaleServerError
+
+        if not self.supports_mdp_hold:
+            raise StaleServerError("the server does not handle 'mdp_hold_begin'")
+        self._record("mdp_hold_begin", lease_s=lease_s)
+        self.mdp_held = True
+        return {"held": True, "lease_s": lease_s}
+
+    def mdp_hold_end(self):
+        self._record("mdp_hold_end")
+        was, self.mdp_held = self.mdp_held, False
+        return {"held": False, "released": was}
+
+    def held_mdp(self, lease_s=None):
+        from .jeol.base import JEOLMicroscopeBase
+
+        return JEOLMicroscopeBase.held_mdp(self, lease_s)
+
+    def _end_hold(self):
+        # The server ends a hold before any other MDP instruction.
+        if self.mdp_held:
+            self.mdp_hold_end()
+
     def acquire_signal_at(self, positions, dwell: float = 3e-5, samples_per_point: int = 8):
+        self._end_hold()
         self._record("acquire_signal_at", positions=list(positions), dwell=dwell,
                      samples_per_point=samples_per_point)
         return [self._signal_m(*self._lut_to_m(p)) for p in positions]
@@ -692,7 +722,8 @@ class DetectorMockMicroscope(MockMicroscope):
                       camera_name=None, dwell: float = 3e-5, samples: int = 8):
         from .types import HeldBeamPattern
 
-        self._record("acquire_ed_at", position=tuple(position), exposure=exposure)
+        self._record("acquire_ed_at", position=tuple(position), exposure=exposure,
+                     held=self.mdp_held)
         if self.haadf_inserted:
             raise RuntimeError("the HAADF is inserted and the camera cannot see past it "
                                "(as the JEOL client refuses)")

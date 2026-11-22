@@ -34,6 +34,7 @@ present (SAFETY.md).
 
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -309,6 +310,7 @@ def run_lut_4dstem(
     detector_settle_s: float = HAADF_SETTLE_S,
     routed_from: str | None = None,
     progress: Any = None,
+    hold_mdp: bool = True,
 ) -> LUT4DResult:
     """One MDP survey, a targeting check, the HAADF out once, a pattern per point.
 
@@ -345,6 +347,7 @@ def run_lut_4dstem(
         "min_hold_correlation": min_hold_correlation, "drift_every": None,
         "max_saturated_fraction": max_saturated_fraction, "move_haadf": move_haadf,
         "detector_settle_s": detector_settle_s, "beam_positioning": "MDP lookup table",
+        "hold_mdp": hold_mdp,
     }
     ed_kwargs: dict[str, Any] = {"exposure": ed_exposure, "dwell": beam_dwell,
                                  "samples": beam_samples}
@@ -372,7 +375,8 @@ def run_lut_4dstem(
                     max_saturated_fraction=max_saturated_fraction, max_bytes=max_bytes,
                     resume_from=resume_from, allow_unregistered_resume=allow_unregistered_resume,
                     sample_id=sample_id, note=note, sample_source=sample_source,
-                    elements=elements, parameters=parameters, progress=progress))
+                    elements=elements, parameters=parameters, progress=progress,
+                    hold_mdp=hold_mdp))
             finally:
                 haadf.restore()
 
@@ -412,38 +416,47 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
 
     haadf.put(False, "all patterns")
     taken = 0
-    if cube is None:
-        cube = _start(microscope, run_files, run, rows_px, cols_px, points, survey, a)
-        todo, taken = todo[1:], 1
-
-    mask = cube.bf_mask(cube.writer.shape[2:])
     after = None
-    _report(a.get("progress"), cube, len(points))
+    mdp_held = False
     try:
-        for index, (r, c) in todo:
-            pos = cube.position(r, c)
-            t0 = time.monotonic()
-            held = microscope.acquire_ed_at(pos, **a["ed_kwargs"])
-            frame = np.asarray(held.frame.image)
-            _check_saturation(frame, a["max_saturated_fraction"], index)
-            cube.store(r, c, frame, pos, held.beam, time.monotonic() - t0, mask)
-            taken += 1
-            run.step_done()
+        # One MDP session across every pattern (2026-11-22), released before
+        # the HAADF goes back and before the after-check, which open their own.
+        with _mdp_hold(microscope, a) as mdp_held:
+            if cube is None:
+                cube = _start(microscope, run_files, run, rows_px, cols_px, points,
+                              survey, a)
+                todo, taken = todo[1:], 1
+            mask = cube.bf_mask(cube.writer.shape[2:])
             _report(a.get("progress"), cube, len(points))
+            for index, (r, c) in todo:
+                pos = cube.position(r, c)
+                t0 = time.monotonic()
+                held = microscope.acquire_ed_at(pos, **a["ed_kwargs"])
+                frame = np.asarray(held.frame.image)
+                _check_saturation(frame, a["max_saturated_fraction"], index)
+                cube.store(r, c, frame, pos, held.beam, time.monotonic() - t0, mask)
+                taken += 1
+                run.step_done()
+                _report(a.get("progress"), cube, len(points))
     finally:
+        # Runs on a stop too (camera protection, a refused pattern): the HAADF
+        # is put back, and whatever was taken is checked and described. The
+        # hold was released when the ``with`` above exited, before this.
         haadf.restore()
-        after = _targeting_after(microscope, haadf, targets, a, notes)
-        done = cube.writer.done_mask()
-        r_hold = hold_correlation(cube.reference, cube.rows_px + cube.shift_px[0],
-                                  cube.cols_px + cube.shift_px[1], cube.vdf, done)
-        _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
-        cube.save(haadf, targeting_before=before, targeting_after=after,
-                  hold_correlation=r_hold if r_hold is not None else float("nan"),
-                  notes=notes, beam_positioning="MDP lookup table",
-                  routed_from=a["parameters"].get("routed_from") or "none",
-                  # The snapshot's ``parameters`` reach no NXem field for a
-                  # datacube run, so what was asked for is kept here.
-                  run_parameters=a["parameters"])
+        if cube is not None:
+            after = _targeting_after(microscope, haadf, targets, a, notes)
+            done = cube.writer.done_mask()
+            r_hold = hold_correlation(cube.reference, cube.rows_px + cube.shift_px[0],
+                                      cube.cols_px + cube.shift_px[1], cube.vdf, done)
+            _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
+            cube.save(haadf, targeting_before=before, targeting_after=after,
+                      hold_correlation=r_hold if r_hold is not None else float("nan"),
+                      notes=notes, beam_positioning="MDP lookup table",
+                      mdp_session="held across points" if mdp_held else "one per point",
+                      routed_from=a["parameters"].get("routed_from") or "none",
+                      # The snapshot's ``parameters`` reach no NXem field for a
+                      # datacube run, so what was asked for is kept here.
+                      run_parameters=a["parameters"])
 
     return LUT4DResult(
         survey=survey, cube_shape=cube.writer.shape, done=done, positions_lut=cube.positions,
@@ -459,6 +472,22 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
 #: Up to this many points are also numbered on the preview; above it the box
 #: alone (a 10x10 scan's hundred labels would hide the particle).
 PREVIEW_MAX_NUMBERED = 25
+
+
+@contextlib.contextmanager
+def _mdp_hold(microscope: Any, a: dict):
+    """Hold the MDP across the patterns when the microscope can; yields whether held.
+
+    The lease outlasts the slowest point seen on the F200 (6.4 s, 2026-11-20)
+    many times over, and the exposure itself.
+    """
+    held_mdp = getattr(microscope, "held_mdp", None)
+    if not a.get("hold_mdp", True) or held_mdp is None:
+        yield False
+        return
+    lease = max(30.0, 20.0 * float(a["ed_kwargs"].get("exposure", 0.0)) + 10.0)
+    with held_mdp(lease) as held:
+        yield bool(held)
 
 
 def _report(progress, cube: _Cube, total: int) -> None:
