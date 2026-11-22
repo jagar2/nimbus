@@ -308,12 +308,18 @@ def run_lut_4dstem(
     move_haadf: bool = True,
     detector_settle_s: float = HAADF_SETTLE_S,
     routed_from: str | None = None,
+    progress: Any = None,
 ) -> LUT4DResult:
     """One MDP survey, a targeting check, the HAADF out once, a pattern per point.
 
     The grid is either ``region_px`` (a box in the survey, cells at its centres)
     or ``step_m`` + ``centre_m`` (the metre grid of ``run_pointwise_4dstem``,
     converted with the MDP survey's pixel size). Not both.
+
+    ``progress(done, total, seconds_per_point)`` is called before the first
+    pattern and after every stored one (user, 2026-11-20: a 10x10 scan ran
+    5 min with no sign of life). ``seconds_per_point`` is the median so far.
+    Its own errors never stop a scan.
     """
     if region_px is not None and step_m is not None:
         raise ValueError("give region_px or step_m, not both")
@@ -366,7 +372,7 @@ def run_lut_4dstem(
                     max_saturated_fraction=max_saturated_fraction, max_bytes=max_bytes,
                     resume_from=resume_from, allow_unregistered_resume=allow_unregistered_resume,
                     sample_id=sample_id, note=note, sample_source=sample_source,
-                    elements=elements, parameters=parameters))
+                    elements=elements, parameters=parameters, progress=progress))
             finally:
                 haadf.restore()
 
@@ -375,7 +381,6 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
     a = locals_
     haadf.put(True, "the one MDP survey")
     survey = microscope.acquire_haadf_mdp(dwell=a["survey_dwell"], shape=a["survey_shape"])
-    run_files.offer_preview(survey.image, survey.pixel_size_m)
     shape = np.asarray(survey.image).shape
     if a["step_m"] is not None:
         rows_px, cols_px = grid_px_from_metres(a["scan_shape"], a["step_m"], a["centre_m"],
@@ -391,6 +396,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
     else:
         cube, todo = None, list(enumerate(points))
     shift = cube.shift_px if cube is not None else (0.0, 0.0)
+    _offer_preview(run_files, survey, rows_px + shift[0], cols_px + shift[1])
 
     targets = pick_targets(survey, rows_px + shift[0], cols_px + shift[1])
     before = {**targets, **targeting_check(microscope, targets, min_ratio=a["min_targeting_ratio"],
@@ -412,6 +418,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
 
     mask = cube.bf_mask(cube.writer.shape[2:])
     after = None
+    _report(a.get("progress"), cube, len(points))
     try:
         for index, (r, c) in todo:
             pos = cube.position(r, c)
@@ -422,6 +429,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             cube.store(r, c, frame, pos, held.beam, time.monotonic() - t0, mask)
             taken += 1
             run.step_done()
+            _report(a.get("progress"), cube, len(points))
     finally:
         haadf.restore()
         after = _targeting_after(microscope, haadf, targets, a, notes)
@@ -446,6 +454,42 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         resumed=a["resume_from"] is not None,
         directory=getattr(run_files, "directory", None), notes=notes,
     )
+
+
+#: Up to this many points are also numbered on the preview; above it the box
+#: alone (a 10x10 scan's hundred labels would hide the particle).
+PREVIEW_MAX_NUMBERED = 25
+
+
+def _report(progress, cube: _Cube, total: int) -> None:
+    """Tell the caller how far the scan is. Never raises: a progress display
+    must not be able to stop an acquisition."""
+    if progress is None:
+        return
+    try:
+        seconds = cube.seconds[np.isfinite(cube.seconds)]
+        progress(int(seconds.size), int(total),
+                 float(np.median(seconds)) if seconds.size else None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _offer_preview(run_files, survey: HAADFFrame, rows_px: np.ndarray,
+                   cols_px: np.ndarray) -> None:
+    """The survey with the scanned area boxed (user, 2026-11-20: the first
+    LUT scan's preview was the bare survey -- it did not say where the scan
+    was). The box is the grid's cells: half a step beyond the outer points."""
+    half_r = (rows_px[1] - rows_px[0]) / 2 if len(rows_px) > 1 else 0.5
+    half_c = (cols_px[1] - cols_px[0]) / 2 if len(cols_px) > 1 else 0.5
+    top, left = rows_px.min() - half_r, cols_px.min() - half_c
+    height, width = rows_px.max() + half_r - top, cols_px.max() + half_c - left
+    region = (int(round(left)), int(round(top)), max(int(round(width)), 1),
+              max(int(round(height)), 1))
+    points = None
+    if len(rows_px) * len(cols_px) <= PREVIEW_MAX_NUMBERED:
+        points = [(int(round(r)), int(round(c))) for r in rows_px for c in cols_px]
+    run_files.offer_preview(survey.image, survey.pixel_size_m, region_px=region,
+                            points_px=points)
 
 
 def _positions_m(cube: _Cube) -> np.ndarray:

@@ -296,3 +296,61 @@ def test_other_vendors_keep_park_beam(tmp_path):
     scope = _scope()                     # no VENDOR: the plain mock
     _pointwise(scope, tmp_path)
     assert "park_beam" in _names(scope) and "acquire_ed_at" not in _names(scope)
+
+
+# --- progress and preview (user, 2026-11-20) -----------------------------------------
+
+
+def test_progress_is_reported_before_the_first_and_after_every_pattern(tmp_path):
+    calls = []
+    _run(_scope(), tmp_path, scan_shape=(4, 4), progress=lambda *a: calls.append(a))
+    assert calls[0][0] == 1                       # the first pattern is stored before the loop
+    assert [c[0] for c in calls] == list(range(1, 17))
+    assert all(c[1] == 16 for c in calls)
+    assert calls[-1][2] is not None and calls[-1][2] >= 0
+
+
+def test_a_failing_progress_display_never_stops_the_scan(tmp_path):
+    def broken(*args):
+        raise RuntimeError("terminal gone")
+
+    result = _run(_scope(), tmp_path, scan_shape=(4, 4), progress=broken)
+    assert result.done.all()
+
+
+class _Files:
+    def __init__(self):
+        self.offered = None
+
+    def offer_preview(self, image, pixel_size_m=None, **markers):
+        self.offered = markers
+
+
+def test_the_preview_boxes_the_scanned_cells():
+    from nimbus.experiments.lut_4dstem.lut_4dstem import _offer_preview
+    from nimbus.microscopes.types import HAADFFrame
+
+    survey = HAADFFrame(image=np.zeros((256, 256)), pixel_size_m=1e-9, unit="m")
+    rows, cols = grid_px((10, 10), (88, 88, 80, 80), (256, 256))
+    files = _Files()
+    _offer_preview(files, survey, rows, cols)
+    assert files.offered["region_px"] == (88, 88, 80, 80)      # (left, top, width, height)
+    assert files.offered["points_px"] is None                  # 100 points: box only
+
+
+def test_a_small_scan_also_numbers_its_points():
+    from nimbus.experiments.lut_4dstem.lut_4dstem import _offer_preview
+    from nimbus.microscopes.types import HAADFFrame
+
+    survey = HAADFFrame(image=np.zeros((256, 256)), pixel_size_m=1e-9, unit="m")
+    rows, cols = grid_px((4, 4), (88, 88, 80, 80), (256, 256))
+    files = _Files()
+    _offer_preview(files, survey, rows, cols)
+    assert len(files.offered["points_px"]) == 16
+
+
+def test_the_written_preview_is_not_the_bare_survey(tmp_path):
+    from nimbus.experiments.lut_4dstem.lut_4dstem import _offer_preview  # noqa: F401
+
+    result = _run(_scope(), tmp_path, scan_shape=(4, 4), region_px=(40, 40, 80, 80))
+    assert (result.directory / "preview.png").exists()

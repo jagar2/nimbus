@@ -78,6 +78,27 @@ def plan_text(args: argparse.Namespace) -> str:
     ])
 
 
+def progress_line(done: int, total: int, seconds_per_point: float | None,
+                  width: int = 30) -> str:
+    """``  37/100 [###########...................]  3.2 s/pt  ETA 3m21s``"""
+    filled = int(round(width * done / total)) if total else width
+    bar = "#" * filled + "." * (width - filled)
+    tail = f"{seconds_per_point:.1f} s/pt" if seconds_per_point else ""
+    if seconds_per_point and done < total:
+        eta = int(round((total - done) * seconds_per_point))
+        tail += f"  ETA {eta // 60}m{eta % 60:02d}s"
+    return f"  {done:>{len(str(total))}}/{total} [{bar}]  {tail}".rstrip()
+
+
+def _print_progress(done: int, total: int, seconds_per_point: float | None) -> None:
+    import sys
+
+    sys.stdout.write("\r" + progress_line(done, total, seconds_per_point) + "   ")
+    if done >= total:
+        sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
 def main(argv: list[str] | None = None, *, microscope: Any = None,
          ask: Callable[[str], str] = input) -> int:
     args = build_parser().parse_args(argv)
@@ -102,7 +123,7 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
             ed_image_size=args.image_size, min_targeting_ratio=args.min_targeting_ratio,
             allow_failed_targeting=args.allow_failed_targeting,
             max_saturated_fraction=args.max_saturated_fraction,
-            resume_from=args.resume_from, note=args.note,
+            resume_from=args.resume_from, note=args.note, progress=_print_progress,
         )
     finally:
         if own:

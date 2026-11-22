@@ -46,3 +46,16 @@ def test_step_and_region_cannot_both_be_given():
 
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(ARGS + ["--region", "0,0,100,100"])
+
+
+def test_the_progress_line_shows_count_bar_rate_and_eta():
+    line = cli.progress_line(37, 100, 3.2, width=10)
+    assert "37/100" in line and "[####......]" in line
+    assert "3.2 s/pt" in line and "ETA 3m22s" in line
+    assert "ETA" not in cli.progress_line(100, 100, 3.2)
+
+
+def test_a_scan_shows_its_progress(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
+    cli.main(ARGS, microscope=_scope(), ask=lambda prompt: "scan")
+    assert "16/16 [" in capsys.readouterr().out
