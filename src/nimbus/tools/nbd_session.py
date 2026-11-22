@@ -608,25 +608,63 @@ def n05_return_to_normal(s: Session) -> dict:
         # baseline (2026-11-20 -- a restarted session skips r01 as done).
         path = str(s.out / "normal_stem_baseline_start.json")
     if not path:
-        return {"status": "no --baseline given; nothing to return to"}
+        # Stop, not a quiet status: on 2026-11-20 this returned a status, the
+        # session went on to n06, and the column was left aligned under FLC
+        # while the operator believed it normal.
+        raise Stop(
+            "n05 has NO normal-STEM baseline, so the column is NOT being returned "
+            "to normal and is still aligned (lenses under FLC). Give --baseline "
+            "<normal_stem_baseline_start.json>, or reset FLC and the deflectors "
+            "by hand before anyone else uses the microscope.")
     baseline = load_baseline(path)
     s.say(f"  baseline from {baseline.get('source')}; modes {sorted(baseline.get('modes', {}))}")
     if not s.yes("Return to normal STEM now (releases the alignment)?"):
         return {"status": "skipped by operator"}
     report = return_to_normal_stem(s.microscope, baseline, ask=s.ask)
+    if not report.get("complete"):
+        s.say(f"  WARNING: the column does not read back as the baseline: "
+              f"{report.get('mismatches')}. Check it before anyone else uses it.")
     return {"baseline_source": baseline.get("source"), **report}
 
 
 def n06_record_baseline(s: Session) -> dict:
     """A full normal-STEM baseline, both modes, for every later return."""
-    from ..workflows.normal_stem import capture_baseline, save_baseline
-
     if not s.yes("Is the column in normal STEM (nothing under FLC, normal aperture)?"):
         return {"status": "skipped: not in normal STEM"}
-    baseline = capture_baseline(s.microscope, source=f"nbd-session {s.out}")
-    path = save_baseline(baseline, s.out / "normal_stem_baseline.json")
-    return {"file": path.name, "warnings": baseline.get("warnings", []),
-            "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()}}
+    baseline, path = _record_baseline(s, "normal_stem_baseline.json", f"nbd-session {s.out}")
+    return _baseline_entry(baseline, path)
+
+
+def _record_baseline(s: Session, filename: str, source: str) -> tuple[dict, Path | None]:
+    """Capture a normal-STEM baseline; save it ONLY if the read-back agrees.
+
+    The operator's "yes, normal STEM" is a claim; the read-back is the check.
+    On 2026-11-20 n06 was answered "yes" with CL1/CL2/CL3/CM still under FLC
+    and BA2 at the aligned value, and a baseline of the aligned column was
+    written under the normal-STEM name. A lens under FLC now refuses the save.
+    """
+    from ..workflows.normal_stem import capture_baseline, save_baseline
+
+    baseline = capture_baseline(s.microscope, source=source)
+    if baseline.get("warnings"):
+        s.say("  NOT SAVED: the column reads as not normal STEM:\n    "
+              + "\n    ".join(baseline["warnings"])
+              + "\n  Return to normal STEM first (n05), then run this step again.")
+        return baseline, None
+    return baseline, save_baseline(baseline, s.out / filename)
+
+
+def _baseline_entry(baseline: dict, path: Path | None) -> dict:
+    entry = {"warnings": baseline.get("warnings", []),
+             "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()},
+             "modes": {m: {k: [hex(v) for v in xy] for k, xy in d.items()}
+                       for m, d in baseline["modes"].items()}}
+    if path is None:
+        # Not "done": a refused baseline is asked again on the next run.
+        entry["status"] = "refused: lenses under FLC -- not a normal-STEM column"
+    else:
+        entry["file"] = path.name
+    return entry
 
 
 def r01_baseline_before(s: Session) -> dict:
@@ -636,20 +674,17 @@ def r01_baseline_before(s: Session) -> dict:
     nothing under FLC. Saved as ``normal_stem_baseline_start.json`` and used by
     n05 unless ``--baseline`` names another.
     """
-    from ..workflows.normal_stem import capture_baseline, save_baseline
-
     if not s.yes("Is the column in normal STEM now (nothing aligned, normal aperture)?"):
         return {"status": "skipped: not in normal STEM"}
-    baseline = capture_baseline(s.microscope, source=f"nbd-session {s.out} (before aligning)")
-    path = save_baseline(baseline, s.out / "normal_stem_baseline_start.json")
-    options = _options(s)
-    if not options.get("baseline"):
-        options["baseline"] = str(path)
-    return {"file": path.name, "warnings": baseline.get("warnings", []),
-            "used_by_n05": options["baseline"] == str(path),
-            "shared": {k: [hex(v) for v in xy] for k, xy in baseline["shared"].items()},
-            "modes": {m: {k: [hex(v) for v in xy] for k, xy in d.items()}
-                      for m, d in baseline["modes"].items()}}
+    baseline, path = _record_baseline(s, "normal_stem_baseline_start.json",
+                                      f"nbd-session {s.out} (before aligning)")
+    entry = _baseline_entry(baseline, path)
+    if path is not None:
+        options = _options(s)
+        if not options.get("baseline"):
+            options["baseline"] = str(path)
+        entry["used_by_n05"] = options["baseline"] == str(path)
+    return entry
 
 
 def n07_lut_hold(s: Session) -> dict:

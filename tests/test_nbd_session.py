@@ -270,3 +270,60 @@ def test_n05_finds_the_r01_baseline_after_a_restart(tmp_path):
     restarted = Session(scope, ask, tmp_path)          # a new invocation: no options
     result = n05_return_to_normal(restarted)
     assert result.get("baseline_source", "").endswith("(before aligning)")
+
+
+# --- the 2026-11-20 slip: column left aligned, "baseline" taken of it -------------
+
+
+def _aligned(scope):
+    """The column as s12 left it: condenser under FLC, BA2 at the aligned tilt."""
+    for name, value in (("CL1", 0x67C0), ("CL2", 0x8515), ("CL3", 0xA100), ("CM", 0x4000)):
+        scope.set_flc_for_test(name, value)
+    scope.set_deflector("BA2", 0x6400, 0x83DC)
+    return scope
+
+
+def test_n06_refuses_to_save_a_baseline_of_an_aligned_column(tmp_path):
+    from nimbus.tools.nbd_session import Session, n06_record_baseline
+
+    ask, _ = _operator()                       # the operator says "normal STEM: y"
+    entry = n06_record_baseline(Session(_aligned(_scope()), ask, tmp_path))
+    assert entry["status"].startswith("refused")
+    assert not (tmp_path / "normal_stem_baseline.json").exists()
+    assert any("under FLC" in w for w in entry["warnings"])
+
+
+def test_r01_refuses_too_and_hands_n05_nothing(tmp_path):
+    from nimbus.tools.nbd_session import Session, r01_baseline_before
+
+    ask, _ = _operator()
+    session = Session(_aligned(_scope()), ask, tmp_path)
+    entry = r01_baseline_before(session)
+    assert entry["status"].startswith("refused")
+    assert not (tmp_path / "normal_stem_baseline_start.json").exists()
+    assert not getattr(session, "options", {}).get("baseline")
+
+
+def test_a_refused_baseline_is_asked_again_on_the_next_run(tmp_path):
+    from nimbus.tools.nbd_session import REALIGN_STEPS
+
+    steps = [st for st in REALIGN_STEPS if st[0] == "n06_record_baseline"]
+    ask, _ = _operator()
+    run_session(_aligned(_scope()), ask=ask, out=tmp_path, steps=steps, options={})
+    first = json.loads((tmp_path / "session.json").read_text())["n06_record_baseline"]
+    assert first["status"] != "done"
+    run_session(_scope(), ask=ask, out=tmp_path, steps=steps, options={})   # now normal
+    second = json.loads((tmp_path / "session.json").read_text())["n06_record_baseline"]
+    assert second["status"] == "done" and second["warnings"] == []
+
+
+def test_n05_without_a_baseline_stops_the_session_before_n06(tmp_path):
+    from nimbus.tools.nbd_session import REALIGN_STEPS
+
+    steps = [st for st in REALIGN_STEPS if st[0] in ("n05_return_to_normal", "n06_record_baseline")]
+    ask, asked = _operator()
+    run_session(_aligned(_scope()), ask=ask, out=tmp_path, steps=steps, options={})
+    results = json.loads((tmp_path / "session.json").read_text())
+    assert results["n05_return_to_normal"]["status"] == "stopped"
+    assert "NOT being returned" in results["n05_return_to_normal"]["why"]
+    assert "n06_record_baseline" not in results
