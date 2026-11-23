@@ -658,3 +658,21 @@ def test_a_frame_matching_neither_geometry_is_still_refused():
     width, height, _ = JEOLControl._camera_frame_geometry(raw, _screen_camera_settings())
     with pytest.raises(RuntimeError, match="Refusing to reshape"):
         JEOLControl._decode_camera_frame(raw, width, height)
+
+
+def test_the_reply_carries_the_illumination_verbatim():
+    """The client keys the ED calibration on it (2026-11-22)."""
+    image = np.zeros((2048, 2048), dtype="<u2")
+    control = _control(_FakeCamera(raw=image.tobytes()), mode=("MAG", 2), imaging=1)
+    control._eos.GetProbeMode = lambda: [0, "TEM"]
+    out = control.acquire_ed(0.1)
+    assert out["imaging_mode"] == "STEM"
+    assert out["function_mode_raw"] == [2, "MAG"]
+    assert out["probe_mode_raw"] == [0, "TEM"]
+
+
+def test_a_failed_illumination_read_is_none_not_a_guess():
+    image = np.zeros((2048, 2048), dtype="<u2")
+    control = _control(_FakeCamera(raw=image.tobytes()))
+    out = control.acquire_ed(0.1)          # the fake EOS has no GetProbeMode
+    assert out["probe_mode_raw"] is None and out["imaging_mode"] == "TEM"

@@ -151,6 +151,12 @@ class DiffractionFrame:
     #: derived one without knowing which vendor wrote the file.
     calibration_source: str | None = None
 
+    #: The illumination the pattern was formed under, as the ED calibration
+    #: key: ``"STEM"``, ``"TEM/<probe mode>"``, ``"TEM/unknown"`` or
+    #: ``"unknown"`` (``metadata.ed_calibration.illumination_key``). ``None``
+    #: where the vendor supplies its own calibration and no key is needed.
+    illumination: str | None = None
+
     #: Which camera produced the pattern, in the instrument's own name for it
     #: (``TVCAM_B`` on the F200, ``BM-Ceta`` on the Themis). Same argument as
     #: ``scan_controller`` on a frame: a microscope can carry more than one

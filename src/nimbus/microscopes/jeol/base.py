@@ -1170,16 +1170,21 @@ class JEOLMicroscopeBase:
         # Resolved on the client rather than the server because the calibration
         # is site data: the file lives with the material list, on a machine
         # nimbus is installed on, and the instrument PC has neither.
+        from ...metadata.ed_calibration import illumination_key, lookup
+
+        # Part of the calibration key (2026-11-22): a scale measured under one
+        # illumination is not known to hold under another. An older server
+        # sends no imaging mode, which keys as "unknown" -- never as a guess.
+        illumination = illumination_key(data.get("imaging_mode"), data.get("probe_mode_raw"))
         scale = data.get("pixel_to_inv_nm")
         source = data.get("calibration_source")
         if scale is None:
-            from ...metadata.ed_calibration import lookup
-
             shape = getattr(image, "shape", None)
             scale, source = lookup(
                 camera,
                 data.get("camera_length_m"),
                 binning=binning,
+                illumination=illumination,
                 sensor_pitch_m=data.get("sensor_pitch_m"),
                 image_shape=tuple(shape[:2]) if shape is not None else None,
             )
@@ -1196,6 +1201,7 @@ class JEOLMicroscopeBase:
             # to ~17.221 ms rungs, so asking for 200 ms yields 206.656 ms.
             exposure_s=data.get("exposure_s"),
             calibration_source=source,
+            illumination=illumination,
             # The server resolves the name — it is per-installation and only
             # the instrument PC knows it — and it travels with the pattern so
             # the archive records which camera took it.

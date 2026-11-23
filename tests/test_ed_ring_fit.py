@@ -140,7 +140,7 @@ def test_the_fit_is_printed_and_saved_but_not_recorded_without_record(tmp_path, 
     path = tmp_path / "p.npy"
     np.save(path, polycrystal_spots())
     assert _fit([str(path), "--camera-length", "120mm", "--camera", "TVCAM_B",
-                 "--binning", "1x1", "--no-plot"]) == 0
+                 "--binning", "1x1", "--illumination", "STEM", "--no-plot"]) == 0
     out = capsys.readouterr().out
     assert "SCALE 0.017" in out and "nimbus ed-calibration add --camera TVCAM_B" in out
     assert not store.exists()
@@ -155,9 +155,10 @@ def test_record_writes_the_entry_lookup_then_finds(tmp_path, monkeypatch):
     path = tmp_path / "p.npy"
     np.save(path, polycrystal_spots())
     assert _fit([str(path), "--camera-length", "120mm", "--camera", "TVCAM_B",
-                 "--binning", "1x1", "--sensor-pitch", "4.6155e-6", "--high-tension",
+                 "--binning", "1x1", "--illumination", "STEM", "--sensor-pitch", "4.6155e-6", "--high-tension",
                  "200e3", "--no-plot", "--record"]) == 0
-    scale, source = lookup("TVCAM_B", 0.120, binning=(1, 1), warn=False)
+    scale, source = lookup("TVCAM_B", 0.120, binning=(1, 1), illumination="STEM",
+                           warn=False)
     assert scale == pytest.approx(TRUE_SCALE, rel=2e-3) and source == "calibration_file"
 
 
@@ -167,7 +168,7 @@ def test_record_needs_the_word(tmp_path, monkeypatch):
     path = tmp_path / "p.npy"
     np.save(path, polycrystal_spots())
     assert _fit([str(path), "--camera-length", "120mm", "--camera", "TVCAM_B", "--binning",
-                 "1x1", "--no-plot", "--record"], ask=lambda _: "yes") == 1
+                 "1x1", "--illumination", "STEM", "--no-plot", "--record"], ask=lambda _: "yes") == 1
     assert not store.exists()
 
 
@@ -177,7 +178,7 @@ def test_an_ambiguous_fit_is_not_recorded(tmp_path, monkeypatch, capsys):
     path = tmp_path / "p.npy"
     np.save(path, zone_001())
     assert _fit([str(path), "--camera-length", "120mm", "--camera", "TVCAM_B", "--binning",
-                 "1x1", "--no-plot", "--record"]) == 1
+                 "1x1", "--illumination", "STEM", "--no-plot", "--record"]) == 1
     assert "--innermost" in capsys.readouterr().out and not store.exists()
 
 
@@ -207,7 +208,7 @@ def test_a_lut_scan_archives_its_pattern_geometry(run_dir):
     d = average_pattern(run_dir)
     g = d["geometry"]
     assert g is not None and list(g["frame_shape"]) == list(d["frame_shape"])
-    for key in ("camera_name", "camera_length_m", "sensor_pitch_m", "binning",
+    for key in ("camera_name", "camera_length_m", "sensor_pitch_m", "binning", "illumination",
                 "high_tension_v", "exposure_s", "pixel_to_inv_nm"):
         assert key in g
     assert d["max"].shape == d["mean"].shape and (d["max"] >= d["mean"] - 1e-9).all()
@@ -228,5 +229,5 @@ def test_the_figure_is_saved_beside_the_input(tmp_path):
     path = tmp_path / "p.npy"
     np.save(path, polycrystal_spots())
     assert _fit([str(path), "--camera-length", "120mm", "--camera", "TVCAM_B",
-                 "--binning", "1x1", "--no-show"]) == 0
+                 "--binning", "1x1", "--illumination", "STEM", "--no-show"]) == 0
     assert (tmp_path / "ed_calibration_fit.png").stat().st_size > 10_000

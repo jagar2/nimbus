@@ -456,6 +456,9 @@ def build_nxem_tree(
             # must be able to tell a measured axis from a derived one without
             # knowing which vendor wrote the file.
             "calibration_source": getattr(diffraction, "calibration_source", None),
+            # The calibration key's illumination, so a calibration measured
+            # later is matched to this pattern by the same rule as a live one.
+            "illumination": getattr(diffraction, "illumination", None),
         }
         binning = getattr(diffraction, "binning", None)
         if binning:

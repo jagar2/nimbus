@@ -1,8 +1,8 @@
 """Measure a camera length's reciprocal scale from a gold pattern, and record it.
 
     nimbus ed-calibration fit <run dir>                       # a LUT 4D-STEM archive
-    nimbus ed-calibration fit <run dir> --camera-length 120mm \\
-        --camera TVCAM_B --binning 1x1                        # an archive from before 2026-11-22
+    nimbus ed-calibration fit <run dir> --camera-length 120mm --camera TVCAM_B \\
+        --binning 1x1 --illumination STEM                     # an archive from before 2026-11-22
     nimbus ed-calibration fit average_pattern.npy --camera-length 120mm ...
     nimbus ed-calibration fit <run dir> --record              # write it, after a confirmation
 
@@ -56,7 +56,11 @@ def load_pattern(path: str | Path, projection: str = "max") -> tuple[np.ndarray,
 def _resolve(args: argparse.Namespace, geometry: dict[str, Any] | None,
              shape: tuple[int, int]) -> dict[str, Any]:
     """Camera, length, binning, pitch and HT: the archive's, or the operator's."""
-    from ..metadata.ed_calibration import metres_to_mm, parse_camera_length_mm
+    from ..metadata.ed_calibration import (
+        metres_to_mm,
+        parse_camera_length_mm,
+        parse_illumination,
+    )
     from .ed_calibration import _parse_binning
 
     g = geometry or {}
@@ -80,7 +84,18 @@ def _resolve(args: argparse.Namespace, geometry: dict[str, Any] | None,
     else:
         raise ValueError("this archive does not record the binning; give --binning as the "
                          "camera reported it (n07's JSON shows it), e.g. 1x1")
+    archived_lit = g.get("illumination")
+    given_lit = parse_illumination(args.illumination) if args.illumination else None
+    if archived_lit and given_lit and archived_lit != given_lit:
+        raise ValueError(f"the archive says illumination {archived_lit} but --illumination "
+                         f"is {given_lit}; drop --illumination or check the run")
+    illumination = given_lit or archived_lit
+    if not illumination:
+        raise ValueError("this archive does not record the illumination (scans before "
+                         "2026-11-22 did not); give --illumination, e.g. STEM for a 4D-STEM "
+                         "scan")
     return {"camera": camera, "camera_length_mm": mm, "binning": binning,
+            "illumination": illumination,
             "sensor_pitch_m": args.sensor_pitch or g.get("sensor_pitch_m"),
             "high_tension_v": args.high_tension or g.get("high_tension_v"),
             "image_shape": tuple(int(v) for v in shape)}
@@ -117,7 +132,8 @@ def report(fit: RingFit, setup: dict[str, Any], nominal: float | None) -> str:
         lines.append(f"\nSCALE {fit.scale_inv_nm:.6g} nm^-1 per pixel "
                      f"({fit.scale_inv_nm / 10:.6g} A^-1) for {setup['camera']} at "
                      f"{setup['camera_length_mm']} mm, binning "
-                     + ("x".join(map(str, setup["binning"])) if setup["binning"] else "unknown"))
+                     + ("x".join(map(str, setup["binning"])) if setup["binning"] else "unknown")
+                     + f", illumination {setup['illumination']}")
     return "\n".join(lines)
 
 
@@ -172,6 +188,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="the lens setting, e.g. 120mm (when the archive lacks it)")
     parser.add_argument("--camera", default=None, help="e.g. TVCAM_B (when the archive lacks it)")
     parser.add_argument("--binning", default=None, help="WxH, e.g. 1x1 (when the archive lacks it)")
+    parser.add_argument("--illumination", default=None,
+                        help="STEM or TEM/<probe mode> (when the archive lacks it); "
+                             "part of the calibration key")
     parser.add_argument("--sensor-pitch", type=float, default=None,
                         help="m per pixel (4.6155e-6 on the F200); with --high-tension, "
                              "gives the nominal scale as a check and a tie-break")
@@ -250,7 +269,8 @@ def run(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
 
     b = "x".join(map(str, binning)) if binning else "unknown"
     command = (f"nimbus ed-calibration add --camera {setup['camera']} --camera-length "
-               f"{setup['camera_length_mm']}mm --binning {b} --scale {fit.scale_inv_nm:.6g} "
+               f"{setup['camera_length_mm']}mm --binning {b} --illumination "
+               f"{setup['illumination']} --scale {fit.scale_inv_nm:.6g} "
                f"--unit 1/nm --image-shape {setup['image_shape'][0]}x{setup['image_shape'][1]}"
                + (f" --sensor-pitch {setup['sensor_pitch_m']:.6g}"
                   if setup["sensor_pitch_m"] else ""))
@@ -262,7 +282,8 @@ def run(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
               f"Once it is:\n  {command}")
         return 2
     if str(ask(f"\nRecord {fit.scale_inv_nm:.6g} nm^-1/px for {setup['camera']} at "
-               f"{setup['camera_length_mm']} mm, binning {b}? Type 'record': ")
+               f"{setup['camera_length_mm']} mm, binning {b}, illumination "
+               f"{setup['illumination']}? Type 'record': ")
            ).strip().lower() != "record":
         print("not recorded")
         return 1
@@ -270,6 +291,7 @@ def run(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
                          f"({', '.join(h for h, _, _ in fit.matches)}), rms "
                          f"{fit.rms_relative:.2%}, {ctx['projection']} of {ctx['source']}")
     where = write_calibration(setup["camera"], setup["camera_length_mm"], binning=binning,
+                              illumination=setup["illumination"],
                               scale_inv_nm=fit.scale_inv_nm, entered_value=fit.scale_inv_nm,
                               entered_unit="1/nm", sensor_pitch_m=setup["sensor_pitch_m"],
                               image_shape=setup["image_shape"], note=note)

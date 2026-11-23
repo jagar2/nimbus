@@ -628,6 +628,7 @@ def pattern_geometry(frame: Any) -> dict[str, Any]:
         "exposure_s": getattr(frame, "exposure_s", None),
         "pixel_to_inv_nm": getattr(frame, "pixel_to_inv_nm", None),
         "calibration_source": getattr(frame, "calibration_source", None),
+        "illumination": getattr(frame, "illumination", None),
         "frame_shape": list(np.asarray(frame.image).shape),
     }
 

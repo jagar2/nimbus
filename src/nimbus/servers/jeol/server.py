@@ -2276,7 +2276,32 @@ class JEOLControl:
             "calibration_source": None,
             "camera_name": name,
             "detector_settings": settings,
+            # The illumination the pattern was formed under, VERBATIM: the
+            # client turns it into the ED calibration key (2026-11-22). Read
+            # per pattern because an operator can change mode between them.
+            **self._illumination_reads(),
         }
+
+    def _illumination_reads(self):
+        """``imaging_mode``, ``function_mode_raw``, ``probe_mode_raw`` or None each.
+
+        Same reads as the instrument state (GetTemStemMode identifies TEM vs
+        STEM; GetProbeMode is passed through uninterpreted because in STEM it
+        read [0, 'TEM'] on the F200). A failed read is None, never a guess.
+        """
+        out = {}
+        try:
+            out["imaging_mode"] = ("TEM", "STEM")[int(self._eos.GetTemStemMode())]
+        except Exception:
+            out["imaging_mode"] = None
+        for key, getter in (("function_mode_raw", "GetFunctionMode"),
+                            ("probe_mode_raw", "GetProbeMode")):
+            try:
+                raw = getattr(self._eos, getter)()
+                out[key] = [int(v) if i == 0 else str(v) for i, v in enumerate(raw[:2])]
+            except Exception:
+                out[key] = None
+        return out
 
     def _set_binning_or_refuse(self, det, name, wanted):
         """Set the camera binning, and verify it took.

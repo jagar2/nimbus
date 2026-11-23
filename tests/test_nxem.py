@@ -554,6 +554,11 @@ def test_calibration_source_says_how_the_axis_was_arrived_at():
     assert fields["calibration_source"] == "calibration_file"
 
 
+def test_the_illumination_is_archived_with_the_pattern():
+    """A calibration measured later is matched by the same key as a live one."""
+    assert _built(_pattern(illumination="STEM"))["illumination"] == "STEM"
+
+
 def test_absent_inputs_are_omitted_rather_than_written_as_null():
     """An absent field is 'nobody recorded this'. A null one is a claim."""
     fields = _built(_pattern(camera_length_m=1.5))
