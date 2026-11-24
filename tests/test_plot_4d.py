@@ -82,3 +82,56 @@ def test_the_plot_is_saved_beside_the_archive(run_dir):
     assert plot_4d.main([str(run_dir), "--no-show", "--mask-centre", "6"]) == 0
     assert (run_dir / "average_pattern.png").exists()
     assert (run_dir / "average_pattern.npy").exists()
+
+
+# --- reciprocal axes (2026-11-22) ------------------------------------------------------
+
+
+def _scan(tmp_path, *, calibrated):
+    from nimbus.experiments.lut_4dstem import run_lut_4dstem
+
+    scope = DetectorMockMicroscope()
+    scope.specimen = SpecimenPhantom()
+    scope.ed_calibrated = calibrated      # False: the F200 shape, inputs only
+    return run_lut_4dstem(
+        scope, sample_id="fkf-au-20261120-01", scan_shape=(4, 4), ed_exposure=0.05,
+        survey_dwell=1e-6, survey_shape=(200, 200), ed_image_size=3, ed_binning=2,
+        data_root=tmp_path / "data", detector_settle_s=0.0).directory
+
+
+def test_a_calibrated_scan_carries_its_scale_in_the_cube_axes(tmp_path):
+    d = plot_4d.average_pattern(_scan(tmp_path, calibrated=True))
+    assert d["archived_scale"] == pytest.approx(0.1)      # the mock's vendor scale
+    assert plot_4d.resolve_scale(d) == (pytest.approx(0.1), "the archive's reciprocal axes")
+
+
+def test_an_uncalibrated_scan_is_calibrated_at_read_from_the_lab_file(tmp_path, monkeypatch):
+    from nimbus.metadata import ed_calibration as C
+
+    monkeypatch.setenv("NIMBUS_ED_CALIBRATION_FILE", str(tmp_path / "ed.json"))
+    C.reset_warning_state()
+    d = plot_4d.average_pattern(_scan(tmp_path, calibrated=False))
+    assert d["archived_scale"] is None
+    # The mock names no camera: the reason says what to give.
+    scale, why = plot_4d.resolve_scale(d)
+    assert scale is None and "--camera" in why
+    scale, why = plot_4d.resolve_scale(d, camera="TVCAM_B")
+    assert scale is None and "no calibration on file" in why
+    # Measured after the scan, keyed as the pattern was taken: it applies.
+    C.write_calibration("TVCAM_B", 1500, binning=None, illumination="unknown",
+                        scale_inv_nm=0.0123, entered_value=0.0123, entered_unit="1/nm")
+    scale, why = plot_4d.resolve_scale(d, camera="TVCAM_B")
+    assert scale == pytest.approx(0.0123) and "applied at read" in why
+    # Under another illumination it does not.
+    assert plot_4d.resolve_scale(d, camera="TVCAM_B", illumination="STEM")[0] is None
+
+
+def test_scale_given_on_the_command_line_wins(run_dir):
+    d = plot_4d.average_pattern(run_dir)
+    assert plot_4d.resolve_scale(d, scale=0.02) == (0.02, "given on the command line")
+
+
+def test_the_plot_uses_reciprocal_axes_and_rings(run_dir, capsys):
+    pytest.importorskip("matplotlib.pyplot")
+    assert plot_4d.main([str(run_dir), "--no-show", "--d-rings", "2.355,2.039"]) == 0
+    assert "reciprocal scale: 0.1 nm^-1/px" in capsys.readouterr().out

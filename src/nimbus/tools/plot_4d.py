@@ -3,6 +3,9 @@
     nimbus plot-4d <run dir or acquisition.nxs>
     nimbus plot-4d <run dir> --vmax-percentile 99 --mask-centre 60
     nimbus plot-4d <run dir> --linear --no-show
+    nimbus plot-4d <run dir> --d-rings 2.355,2.039     # Au 111, 200 on nm^-1 axes
+    nimbus plot-4d <run dir> --camera-length 120mm --camera TVCAM_B \\
+        --binning 1x1 --illumination STEM                # a scan from before 2026-11-22
 
 Reads the cube pattern by pattern (a 10x10 scan of 2048^2 frames is ~840 MB,
 so it is never loaded whole), averages only the points that were taken, and
@@ -71,8 +74,16 @@ def average_pattern(path: str | Path) -> dict[str, Any]:
             "survey": get("reference_survey"), "rows_px": get("grid_rows_px"),
             "cols_px": get("grid_cols_px"), "vbf": get("virtual_bright_field"),
             "vdf": get("virtual_dark_field"), "hold": None, "params": None,
-            "geometry": None,
+            "geometry": None, "bf_disc": get("bright_field_disc_px"),
+            "archived_scale": None,
         }
+        # A cube written with a calibration carries it in its detector axes.
+        axis = h.get(f"{CUBE}/image_4d/axis_j")
+        if axis is not None and axis.shape[0] > 1:
+            unit = axis.attrs.get("units")
+            unit = unit.decode() if isinstance(unit, bytes) else unit
+            if unit == "1/nm":
+                out["archived_scale"] = float(axis[1] - axis[0])
         if "hold_correlation" in acq:
             out["hold"] = float(acq["hold_correlation"][()])
         for key in ("run_parameters", "pattern_geometry"):
@@ -100,8 +111,56 @@ def display_range(mean: np.ndarray, *, vmax_percentile: float = 99.5,
     return shown, vmin, max(vmax, vmin * 1.001)
 
 
+def resolve_scale(d: dict[str, Any], *, scale: float | None = None,
+                  camera_length: str | None = None, camera: str | None = None,
+                  binning: str | None = None, illumination: str | None = None
+                  ) -> tuple[float | None, str]:
+    """``(nm^-1 per pixel or None, where it came from / why it is absent)``.
+
+    In order: given on the command line; the cube's own reciprocal axes; the
+    lab's calibration file, looked up with the archive's ``pattern_geometry``
+    (anything missing from it given as an option) by the same key a live
+    pattern uses -- so a calibration measured after the scan applies to it.
+    Never derived from the nominal camera length.
+    """
+    if scale:
+        return float(scale), "given on the command line"
+    if d.get("archived_scale"):
+        return d["archived_scale"], "the archive's reciprocal axes"
+
+    from ..metadata.ed_calibration import (
+        lookup,
+        parse_camera_length_mm,
+        parse_illumination,
+    )
+    from .ed_calibration import _parse_binning
+
+    g = d.get("geometry") or {}
+    length_m = (parse_camera_length_mm(camera_length) / 1000.0 if camera_length
+                else g.get("camera_length_m"))
+    name = camera or g.get("camera_name")
+    if binning is not None:
+        bins = _parse_binning(binning)
+    else:
+        bins = tuple(g["binning"]) if g.get("binning") else None
+    lit = parse_illumination(illumination) if illumination else (g.get("illumination")
+                                                                 or "unknown")
+    if not name or not length_m:
+        return None, ("no reciprocal scale: the archive does not record its camera and "
+                      "camera length (scans before 2026-11-22); give --camera and "
+                      "--camera-length, or --scale")
+    found, _ = lookup(name, length_m, binning=bins, illumination=lit, warn=False)
+    b = "x".join(map(str, bins)) if bins else "unknown"
+    where = f"{name}, {round(length_m * 1000)} mm, binning {b}, illumination {lit}"
+    if found is None:
+        return None, f"no reciprocal scale: no calibration on file for {where}"
+    return float(found), f"calibration file, applied at read ({where})"
+
+
 def plot(d: dict[str, Any], *, linear: bool = False, vmax_percentile: float = 99.5,
-         mask_centre: float = 0.0, out: str | Path | None = None, show: bool = True) -> Path:
+         mask_centre: float = 0.0, out: str | Path | None = None, show: bool = True,
+         scale: float | None = None, scale_source: str = "",
+         d_rings_angstrom: tuple[float, ...] = ()) -> Path:
     try:
         import matplotlib
     except ImportError as exc:
@@ -117,12 +176,30 @@ def plot(d: dict[str, Any], *, linear: bool = False, vmax_percentile: float = 99
     ax = axes[0, 0]
     shown, vmin, vmax = display_range(d["mean"], vmax_percentile=vmax_percentile,
                                       mask_centre=mask_centre)
-    if linear:
-        im = ax.imshow(shown, cmap="inferno", vmin=vmin, vmax=vmax)
-    else:
-        im = ax.imshow(shown, cmap="inferno", norm=LogNorm(vmin=vmin, vmax=vmax))
+    extent = None
+    if scale:
+        # Spatial frequency about the direct beam (the first pattern's disc).
+        rows, cols = shown.shape
+        disc = d.get("bf_disc")
+        cx, cy = ((float(disc[0]), float(disc[1])) if disc is not None and len(disc) >= 2
+                  else ((cols - 1) / 2, (rows - 1) / 2))
+        extent = [(-0.5 - cx) * scale, (cols - 0.5 - cx) * scale,
+                  (rows - 0.5 - cy) * scale, (-0.5 - cy) * scale]
+    norm = None if linear else LogNorm(vmin=vmin, vmax=vmax)
+    im = ax.imshow(shown, cmap="inferno", norm=norm, extent=extent,
+                   **({"vmin": vmin, "vmax": vmax} if linear else {}))
+    if scale:
+        ax.set_xlabel("k (nm$^{-1}$)")
+        ax.set_ylabel("k (nm$^{-1}$)")
+        t = np.linspace(0, 2 * np.pi, 360)
+        for d_a in d_rings_angstrom:
+            k = 10.0 / float(d_a)
+            ax.plot(k * np.cos(t), k * np.sin(t), lw=0.7, color="cyan")
+            ax.text(k * 0.71, -k * 0.71, f"{d_a:g} Å", color="cyan", fontsize=8)
     ax.set_title(f"average of {d['n']} patterns ({'linear' if linear else 'log'}, "
-                 f"capped at {vmax_percentile:g} %)")
+                 f"capped at {vmax_percentile:g} %)"
+                 + (f"\n{scale:.5g} nm$^{{-1}}$/px: {scale_source}" if scale else
+                    "\npixel axes (no reciprocal calibration)"), fontsize=9)
     fig.colorbar(im, ax=ax, shrink=0.8, label="counts / pattern")
 
     ax = axes[0, 1]
@@ -169,13 +246,35 @@ def main(argv: list[str] | None = None) -> int:
                         help="blank a disc of this radius (px) around the brightest spot")
     parser.add_argument("--out", default=None, help="PNG path (default: beside the archive)")
     parser.add_argument("--no-show", action="store_true", help="save only, open no window")
+    cal = parser.add_argument_group(
+        "reciprocal axes", "the scale comes from the archive, else the calibration file "
+        "via the archive's pattern geometry; these fill in what an older archive lacks")
+    cal.add_argument("--scale", type=float, default=None, help="nm^-1 per pixel, used as given")
+    cal.add_argument("--camera-length", default=None, help="e.g. 120mm")
+    cal.add_argument("--camera", default=None, help="e.g. TVCAM_B")
+    cal.add_argument("--binning", default=None, help="WxH, e.g. 1x1")
+    cal.add_argument("--illumination", default=None, help="STEM or TEM/<probe mode>")
+    cal.add_argument("--d-rings", default="", metavar="D1,D2,...",
+                     help="draw rings at these d-spacings, angstrom (e.g. Au 2.355,2.039)")
     args = parser.parse_args(argv)
 
     d = average_pattern(args.path)
     print(f"{d['path']}: {d['n']} of {d['done'].size} patterns averaged, frame "
           f"{d['frame_shape']} {d['dtype']}; mean max {d['mean'].max():.1f}")
+    try:
+        scale, source = resolve_scale(d, scale=args.scale, camera_length=args.camera_length,
+                                      camera=args.camera, binning=args.binning,
+                                      illumination=args.illumination)
+        rings = tuple(float(v) for v in args.d_rings.split(",") if v.strip())
+    except ValueError as exc:
+        print(f"refused: {exc}")
+        return 2
+    print(f"reciprocal scale: {scale:.6g} nm^-1/px, {source}" if scale else source)
+    if rings and not scale:
+        print("--d-rings ignored: no reciprocal scale")
     target = plot(d, linear=args.linear, vmax_percentile=args.vmax_percentile,
-                  mask_centre=args.mask_centre, out=args.out, show=not args.no_show)
+                  mask_centre=args.mask_centre, out=args.out, show=not args.no_show,
+                  scale=scale, scale_source=source, d_rings_angstrom=rings if scale else ())
     print(f"saved {target} and {target.with_suffix('.npy')}")
     return 0
 

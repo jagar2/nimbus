@@ -574,3 +574,23 @@ def test_without_moving_the_haadf_the_camera_refuses_as_on_the_f200(tmp_path):
     scope = _scope()
     with pytest.raises(RuntimeError, match="camera cannot see past it"):
         _run(scope, tmp_path, scan_shape=(4, 4), move_haadf=False)
+
+
+def test_detector_axes_are_spatial_frequencies_only_with_a_scale(tmp_path):
+    """index x scale in 1/nm, origin pixel 0 -- the 2-D pattern convention."""
+    from nimbus.metadata.snapshot import acquisition_snapshot
+    from nimbus.nxem import ZarrSink
+    from nimbus.nxem.datacube import DatacubeWriter
+
+    snap = acquisition_snapshot(MockMicroscope(), sample_id=SAMPLE)
+    for name, scale in (("cal", 0.0172), ("raw", None)):
+        sink = ZarrSink(tmp_path / f"{name}.zarr")
+        sink.open("r1", snap)
+        writer = DatacubeWriter.create(sink, 0, snap, scan_axes_m=([0.0], [0.0]),
+                                       frame_shape=(8, 8), detector_scale_inv_nm=scale)
+        axis = writer.read_axis("axis_j")
+        units = writer._event["diffraction_4d/image_4d/axis_j"].attrs.get("units")
+        if scale:
+            assert axis[1] == pytest.approx(0.0172) and units == "1/nm"
+        else:
+            assert list(axis[:3]) == [0, 1, 2] and units is None

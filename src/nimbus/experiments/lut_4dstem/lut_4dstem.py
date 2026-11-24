@@ -598,7 +598,8 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
     axes = ((rows_px - shape[0] / 2.0) * pixel, (cols_px - shape[1] / 2.0) * pixel)
     dtype = str(frame0.dtype) if frame0.dtype.kind in "ui" else "float32"
     writer = DatacubeWriter.create(run_files.sink, 0, metadata, scan_axes_m=axes,
-                                   frame_shape=frame0.shape, dtype=dtype, survey=survey)
+                                   frame_shape=frame0.shape, dtype=dtype, survey=survey,
+                                   detector_scale_inv_nm=held.frame.pixel_to_inv_nm)
     cube = _Cube(writer=writer, rows_px=np.asarray(rows_px, dtype=float),
                  cols_px=np.asarray(cols_px, dtype=float),
                  reference=np.asarray(survey.image, dtype=np.float32), rot90_k=k,

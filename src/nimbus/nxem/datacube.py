@@ -46,7 +46,17 @@ class DatacubeWriter:
     @classmethod
     def create(cls, sink: ZarrSink, step_index: int, snapshot: dict[str, Any], *,
                scan_axes_m: tuple[np.ndarray, np.ndarray], frame_shape: tuple[int, int],
-               dtype: str = "uint16", survey: Any = None) -> DatacubeWriter:
+               dtype: str = "uint16", survey: Any = None,
+               detector_scale_inv_nm: float | None = None) -> DatacubeWriter:
+        """An empty cube in the store.
+
+        ``detector_scale_inv_nm`` is the first pattern's ``pixel_to_inv_nm``:
+        with it the detector axes are spatial frequencies (``index × scale``,
+        1/nm, origin at pixel 0 -- the same convention as a 2-D pattern in
+        ``nxem.build._image_2d``; the direct beam's pixel is archived beside
+        them as ``bright_field_disc_px``). Without it they stay pixel indices,
+        never a scale derived from the nominal camera length.
+        """
         if not isinstance(sink, ZarrSink):
             raise TypeError(
                 "a 4D-STEM datacube is written into the Zarr working store, pattern "
@@ -65,21 +75,27 @@ class DatacubeWriter:
         image = Group(nx_class="NXimage")
         # The signal is created below, directly in the store and empty: nxdata
         # skips a None signal but still writes signal/axes attributes.
+        if detector_scale_inv_nm:
+            q = float(detector_scale_inv_nm)
+            det_axes = {"axis_j": np.arange(det_rows, dtype=float) * q,
+                        "axis_i": np.arange(det_cols, dtype=float) * q}
+            det_units = {"axis_j": "1/nm", "axis_i": "1/nm"}
+            det_names = {"axis_j": "row spatial frequency (origin at pixel 0)",
+                         "axis_i": "column spatial frequency (origin at pixel 0)"}
+        else:
+            det_axes = {"axis_j": np.arange(det_rows), "axis_i": np.arange(det_cols)}
+            det_units = {}
+            det_names = {"axis_j": "detector row (pixel index; no reciprocal calibration)",
+                         "axis_i": "detector column (pixel index; no reciprocal calibration)"}
         image.children["image_4d"] = nxdata(
             "real", None,
-            {
-                "axis_m": rows_m,
-                "axis_k": cols_m,
-                "axis_j": np.arange(det_rows),
-                "axis_i": np.arange(det_cols),
-            },
-            axis_units={"axis_m": "m", "axis_k": "m"},
+            {"axis_m": rows_m, "axis_k": cols_m, **det_axes},
+            axis_units={"axis_m": "m", "axis_k": "m", **det_units},
             long_names={
                 "real": "diffracted intensity",
                 "axis_m": "scan position along rows",
                 "axis_k": "scan position along columns",
-                "axis_j": "detector row (pixel index; no reciprocal calibration)",
-                "axis_i": "detector column (pixel index; no reciprocal calibration)",
+                **det_names,
             },
         )
         cube_group = event.require_group(CUBE_GROUP)

@@ -418,7 +418,8 @@ def _start(microscope, run_files, xs, ys, points, survey, ed_kwargs, max_bytes,
     r0, c0 = points[0]
     microscope.park_beam((float(xs[r0]), float(ys[c0])))
     t0 = time.monotonic()
-    frame0 = np.asarray(microscope.acquire_ed(**ed_kwargs).image)
+    first = microscope.acquire_ed(**ed_kwargs)
+    frame0 = np.asarray(first.image)
     cube_bytes = len(xs) * len(ys) * frame0.nbytes
     if cube_bytes > max_bytes:
         raise ValueError(
@@ -435,7 +436,8 @@ def _start(microscope, run_files, xs, ys, points, survey, ed_kwargs, max_bytes,
                                     parameters=parameters)
     dtype = str(frame0.dtype) if frame0.dtype.kind in "ui" else "float32"
     writer = DatacubeWriter.create(run_files.sink, 0, metadata, scan_axes_m=(xs, ys),
-                                   frame_shape=frame0.shape, dtype=dtype, survey=survey)
+                                   frame_shape=frame0.shape, dtype=dtype, survey=survey,
+                                   detector_scale_inv_nm=getattr(first, "pixel_to_inv_nm", None))
     n_rows, n_cols = len(xs), len(ys)
     scan = _Scan(
         writer=writer, xs=xs, ys=ys, reference=np.asarray(survey.image, dtype=np.float32),
