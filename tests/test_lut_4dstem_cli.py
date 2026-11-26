@@ -83,3 +83,22 @@ def test_a_bad_sample_id_is_refused_before_the_plan(capsys):
     out = capsys.readouterr().out
     assert "invalid preparation date" in out and "LUT 4D-STEM for" not in out
     assert scope.calls == []
+
+
+def test_the_plan_names_the_point_settle_and_setup(capsys):
+    cli.main(ARGS, microscope=_scope(), ask=lambda prompt: "no")
+    out = capsys.readouterr().out
+    assert "point settle 0.1 s" in out and "set once" in out
+    cli.main(ARGS + ["--point-settle", "0.2", "--setup-every-point"], microscope=_scope(),
+             ask=lambda prompt: "no")
+    out = capsys.readouterr().out
+    assert "point settle 0.2 s" in out and "every point" in out
+
+
+def test_the_point_options_reach_the_hold(tmp_path, monkeypatch):
+    monkeypatch.setenv("NIMBUS_DATA_ROOT", str(tmp_path))
+    scope = _scope()
+    cli.main(ARGS + ["--point-settle", "0.05", "--setup-every-point"], microscope=scope,
+             ask=lambda prompt: "scan")
+    (begin,) = [kw for name, kw in scope.calls if name == "mdp_hold_begin"]
+    assert begin["point_settle_s"] == 0.05 and begin["setup_once"] is False

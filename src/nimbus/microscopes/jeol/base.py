@@ -1116,27 +1116,52 @@ class JEOLMicroscopeBase:
             raise RuntimeError("the held-beam pattern returned no data -- check the server console.")
         return HeldBeamPattern(frame=self._diffraction_frame(data), beam=dict(data.get("beam") or {}))
 
-    def mdp_hold_begin(self, lease_s: float | None = None) -> dict:
-        """Open one MDP session on the server for the points that follow."""
+    def mdp_hold_begin(self, lease_s: float | None = None, *,
+                       point_settle_s: float | None = None, setup_once: bool = False) -> dict:
+        """Open one MDP session on the server for the points that follow.
+
+        ``point_settle_s`` (the wait after ``livestart`` at each held point,
+        0.5 s when None) and ``setup_once`` (MDP dwell and scan mode set on the
+        first point only) are the 2026-11-26 speed-ups. A server older than
+        them ignores the fields; its reply then lacks ``setup_once`` and this
+        warns, so a run never claims options that were not applied.
+        """
         self.require_capability("external_scan_controller", "holding the MDP for a scan")
-        return self._call("mdp_hold_begin", lease_s=None if lease_s is None else float(lease_s)) or {}
+        fields: dict[str, Any] = {"lease_s": None if lease_s is None else float(lease_s)}
+        if point_settle_s is not None:
+            fields["point_settle_s"] = float(point_settle_s)
+        if setup_once:
+            fields["setup_once"] = True
+        reply = dict(self._call("mdp_hold_begin", **fields) or {})
+        if (point_settle_s is not None or setup_once) and "setup_once" not in reply:
+            warnings.warn("this server ignored the held-point options (point settle, setup "
+                          "once): it predates them, so every point keeps the 0.5 s settle and "
+                          "sets dwell and scan mode. Re-stage it.", RuntimeWarning, stacklevel=2)
+            reply.setdefault("point_settle_s", None)
+            reply["setup_once"] = False
+            reply["options_ignored"] = True
+        self.mdp_hold_reply = reply
+        return reply
 
     def mdp_hold_end(self) -> dict:
         """Release the server's held MDP session (a no-op if none is open)."""
         return self._call("mdp_hold_end") or {}
 
     @contextlib.contextmanager
-    def held_mdp(self, lease_s: float | None = None):
+    def held_mdp(self, lease_s: float | None = None, *,
+                 point_settle_s: float | None = None, setup_once: bool = False):
         """Hold the MDP across a block of ``acquire_ed_at`` calls; always released.
 
         Yields True when held, False when the server predates the hold -- the
         points then run one MDP session each, as before, with a warning.
         The server releases the hold itself if this process dies (lease).
+        What the server applied is in ``self.mdp_hold_reply``.
         """
         from ..server_build import StaleServerError
 
+        self.mdp_hold_reply = None
         try:
-            self.mdp_hold_begin(lease_s)
+            self.mdp_hold_begin(lease_s, point_settle_s=point_settle_s, setup_once=setup_once)
         except StaleServerError:
             warnings.warn("this server has no MDP hold (re-stage it): every point opens and "
                           "releases its own MDP session, ~2.4 s each", RuntimeWarning,

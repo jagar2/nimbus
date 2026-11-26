@@ -93,7 +93,15 @@ def _control(moves=False, camera_fails=False):
     control._reassert_unblanked = lambda when: None
     control._ed_camera = lambda name=None: (object(), "TVCAM_B")
     control._read_camera_frame = _frame
-    control._wait_for_mdp_scan = lambda det, n, dwell: log.append("wait")
+    control.waits = []
+
+    def _wait(det, n, dwell, settle_s=None):
+        log.append("wait")
+        control.waits.append(settle_s)
+        return {"ExposureTimeValue": control.dwell_readback(dwell)}, 0.0
+
+    control.dwell_readback = lambda dwell: dwell
+    control._wait_for_mdp_scan = _wait
     control._decode_mdp_samples = lambda raw, n, det: np.frombuffer(raw, "<i2").astype(float)
     control._require_ok = lambda reply, what: reply
     control._diffraction_reply = lambda name, image, s, us, out: {
@@ -260,3 +268,93 @@ def test_a_hold_that_cannot_open_leaves_nothing_held():
     with pytest.raises(RuntimeError, match="no detector"):
         control.mdp_hold_begin()
     assert getattr(control, "_mdp_hold", None) is None
+
+
+# --- the held point's options (2026-11-26: ~2.2 s per held point) -------------------
+
+
+def test_without_options_a_held_point_keeps_the_default_settle_and_sets_everything():
+    control = _control()
+    control.mdp_hold_begin()
+    for x in (0.1, 0.2):
+        control.acquire_ed_at(x, 0.0, 0.05)
+    assert control.waits == [None, None]                 # the server's 0.5 s
+    assert control.log.count("dwell") == 2 and control.log.count("scanmode(4)") == 2
+
+
+def test_the_point_settle_reaches_the_scan_wait_of_held_points_only():
+    control = _control()
+    control.acquire_ed_at(0.0, 0.0, 0.05)                # one-off: untouched
+    control.mdp_hold_begin(point_settle_s=0.1)
+    beam = control.acquire_ed_at(0.1, 0.0, 0.05)["beam"]
+    assert control.waits == [None, 0.1] and beam["point_settle_s"] == 0.1
+
+
+def test_setup_once_sets_dwell_and_scan_mode_on_the_first_point_only():
+    control = _control()
+    control.mdp_hold_begin(setup_once=True)
+    setups = [control.acquire_ed_at(x, 0.0, 0.05)["beam"]["point_setup"] for x in (0.1, 0.2, 0.3)]
+    assert setups == ["set", "reused", "reused"]
+    assert control.log.count("dwell") == 1 and control.log.count("scanmode(4)") == 1
+    assert control.log.count("lut(8)") == 3             # every point loads its own LUT
+
+
+def test_a_dwell_that_reads_back_wrong_puts_the_per_point_setters_back():
+    control = _control()
+    control.mdp_hold_begin(setup_once=True)
+    control.acquire_ed_at(0.1, 0.0, 0.05)
+    control.dwell_readback = lambda dwell: dwell * 2     # changed, or another unit
+    control.acquire_ed_at(0.2, 0.0, 0.05)                # reused, then found wrong
+    setups = [control.acquire_ed_at(x, 0.0, 0.05)["beam"]["point_setup"] for x in (0.3, 0.4)]
+    assert setups == ["set", "set"]
+    assert control.log.count("dwell") == 3
+
+
+def test_a_new_dwell_inside_a_hold_is_set():
+    control = _control()
+    control.mdp_hold_begin(setup_once=True)
+    control.acquire_ed_at(0.1, 0.0, 0.05, dwell_us=30.0)
+    assert control.acquire_ed_at(0.2, 0.0, 0.05, dwell_us=60.0)["beam"]["point_setup"] == "set"
+
+
+def test_the_hold_reply_echoes_what_was_applied():
+    control = _control()
+    reply = control.mdp_hold_begin(point_settle_s=0.05, setup_once=True)
+    assert reply["point_settle_s"] == 0.05 and reply["setup_once"] is True
+    control.mdp_hold_end()
+    assert control.mdp_hold_begin()["point_settle_s"] == JEOLControl._MDP_SCAN_SETTLE_S
+
+
+@pytest.mark.parametrize("settle", [-0.1, 5.0])
+def test_a_settle_outside_the_range_is_refused_before_the_mdp(settle):
+    control = _control()
+    with pytest.raises(ValueError, match="point_settle_s"):
+        control.mdp_hold_begin(point_settle_s=settle)
+    assert "mdp_on" not in control.log and control._mdp_hold is None
+
+
+def test_the_hold_options_are_dispatched():
+    control = _control()
+    reply = _dispatch(control, {"type": "mdp_hold_begin", "lease_s": 12,
+                                "point_settle_s": 0.1, "setup_once": True})
+    assert reply["reply_data"]["point_settle_s"] == 0.1
+    assert reply["reply_data"]["setup_once"] is True
+
+
+def test_the_settle_shortens_only_the_fixed_part_of_the_wait(monkeypatch):
+    import time
+
+    control = JEOLControl.__new__(JEOLControl)
+    slept = []
+    monkeypatch.setattr(time, "sleep", slept.append)
+
+    class _D:
+        def get_detectorsetting(self):
+            return {"ScanFrameTime": {"FrameTime50Hz": 0.0}}
+
+    control._wait_for_mdp_scan(_D(), 8, 30.0)
+    control._wait_for_mdp_scan(_D(), 8, 30.0, settle_s=0.1)
+    control._wait_for_mdp_scan(_D(), 262144, 30.0, settle_s=0.1)   # a full survey's pass
+    assert slept[0] == pytest.approx(8 * 30e-6 * 1.25 + 0.5)
+    assert slept[1] == pytest.approx(8 * 30e-6 * 1.25 + 0.1)
+    assert slept[2] == pytest.approx(262144 * 30e-6 * 1.25 + 0.1)

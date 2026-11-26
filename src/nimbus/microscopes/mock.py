@@ -660,6 +660,9 @@ class DetectorMockMicroscope(MockMicroscope):
         self.mdp_held = False
         #: False: behave like a server that predates the hold (no route).
         self.supports_mdp_hold = True
+        #: False: a server with the hold but older than its point options
+        #: (2026-11-26): it ignores them and its reply lacks them.
+        self.supports_mdp_hold_options = True
 
     # --- the MDP lookup-table route (LUTPositioner) -------------------------
 
@@ -688,24 +691,37 @@ class DetectorMockMicroscope(MockMicroscope):
         level = self.specimen.haadf_at(x_m, y_m) if self.specimen is not None else 1.0
         return float(self.MDP_GAIN * level + self._rng.normal(0.0, 20.0))
 
-    def mdp_hold_begin(self, lease_s=None):
+    def mdp_hold_begin(self, lease_s=None, *, point_settle_s=None, setup_once=False):
+        import warnings
+
         from .server_build import StaleServerError
 
         if not self.supports_mdp_hold:
             raise StaleServerError("the server does not handle 'mdp_hold_begin'")
-        self._record("mdp_hold_begin", lease_s=lease_s)
+        self._record("mdp_hold_begin", lease_s=lease_s, point_settle_s=point_settle_s,
+                     setup_once=setup_once)
         self.mdp_held = True
-        return {"held": True, "lease_s": lease_s}
+        reply = {"held": True, "lease_s": lease_s}
+        if self.supports_mdp_hold_options:
+            reply.update(point_settle_s=0.5 if point_settle_s is None else float(point_settle_s),
+                         setup_once=bool(setup_once))
+        elif point_settle_s is not None or setup_once:
+            warnings.warn("this server ignored the held-point options", RuntimeWarning,
+                          stacklevel=2)
+            reply.update(point_settle_s=None, setup_once=False, options_ignored=True)
+        self.mdp_hold_reply = reply
+        return reply
 
     def mdp_hold_end(self):
         self._record("mdp_hold_end")
         was, self.mdp_held = self.mdp_held, False
         return {"held": False, "released": was}
 
-    def held_mdp(self, lease_s=None):
+    def held_mdp(self, lease_s=None, *, point_settle_s=None, setup_once=False):
         from .jeol.base import JEOLMicroscopeBase
 
-        return JEOLMicroscopeBase.held_mdp(self, lease_s)
+        return JEOLMicroscopeBase.held_mdp(self, lease_s, point_settle_s=point_settle_s,
+                                           setup_once=setup_once)
 
     def _end_hold(self):
         # The server ends a hold before any other MDP instruction.

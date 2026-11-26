@@ -60,6 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-mdp-hold", action="store_true",
                         help="open and release the MDP at every point (the 2026-11-20 way, "
                              "~3 s per point) instead of holding one session for the scan")
+    parser.add_argument("--point-settle", type=float, default=0.1, metavar="SECONDS",
+                        help="wait after livestart at each held point (default 0.1 s; the "
+                             "server's own 0.5 s, kept for surveys, was idle time for an "
+                             "8-sample table). Held session only")
+    parser.add_argument("--setup-every-point", action="store_true",
+                        help="set the MDP dwell and scan mode at every point, as on "
+                             "2026-11-26, instead of once per hold")
     parser.add_argument("--note", default=None)
     return parser
 
@@ -77,7 +84,10 @@ def plan_text(args: argparse.Namespace) -> str:
         f"  patterns    : TVCAM_B {args.exposure:g} s each, HAADF OUT once; stop above "
         f"{args.max_saturated_fraction:.2%} saturated",
         "  MDP         : " + ("one session per point" if getattr(args, "no_mdp_hold", False)
-                               else "one session held across the scan (released on every path)"),
+                               else "one session held across the scan (released on every path); "
+                               f"point settle {getattr(args, 'point_settle', 0.1):g} s, dwell/scan "
+                               "mode " + ("every point" if getattr(args, "setup_every_point", False)
+                                          else "set once")),
         "  drift       : not measured on this route",
         "  before 'scan': camera length set, screen UP, a scientist present",
     ])
@@ -140,7 +150,8 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
             allow_failed_targeting=args.allow_failed_targeting,
             max_saturated_fraction=args.max_saturated_fraction,
             resume_from=args.resume_from, note=args.note, progress=_print_progress,
-            hold_mdp=not args.no_mdp_hold,
+            hold_mdp=not args.no_mdp_hold, point_settle_s=args.point_settle,
+            setup_once=not args.setup_every_point,
         )
     finally:
         if own:

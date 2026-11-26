@@ -3356,7 +3356,7 @@ class JEOLControl:
             hold["deadline"] = _time.monotonic() + hold["lease_s"]
             self._reassert_unblanked("before the held-beam pattern")
             point = self._lut_point(hold["det"], ext, cam, cam_name, table, exposure_s,
-                                    image_size, binning, dwell_us, timings)
+                                    image_size, binning, dwell_us, timings, hold=hold)
             hold["points"] += 1
             hold["deadline"] = _time.monotonic() + hold["lease_s"]
         else:
@@ -3388,36 +3388,68 @@ class JEOLControl:
             "held_session": hold is not None,
             "timings_s": {k: float(v) for k, v in timings.items()},
         }
+        if hold is not None:
+            # What this point did, so a run's archive can say which way it ran.
+            reply["beam"]["point_setup"] = hold.get("last_setup")
+            reply["beam"]["point_settle_s"] = (
+                self._MDP_SCAN_SETTLE_S if hold.get("point_settle_s") is None
+                else hold["point_settle_s"])
         return reply
 
     def _lut_point(self, det, ext, cam, cam_name, table, exposure_s, image_size,
-                   binning, dwell_us, timings):
+                   binning, dwell_us, timings, hold=None):
         """One point inside an MDP session: LUT, run it, the frame, livestop.
 
         Shared by the one-off and the held path, so they cannot differ in what
         happens at the point -- only in who opens and closes the session.
         Each phase is timed into ``timings`` (2026-11-20: 3.2 s per point
         against a 0.8 s camera call, split unmeasured).
+
+        **Two options of a hold, both off unless the client asked**
+        (2026-11-26: a held point still took ~2.2 s, of which the 8-sample
+        table itself is ~0.24 ms):
+
+        - ``point_settle_s`` replaces the fixed 0.5 s settle after
+          ``livestart`` that full surveys need. The pass-length estimate and
+          its margin are kept, so a table that takes long still gets its time.
+        - ``setup_once`` sets the MDP dwell and scan mode 4 on the first point
+          of the hold only; every point still loads its own LUT. The dwell
+          read-back that the scan wait already fetches is compared each point,
+          and a mismatch puts the per-point setters back for the rest of the
+          hold. The scan mode has no read-back: the LUT ``Position`` read and
+          the run's hold correlation are what would show a raster.
         """
         import time as _time
 
         from ..lutscan import lut_scan_settings
 
+        reuse = (hold is not None and bool(hold.get("setup_once"))
+                 and hold.get("setup_dwell_us") == float(dwell_us))
+        settle_s = None if hold is None else hold.get("point_settle_s")
+
         t = _time.monotonic()
-        self._require_ok(
-            det.set_exposuretime_value(float(dwell_us)),
-            "set_exposuretime_value(%r)" % (dwell_us,),
-        )
+        if not reuse:
+            self._require_ok(
+                det.set_exposuretime_value(float(dwell_us)),
+                "set_exposuretime_value(%r)" % (dwell_us,),
+            )
         self._require_ok(
             ext.set_LUTscansetting(lut_scan_settings(table)),
             "set_LUTscansetting(%d points)" % (len(table),),
         )
-        self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+        if not reuse:
+            self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+            if hold is not None and hold.get("setup_once"):
+                hold["setup_dwell_us"] = float(dwell_us)
+        if hold is not None:
+            hold["last_setup"] = "reused" if reuse else "set"
         timings["lut_s"] = _time.monotonic() - t
         t = _time.monotonic()
         det.livestart()
         try:
-            self._wait_for_mdp_scan(det, len(table), dwell_us)
+            waited = self._wait_for_mdp_scan(det, len(table), dwell_us, settle_s=settle_s)
+            if reuse:
+                self._check_held_dwell(hold, (waited or (None,))[0], dwell_us)
             raw = det.get_selectdata(0, len(table) - 1)
             timings["scan_s"] = _time.monotonic() - t
             before = self._lut_position(ext)
@@ -3436,14 +3468,45 @@ class JEOLControl:
             timings["livestop_s"] = _time.monotonic() - t
         return raw, det, before, after, image, settings, actual_us, output
 
+    def _check_held_dwell(self, hold, settings, dwell_us):
+        """With ``setup_once``: is the MDP dwell still the one set at the start?
+
+        A mismatch -- or a read-back in some other unit, which looks the same --
+        switches the per-point setters back on for the rest of the hold, said
+        once. Never raises: the dwell only sets how long the signal samples
+        are, not where the beam is.
+        """
+        value = (settings or {}).get("ExposureTimeValue")
+        if value is None:
+            return
+        try:
+            read_us = float(value)
+        except (TypeError, ValueError):
+            read_us = None
+        if read_us is not None and abs(read_us - float(dwell_us)) <= 0.01 * float(dwell_us):
+            return
+        hold["setup_once"] = False
+        hold["setup_dwell_us"] = None
+        print("[WARN] held MDP: dwell reads %r, %r us was set; dwell and scan mode are "
+              "set at every point for the rest of this hold" % (value, dwell_us))
+
     # --- a held MDP session (one session across the points of a scan) -------
 
     #: Release a hold nobody has used for this long. The client's lease is
     #: renewed by every point; a client that died stops renewing it.
     MDP_HOLD_LEASE_S = 30.0
 
-    def mdp_hold_begin(self, lease_s=None):
+    #: The longest ``point_settle_s`` a hold accepts. The option exists to
+    #: shorten the 0.5 s settle; a value this long is a typo, not a choice.
+    MDP_POINT_SETTLE_MAX_S = 2.0
+
+    def mdp_hold_begin(self, lease_s=None, point_settle_s=None, setup_once=False):
         """Open ONE MDP session for the points that follow, with a lease.
+
+        ``point_settle_s`` and ``setup_once`` speed up each held point (see
+        ``_lut_point``); both default to the 2026-11-22 behaviour. The reply
+        echoes them, so a client can tell this server applied them -- an older
+        one ignores the message fields and its reply lacks them.
 
         2026-11-20: a session opened and released per point cost ~2.4 s of a
         3.2 s point. Held, each point does only the LUT, the scan and the
@@ -3460,6 +3523,10 @@ class JEOLControl:
         lease = float(lease_s if lease_s is not None else self.MDP_HOLD_LEASE_S)
         if lease <= 0:
             raise ValueError("lease_s must be positive")
+        settle = None if point_settle_s is None else float(point_settle_s)
+        if settle is not None and not (0.0 <= settle <= self.MDP_POINT_SETTLE_MAX_S):
+            raise ValueError("point_settle_s must be between 0 and %g s, got %r"
+                             % (self.MDP_POINT_SETTLE_MAX_S, point_settle_s))
         stack = _contextlib.ExitStack()
         t = _time.monotonic()
         try:
@@ -3471,9 +3538,15 @@ class JEOLControl:
         opened_s = _time.monotonic() - t
         self._mdp_hold = {"stack": stack, "det": det, "lease_s": lease,
                           "deadline": _time.monotonic() + lease, "points": 0,
-                          "opened_at": _time.time()}
-        print("[INFO] MDP held (lease %.0f s; opened in %.2f s)" % (lease, opened_s))
-        return {"held": True, "lease_s": lease, "session_open_s": opened_s}
+                          "opened_at": _time.time(), "point_settle_s": settle,
+                          "setup_once": bool(setup_once), "setup_dwell_us": None,
+                          "last_setup": None}
+        applied_settle = self._MDP_SCAN_SETTLE_S if settle is None else settle
+        print("[INFO] MDP held (lease %.0f s; opened in %.2f s; point settle %.2f s; "
+              "dwell/scan mode %s)" % (lease, opened_s, applied_settle,
+                                       "set once" if setup_once else "set every point"))
+        return {"held": True, "lease_s": lease, "session_open_s": opened_s,
+                "point_settle_s": applied_settle, "setup_once": bool(setup_once)}
 
     def mdp_hold_end(self, reason="closed by the client"):
         """Release the held MDP session, if there is one. Never raises."""
@@ -3648,8 +3721,13 @@ class JEOLControl:
             )
         return image, pixel_size
 
-    def _wait_for_mdp_scan(self, det, points, dwell_us):
+    def _wait_for_mdp_scan(self, det, points, dwell_us, settle_s=None):
         """Wait one pass of the lookup table, then let the caller read.
+
+        Returns ``(settings, wait_s)``: the detector settings read for the
+        estimate (a held point compares its dwell against them, for free) and
+        the time slept. ``settle_s`` replaces ``_MDP_SCAN_SETTLE_S`` -- a held
+        point's option (2026-11-26); the pass estimate and margin still apply.
 
         **There is no completion signal, and LiveStatus is not one.**
         ``livestart()`` begins *continuous* live imaging — the table is rastered
@@ -3688,13 +3766,15 @@ class JEOLControl:
                 "it were the whole of it." % (points, dwell_us, frame)
             )
 
-        wait_s = expected_s * self._MDP_SCAN_MARGIN + self._MDP_SCAN_SETTLE_S
+        settle = self._MDP_SCAN_SETTLE_S if settle_s is None else float(settle_s)
+        wait_s = expected_s * self._MDP_SCAN_MARGIN + settle
         print(
             "[INFO] MDP raster: %d points, expecting %.2fs "
             "(frame time %.2fs, points x dwell %.2fs); waiting %.2fs"
             % (points, expected_s, by_frame_time, by_points, wait_s)
         )
         time.sleep(wait_s)
+        return settings, wait_s
 
     #: Fraction over the expected pass to allow before reading. The raster does
     #: not start the instant livestart returns.
@@ -5106,7 +5186,9 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok", "reply_data": data}
     elif instruction == "mdp_hold_begin":
         return {"reply_message": "ok",
-                "reply_data": microscope.mdp_hold_begin(msg.get("lease_s"))}
+                "reply_data": microscope.mdp_hold_begin(
+                    msg.get("lease_s"), point_settle_s=msg.get("point_settle_s"),
+                    setup_once=bool(msg.get("setup_once", False)))}
     elif instruction == "mdp_hold_end":
         return {"reply_message": "ok", "reply_data": microscope.mdp_hold_end()}
     elif instruction == "release_mdp":

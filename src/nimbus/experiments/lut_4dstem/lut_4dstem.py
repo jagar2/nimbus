@@ -312,6 +312,8 @@ def run_lut_4dstem(
     routed_from: str | None = None,
     progress: Any = None,
     hold_mdp: bool = True,
+    point_settle_s: float | None = 0.1,
+    setup_once: bool = True,
 ) -> LUT4DResult:
     """One MDP survey, a targeting check, the HAADF out once, a pattern per point.
 
@@ -323,6 +325,12 @@ def run_lut_4dstem(
     pattern and after every stored one (user, 2026-11-20: a 10x10 scan ran
     5 min with no sign of life). ``seconds_per_point`` is the median so far.
     Its own errors never stop a scan.
+
+    ``point_settle_s`` and ``setup_once`` apply inside the held MDP session
+    only (2026-11-26, a held point at ~2.2 s): the wait after ``livestart`` at
+    each point (the server's 0.5 s when None) and the MDP dwell and scan mode
+    set once per hold instead of per point. What the server actually applied
+    is archived, not what was asked.
     """
     if region_px is not None and step_m is not None:
         raise ValueError("give region_px or step_m, not both")
@@ -348,7 +356,7 @@ def run_lut_4dstem(
         "min_hold_correlation": min_hold_correlation, "drift_every": None,
         "max_saturated_fraction": max_saturated_fraction, "move_haadf": move_haadf,
         "detector_settle_s": detector_settle_s, "beam_positioning": "MDP lookup table",
-        "hold_mdp": hold_mdp,
+        "hold_mdp": hold_mdp, "point_settle_s": point_settle_s, "setup_once": setup_once,
     }
     ed_kwargs: dict[str, Any] = {"exposure": ed_exposure, "dwell": beam_dwell,
                                  "samples": beam_samples}
@@ -377,7 +385,8 @@ def run_lut_4dstem(
                     resume_from=resume_from, allow_unregistered_resume=allow_unregistered_resume,
                     sample_id=sample_id, note=note, sample_source=sample_source,
                     elements=elements, parameters=parameters, progress=progress,
-                    hold_mdp=hold_mdp))
+                    hold_mdp=hold_mdp, point_settle_s=point_settle_s,
+                    setup_once=setup_once))
             finally:
                 haadf.restore()
 
@@ -454,6 +463,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
                       hold_correlation=r_hold if r_hold is not None else float("nan"),
                       notes=notes, beam_positioning="MDP lookup table",
                       mdp_session="held across points" if mdp_held else "one per point",
+                      **_hold_options_applied(microscope, mdp_held),
                       routed_from=a["parameters"].get("routed_from") or "none",
                       # The snapshot's ``parameters`` reach no NXem field for a
                       # datacube run, so what was asked for is kept here.
@@ -487,8 +497,23 @@ def _mdp_hold(microscope: Any, a: dict):
         yield False
         return
     lease = max(30.0, 20.0 * float(a["ed_kwargs"].get("exposure", 0.0)) + 10.0)
-    with held_mdp(lease) as held:
+    with held_mdp(lease, point_settle_s=a.get("point_settle_s"),
+                  setup_once=bool(a.get("setup_once", False))) as held:
         yield bool(held)
+
+
+def _hold_options_applied(microscope: Any, held: bool) -> dict[str, Any]:
+    """What the server applied to the held points, from its own reply.
+
+    Archived beside ``mdp_session`` so a run says which way it ran; absent
+    keys mean the server predates the options (or there was no hold).
+    """
+    reply = getattr(microscope, "mdp_hold_reply", None) if held else None
+    if not reply:
+        return {"mdp_point_settle_s": float("nan"), "mdp_point_setup": "every point"}
+    settle = reply.get("point_settle_s")
+    return {"mdp_point_settle_s": float("nan") if settle is None else float(settle),
+            "mdp_point_setup": "once per hold" if reply.get("setup_once") else "every point"}
 
 
 def _report(progress, cube: _Cube, total: int) -> None:

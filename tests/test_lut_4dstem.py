@@ -418,3 +418,80 @@ def test_hold_mdp_false_keeps_one_session_per_point(tmp_path):
     scope = _scope()
     _run(scope, tmp_path, scan_shape=(4, 4), hold_mdp=False)
     assert "mdp_hold_begin" not in _names(scope)
+
+
+# --- held-point options (2026-11-26) -------------------------------------------------
+
+
+def _acq(tmp_path):
+    import zarr
+
+    (store,) = list(tmp_path.rglob("*.zarr"))
+    acq = zarr.open_group(str(store), mode="r")[
+        "entry/measurement/event_00000/diffraction_4d/acquisition"]
+
+    def field(name):
+        value = acq[name][...] if name in acq else acq.attrs.get(f"_field_{name}")
+        return value.item() if hasattr(value, "item") else value
+    return field
+
+
+def test_the_scan_asks_the_hold_for_a_short_settle_and_setup_once_by_default(tmp_path):
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4))
+    (begin,) = [kw for name, kw in scope.calls if name == "mdp_hold_begin"]
+    assert begin["point_settle_s"] == 0.1 and begin["setup_once"] is True
+    field = _acq(tmp_path)
+    assert float(field("mdp_point_settle_s")) == pytest.approx(0.1)
+    assert str(field("mdp_point_setup")) == "once per hold"
+
+
+def test_the_options_can_be_turned_back_off(tmp_path):
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4), point_settle_s=None, setup_once=False)
+    (begin,) = [kw for name, kw in scope.calls if name == "mdp_hold_begin"]
+    assert begin["point_settle_s"] is None and begin["setup_once"] is False
+    field = _acq(tmp_path)
+    assert float(field("mdp_point_settle_s")) == pytest.approx(0.5)
+    assert str(field("mdp_point_setup")) == "every point"
+
+
+def test_a_server_that_ignores_the_options_is_archived_as_it_ran(tmp_path):
+    scope = _scope()
+    scope.supports_mdp_hold_options = False
+    with pytest.warns(RuntimeWarning, match="ignored the held-point options"):
+        result = _run(scope, tmp_path, scan_shape=(4, 4))
+    assert result.done.all()
+    field = _acq(tmp_path)
+    assert np.isnan(float(field("mdp_point_settle_s")))
+    assert str(field("mdp_point_setup")) == "every point"
+
+
+def test_the_jeol_client_warns_when_the_server_reply_lacks_the_options():
+    from nimbus.microscopes.jeol import F200Microscope
+
+    class _OldServer:
+        def send(self, message):
+            self.sent = message
+            return {"reply_message": "ok", "reply_data": {"held": True, "lease_s": 30.0}}
+
+    class _NewServer:
+        def send(self, message):
+            self.sent = message
+            return {"reply_message": "ok", "reply_data": {
+                "held": True, "lease_s": 30.0, "point_settle_s": message.get("point_settle_s"),
+                "setup_once": bool(message.get("setup_once"))}}
+
+    for transport, ignored in ((_OldServer(), True), (_NewServer(), False)):
+        microscope = F200Microscope.__new__(F200Microscope)
+        microscope._transport = transport
+        microscope.declared_capabilities = {"external_scan_controller": True}
+        microscope.undetermined_capabilities = {}
+        if ignored:
+            with pytest.warns(RuntimeWarning, match="ignored the held-point options"):
+                reply = microscope.mdp_hold_begin(30.0, point_settle_s=0.1, setup_once=True)
+        else:
+            reply = microscope.mdp_hold_begin(30.0, point_settle_s=0.1, setup_once=True)
+        assert transport.sent["point_settle_s"] == 0.1 and transport.sent["setup_once"] is True
+        assert reply.get("options_ignored", False) is ignored
+        assert microscope.mdp_hold_reply is reply
