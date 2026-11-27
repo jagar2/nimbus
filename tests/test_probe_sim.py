@@ -143,12 +143,13 @@ def test_a_tilt_error_moves_the_probe_through_olf_focus_but_not_cl3():
     assert _shift_on_rocking(scope, "CL3", 0x100) < 0.5
 
 
-def test_an_off_centre_aperture_moves_the_probe_through_cl3_focus_but_not_olf():
-    """SOP 6.6: 'rock CL3: if the spot moves, centre the aperture'."""
+def test_an_off_centre_aperture_moves_the_probe_through_olf_focus():
+    """SOP 6.6 (operator, 2026-11-26): 'rock OLf, centre the CA'. CL3 focus
+    no longer shows it: that was the 2026-11-05 reading, now replaced."""
     scope = _align()
     scope.beam_model.aperture_offset = (6.0, -4.0)
-    assert _shift_on_rocking(scope, "CL3", 0x100) > 5
-    assert _shift_on_rocking(scope, "OLf", 0x100) < 0.5
+    assert _shift_on_rocking(scope, "OLf", 0x100) > 5
+    assert _shift_on_rocking(scope, "CL3", 0x100) < 0.5
 
 
 def test_aligned_and_centred_nothing_moves_through_focus():

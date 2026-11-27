@@ -21,7 +21,7 @@ What is measured, and where it is used in the SOP:
 
 - :func:`locate_spot` -- the probe in ALIGN (6.2, 6.4): centre, size, shape.
 - :func:`through_focus_shift` -- how far the probe moves between two focus
-  settings (6.2 tilt/shift; 6.6 aperture check when CL3 is rocked).
+  settings (6.2 tilt/shift; 6.6 aperture check, OLf rocked with the small aperture in).
 - :func:`measure_disc` -- the transmitted disc in MAG (6.5, centring with
   PLA) and its diameter for the convergence angle (6.9).
 - :func:`sharpness` -- HAADF sharpness for focusing with CL3 (6.7).
@@ -337,8 +337,9 @@ def through_focus_shift(
 
     On 2026-11-05 this was judged by eye: with the beam aligned, going through
     focus grows and shrinks the probe *in place*; a sideways move means a
-    residual tilt (SOP 6.2) or, when rocking CL3 with a small aperture, an
-    off-centre condenser aperture (6.6). Centroids, not correlation, because
+    residual tilt (SOP 6.2) or, when OLf is rocked after the small aperture
+    goes in, an off-centre condenser aperture (6.6; operator, 2026-11-26 --
+    the 2026-11-05 log rocked CL3). Centroids, not correlation, because
     the probe's shape changes between the two frames by design.
     """
     a = locate_spot(image_a, saturation=saturation)

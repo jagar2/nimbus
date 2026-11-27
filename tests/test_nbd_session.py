@@ -34,6 +34,10 @@ def _operator(answers=None):
             return "y"
         if "'done'" in prompt:
             return "done"
+        if "Type 'go'" in prompt:
+            return "go"
+        if "Apply?" in prompt:
+            return "y"
         if "Sample id" in prompt:
             return "fkf-au-20261111-01"
         if "Target CM" in prompt:
@@ -346,3 +350,29 @@ def test_n07_flags_an_exposure_it_did_not_get(tmp_path):
     assert out["exposures_reached"] is False
     assert all(p["exposure_reached"] is False for p in out["patterns"].values())
     assert all(p["full_scale"] is not None for p in out["patterns"].values())
+
+
+def test_s12_hands_the_centroid_steps_to_the_camera_and_keeps_focus_by_hand(tmp_path):
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    scope = _scope()
+    ask, asked = _operator({"Target CM": "1000", "Probe exposure": "0.02",
+                            "Disc exposure": "0.2"})
+    entry = s12_manual_alignment(Session(scope, ask, tmp_path))
+    assert entry["completed"], entry["reason"]
+    assert entry["camera_for"] == ["aperture", "centre", "tilt"]
+    assert entry["supervise"] == "move"
+    assert {"centre_dot", "tilt", "aperture_check", "centre_disc"} <= set(entry["judged_by_camera"])
+    assert {"cm_1000_focus", "cm_1000_condense", "focus_small_ca"} <= set(entry["judged_by_operator"])
+    assert any("Apply?" in p for p in asked)
+    assert (tmp_path / entry["decisions"]).exists()
+
+
+def test_s12_with_no_camera_steps_is_the_recorded_manual_alignment(tmp_path):
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    ask, asked = _operator({"Judge which steps": "none"})
+    entry = s12_manual_alignment(Session(_scope(), ask, tmp_path))
+    assert entry["completed"], entry["reason"]
+    assert entry["judged_by_camera"] == [] and entry["supervise"] == "off"
+    assert not any("Apply?" in p or "Type 'go'" in p for p in asked)

@@ -56,6 +56,42 @@ def test_the_procedure_follows_the_sop_and_unrolls_the_cm_ramp():
     assert any(n.endswith("_stig") for n in (s.name for s in nanobeam_procedure(target_cm=0x7000)))
 
 
+def test_probe_size_and_aperture_out_come_before_the_centring_and_tilt():
+    """Operator, 2026-11-26: SOP 6.3 belongs at the start, before 6.2."""
+    names = [s.name for s in nanobeam_procedure(target_cm=0x2000)]
+    assert names[:5] == ["align_start", "spot1_ca_out", "centre_dot", "tilt", "centre_after_tilt"]
+    assert "centre_spot1" not in names
+
+
+def test_the_ramp_ends_at_the_target_even_off_the_step():
+    names = [s.name for s in nanobeam_procedure(target_cm=0x4800)]
+    assert [n for n in names if n.endswith("_raise")] == [
+        "cm_1000_raise", "cm_2000_raise", "cm_3000_raise", "cm_4000_raise", "cm_4800_raise"]
+    with pytest.raises(ValueError):
+        nanobeam_procedure(target_cm=0)
+
+
+def test_the_target_gets_the_refinement_pass_and_only_the_target():
+    """focus -> centre -> tilt -> condense a little more -> centre, at the target CM."""
+    steps = nanobeam_procedure(target_cm=0x5000)
+    names = [s.name for s in steps]
+    block = names[names.index("cm_5000_raise"):names.index("copy_to_mag")]
+    assert block == ["cm_5000_raise", "cm_5000_focus", "cm_5000_centre", "cm_5000_tilt",
+                     "cm_5000_condense", "cm_5000_recentre"]
+    assert [n for n in names if n.endswith("_condense")] == ["cm_5000_condense"]
+    assert {s.sop for s in steps if s.name.startswith("cm_5000_") and s.kind != "set_lens"} == {"6.4 refine"}
+
+
+def test_the_aperture_check_is_after_the_small_aperture_and_rocks_olf():
+    names = [s.name for s in nanobeam_procedure(target_cm=0x2000)]
+    assert names.index("insert_small_ca") < names.index("aperture_check")
+    scope = _misaligned()
+    prompts = []
+    AlignmentEngine(scope, ask=_operator(scope, prompts), camera=None).run(
+        [StepSpec("aperture_check", "6.6", "aperture", "Alignment")])
+    assert "Rock OLf" in prompts[0] and "condenser aperture" in prompts[0]
+
+
 def test_operator_steps_need_an_instruction_and_kinds_are_checked():
     with pytest.raises(ValueError):
         StepSpec("x", "6.3", "operator")
@@ -77,11 +113,14 @@ def test_the_full_alignment_completes_and_is_kept():
     assert state["lenses"]["CM"] == {"value": 0x4000, "flc": True}
     probe = locate_spot(scope.acquire_beam_image(0.02)["image"])
     assert abs(probe.x - 127.5) < 1 and abs(probe.y - 127.5) < 1
-    # The operator was asked only for what nimbus cannot do.
-    assert len(prompts) == 4
+    # The operator was asked only for what nimbus cannot do: the three
+    # operator steps, the aperture, and the condense at the target (no
+    # controller yet).
+    assert len(prompts) == 5
     assert any("centre the condenser aperture" in p for p in prompts)
+    assert any("Condense a little more" in p for p in prompts)
     deciders = Counter(r.decided_by for r in result.log.records)
-    assert deciders["controller"] > 0 and deciders["operator"] == 4
+    assert deciders["controller"] > 0 and deciders["operator"] == 5
     # MAG holds the condenser copied from ALIGN.
     scope.select_function_mode("MAG")
     mag = scope.get_optics_state()["lenses"]
@@ -215,3 +254,130 @@ def test_copy_to_mag_pins_in_align_and_writes_nothing_in_mag():
     copy = next(r for r in result.log.records if r.step == "copy_to_mag" and r.decided_by == "engine"
                 and r.decision != "step done")
     assert copy.decision == "condenser already shared with MAG"
+
+
+# --- per-step observers ---------------------------------------------------------------
+
+
+def test_the_camera_judges_only_the_kinds_it_is_given():
+    scope = _misaligned()
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts), camera=_camera(scope),
+                             camera_for={"centre"}).run(nanobeam_procedure(target_cm=0x1000))
+    assert result.completed, result.reason
+    assert not any("Beam Align 1" in p for p in prompts)       # centring: the camera's
+    assert any("Beam Align 2" in p for p in prompts)           # tilt: by hand
+    assert any("CL3 (not OLf)" in p for p in prompts)          # focus: by hand
+    start = result.log.records[0]
+    assert start.reasoning["judged_by"]["centre_dot"] == "camera"
+    assert start.reasoning["judged_by"]["tilt"] == "operator"
+    assert start.reasoning["judged_by"]["cm_1000_condense"] == "operator"
+    done = {r.step: r.reasoning.get("judged_by") for r in result.log.records
+            if r.decision == "step done"}
+    assert done["centre_dot"] == "camera" and done["tilt"] == "operator"
+    assert done["align_start"] is None
+
+
+def test_a_step_name_can_hand_one_step_to_the_camera():
+    scope = _misaligned()
+    engine = AlignmentEngine(scope, ask=lambda p: "done", camera=_camera(scope),
+                             camera_for={"centre_dot"})
+    procedure = nanobeam_procedure(target_cm=0x1000)
+    by = {s.name: engine.judged_by(s) for s in procedure}
+    assert by["centre_dot"] == "camera" and by["centre_after_tilt"] == "operator"
+
+
+def test_camera_for_refuses_what_the_camera_cannot_judge():
+    scope = _misaligned()
+    for bad in ({"condense"}, {"teleport"}, {"cm_1000_condense"}):
+        engine = AlignmentEngine(scope, ask=lambda p: "done", camera=_camera(scope), camera_for=bad)
+        with pytest.raises(ValueError):
+            engine.run(nanobeam_procedure(target_cm=0x1000))
+    with pytest.raises(ValueError):
+        AlignmentEngine(scope, ask=lambda p: "done", supervise="sometimes")
+
+
+def test_without_a_camera_camera_for_changes_nothing():
+    scope = _misaligned()
+    engine = AlignmentEngine(scope, ask=lambda p: "done", camera=None, camera_for={"centre"})
+    assert all(engine.judged_by(s) == "operator" for s in nanobeam_procedure(target_cm=0x1000))
+
+
+# --- supervision -------------------------------------------------------------------------
+
+
+def _supervisor(scope, prompts, go="go", apply="y"):
+    base = _operator(scope, prompts)
+
+    def ask(prompt):
+        if "Type 'go'" in prompt:
+            prompts.append(prompt)
+            return go(prompt) if callable(go) else go
+        if "Apply?" in prompt:
+            prompts.append(prompt)
+            return apply(prompt) if callable(apply) else apply
+        return base(prompt)
+    return ask
+
+
+def test_supervised_moves_are_proposed_recorded_and_the_run_completes():
+    scope = _misaligned()
+    prompts = []
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                             supervise="move").run(nanobeam_procedure(target_cm=0x1000))
+    assert result.completed, result.reason
+    assert any("propose knob BA1" in p for p in prompts)
+    assert any("propose knob BA2" in p for p in prompts)
+    assert any("propose knob CL3" in p for p in prompts)
+    approvals = [r for r in result.log.records if r.decision == "correction approved"]
+    assert approvals and all(r.decided_by == "operator" and r.action for r in approvals)
+    assert any(r.decision == "camera step approved" for r in result.log.records)
+
+
+def test_step_supervision_asks_before_each_camera_step_but_not_each_move():
+    scope = _misaligned()
+    prompts = []
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                             supervise="step").run(nanobeam_procedure(target_cm=0x1000))
+    assert result.completed, result.reason
+    assert any("Type 'go'" in p for p in prompts)
+    assert not any("Apply?" in p for p in prompts)
+
+
+def test_the_operator_can_take_a_camera_step_by_hand():
+    scope = _misaligned()
+    prompts = []
+    go = lambda p: "hand" if p.startswith("[SOP 6.2] tilt:") else "go"
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts, go=go), camera=_camera(scope),
+                             supervise="step").run(nanobeam_procedure(target_cm=0x1000))
+    assert result.completed, result.reason
+    assert any("Beam Align 2" in p for p in prompts)
+    tilt = next(r for r in result.log.records if r.step == "tilt" and r.decision == "step done")
+    assert tilt.reasoning["judged_by"] == "operator"
+    assert any(r.step == "tilt" and r.decision == "taken by hand" for r in result.log.records)
+
+
+def test_a_declined_correction_hands_the_step_over_and_it_re_measures():
+    scope = _misaligned()
+    prompts = []
+    answers = iter(["n"])
+    apply = lambda p: next(answers, "y")
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts, apply=apply),
+                             camera=_camera(scope), supervise="move").run(procedure)
+    assert result.completed, result.reason
+    assert any("declined the BA1 correction" in p for p in prompts)
+    decisions = [r.decision for r in result.log.records if r.decided_by == "operator"]
+    assert "correction declined" in decisions and "fixed, retry" in decisions
+
+
+def test_abort_during_a_supervised_correction_restores_the_column():
+    scope = _misaligned()
+    start = scope.get_optics_state()
+    result = AlignmentEngine(scope, ask=_supervisor(scope, [], apply="abort"),
+                             camera=_camera(scope), supervise="move").run(
+        nanobeam_procedure(target_cm=0x1000))
+    assert not result.completed and result.reason == "aborted by the operator"
+    assert result.restore_report.complete and not result.restore_report.kept
+    end = scope.get_optics_state()
+    assert end["lenses"] == start["lenses"] and end["deflectors"] == start["deflectors"]

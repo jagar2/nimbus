@@ -33,13 +33,21 @@ What it reproduces, in the camera's own pixels (frame centre = optical axis):
   corrects it.
 - **A tilt error (BA2 away from its ideal) makes the probe move when OLf is
   rocked**; at focus it hardly moves ("a bright core stays where the dot was").
-- **An off-centre condenser aperture makes the probe move when CL3 is
-  rocked** (SOP 6.6). The aperture is set only by the operator, so its offset
-  is a model attribute, never a writable knob.
+- **An off-centre condenser aperture makes the probe move when OLf is
+  rocked**, like a tilt: the rays through an off-axis aperture reach the
+  specimen inclined. This is how the operator checks it on the F200 (SOP
+  6.6, operator 2026-11-26: "rock OLf, centre the CA"). The aperture is set
+  only by the operator, so its offset is a model attribute, never a writable
+  knob. The model used to move the probe through **CL3** defocus instead
+  ("rock CL3: if the spot moves, centre the aperture"); that was the
+  2026-11-05 log's reading and the operator has replaced it. A CL3 term is
+  not kept: nothing measured says how large it would be.
 
-The last two are kept apart on purpose: they are how SOP 6.6 tells a tilt
-error from an aperture error, and a controller that cannot tell them apart
-would centre the wrong thing.
+A tilt error and an aperture error therefore look the same to one OLf rock.
+The SOP tells them apart by **order**, not by the signal: BA2 is corrected
+with the condenser aperture out, so a through-focus shift that appears only
+after the small aperture goes in belongs to the aperture, and the aperture
+is what gets centred -- not BA2.
 
 **MAG** (the camera sees the transmitted disc): PLA moves the disc, and its
 diameter follows the convergence, so it shrinks as CM rises.
@@ -152,7 +160,7 @@ class ProbeOpticsModel:
     astig_per_cls_count: float = 1.0 / 0x400
 
     # --- the condenser aperture (operator-only) ------------------------------
-    #: Sideways pixels per unit of CL3 defocus. (0, 0) = centred.
+    #: Sideways pixels per unit of OLf defocus, as for a tilt. (0, 0) = centred.
     aperture_offset: tuple[float, float] = (0.0, 0.0)
 
     # --- MAG: the transmitted disc ------------------------------------------
@@ -241,13 +249,13 @@ class ProbeOpticsModel:
         sx = math.cos(rot) * bx - math.sin(rot) * by
         sy = math.sin(rot) * bx + math.cos(rot) * by
 
-        # Tilt shows only through OLf defocus; an off-centre aperture only
-        # through CL3 defocus. That separation is SOP 6.6's diagnostic.
+        # Tilt and an off-centre aperture both show through OLf defocus; the
+        # SOP tells them apart by order (BA2 first, with the aperture out).
         ba2 = self.tilt_free_ba2(optics)
         tx = (defl["BA2"][0] - ba2[0]) * self.tilt_px_per_count_per_defocus * defocus_olf
         ty = (defl["BA2"][1] - ba2[1]) * self.tilt_px_per_count_per_defocus * defocus_olf
-        ax = self.aperture_offset[0] * defocus_cl3
-        ay = self.aperture_offset[1] * defocus_cl3
+        ax = self.aperture_offset[0] * defocus_olf
+        ay = self.aperture_offset[1] * defocus_olf
 
         sigma0 = self.sigma0_px * (1.0 + cm * self.sigma0_growth_per_cm)
         sigma = math.hypot(sigma0, convergence * defocus)

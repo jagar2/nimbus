@@ -13,6 +13,13 @@ controller                  knob                    SOP
 :func:`check_aperture`      none -- the operator    6.6 off-centre aperture
 ==========================  ======================  ============================
 
+**Supervised corrections.** Every controller takes ``approve``: when given,
+each *correction* is proposed to it before it is written (knob, delta, and
+what it is expected to do) and is written only on True. A refusal ends the
+step with a handover, so the operator makes that correction by hand and the
+step re-measures. The small response-measuring nudges and the OLf rock are
+not proposed: they are capped, undone at once, and part of measuring.
+
 The rules every controller follows:
 
 - **Act only on a usable observation** (confidence >= 0.5). Anything less ends
@@ -91,6 +98,19 @@ def _handover(step: str, iterations: int, message: str, obs: Observation | None,
     return ControllerResult(step, False, iterations, message, handover=message, final=obs)
 
 
+def _proposed(approve: Any, step: str, action: dict) -> bool:
+    """True if the correction may be written (always, when nobody supervises)."""
+    return True if approve is None else bool(approve(step, action))
+
+
+def _declined(step: str, iteration: int, action: dict, obs: Observation | None,
+              log: DecisionLog, optics: OpticsSession) -> ControllerResult:
+    what = action.get("knob", "the move")
+    return _handover(step, iteration, f"the operator declined the {what} correction "
+                     f"{_plain(action.get('delta', action.get('to')))}: make it by hand, then confirm",
+                     obs, log, optics)
+
+
 def _xy(obs: Observation) -> np.ndarray:
     return np.array([obs.values["dx_px"], obs.values["dy_px"]], dtype=float)
 
@@ -111,7 +131,8 @@ def _solve(matrix: np.ndarray, rhs: np.ndarray) -> np.ndarray | None:
 
 def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
            step: str = "centre", knob: str = "BA1", quantity: str = "probe",
-           tol_px: float = 1.0, nudge: int = 0x100, max_iter: int = 8) -> ControllerResult:
+           tol_px: float = 1.0, nudge: int = 0x100, max_iter: int = 8,
+           approve: Any = None) -> ControllerResult:
     """Put the probe (or disc) on the target with ``knob``.
 
     The response matrix is measured first, by nudging each axis of the knob a
@@ -162,6 +183,11 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
             return _handover(step, iteration, f"{knob} hardly moves the {quantity}; check it "
                              "by hand", obs, log, optics)
         move = _clip(correction, optics.step_caps[knob])
+        proposal = {"knob": knob, "delta": [int(move[0]), int(move[1])],
+                    "offset_px": [round(float(v), 2) for v in offset],
+                    "expected_offset_px": [round(float(v), 2) for v in offset + response @ move]}
+        if not _proposed(approve, step, proposal):
+            return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector(knob, int(move[0]), int(move[1]), why=f"{step}: centre")
         obs = observer.observe(quantity)
@@ -193,7 +219,8 @@ def _rock_shift(optics: OpticsSession, observer: Any, rock: int
 
 def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
                  step: str = "tilt", rock: int = 0x300, tol_px: float = 1.5,
-                 nudge: int | None = None, max_iter: int = 10) -> ControllerResult:
+                 nudge: int | None = None, max_iter: int = 10,
+                 approve: Any = None) -> ControllerResult:
     """Make the probe stay put through focus (SOP 6.2), using BA2.
 
     The tilt shows as the probe moving sideways when OLf is rocked either way.
@@ -232,6 +259,11 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
             return _handover(step, iteration, "BA2 hardly changes the through-focus shift; "
                              "check the tilt by hand", obs, log, optics)
         move = _clip(correction, cap)
+        proposal = {"knob": "BA2", "delta": [int(move[0]), int(move[1])],
+                    "through_focus_shift_px": [round(float(v), 2) for v in shift],
+                    "expected_shift_px": [round(float(v), 2) for v in shift + response @ move]}
+        if not _proposed(approve, step, proposal):
+            return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector("BA2", int(move[0]), int(move[1]), why=f"{step}: correct tilt")
         new_shift, obs = _rock_shift(optics, observer, rock)
@@ -255,14 +287,17 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
 
 def focus(optics: OpticsSession, observer: Any, log: DecisionLog, *,
           step: str = "focus", lens: str = "CL3", quantity: str = "probe",
-          span: int = 0x800, spacing: int = 0x100, recentre_window: int = 1
-          ) -> ControllerResult:
+          span: int = 0x800, spacing: int = 0x100, recentre_window: int = 1,
+          approve: Any = None) -> ControllerResult:
     """Best focus with CL3, OLf untouched (in this mode OLf barely focuses).
 
     Scans ``lens`` over ``±span`` around its current value and fits a parabola
     near the best point. For the probe the metric is its size squared, which is
     quadratic in defocus; for HAADF (6.7) it is the gradient energy, maximised.
     If the best point is at the edge of the scan, the window moves once.
+
+    Supervised, the scan is proposed once per window (it is many writes, all
+    within ``±span``) and the final move to best focus once.
     """
     _require_quantitative(observer)
 
@@ -275,6 +310,10 @@ def focus(optics: OpticsSession, observer: Any, log: DecisionLog, *,
     for window in range(recentre_window + 1):
         points: list[tuple[int, float]] = []
         last: Observation | None = None
+        scan = {"knob": lens, "scan": [hex(centre_value - span), hex(centre_value + span)],
+                "spacing": hex(spacing), "then": "back to the best point"}
+        if not _proposed(approve, step, scan):
+            return _declined(step, window, scan, last, log, optics)
         for value in range(centre_value - span, centre_value + span + 1, spacing):
             optics.move_lens(lens, value, why=f"{step}: scan")
             o = observer.observe(quantity)
@@ -302,6 +341,10 @@ def focus(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         a, b, _c = np.polyfit(values[lo:hi], scores[lo:hi], 2)
         target = values[best] if a <= 0 else -b / (2 * a)
         target = int(round(min(max(target, values[lo]), values[hi - 1])))
+        proposal = {"knob": lens, "to": hex(target), "from": hex(optics.state()["lenses"][lens]["value"])}
+        if not _proposed(approve, step, proposal):
+            optics.move_lens(lens, centre_value, why=f"{step}: declined, back to start")
+            return _declined(step, window, proposal, last, log, optics)
         before = optics.state()
         optics.move_lens(lens, target, why=f"{step}: best focus")
         final = observer.observe(quantity)
@@ -323,7 +366,8 @@ def _astig(obs: Observation) -> np.ndarray:
 
 def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *,
                        step: str = "stigmation", tol: float = 0.06,
-                       nudge: int | None = None, max_iter: int = 8) -> ControllerResult:
+                       nudge: int | None = None, max_iter: int = 8,
+                       approve: Any = None) -> ControllerResult:
     """Make the probe round with the CL stigmator (needed above CM ~6000).
 
     Works on the astigmatism vector ``e (cos 2θ, sin 2θ)``, because the
@@ -363,6 +407,10 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
             return _handover(step, iteration, "the CL stigmator hardly changes the shape; "
                              "check by hand", obs, log, optics)
         move = _clip(correction, cap)
+        proposal = {"knob": "CL_STIG", "delta": [int(move[0]), int(move[1])],
+                    "ellipticity": round(float(obs.values["ellipticity"]), 3)}
+        if not _proposed(approve, step, proposal):
+            return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector("CL_STIG", int(move[0]), int(move[1]), why=f"{step}: correct")
         obs = observer.observe("probe")
@@ -382,28 +430,33 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
 
 
 def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
-                   step: str = "aperture", rock: int = 0x1C0, tol_px: float = 1.5
-                   ) -> ControllerResult:
-    """Does the probe move when CL3 is rocked? Then the aperture is off-centre (SOP 6.6).
+                   step: str = "aperture", rock: int = 0x300, tol_px: float = 1.5,
+                   approve: Any = None) -> ControllerResult:
+    """Does the probe move when OLf is rocked? Then the aperture is off-centre (SOP 6.6).
+
+    The operator's check on the F200 (2026-11-26): "rock OLf, centre the
+    condenser aperture". It replaces the 2026-11-05 reading, "rock CL3: if the
+    spot moves, centre the aperture". The measurement is the tilt check's; what
+    makes it an aperture check is **when** it runs: after the small aperture
+    goes in, with BA2 already corrected with the aperture out. So a
+    through-focus shift now is the aperture's, and the fix is the aperture --
+    never BA2.
 
     Nimbus never moves an aperture; it measures, hands over, and the procedure
-    re-checks after the operator confirms.
+    re-checks after the operator confirms. ``approve`` is accepted for a uniform
+    signature; there is no correction to propose.
     """
     _require_quantitative(observer)
-    start = optics.state()["lenses"]["CL3"]["value"]
-    optics.move_lens("CL3", start + rock, why=f"{step}: rock CL3 +")
-    a = observer.observe("probe")
-    optics.move_lens("CL3", start - rock, why=f"{step}: rock CL3 -")
-    b = observer.observe("probe")
-    optics.move_lens("CL3", start, why=f"{step}: back to focus")
-    if not (a.usable and b.usable):
-        return _handover(step, 0, "the probe leaves the screen when CL3 is rocked: centre it "
-                         "and confirm", a if not a.usable else b, log, optics)
-    shift = _xy(a) - _xy(b)
+    shift, obs = _rock_shift(optics, observer, rock)
+    if shift is None:
+        return _handover(step, 0, "the probe leaves the screen when OLf is rocked: centre it "
+                         "and confirm", obs, log, optics)
     if np.hypot(*shift) <= tol_px:
-        _log(log, step, "aperture centred", obs=a, before=optics.state(), shift_px=shift,
-             tol_px=tol_px)
-        return ControllerResult(step, True, 0, "aperture centred", final=a)
-    return _handover(step, 0, f"the probe moves {np.hypot(*shift):.1f} px when CL3 is "
-                     "rocked: centre the condenser aperture with its knobs (not the "
-                     "deflectors), then confirm", a, log, optics)
+        _log(log, step, "aperture centred", obs=obs, before=optics.state(), shift_px=shift,
+             tol_px=tol_px, rock=rock)
+        return ControllerResult(step, True, 0, "aperture centred", final=obs)
+    _log(log, step, "aperture off-centre", obs=obs, before=optics.state(), shift_px=shift,
+         tol_px=tol_px, rock=rock)
+    return _handover(step, 0, f"the probe moves {np.hypot(*shift):.1f} px when OLf is "
+                     "rocked with the small aperture in: centre the condenser aperture with "
+                     "its knobs (not BA2), then confirm", obs, log, optics)

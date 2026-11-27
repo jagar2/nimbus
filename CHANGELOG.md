@@ -88,6 +88,24 @@
 - **OLf may be rocked** through FLC, within `OLF_ROCK_WINDOW` (0x300) of its value
   at the start of an `OpticsSession`, for the tilt check; it is never used to
   focus, and the direct `SetOLf`/`SetOLc` stay excluded.
+- **The nanobeam procedure follows the operator's SOP corrections.** Probe size
+  1 and the condenser aperture out come first, before the centring and tilt.
+  The CM ramp always ends at the chosen target CM, including one that is not
+  a multiple of the step. At the target, a refinement pass adds "condense a
+  little more" (CL3) and a re-centre; that step is always the operator's,
+  because no stopping rule for it is known. The aperture check rocks OLf
+  instead of CL3, and the probe simulator shows an off-centre aperture
+  through OLf defocus.
+- **Judged steps are assigned per step.** `AlignmentEngine(camera_for=...)`
+  gives the camera the step kinds (or step names) it judges, and the operator
+  does the rest by hand. `supervise="step"` asks before each camera step, and
+  the operator may take that step by hand instead. `supervise="move"` also
+  proposes every correction before it is written: knob, delta and expected
+  result. Each answer is a decision record, and the run's first record says
+  who judges each step. `nbd-session` s12 offers the camera centring, tilt
+  and the aperture check by default, under `move` supervision; focus and
+  stigmation stay by hand, because they rest on the probe's size, which the
+  12-bit Screen Camera clips.
 - `SAFETY.md` documents the condenser setters; `EXCLUDED_CALLS` now also
   covers `Def3.SetScan1/2`, `Def3.SetStemIS`, `Lens3.SetOLc/SetOLf` and the
   bulk calls `SetFLCSwAllLens`, `SetStdFocus` and `SetNtrl`.

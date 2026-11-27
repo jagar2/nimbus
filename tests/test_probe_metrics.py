@@ -130,7 +130,7 @@ def test_a_probe_that_grows_in_place_does_not_move():
 
 
 def test_a_probe_that_moves_through_focus_is_measured():
-    """Misaligned, or an off-centre aperture when CL3 is rocked (SOP 6.6)."""
+    """Misaligned, or an off-centre aperture when OLf is rocked (SOP 6.6)."""
     a = _counts(_gaussian(x=100.0, y=140.0))
     b = _counts(_gaussian(x=106.0, y=132.0))
     m = through_focus_shift(a, b)

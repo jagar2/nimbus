@@ -4,12 +4,19 @@
 :class:`StepSpec`. :class:`AlignmentEngine` runs the list step by step inside
 one :class:`~.optics_session.OpticsSession`:
 
-- **Controller steps** (centre, tilt, focus, stigmation, aperture) run their
-  controller when a camera observer is available. Without one -- the real
-  column today -- the engine asks the operator to do the step by hand and
-  confirm, and records the values they set. The deterministic writes (the CM
-  ramp, copying the condenser into MAG, mode switches) are made by nimbus
-  either way.
+- **Judged steps** (centre, tilt, focus, stigmation, aperture, condense) are
+  judged **per step**: by the camera, through its controller, when the
+  engine has a camera and the step's kind (or name) is in ``camera_for``;
+  otherwise the engine asks the operator to do the step by hand and confirm,
+  and records the values they set. So the camera can take over one step at a
+  time, as each is qualified on the column. ``condense`` has no controller
+  yet (its stopping rule is the operator's eye) and is always by hand. The
+  deterministic writes (the CM ramp, copying the condenser into MAG, mode
+  switches) are made by nimbus either way.
+- **Supervision** (``supervise``): ``"off"`` runs camera steps unattended;
+  ``"step"`` asks before each camera step starts, and the operator may take
+  it by hand instead; ``"move"`` also proposes every correction (knob, delta,
+  expected result) before it is written. Each answer is a decision record.
 - **Operator steps** (probe size, apertures, PLA neutral) are never done by
   nimbus: the engine says what is needed, waits for "done", and records it.
 - **A handover** (a controller could not finish, or needs the aperture
@@ -27,7 +34,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 from . import alignment_controllers as controllers
 from .decision_records import DecisionLog, DecisionRecord, optics_digest
@@ -41,7 +48,11 @@ MODE_INDEX = {"Alignment": 0, "MAG": 2}
 COPIED_LENSES = ("CL1", "CL2", "CL3", "CM")
 
 CONTROLLER_KINDS = ("centre", "tilt", "focus", "stigmation", "aperture")
-KINDS = CONTROLLER_KINDS + ("operator", "set_lens", "copy_to_mag", "round_trip")
+#: Steps judged on the beam: by a controller, or by the operator's eye.
+#: ``condense`` has no controller: nothing yet says when "a little more" is enough.
+JUDGED_KINDS = CONTROLLER_KINDS + ("condense",)
+KINDS = JUDGED_KINDS + ("operator", "set_lens", "copy_to_mag", "round_trip")
+SUPERVISION = ("off", "step", "move")
 
 #: What the operator is asked to do when a controller step runs without a camera.
 _BY_HAND = {
@@ -49,8 +60,24 @@ _BY_HAND = {
     "tilt": "Rock OLf through focus and correct with Beam Align 2 until the probe stays in place.",
     "focus": "Focus the probe with CL3 (not OLf).",
     "stigmation": "Make the probe round with the CL stigmator.",
-    "aperture": "Rock CL3: if the probe moves sideways, centre the condenser aperture with its knobs.",
+    "aperture": ("Rock OLf: if the probe moves sideways, centre the condenser aperture with "
+                 "its knobs (not Beam Align 2)."),
+    "condense": "Condense a little more with CL3, as judged on the screen.",
 }
+
+#: What a camera step will do, said before it starts under supervision.
+_BY_CAMERA = {
+    "centre": "centre the {quantity} with {knob}: two small response nudges (undone), then "
+              "capped corrections",
+    "tilt": "rock OLf (within 0x300) and correct Beam Align 2 until the probe stays put",
+    "focus": "scan CL3 around its value and go to the smallest probe",
+    "stigmation": "correct the CL stigmator until the probe is round",
+    "aperture": "rock OLf and check the probe stays put (nimbus never moves the aperture)",
+}
+
+
+class _Aborted(Exception):
+    """The operator typed 'abort' while a controller was running."""
 
 
 @dataclass(frozen=True)
@@ -76,35 +103,50 @@ class StepSpec:
 
 def nanobeam_procedure(*, target_cm: int = 0x4000, cm_step: int = 0x1000,
                        stig_from_cm: int = 0x6000) -> list[StepSpec]:
-    """SOP 6.2–6.6 as data.
+    """SOP 6.2–6.6 as data, with the operator's corrections of 2026-11-26.
 
-    ``target_cm``: CM 0x4000 worked on 2026-11-05 and 0x8000 was too blurry,
-    so 0x4000 is the default until the trade-off is measured (SOP 6.9).
-    The CM ramp is unrolled into one block per ``cm_step``, re-focusing and
-    re-centring after each, as was done by hand.
+    - **Probe size 1 and the condenser aperture out come first** (6.3 before
+      6.2): the centring and tilt are done on the probe the ramp starts from.
+    - ``target_cm`` is the operator's choice (0x4000 on 11-16/11-20, 0x5000
+      on 11-26). The ramp goes up in ``cm_step`` and always ends **at** the
+      target, also when it is not a multiple of the step.
+    - **At the target, a refinement pass**: focus (CL3) → centre (BA1) → tilt
+      (OLf rock / BA2) → condense a little more (CL3) → centre (BA1). Below
+      the target each step is focus → centre → tilt → re-centre, as before.
+    - **The aperture check rocks OLf** and centres the condenser aperture; it
+      no longer rocks CL3.
     """
+    target_cm, cm_step = int(target_cm), int(cm_step)
+    if not 0 < target_cm <= 0xFFFF:
+        raise ValueError(f"target CM {target_cm:#x} is outside 0x1..0xFFFF")
+    if cm_step <= 0:
+        raise ValueError("cm_step must be positive")
     steps = [
         StepSpec("align_start", "6.2", "operator", "Alignment",
                  instruction="Stop the scan and press PLA neutral."),
+        StepSpec("spot1_ca_out", "6.3", "operator", "Alignment",
+                 instruction="Set probe size 1, then remove the condenser aperture."),
         StepSpec("centre_dot", "6.2", "centre", "Alignment"),
         StepSpec("tilt", "6.2", "tilt", "Alignment"),
         StepSpec("centre_after_tilt", "6.2", "centre", "Alignment"),
-        StepSpec("spot1_ca_out", "6.3", "operator", "Alignment",
-                 instruction="Set probe size 1, then remove the condenser aperture."),
-        StepSpec("centre_spot1", "6.3", "centre", "Alignment"),
     ]
-    for cm in range(cm_step, int(target_cm) + 1, cm_step):
+    ramp = list(range(cm_step, target_cm, cm_step)) + [target_cm]
+    for cm in ramp:
         tag = f"cm_{cm:04x}"
+        at_target = cm == target_cm
+        sop = "6.4 refine" if at_target else "6.4"
         steps += [
             StepSpec(f"{tag}_raise", "6.4", "set_lens", "Alignment",
                      params={"lens": "CM", "value": cm}),
-            StepSpec(f"{tag}_focus", "6.4", "focus", "Alignment"),
-            StepSpec(f"{tag}_centre", "6.4", "centre", "Alignment"),
-            StepSpec(f"{tag}_tilt", "6.4", "tilt", "Alignment"),
+            StepSpec(f"{tag}_focus", sop, "focus", "Alignment"),
+            StepSpec(f"{tag}_centre", sop, "centre", "Alignment"),
+            StepSpec(f"{tag}_tilt", sop, "tilt", "Alignment"),
         ]
         if cm >= stig_from_cm:
-            steps.append(StepSpec(f"{tag}_stig", "6.4", "stigmation", "Alignment"))
-        steps.append(StepSpec(f"{tag}_recentre", "6.4", "centre", "Alignment"))
+            steps.append(StepSpec(f"{tag}_stig", sop, "stigmation", "Alignment"))
+        if at_target:
+            steps.append(StepSpec(f"{tag}_condense", sop, "condense", "Alignment"))
+        steps.append(StepSpec(f"{tag}_recentre", sop, "centre", "Alignment"))
     steps += [
         StepSpec("copy_to_mag", "6.5", "copy_to_mag", "Alignment"),
         StepSpec("centre_disc", "6.5", "centre", "MAG",
@@ -137,21 +179,53 @@ class EngineResult:
 
 class AlignmentEngine:
     """Runs a procedure. ``ask`` is how the operator is reached: a prompt in,
-    a reply out (``input`` at the console, a GUI, or a script in tests)."""
+    a reply out (``input`` at the console, a GUI, or a script in tests).
+
+    ``camera_for``: the step kinds (or step names) the camera judges. ``None``
+    means every controller kind, when there is a camera. Steps outside it are
+    the operator's, by hand. ``supervise``: ``"off"``, ``"step"`` or
+    ``"move"`` (see the module docstring).
+    """
 
     def __init__(self, microscope: Any, *, ask: Callable[[str], str],
                  camera: Any = None, log: DecisionLog | None = None,
-                 step_caps: dict[str, int] | None = None, loop_factor: int = 3):
+                 step_caps: dict[str, int] | None = None, loop_factor: int = 3,
+                 camera_for: Collection[str] | None = None, supervise: str = "off"):
+        if supervise not in SUPERVISION:
+            raise ValueError(f"supervise must be one of {SUPERVISION}, not {supervise!r}")
         self.microscope = microscope
         self.ask = ask
         self.camera = camera
         self.log = log if log is not None else DecisionLog()
         self.step_caps = step_caps
         self.loop_factor = int(loop_factor)
+        self.camera_for = frozenset(CONTROLLER_KINDS if camera_for is None else camera_for)
+        self.supervise = supervise
+
+    def _check_camera_for(self, procedure: list[StepSpec]) -> None:
+        names = {spec.name for spec in procedure}
+        unknown = sorted(self.camera_for - set(CONTROLLER_KINDS) - names)
+        if unknown:
+            raise ValueError(
+                f"camera_for names {unknown}: neither a camera-judged kind "
+                f"{CONTROLLER_KINDS} nor a step of this procedure")
+        by_name = {spec.name: spec for spec in procedure}
+        no_controller = sorted(n for n in self.camera_for & names
+                               if by_name[n].kind not in CONTROLLER_KINDS)
+        if no_controller:
+            raise ValueError(f"camera_for names {no_controller}, which the camera cannot judge")
+
+    def judged_by(self, spec: StepSpec) -> str:
+        """``"camera"`` or ``"operator"`` for a judged step."""
+        if (self.camera is not None and spec.kind in CONTROLLER_KINDS
+                and (spec.kind in self.camera_for or spec.name in self.camera_for)):
+            return "camera"
+        return "operator"
 
     # --- the run ---------------------------------------------------------------
 
     def run(self, procedure: list[StepSpec]) -> EngineResult:
+        self._check_camera_for(procedure)
         index = {spec.name: i for i, spec in enumerate(procedure)}
         attempts: Counter[str] = Counter()
         executions = 0
@@ -160,6 +234,10 @@ class AlignmentEngine:
         with OpticsSession(self.microscope, step_caps=self.step_caps) as optics:
             self._engine(optics, "start", "run started",
                          camera=getattr(self.camera, "name", None),
+                         camera_for=sorted(self.camera_for) if self.camera is not None else [],
+                         supervise=self.supervise,
+                         judged_by={s.name: self.judged_by(s) for s in procedure
+                                    if s.kind in JUDGED_KINDS},
                          steps=[s.name for s in procedure])
             i = 0
             while i < len(procedure):
@@ -171,7 +249,8 @@ class AlignmentEngine:
                 self._ensure_mode(optics, spec)
                 status, message = self._execute(spec, optics)
                 if status == "ok":
-                    self._engine(optics, spec.name, "step done", sop=spec.sop)
+                    self._engine(optics, spec.name, "step done", sop=spec.sop,
+                                 **({"judged_by": self._judge} if spec.kind in JUDGED_KINDS else {}))
                     i += 1
                     continue
                 if status == "abort":
@@ -212,20 +291,64 @@ class AlignmentEngine:
             return self._copy_to_mag(optics, spec)
         if spec.kind == "round_trip":
             return self._round_trip(optics, spec)
-        # Controller kinds.
-        if self.camera is None:
-            text = _BY_HAND[spec.kind].format(
-                quantity=spec.params.get("quantity", "probe"),
-                knob={"PLA": "PLA"}.get(spec.params.get("knob", "BA1"), "Beam Align 1"))
-            return ("ok", "") if self._operator_does(optics, spec, text) else ("abort", "aborted")
-        result = self._controller(spec, optics)
+        # Judged kinds: the camera's, or the operator's by hand.
+        self._judge = self.judged_by(spec)
+        if self._judge == "camera" and self.supervise in ("step", "move"):
+            choice = self._go_or_hand(optics, spec)
+            if choice == "abort":
+                return "abort", "aborted"
+            if choice == "hand":
+                self._judge = "operator"
+        if self._judge == "operator":
+            return self._by_hand(optics, spec)
+        try:
+            result = self._controller(spec, optics)
+        except _Aborted:
+            return "abort", "aborted"
         if result.converged:
             return "ok", ""
         return "handover", result.handover or result.reason
 
+    def _by_hand(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
+        text = _BY_HAND[spec.kind].format(
+            quantity=spec.params.get("quantity", "probe"),
+            knob={"PLA": "PLA"}.get(spec.params.get("knob", "BA1"), "Beam Align 1"))
+        return ("ok", "") if self._operator_does(optics, spec, text) else ("abort", "aborted")
+
+    def _go_or_hand(self, optics: OpticsSession, spec: StepSpec) -> str:
+        """Supervised: may the camera step start? 'go', 'hand' or 'abort'."""
+        plan = _BY_CAMERA[spec.kind].format(
+            quantity=spec.params.get("quantity", "probe"),
+            knob=spec.params.get("knob", "BA1"))
+        reply = self._reply(f"[SOP {spec.sop}] {spec.name}: nimbus will {plan}, on the Screen "
+                            "Camera.\nType 'go', 'hand' (you do it by hand), or 'abort': ",
+                            ("go", "hand", "abort"))
+        self.log.add(DecisionRecord(
+            step=spec.name, decided_by="operator",
+            decision={"go": "camera step approved", "hand": "taken by hand",
+                      "abort": "aborted"}[reply],
+            state_before=optics_digest(optics.state()), reasoning={"plan": plan}))
+        return reply
+
+    def _approve(self, optics: OpticsSession, step: str, action: dict) -> bool:
+        """Supervised 'move': one correction, proposed before it is written."""
+        shown = ", ".join(f"{k} {v}" for k, v in action.items())
+        reply = self._reply(f"  {step}: propose {shown}\n  Apply? 'y', 'n' (you make it by "
+                            "hand), or 'abort': ", ("y", "n", "abort"))
+        self.log.add(DecisionRecord(
+            step=step, decided_by="operator",
+            decision={"y": "correction approved", "n": "correction declined",
+                      "abort": "aborted"}[reply],
+            action=dict(action), state_before=optics_digest(optics.state())))
+        if reply == "abort":
+            raise _Aborted()
+        return reply == "y"
+
     def _controller(self, spec: StepSpec, optics: OpticsSession) -> controllers.ControllerResult:
         kwargs = dict(spec.params)
         kwargs["step"] = spec.name
+        if self.supervise == "move":
+            kwargs["approve"] = lambda step, action: self._approve(optics, step, action)
         run = {
             "centre": controllers.centre,
             "tilt": controllers.correct_tilt,

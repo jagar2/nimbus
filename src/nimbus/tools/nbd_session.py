@@ -389,17 +389,73 @@ def s11_park_beam(s: Session) -> dict:
             "operator_saw_it_move": moved}
 
 
+#: What s12 offers the camera by default: the steps that rest on the probe's
+#: centroid, which a clipped 12-bit Screen Camera frame still gives (n03,
+#: 2026-11-26). Focus and stigmation rest on the probe's size and shape, which
+#: the clip destroys, so they stay by hand until they are measured on an
+#: unclipped signal.
+S12_CAMERA_DEFAULT = "centre,tilt,aperture"
+
+
+def _camera_for(s: Session) -> tuple[Any, frozenset[str]]:
+    """The Screen Camera observer and the step kinds it judges, or (None, {})."""
+    from ..microscopes.capabilities import has_capability
+    from ..workflows.nanobeam_procedure import CONTROLLER_KINDS
+    from ..workflows.observers import CameraObserver
+
+    m = s.microscope
+    if not hasattr(m, "acquire_beam_image") or has_capability(m, "beam_camera") is False:
+        s.say("No Screen Camera on this server: every judged step is yours, by hand.")
+        return None, frozenset()
+    while True:
+        reply = s.text("Judge which steps on the Screen Camera? 'none', or kinds from "
+                       f"{','.join(CONTROLLER_KINDS)}", S12_CAMERA_DEFAULT).replace(" ", "")
+        if reply.lower() == "none":
+            return None, frozenset()
+        kinds = frozenset(k for k in reply.split(",") if k)
+        unknown = sorted(kinds - set(CONTROLLER_KINDS))
+        if not unknown:
+            break
+        s.say(f"not a camera-judged kind: {unknown}")
+    exposure = {"probe": float(s.text("Probe exposure in s (ALIGN)?", "0.001"))}
+    if "centre" in kinds:
+        exposure["disc"] = float(s.text("Disc exposure in s (MAG, the PLA centring)?", "0.01"))
+    return CameraObserver(m, exposure_s=exposure), kinds
+
+
 def s12_manual_alignment(s: Session) -> dict:
-    if not s.yes("Run the recorded manual alignment now (you judge, nimbus writes and records)?"):
+    """The nanobeam alignment: nimbus makes the writes, and judges on the Screen
+    Camera the steps the operator hands it; the operator judges the rest.
+
+    The step id is kept from when every step was the operator's, so session
+    files and ``--redo s12_manual_alignment`` keep working.
+    """
+    if not s.yes("Run the nanobeam alignment now (nimbus writes and records; you choose "
+                 "which steps the camera judges)?"):
         return {"status": "skipped by operator"}
-    from ..workflows.nanobeam_procedure import AlignmentEngine, nanobeam_procedure
+    from ..workflows.nanobeam_procedure import SUPERVISION, AlignmentEngine, nanobeam_procedure
 
     target = int(s.text("Target CM (hex)?", "4000"), 16)
-    result = AlignmentEngine(s.microscope, ask=s.ask, camera=None).run(
-        nanobeam_procedure(target_cm=target))
+    camera, kinds = _camera_for(s)
+    supervise = "off"
+    if camera is not None:
+        supervise = ""
+        while supervise not in SUPERVISION:
+            supervise = s.text("Supervise the camera: 'move' (approve each correction), "
+                               "'step' (approve each step), or 'off'?", "move").lower()
+    result = AlignmentEngine(s.microscope, ask=s.ask, camera=camera,
+                             camera_for=kinds if camera is not None else None,
+                             supervise=supervise).run(nanobeam_procedure(target_cm=target))
     path = result.log.write_jsonl(s.out / "alignment_decisions.jsonl")
+    judged = {}
+    for record in result.log.records:
+        if record.decision == "step done" and "judged_by" in record.reasoning:
+            judged[record.step] = record.reasoning["judged_by"]
     return {"completed": result.completed, "reason": result.reason,
             "stopped_at": result.stopped_at, "decisions": path.name,
+            "target_cm": hex(target), "camera_for": sorted(kinds), "supervise": supervise,
+            "judged_by_camera": sorted(k for k, v in judged.items() if v == "camera"),
+            "judged_by_operator": sorted(k for k, v in judged.items() if v == "operator"),
             "kept": bool(result.restore_report and result.restore_report.kept)}
 
 
@@ -779,7 +835,7 @@ NEXT_STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
 REALIGN_STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
     NEXT_STEPS[0],
     ("r01_baseline_before", "Record normal STEM before aligning (both modes)", r01_baseline_before),
-    ("s12_manual_alignment", "The recorded manual alignment", s12_manual_alignment),
+    ("s12_manual_alignment", "The nanobeam alignment (camera-judged steps where chosen)", s12_manual_alignment),
     *[step for step in NEXT_STEPS if step[0] not in ("n00_server", "n01_kept_alignment")],
 ]
 
@@ -799,7 +855,7 @@ STEPS: list[tuple[str, str, Callable[[Session], dict]]] = [
     ("s09_probe_size", "Does pressing probe size release CL1/CL2 from FLC?", s09_probe_size),
     ("s10_haadf", "HAADF retract/insert timing", s10_haadf),
     ("s11_park_beam", "park_beam with the HAADF retracted", s11_park_beam),
-    ("s12_manual_alignment", "The recorded manual alignment", s12_manual_alignment),
+    ("s12_manual_alignment", "The nanobeam alignment (camera-judged steps where chosen)", s12_manual_alignment),
     ("s13_tiny_scan", "A 4x4 point-by-point 4D-STEM scan", s13_tiny_scan),
 ]
 

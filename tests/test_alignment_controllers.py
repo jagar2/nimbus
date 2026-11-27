@@ -110,10 +110,38 @@ def test_stigmation_makes_an_elliptical_probe_round():
 def test_an_off_centre_aperture_is_detected_and_handed_to_the_operator():
     scope = _scope()
     scope.beam_model.aperture_offset = (6.0, -4.0)
-    result, _ = _run(scope, C.check_aperture)
+    olf = scope.get_optics_state()["lenses"]["OLf"]["value"]
+    result, log = _run(scope, C.check_aperture)
     assert not result.converged
-    assert "condenser aperture" in result.handover
-    assert scope.get_optics_state()["lenses"]["CL3"]["value"] == 0xB6C0  # rock undone
+    assert "centre the condenser aperture" in result.handover and "OLf" in result.handover
+    state = scope.get_optics_state()["lenses"]
+    assert state["CL3"]["value"] == 0xB6C0      # CL3 is no longer rocked
+    assert state["OLf"]["value"] == olf         # the OLf rock is undone
+    assert any(r.decision == "aperture off-centre" for r in log.records)
+
+
+def test_a_declined_proposal_writes_nothing_and_hands_over():
+    scope = _scope()
+    scope.set_deflector("BA1", 0x7800 + 0x300, 0x7EE0 - 0x200)
+    before = scope.get_optics_state()["deflectors"]["BA1"]
+    proposals = []
+
+    def approve(step, action):
+        proposals.append(action)
+        return False
+
+    result, _ = _run(scope, C.centre, approve=approve)
+    assert not result.converged and "declined" in result.handover
+    assert proposals[0]["knob"] == "BA1" and len(proposals[0]["delta"]) == 2
+    assert "expected_offset_px" in proposals[0]
+    assert scope.get_optics_state()["deflectors"]["BA1"] == before
+
+
+def test_approved_proposals_converge_as_unsupervised():
+    scope = _scope()
+    scope.set_deflector("BA1", 0x7800 + 0x300, 0x7EE0 - 0x200)
+    result, _ = _run(scope, C.centre, approve=lambda step, action: True)
+    assert result.converged
 
 
 def test_a_centred_aperture_passes():
