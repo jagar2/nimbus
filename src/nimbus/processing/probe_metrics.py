@@ -66,6 +66,12 @@ class SpotMeasurement:
     saturated_fraction: float
     confidence: float
     reasons: tuple[str, ...] = field(default_factory=tuple)
+    #: Whether ``sigma_*`` and ``ellipticity`` can be trusted. False when any
+    #: pixel in the window is saturated (the top is flattened) or the peak
+    #: pixel is under 10 noise sigma (the 3-sigma cut drops the tails). The
+    #: centre may still be good: ``confidence`` is about finding the spot.
+    #: A focus or stigmation fit must use only frames where this is True.
+    size_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -281,6 +287,7 @@ def locate_spot(
             angle_rad=0.0, ellipticity=0.0, flux=max(flux, 0.0), peak_snr=peak_snr,
             saturated_fraction=0.0, confidence=0.0,
             reasons=("fewer than %d pixels stand above the noise: no spot found" % _MIN_SPOT_PIXELS,),
+            size_valid=False,
         )
 
     cov = np.array([[sxx, sxy], [sxy, syy]])
@@ -298,8 +305,10 @@ def locate_spot(
     if why:
         reasons.append(why)
 
+    size_valid = True
     pixel_snr = float((img[peak_r, peak_c] - background) / noise) if noise > 0 else float("inf")
     if pixel_snr < 10.0:
+        size_valid = False
         reasons.append(
             f"peak pixel is only {pixel_snr:.1f} noise sigma: the 3-sigma cut drops "
             "the probe's tails, so its size is underestimated (the centre is not affected)"
@@ -316,6 +325,7 @@ def locate_spot(
     if saturation is not None:
         saturated_fraction = float(np.mean(raw[window] >= saturation))
         if saturated_fraction > 0:
+            size_valid = False
             confidence *= 0.5
             reasons.append(
                 f"{saturated_fraction:.1%} of the window is saturated: the centre is "
@@ -326,7 +336,7 @@ def locate_spot(
         x=cx, y=cy, sigma_major=major, sigma_minor=minor, angle_rad=angle,
         ellipticity=ellipticity, flux=flux, peak_snr=peak_snr,
         saturated_fraction=saturated_fraction, confidence=float(confidence),
-        reasons=tuple(reasons),
+        reasons=tuple(reasons), size_valid=size_valid,
     )
 
 

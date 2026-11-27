@@ -8,7 +8,7 @@ controller                  knob                    SOP
 ==========================  ======================  ============================
 :func:`centre`              BA1 (probe) / PLA       6.2, 6.4 re-centre; 6.5 PLA
 :func:`correct_tilt`        BA2, via the OLf rock   6.2 tilt
-:func:`focus`               CL3                     6.4 focus the dot; 6.7 MAG
+:func:`focus`               CL3 (V-curve)           6.4 focus the dot; 6.7 MAG
 :func:`correct_stigmation`  CL stigmator            6.4 above CM ~6000
 :func:`check_aperture`      none -- the operator    6.6 off-centre aperture
 ==========================  ======================  ============================
@@ -41,7 +41,7 @@ correction. Operator-judged steps are run by the procedure engine instead.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -60,6 +60,8 @@ class ControllerResult:
     #: What the operator must do before the step can be retried, if anything.
     handover: str | None = None
     final: Observation | None = None
+    #: What later steps may use (focus: the V-curve fit).
+    details: dict = field(default_factory=dict)
 
 
 def _require_quantitative(observer: Any) -> None:
@@ -287,24 +289,191 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
 
 def focus(optics: OpticsSession, observer: Any, log: DecisionLog, *,
           step: str = "focus", lens: str = "CL3", quantity: str = "probe",
-          span: int = 0x800, spacing: int = 0x100, recentre_window: int = 1,
+          span: int = 0x800, spacing: int = 0x100, recentre_window: int = 2,
+          max_travel: int = 0x2000, min_per_arm: int = 2, min_r2: float = 0.9,
+          symmetry_tol: float = 0.2, max_size_ratio: float = 3.0,
           approve: Any = None) -> ControllerResult:
     """Best focus with CL3, OLf untouched (in this mode OLf barely focuses).
 
-    Scans ``lens`` over ``±span`` around its current value and fits a parabola
-    near the best point. For the probe the metric is its size squared, which is
-    quadratic in defocus; for HAADF (6.7) it is the gradient energy, maximised.
-    If the best point is at the edge of the scan, the window moves once.
+    For the probe (ALIGN) this is a **V-curve** fit, built because the
+    focused probe clips the 12-bit Screen Camera even at 1 ms (n02,
+    2026-11-20/26): the size of a clipped frame is meaningless, so the frame
+    *at* focus cannot be the measurement. Instead ``lens`` is scanned over
+    ``±span`` and every frame whose size can be trusted (``size_valid``: no
+    saturated pixel, peak above 10 noise sigma) is kept; the clipped core is
+    simply absent. Those frames are fitted with
 
-    Supervised, the scan is proposed once per window (it is many writes, all
-    within ``±span``) and the final move to best focus once.
+        σ_major² + σ_minor² = a (x - f)² + c,
+
+    the probe's size law (crossover ⊕ convergence × defocus): a hyperbola in
+    σ whose asymptotes are the two arms of the V. Fitting σ² over both arms
+    uses every unclipped frame and has none of the bias the rounded bottom
+    gives two intersected lines. The sum of both axes keeps the minimum at
+    best focus when the probe is astigmatic. Frames more than
+    ``max_size_ratio`` times the smallest trusted size are left out: a large,
+    dim probe loses its tails to the noise cut and is measured too small,
+    and on an arm reaching further out than the other that bias moves the
+    vertex (0x40 on the simulator before this rule).
+
+    The fit is accepted only with ``min_per_arm`` trusted frames on **each**
+    side of ``f``, ``f`` inside the scan, ``a > 0`` and R² >= ``min_r2``.
+    With frames on one arm only, focus is estimated from that arm's line (its
+    intercept with zero size) and the scan moves there, up to
+    ``recentre_window`` times and never more than ``max_travel`` from where
+    the step started; then a handover. After the move to ``f``, the probe is
+    measured once either side at the innermost trusted distance: the two
+    sizes must agree within ``symmetry_tol`` -- the operator's "check both
+    sides of focus".
+
+    For HAADF (SOP 6.7, ``quantity="sharpness"``) nothing clips, and the
+    gradient energy is maximised with a parabola near the best point.
+
+    Supervised, the scan is proposed once per window (many writes, all within
+    ``±span``) and the move to best focus once; the symmetry check is part of
+    measuring and is not proposed.
     """
     _require_quantitative(observer)
+    if quantity == "sharpness":
+        return _focus_sharpness(optics, observer, log, step=step, lens=lens, span=span,
+                                spacing=spacing, recentre_window=min(recentre_window, 1),
+                                approve=approve)
+    start = optics.state()["lenses"][lens]["value"]
+    centre_value = start
+    last: Observation | None = None
+    for window in range(recentre_window + 1):
+        scan = {"knob": lens, "scan": [hex(centre_value - span), hex(centre_value + span)],
+                "spacing": hex(spacing), "then": "to the fitted focus"}
+        if not _proposed(approve, step, scan):
+            optics.move_lens(lens, start, why=f"{step}: declined, back to start")
+            return _declined(step, window, scan, last, log, optics)
+        trusted: list[tuple[int, float]] = []
+        rejected = {"not found": 0, "size not trusted": 0}
+        for value in range(centre_value - span, centre_value + span + 1, spacing):
+            optics.move_lens(lens, value, why=f"{step}: V-curve scan")
+            o = observer.observe(quantity)
+            last = o
+            if not o.usable:
+                rejected["not found"] += 1
+            elif not o.values.get("size_valid", True):
+                rejected["size not trusted"] += 1
+            else:
+                trusted.append((value, _size2(o)))
+        if trusted:
+            smallest = min(m for _, m in trusted)
+            far = [p for p in trusted if p[1] > smallest * max_size_ratio ** 2]
+            rejected["too large to measure well"] = len(far)
+            trusted = [p for p in trusted if p not in far]
+        fit = _vcurve(trusted, min_per_arm=min_per_arm, min_r2=min_r2)
+        _log(log, step, "V-curve scan", iteration=window, obs=last, before=optics.state(),
+             scan=[[int(v), round(m, 3)] for v, m in trusted], rejected=rejected,
+             fit={k: v for k, v in fit.items() if k != "points"})
+        if fit["ok"]:
+            break
+        estimate = fit.get("estimate")
+        if estimate is None or window == recentre_window:
+            optics.move_lens(lens, start, why=f"{step}: back to start")
+            return _handover(step, window, f"{fit['why']}; focus with CL3 by hand", last,
+                             log, optics)
+        if abs(estimate - start) > max_travel:
+            optics.move_lens(lens, start, why=f"{step}: back to start")
+            return _handover(step, window, f"focus looks {int(round(estimate - start)):+#x} away from where "
+                             f"the step started, beyond the {max_travel:#x} limit; focus with "
+                             "CL3 by hand", last, log, optics)
+        centre_value = int(round(estimate))
+    target = int(round(fit["focus"]))
+    proposal = {"knob": lens, "to": hex(target), "from": hex(start)}
+    if not _proposed(approve, step, proposal):
+        optics.move_lens(lens, start, why=f"{step}: declined, back to start")
+        return _declined(step, window, proposal, last, log, optics)
+    before = optics.state()
+    # Both sides of focus, at the innermost trusted distance, then focus.
+    d = int(fit["inner_distance"])
+    sizes = []
+    for value in (target - d, target + d):
+        optics.move_lens(lens, value, why=f"{step}: check both sides of focus")
+        o = observer.observe(quantity)
+        sizes.append(_size2(o) ** 0.5 if o.usable and o.values.get("size_valid", True) else None)
+    optics.move_lens(lens, target, why=f"{step}: best focus (V-curve)")
+    final = observer.observe(quantity)
+    symmetric = None
+    if None not in sizes:
+        symmetric = abs(sizes[0] - sizes[1]) / max(1e-9, 0.5 * (sizes[0] + sizes[1]))
+    _log(log, step, "converged" if symmetric is None or symmetric <= symmetry_tol
+         else "asymmetric about the fitted focus", iteration=window, obs=final,
+         action={"knob": lens, "to": target}, before=before, after=optics.state(),
+         fit={k: v for k, v in fit.items() if k != "points"},
+         sides={"distance": d, "sizes_px": sizes, "asymmetry": symmetric})
+    if symmetric is not None and symmetric > symmetry_tol:
+        return _handover(step, window, f"the probe is {symmetric:.0%} larger on one side of the "
+                         "fitted focus than the other; focus with CL3 by hand", final, log, optics)
+    reason = "converged" if symmetric is not None else \
+        "converged (sides not checked: a side frame was not trusted)"
+    details = {k: fit[k] for k in ("focus", "a", "minimum", "double_area_distance") if k in fit}
+    details["cl3"] = target
+    return ControllerResult(step, True, window, reason, final=final, details=details)
 
+
+def _size2(o: Observation) -> float:
+    return float(o.values["sigma_major_px"]) ** 2 + float(o.values["sigma_minor_px"]) ** 2
+
+
+def _vcurve(points: list[tuple[int, float]], *, min_per_arm: int, min_r2: float) -> dict:
+    """Fit σ² = a (x - f)² + c to trusted frames; say why not, and where to look.
+
+    ``estimate`` (when the fit fails) is where the next scan should centre:
+    from one arm's straight line in σ, its intercept with zero size.
+    """
+    out: dict[str, Any] = {"ok": False, "n": len(points)}
+    if len(points) < 3:
+        out["why"] = f"only {len(points)} trusted frames in the scan (clipped, faint or lost)"
+        return out
+    x = np.array([p[0] for p in points], dtype=float)
+    y = np.array([p[1] for p in points], dtype=float)
+    x0 = float(x.mean())
+    a, b, c = np.polyfit(x - x0, y, 2)
+    model = np.polyval([a, b, c], x - x0)
+    ss = float(((y - y.mean()) ** 2).sum())
+    r2 = 1.0 - float(((y - model) ** 2).sum()) / ss if ss > 0 else 0.0
+    out.update(a=float(a), r2=r2)
+    if a > 0:
+        f = x0 - b / (2 * a)
+        minimum = float(c - b * b / (4 * a))
+        out["minimum"] = minimum
+        if minimum > 0:
+            # Where the probe's area has doubled: the best place to see its shape.
+            out["double_area_distance"] = float(np.sqrt(minimum / a))
+        left, right = int((x < f).sum()), int((x > f).sum())
+        out.update(focus=float(f), left=left, right=right)
+        if left >= min_per_arm and right >= min_per_arm and x.min() < f < x.max():
+            if r2 < min_r2:
+                out["why"] = f"the V-curve fits poorly (R² {r2:.2f} < {min_r2})"
+                return out
+            out["ok"] = True
+            inner_left = float((f - x[x < f]).min())
+            inner_right = float((x[x > f] - f).min())
+            out["inner_distance"] = max(inner_left, inner_right)
+            return out
+    out["why"] = "trusted frames on one side of focus only"
+    if a > 0 and r2 >= min_r2:
+        # The curve bends up and fits: its own vertex is the best guess, also
+        # beyond the scan (an arm's straight line would overshoot by as much
+        # as the focused probe is wide -- ~0x7C0 at CM 3000 on the simulator).
+        out["estimate"] = float(out["focus"])
+        return out
+    # Straight (far out on one arm): follow it down to zero size.
+    sigma = np.sqrt(np.clip(y, 0, None))
+    slope, intercept = np.polyfit(x, sigma, 1)
+    if slope != 0 and np.isfinite(slope):
+        out["estimate"] = float(-intercept / slope)
+    return out
+
+
+def _focus_sharpness(optics: OpticsSession, observer: Any, log: DecisionLog, *, step: str,
+                     lens: str, span: int, spacing: int, recentre_window: int,
+                     approve: Any) -> ControllerResult:
+    """HAADF sharpness (SOP 6.7): scan, then a parabola near the sharpest point."""
     def metric(o: Observation) -> float:
-        if quantity == "sharpness":
-            return -float(o.values["gradient_energy"])
-        return float(o.values["sigma_major_px"]) ** 2
+        return -float(o.values["gradient_energy"])
 
     centre_value = optics.state()["lenses"][lens]["value"]
     for window in range(recentre_window + 1):
@@ -316,7 +485,7 @@ def focus(optics: OpticsSession, observer: Any, log: DecisionLog, *,
             return _declined(step, window, scan, last, log, optics)
         for value in range(centre_value - span, centre_value + span + 1, spacing):
             optics.move_lens(lens, value, why=f"{step}: scan")
-            o = observer.observe(quantity)
+            o = observer.observe("sharpness")
             last = o
             if o.usable:
                 points.append((value, metric(o)))
@@ -347,7 +516,7 @@ def focus(optics: OpticsSession, observer: Any, log: DecisionLog, *,
             return _declined(step, window, proposal, last, log, optics)
         before = optics.state()
         optics.move_lens(lens, target, why=f"{step}: best focus")
-        final = observer.observe(quantity)
+        final = observer.observe("sharpness")
         _log(log, step, "converged", iteration=window, obs=final,
              action={"knob": lens, "to": target}, before=before, after=optics.state(),
              fit=[a, b])
@@ -364,63 +533,140 @@ def _astig(obs: Observation) -> np.ndarray:
     return e * np.array([math.cos(2 * angle), math.sin(2 * angle)])
 
 
+def _astig_pair(optics: OpticsSession, observer: Any, focus_value: int, defocus: int,
+                step: str) -> tuple[np.ndarray | None, Observation | None, list]:
+    """The astigmatism vector from one frame either side of focus.
+
+    An astigmatic probe is stretched one way on one side of focus and the
+    perpendicular way on the other, so its vector ``e (cos 2θ, sin 2θ)``
+    flips sign; half the difference is the astigmatism, and any elongation
+    that does *not* flip (camera, residual clipping) cancels. Returns None
+    when either frame's shape cannot be trusted. CL3 is back at focus after.
+    """
+    frames = []
+    try:
+        for value in (focus_value + defocus, focus_value - defocus):
+            optics.move_lens("CL3", value, why=f"{step}: off focus to see the astigmatism")
+            frames.append(observer.observe("probe"))
+    finally:
+        optics.move_lens("CL3", focus_value, why=f"{step}: back to focus")
+    sides = [{"ellipticity": round(float(o.values["ellipticity"]), 4),
+              "angle_rad": round(float(o.values["angle_rad"]), 4),
+              "size_valid": bool(o.values.get("size_valid", True)), "usable": o.usable}
+             for o in frames]
+    if not all(o.usable and o.values.get("size_valid", True) for o in frames):
+        bad = next(o for o in frames if not (o.usable and o.values.get("size_valid", True)))
+        return None, bad, sides
+    return 0.5 * (_astig(frames[0]) - _astig(frames[1])), frames[0], sides
+
+
+#: Defocus for judging the stigmation, when no focus fit says better, and its bounds.
+STIG_DEFOCUS_DEFAULT = 0x400
+STIG_DEFOCUS_RANGE = (0x200, 0x1000)
+
+
+def stig_defocus(focus_fit: dict | None) -> int:
+    """CL3 distance from focus at which to judge the probe's shape.
+
+    Where the probe's area has doubled (``double_area_distance`` from the
+    V-curve; defocus ≈ crossover / convergence): nearer, the crossover hides
+    the shape; further, the ellipticity falls off as 2A/d. Clamped to
+    ``STIG_DEFOCUS_RANGE``; without a fit, ``STIG_DEFOCUS_DEFAULT``.
+    """
+    d = (focus_fit or {}).get("double_area_distance")
+    if d is None or not np.isfinite(d):
+        return STIG_DEFOCUS_DEFAULT
+    lo, hi = STIG_DEFOCUS_RANGE
+    return int(round(min(max(float(d), lo), hi)))
+
+
 def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *,
-                       step: str = "stigmation", tol: float = 0.06,
-                       nudge: int | None = None, max_iter: int = 8,
+                       step: str = "stigmation", tol: float = 0.05, defocus: int | None = None,
+                       focus_fit: dict | None = None, nudge: int | None = None,
+                       max_iter: int = 8, min_response: float = 0.01,
                        approve: Any = None) -> ControllerResult:
     """Make the probe round with the CL stigmator (needed above CM ~6000).
 
-    Works on the astigmatism vector ``e (cos 2θ, sin 2θ)``, because the
-    ellipticity alone says how much, not which way. ``tol`` sits above what
-    noise gives a round probe.
+    **Judged off focus, on both sides** (2026-11-27). At best focus an
+    astigmatic probe is round -- the circle of least confusion -- so there is
+    nothing to measure there, and on the F200 the focused probe clips the
+    Screen Camera anyway. The probe is measured at CL3 ``focus ± defocus``,
+    where it is larger and unclipped; the astigmatism is half the difference
+    of the two shape vectors (:func:`_astig_pair`). The step starts at focus
+    (the procedure runs it after the focus step) and always ends there.
+
+    ``defocus``: by default where the last focus fit says the probe's area
+    has doubled (:func:`stig_defocus`), the most sensitive place. There, an
+    ellipticity ``tol`` of 0.05 leaves astigmatism that enlarges the focused
+    probe by well under 1%. If the pair is not trusted there (clipped, faint),
+    it is tried once at twice the distance.
+
+    Corrections come from a response matrix measured with two stigmator
+    nudges, as for centring; ``tol`` is on the astigmatism vector's length.
     """
     _require_quantitative(observer)
     cap = optics.step_caps["CL_STIG"]
     nudge = min(int(nudge or cap), cap)
-    obs = observer.observe("probe")
-    if not obs.usable:
-        return _handover(step, 0, "the probe is not visible: centre and focus it first",
-                         obs, log, optics)
-    if obs.values["ellipticity"] <= tol:
-        _log(log, step, "already round", obs=obs, before=optics.state(), tol=tol)
+    focus_value = int(optics.state()["lenses"]["CL3"]["value"])
+    defocus = int(defocus) if defocus is not None else stig_defocus(focus_fit)
+
+    def measure():
+        return _astig_pair(optics, observer, focus_value, defocus, step)
+
+    v, obs, sides = measure()
+    if v is None and defocus < STIG_DEFOCUS_RANGE[1]:
+        defocus = min(2 * defocus, STIG_DEFOCUS_RANGE[1])
+        v, obs, sides = measure()
+    if v is None:
+        return _handover(step, 0, f"the probe's shape is not trusted at CL3 ±{defocus:#x} "
+                         "(clipped, faint or lost): stigmate by hand", obs, log, optics)
+    if np.hypot(*v) <= tol:
+        _log(log, step, "already round", obs=obs, before=optics.state(), astig=v, tol=tol,
+             sides=sides, defocus=defocus)
         return ControllerResult(step, True, 0, "already round", final=obs)
 
-    v0 = _astig(obs)
     columns = []
     for axis in (0, 1):
         delta = [0, 0]
         delta[axis] = nudge
         optics.nudge_deflector("CL_STIG", *delta, why=f"{step}: measure response")
-        moved = observer.observe("probe")
+        moved, lost, _ = measure()
         optics.nudge_deflector("CL_STIG", *(-d for d in delta), why=f"{step}: undo nudge")
-        if not moved.usable:
-            return _handover(step, 0, "lost the probe while measuring the stigmator",
-                             moved, log, optics)
-        columns.append((_astig(moved) - v0) / nudge)
-    response = np.column_stack(columns)
+        if moved is None:
+            return _handover(step, 0, "lost the probe's shape while measuring the stigmator",
+                             lost, log, optics)
+        columns.append(moved - v)
+    # Per nudge, not per count: the shape changes by ~0.03 per 0x100, so a
+    # determinant threshold in per-count units would call any stigmator dead.
+    per_nudge = np.column_stack(columns)
+    response = per_nudge / nudge
+    weak = min(float(np.hypot(*per_nudge[:, 0])), float(np.hypot(*per_nudge[:, 1]))) < min_response
     _log(log, step, "measured the CL stig response", obs=obs, before=optics.state(),
-         response=response, astig=v0)
+         response=response, astig=v, sides=sides, defocus=defocus)
 
     for iteration in range(1, max_iter + 1):
-        correction = _solve(response, -_astig(obs))
+        correction = None
+        if not weak and np.linalg.cond(per_nudge) < 1e3:
+            correction = np.linalg.solve(per_nudge, -v) * nudge
         if correction is None:
             return _handover(step, iteration, "the CL stigmator hardly changes the shape; "
                              "check by hand", obs, log, optics)
         move = _clip(correction, cap)
         proposal = {"knob": "CL_STIG", "delta": [int(move[0]), int(move[1])],
-                    "ellipticity": round(float(obs.values["ellipticity"]), 3)}
+                    "astigmatism": round(float(np.hypot(*v)), 3)}
         if not _proposed(approve, step, proposal):
             return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector("CL_STIG", int(move[0]), int(move[1]), why=f"{step}: correct")
-        obs = observer.observe("probe")
-        _log(log, step, "correct CL stig", iteration=iteration, obs=obs,
+        v_new, obs_new, sides = measure()
+        _log(log, step, "correct CL stig", iteration=iteration, obs=obs_new,
              action={"knob": "CL_STIG", "delta": move.tolist()}, before=before,
-             after=optics.state())
-        if not obs.usable:
-            return _handover(step, iteration, "lost the probe after a stigmator correction",
-                             obs, log, optics)
-        if obs.values["ellipticity"] <= tol:
+             after=optics.state(), astig=v_new, sides=sides)
+        if v_new is None:
+            return _handover(step, iteration, "lost the probe's shape after a stigmator "
+                             "correction", obs_new, log, optics)
+        v, obs = v_new, obs_new
+        if np.hypot(*v) <= tol:
             return ControllerResult(step, True, iteration, "converged", final=obs)
     return _handover(step, max_iter, f"stigmation did not converge in {max_iter} tries",
                      obs, log, optics)

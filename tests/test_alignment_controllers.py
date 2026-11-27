@@ -89,22 +89,120 @@ def test_focus_out_of_range_is_handed_over():
     scope.set_lens_flc("CL3", 0xB6C0 + 0x1800)
     result, _ = _run(scope, C.focus, span=0x300, recentre_window=0)
     assert not result.converged
-    assert "beyond" in result.handover or "too few" in result.handover
+    assert "trusted frames" in result.handover or "beyond" in result.handover
+    assert scope.get_optics_state()["lenses"]["CL3"]["value"] == 0xB6C0 + 0x1800  # put back
 
 
-def test_stigmation_makes_an_elliptical_probe_round():
+def _twelve_bit(scope, flux_per_s=4.0e8):
+    """The F200 Screen Camera: 12-bit, and bright enough that the focused probe
+    clips (n02, 2026-11-20/26), while the defocused probe does not."""
+    scope.beam_model.full_scale = 4095
+    scope.beam_model.flux_per_s = flux_per_s
+    return CameraObserver(scope, exposure_s={"probe": 0.001})
+
+
+def test_focus_fits_the_v_curve_and_skips_clipped_frames():
     scope = _scope()
+    camera = _twelve_bit(scope)
+    at_focus = camera.observe("probe")
+    assert at_focus.values["saturated_fraction"] > 0 and not at_focus.values["size_valid"]
+    scope.set_lens_flc("CL3", 0xB6C0 + 0x380)
+    result, log = _run(scope, C.focus, camera)
+    assert result.converged, result.reason
+    assert abs(scope.get_optics_state()["lenses"]["CL3"]["value"] - 0xB6C0) <= 0x20
+    assert result.details["double_area_distance"] > 0
+    scan = next(r for r in log.records if r.decision == "V-curve scan")
+    assert scan.reasoning["rejected"]["size not trusted"] > 0   # the clipped core
+    fit = scan.reasoning["fit"]
+    assert fit["ok"] and fit["left"] >= 2 and fit["right"] >= 2 and fit["r2"] > 0.9
+    done = next(r for r in log.records if r.decision == "converged")
+    assert done.reasoning["sides"]["asymmetry"] < 0.2
+
+
+def test_focus_follows_one_arm_to_a_focus_outside_the_first_scan():
+    """The first CM step drops the best CL3 by ~0x1600 (B6C0 -> A0C0, 11-16/20/26)."""
+    scope = _scope()
+    camera = _twelve_bit(scope)
+    scope.set_lens_flc("CL3", 0xB6C0 + 0xC00)
+    result, log = _run(scope, C.focus, camera)
+    assert result.converged, result.reason
+    assert abs(scope.get_optics_state()["lenses"]["CL3"]["value"] - 0xB6C0) <= 0x20
+    scans = [r for r in log.records if r.decision == "V-curve scan"]
+    assert len(scans) >= 2 and not scans[0].reasoning["fit"]["ok"]
+
+
+def test_focus_refuses_to_travel_beyond_its_limit_and_puts_cl3_back():
+    scope = _scope()
+    camera = _twelve_bit(scope)
+    scope.set_lens_flc("CL3", 0xB6C0 + 0xC00)
+    result, _ = _run(scope, C.focus, camera, max_travel=0x400)
+    assert not result.converged and "limit" in result.handover
+    assert scope.get_optics_state()["lenses"]["CL3"]["value"] == 0xB6C0 + 0xC00
+
+
+def _astigmatic(scope):
+    """CM 7000, centred, at best focus: round there, astigmatic either side."""
     with OpticsSession(scope) as optics:
         optics.move_lens("CM", 0x7000)
         want = scope.beam_model.centring_ba1(scope.get_optics_state())
         optics.move_deflector("BA1", round(want[0]), round(want[1]))
         optics.move_lens("CL3", round(scope.beam_model.cl3_focus(0x7000)))
-        camera = CameraObserver(scope, exposure_s={"probe": 0.03})
-        assert camera.observe("probe").values["ellipticity"] > 0.3
-        result = C.correct_stigmation(optics, camera, DecisionLog())
         optics.keep()
-    assert result.converged
-    assert result.final.values["ellipticity"] <= 0.06
+
+
+def test_stigmation_is_judged_either_side_of_focus_and_ends_at_focus():
+    scope = _scope()
+    _astigmatic(scope)
+    camera = CameraObserver(scope, exposure_s={"probe": 0.03})
+    focus = scope.get_optics_state()["lenses"]["CL3"]["value"]
+    assert camera.observe("probe").values["ellipticity"] < 0.06   # nothing to see AT focus
+    result, log = _run(scope, C.correct_stigmation, camera)
+    assert result.converged, result.reason
+    assert scope.get_optics_state()["lenses"]["CL3"]["value"] == focus
+    assert _focused_size_excess(scope) < 0.01     # was 4 defocus units of astigmatism
+    measured = next(r for r in log.records if r.decision == "measured the CL stig response")
+    assert len(measured.reasoning["sides"]) == 2
+    assert measured.reasoning["defocus"] == 0x400  # no focus fit given: the default
+
+
+def _focused_size_excess(scope):
+    """How much larger than stigmated the probe is at best focus (fraction)."""
+    truth = scope.beam_model.truth(scope.get_optics_state())
+    model = scope.beam_model
+    sigma0 = model.sigma0_px * (1 + 0x7000 * model.sigma0_growth_per_cm)
+    return truth["sigma_major"] / sigma0 - 1
+
+
+def test_stigmation_judges_where_the_focus_fit_says_the_area_doubles():
+    scope = _scope()
+    _astigmatic(scope)
+    camera = CameraObserver(scope, exposure_s={"probe": 0.03})
+    fit = {"double_area_distance": 0x11C0}       # crossover / convergence at CM 7000
+    assert C.stig_defocus(fit) == 0x1000         # clamped
+    assert C.stig_defocus(None) == C.STIG_DEFOCUS_DEFAULT
+    result, log = _run(scope, C.correct_stigmation, camera, focus_fit=fit)
+    assert result.converged, result.reason
+    assert scope.beam_model.truth(scope.get_optics_state())["astigmatism"] < 0.6
+    assert _focused_size_excess(scope) < 0.01
+
+
+def test_stigmation_works_on_the_clipping_camera():
+    scope = _scope()
+    _astigmatic(scope)
+    camera = _twelve_bit(scope, flux_per_s=4.0e7)
+    result, _ = _run(scope, C.correct_stigmation, camera)
+    assert result.converged, result.reason
+    assert _focused_size_excess(scope) < 0.01
+
+
+def test_stigmation_hands_over_when_the_off_focus_shape_is_not_trusted():
+    scope = _scope()
+    _astigmatic(scope)
+    focus = scope.get_optics_state()["lenses"]["CL3"]["value"]
+    camera = _twelve_bit(scope, flux_per_s=4.0e10)      # clips even off focus
+    result, _ = _run(scope, C.correct_stigmation, camera)
+    assert not result.converged and "not trusted" in result.handover
+    assert scope.get_optics_state()["lenses"]["CL3"]["value"] == focus
 
 
 def test_an_off_centre_aperture_is_detected_and_handed_to_the_operator():

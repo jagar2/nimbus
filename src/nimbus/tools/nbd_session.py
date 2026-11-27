@@ -390,10 +390,12 @@ def s11_park_beam(s: Session) -> dict:
 
 
 #: What s12 offers the camera by default: the steps that rest on the probe's
-#: centroid, which a clipped 12-bit Screen Camera frame still gives (n03,
-#: 2026-11-26). Focus and stigmation rest on the probe's size and shape, which
-#: the clip destroys, so they stay by hand until they are measured on an
-#: unclipped signal.
+#: centroid, which a clipped 12-bit Screen Camera frame still gives and which
+#: n03 has done on the column (2026-11-26). Focus (a V-curve on the unclipped
+#: frames either side of focus) and stigmation (the shape judged off focus,
+#: both sides) avoid the clip by design, but are qualified on the simulator
+#: only, so the operator adds them at the prompt when trying them:
+#: ``centre,tilt,aperture,focus,stigmation``.
 S12_CAMERA_DEFAULT = "centre,tilt,aperture"
 
 

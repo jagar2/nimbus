@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 import pytest
 
 from nimbus.microscopes.mock import MockMicroscope
@@ -68,16 +70,39 @@ def test_raising_cm_walks_the_probe_off_centre_and_ba1_brings_it_back():
     assert (back.x, back.y) == pytest.approx((127.5, 127.5), abs=0.3)
 
 
+def _stigmate(scope, cm):
+    """The CL stig that cancels the model's astigmatism at ``cm``, set in steps."""
+    model = scope.beam_model
+    amount = max(0, cm - model.astig_onset_cm) * model.astig_per_cm
+    theta = math.radians(2 * model.astig_angle_deg)
+    fix = (round(model.ideal_cls[0] + amount * math.cos(theta) / model.astig_per_cls_count),
+           round(model.ideal_cls[1] + amount * math.sin(theta) / model.astig_per_cls_count))
+    x, y = scope.get_optics_state()["deflectors"]["CL_STIG"]
+    while (x, y) != fix:
+        x += max(-0x200, min(0x200, fix[0] - x))
+        y += max(-0x200, min(0x200, fix[1] - y))
+        scope.set_deflector("CL_STIG", x, y)
+
+
 @pytest.mark.parametrize("cm, logged_cl3", [(0x0000, 0xB6C0), (0x3000, 0xA410), (0x8000, 0xA210)])
 def test_best_focus_cl3_follows_cm_as_logged(cm, logged_cl3):
     scope = _align()
     _ramp_lens(scope, "CM", cm)
     _recentre(scope)
+    _stigmate(scope, cm)   # as the operator did above CM ~6000 (2026-11-05)
     sizes = {}
     for cl3 in range(logged_cl3 - 0x400, logged_cl3 + 0x401, 0x100):
         _ramp_lens(scope, "CL3", cl3)
-        sizes[cl3] = _probe(scope, exposure=0.02).sigma_major
-    assert min(sizes, key=sizes.get) == logged_cl3
+        p = _probe(scope, exposure=0.02)
+        # Both axes: at CM 8000 the probe is astigmatic (the stigmator is at
+        # its preset), round only at best focus, where noise biases the
+        # major axis alone upwards.
+        sizes[cl3] = p.sigma_major ** 2 + p.sigma_minor ** 2
+    # The vertex of the size law, as the focus controller fits it: at CM 8000
+    # the probe "barely grows" and single frames are too flat to rank.
+    x = np.array(list(sizes)) - logged_cl3
+    a, b, _ = np.polyfit(x, np.array(list(sizes.values())), 2)
+    assert a > 0 and abs(-b / (2 * a)) < 0x80
 
 
 def test_high_cm_gives_a_larger_probe_that_barely_grows_through_focus():
@@ -98,26 +123,31 @@ def test_high_cm_gives_a_larger_probe_that_barely_grows_through_focus():
     assert high_growth < low_growth
 
 
-def test_above_cm_6000_the_probe_is_elliptical_and_the_cl_stigmator_fixes_it():
+def test_above_cm_6000_the_probe_is_astigmatic_and_the_cl_stigmator_fixes_it():
+    """Round at best focus, stretched one way above it and across below it."""
     scope = _align()
     _ramp_lens(scope, "CM", 0x7000)
     _recentre(scope)
-    _ramp_lens(scope, "CL3", round(scope.beam_model.cl3_focus(0x7000)))
-    assert _probe(scope, 0.02).ellipticity > 0.2
+    focus = round(scope.beam_model.cl3_focus(0x7000))
 
-    model = scope.beam_model
-    amount = (0x7000 - model.astig_onset_cm) * model.astig_per_cm
-    theta = math.radians(2 * model.astig_angle_deg)
-    fix = (
-        round(model.ideal_cls[0] + amount * math.cos(theta) / model.astig_per_cls_count),
-        round(model.ideal_cls[1] + amount * math.sin(theta) / model.astig_per_cls_count),
-    )
-    x, y = scope.get_optics_state()["deflectors"]["CL_STIG"]
-    while (x, y) != fix:  # in steps, as the session would
-        x += max(-0x200, min(0x200, fix[0] - x))
-        y += max(-0x200, min(0x200, fix[1] - y))
-        scope.set_deflector("CL_STIG", x, y)
-    assert _probe(scope, 0.02).ellipticity < 0.06
+    def sides():
+        out = []
+        for cl3 in (focus + 0x400, focus - 0x400):
+            _ramp_lens(scope, "CL3", cl3)
+            out.append(_probe(scope, 0.02))
+        _ramp_lens(scope, "CL3", focus)
+        return out
+
+    _ramp_lens(scope, "CL3", focus)
+    assert _probe(scope, 0.02).ellipticity < 0.06          # circle of least confusion
+    above, below = sides()
+    assert above.ellipticity > 0.1 and below.ellipticity > 0.1
+    turn = abs(math.remainder(above.angle_rad - below.angle_rad, math.pi))
+    assert turn == pytest.approx(math.pi / 2, abs=0.2)      # the long axis swings 90 deg
+
+    _stigmate(scope, 0x7000)
+    above, below = sides()
+    assert above.ellipticity < 0.06 and below.ellipticity < 0.06
 
 
 def _shift_on_rocking(scope, lens, delta):

@@ -164,6 +164,7 @@ class CameraObserver:
                 "sigma_major_px": m.sigma_major, "sigma_minor_px": m.sigma_minor,
                 "ellipticity": m.ellipticity, "angle_rad": m.angle_rad,
                 "saturated_fraction": m.saturated_fraction,
+                "size_valid": m.size_valid,
             }
             reasons = list(m.reasons)
             if m.saturated_fraction > 0:

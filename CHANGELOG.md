@@ -106,6 +106,19 @@
   and the aperture check by default, under `move` supervision; focus and
   stigmation stay by hand, because they rest on the probe's size, which the
   12-bit Screen Camera clips.
+- **Focus by V-curve, stigmation off focus.** The probe's focus step no longer
+  minimises the size of the focused probe, which the 12-bit Screen Camera
+  clips. It scans CL3 and fits σ_major² + σ_minor² = a(x − f)² + c to the
+  frames whose size can be trusted, on both sides of focus. It moves to f and
+  checks that the probe is the same size either side. When the frames lie on
+  one arm only, it follows the fit (or that arm's line) to a new scan, within
+  `max_travel` of the start. Stigmation measures the probe's shape at CL3
+  focus ± d, where an astigmatic probe is stretched one way and then the
+  perpendicular way, and uses half the difference. d is where the last focus
+  fit says the probe's area has doubled, its most sensitive point. The probe
+  simulator now models astigmatism physically: round at best focus, the long
+  axis turning 90° through it. `SpotMeasurement.size_valid` (and the camera
+  observer's `size_valid` value) says when a size can be trusted.
 - `SAFETY.md` documents the condenser setters; `EXCLUDED_CALLS` now also
   covers `Def3.SetScan1/2`, `Def3.SetStemIS`, `Lens3.SetOLc/SetOLf` and the
   bulk calls `SetFLCSwAllLens`, `SetStdFocus` and `SetNtrl`.

@@ -29,8 +29,14 @@ What it reproduces, in the camera's own pixels (frame centre = optical axis):
   knob in plain STEM).
 - **The focused probe grows with CM, and grows less through focus**: lower
   convergence, larger crossover. CM 8000 was too blurry to find an Au particle.
-- **Above about CM 6000 the probe turns elliptical**, and the CL stigmator
-  corrects it.
+- **Above about CM 6000 the probe turns astigmatic**, and the CL stigmator
+  corrects it. Modelled as astigmatism, not as a fixed ellipse: the two
+  principal axes focus at CL3 settings ``2A`` apart, so the probe is
+  elongated one way on one side of focus, the perpendicular way on the other,
+  and **round (but larger) at best focus**. (Until 2026-11-27 the model
+  stretched the probe the same way at every focus, most visibly at focus --
+  which a real astigmatic probe does not do, and which hid that a stigmator
+  judged at focus has nothing to measure.)
 - **A tilt error (BA2 away from its ideal) makes the probe move when OLf is
   rocked**; at focus it hardly moves ("a bright core stays where the dot was").
 - **An off-centre condenser aperture makes the probe move when OLf is
@@ -153,11 +159,12 @@ class ProbeOpticsModel:
     # --- astigmatism ---------------------------------------------------------
     ideal_cls: tuple[int, int] = (0x8BE0, 0x80C0)
     astig_onset_cm: int = 0x5000
-    #: Astigmatism per CM count above the onset, along ``astig_angle_deg``.
-    astig_per_cm: float = 0.6 / 0x3000
+    #: Astigmatism ``A`` (half the focus separation of the two axes, in units
+    #: of defocus) per CM count above the onset, along ``astig_angle_deg``.
+    astig_per_cm: float = 4.0 / 0x2000
     astig_angle_deg: float = 35.0
-    #: Correction per CL stig count.
-    astig_per_cls_count: float = 1.0 / 0x400
+    #: Correction per CL stig count, in the same units.
+    astig_per_cls_count: float = 1.0 / 0x100
 
     # --- the condenser aperture (operator-only) ------------------------------
     #: Sideways pixels per unit of OLf defocus, as for a tilt. (0, 0) = centred.
@@ -258,24 +265,31 @@ class ProbeOpticsModel:
         ay = self.aperture_offset[1] * defocus_olf
 
         sigma0 = self.sigma0_px * (1.0 + cm * self.sigma0_growth_per_cm)
-        sigma = math.hypot(sigma0, convergence * defocus)
 
-        # Astigmatism as a 2-vector: CM adds it above the onset, CL stig removes it.
+        # Astigmatism as a 2-vector in defocus units: CM adds it above the
+        # onset, CL stig removes it. Along ``angle`` the probe is in focus at
+        # defocus -A, across it at +A; best focus (round) is in between.
         theta = math.radians(2.0 * self.astig_angle_deg)
         amount = max(0.0, cm - self.astig_onset_cm) * self.astig_per_cm
         ax2 = amount * math.cos(theta) - (defl["CL_STIG"][0] - self.ideal_cls[0]) * self.astig_per_cls_count
         ay2 = amount * math.sin(theta) - (defl["CL_STIG"][1] - self.ideal_cls[1]) * self.astig_per_cls_count
         astig = math.hypot(ax2, ay2)
         angle = 0.5 * math.atan2(ay2, ax2)
+        along = math.hypot(sigma0, convergence * (defocus + astig))
+        across = math.hypot(sigma0, convergence * (defocus - astig))
+        if across > along:
+            along, across = across, along
+            angle += math.pi / 2
 
         return {
             "kind": "probe",
             "x": centre + sx + tx + ax,
             "y": centre + sy + ty + ay,
-            "sigma_major": sigma * (1.0 + astig),
-            "sigma_minor": sigma / (1.0 + astig),
+            "sigma_major": along,
+            "sigma_minor": across,
             "angle_rad": angle,
-            "ellipticity": 1.0 - 1.0 / (1.0 + astig) ** 2,
+            "ellipticity": 1.0 - across / along,
+            "astigmatism": astig,
             "defocus": defocus,
             "defocus_cl3": defocus_cl3,
             "defocus_olf": defocus_olf,

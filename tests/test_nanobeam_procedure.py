@@ -381,3 +381,28 @@ def test_abort_during_a_supervised_correction_restores_the_column():
     assert result.restore_report.complete and not result.restore_report.kept
     end = scope.get_optics_state()
     assert end["lenses"] == start["lenses"] and end["deflectors"] == start["deflectors"]
+
+
+# --- the clipping Screen Camera -------------------------------------------------------
+
+
+def test_the_whole_alignment_runs_on_a_12_bit_camera_that_clips_the_focused_probe():
+    """The F200 condition (n02, 2026-11-20/26): every focus is a V-curve on
+    unclipped frames, and the stigmation at CM 7000 is judged off focus at the
+    distance the preceding focus fit gives."""
+    scope = _misaligned()
+    scope.beam_model.full_scale = 4095
+    scope.beam_model.flux_per_s = 4.0e8
+    camera = CameraObserver(scope, exposure_s={"probe": 0.001, "disc": 0.002})
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts), camera=camera).run(
+        nanobeam_procedure(target_cm=0x7000))
+    assert result.completed, result.reason
+    scans = [r for r in result.log.records if r.decision == "V-curve scan"]
+    assert any(r.reasoning["rejected"]["size not trusted"] > 0 for r in scans)
+    stig = next(r for r in result.log.records
+                if r.step == "cm_7000_stig" and r.decision in ("measured the CL stig response",
+                                                               "already round"))
+    assert stig.reasoning["defocus"] != 0x400        # from the focus fit, not the default
+    truth = scope.beam_model.truth(scope.get_optics_state())
+    assert truth["astigmatism"] < 1.0 and abs(truth["defocus"]) < 0.25

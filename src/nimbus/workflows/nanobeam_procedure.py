@@ -70,8 +70,10 @@ _BY_CAMERA = {
     "centre": "centre the {quantity} with {knob}: two small response nudges (undone), then "
               "capped corrections",
     "tilt": "rock OLf (within 0x300) and correct Beam Align 2 until the probe stays put",
-    "focus": "scan CL3 around its value and go to the smallest probe",
-    "stigmation": "correct the CL stigmator until the probe is round",
+    "focus": "scan CL3 around its value, fit the V-curve on the unclipped frames, and go "
+             "to its vertex",
+    "stigmation": "judge the probe's shape off focus on both sides of CL3 and correct the "
+                  "CL stigmator until it is round",
     "aperture": "rock OLf and check the probe stays put (nimbus never moves the aperture)",
 }
 
@@ -284,6 +286,7 @@ class AlignmentEngine:
             return ("ok", "") if self._operator_does(optics, spec, spec.instruction) \
                 else ("abort", "aborted")
         if spec.kind == "set_lens":
+            self._focus_fit = None   # a new CM: the last focus fit no longer applies
             optics.move_lens(spec.params["lens"], int(spec.params["value"]),
                              why=f"{spec.name} (SOP {spec.sop})")
             return "ok", ""
@@ -300,12 +303,18 @@ class AlignmentEngine:
             if choice == "hand":
                 self._judge = "operator"
         if self._judge == "operator":
+            if spec.kind == "focus":
+                self._focus_fit = None
             return self._by_hand(optics, spec)
         try:
             result = self._controller(spec, optics)
         except _Aborted:
             return "abort", "aborted"
         if result.converged:
+            if spec.kind == "focus":
+                # The stigmation that follows judges the shape where this fit
+                # says the probe's area has doubled.
+                self._focus_fit = dict(result.details)
             return "ok", ""
         return "handover", result.handover or result.reason
 
@@ -347,6 +356,8 @@ class AlignmentEngine:
     def _controller(self, spec: StepSpec, optics: OpticsSession) -> controllers.ControllerResult:
         kwargs = dict(spec.params)
         kwargs["step"] = spec.name
+        if spec.kind == "stigmation" and getattr(self, "_focus_fit", None):
+            kwargs.setdefault("focus_fit", self._focus_fit)
         if self.supervise == "move":
             kwargs["approve"] = lambda step, action: self._approve(optics, step, action)
         run = {
