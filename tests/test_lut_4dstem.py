@@ -495,3 +495,101 @@ def test_the_jeol_client_warns_when_the_server_reply_lacks_the_options():
         assert transport.sent["point_settle_s"] == 0.1 and transport.sent["setup_once"] is True
         assert reply.get("options_ignored", False) is ignored
         assert microscope.mdp_hold_reply is reply
+
+
+# --- an operator's stop (2026-11-26) --------------------------------------------------
+
+
+def _stop_after(scope, n):
+    def stop():
+        return sum(1 for name, _ in scope.calls if name == "acquire_ed_at") >= n
+    return stop
+
+
+def test_a_stop_request_ends_the_scan_cleanly_after_the_pattern_in_hand(tmp_path):
+    scope = _scope()
+    result = _run(scope, tmp_path, scan_shape=(4, 4), stop_requested=_stop_after(scope, 5))
+    assert result.stopped and int(result.done.sum()) == 5
+    assert scope.mdp_held is False and scope.haadf_inserted is True
+    names = _names(scope)
+    assert names.index("mdp_hold_end") < len(names) - 1 - names[::-1].index("insert_detector")
+    assert any("stopped by the operator after 5 of 16" in n for n in result.notes)
+
+
+def test_a_stopped_run_is_archived_incomplete_with_its_hold_checks(tmp_path):
+    import json
+
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4), stop_requested=_stop_after(scope, 5))
+    (manifest,) = list(tmp_path.rglob("run.json"))
+    record = json.loads(manifest.read_text())
+    assert record["complete"] is False
+    field = _acq(tmp_path)
+    assert field("hold_correlation") is not None        # cube.save ran on the stop
+    assert "stopped by the operator" in str(field("notes"))
+
+
+def test_a_flag_that_raises_does_not_stop_the_scan(tmp_path):
+    scope = _scope()
+
+    def broken():
+        raise RuntimeError("flag broke")
+
+    result = _run(scope, tmp_path, scan_shape=(4, 4), stop_requested=broken)
+    assert not result.stopped and result.done.all()
+
+
+def test_the_manifest_gets_the_start_time_vendor_model_and_note(tmp_path):
+    import json
+
+    _run(_scope(), tmp_path, scan_shape=(4, 4), note="a held-session check")
+    (manifest,) = list(tmp_path.rglob("run.json"))
+    record = json.loads(manifest.read_text())
+    assert record["note"] == "a held-session check"
+    assert record["started_utc"] and record["vendor"] and record["instrument_model"]
+
+
+def _catalog(monkeypatch):
+    """A configured catalog that records deposits instead of making them."""
+    from nimbus.catalog import CatalogConfig
+    from nimbus.runs import storage
+
+    deposited = []
+    monkeypatch.setattr(CatalogConfig, "from_env", classmethod(lambda cls: object()))
+    monkeypatch.setattr(storage, "deposit_run", lambda directory, **kw: deposited.append(
+        kw["run_id"]) or {"identifier": "rec-" + kw["run_id"], "error": None})
+    return deposited
+
+
+def test_an_incomplete_run_is_deposited_only_if_the_operator_says_so(tmp_path, monkeypatch):
+    import json
+
+    deposited = _catalog(monkeypatch)
+    asked = []
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4), stop_requested=_stop_after(scope, 3),
+         deposit_incomplete=lambda archive: asked.append(archive.run_id) or False)
+    assert len(asked) == 1 and deposited == []
+    (manifest,) = list(tmp_path.rglob("run.json"))
+    deposit = json.loads(manifest.read_text())["deposit"]
+    assert deposit["identifier"] is None and "nimbus deposit" in deposit["skipped"]
+
+    scope = _scope()
+    _run(scope, tmp_path / "yes", scan_shape=(4, 4), stop_requested=_stop_after(scope, 3),
+         deposit_incomplete=lambda archive: True)
+    assert len(deposited) == 1
+
+
+def test_a_finished_run_is_deposited_without_asking(tmp_path, monkeypatch):
+    deposited = _catalog(monkeypatch)
+    asked = []
+    _run(_scope(), tmp_path, scan_shape=(4, 4),
+         deposit_incomplete=lambda archive: asked.append(1) or False)
+    assert asked == [] and len(deposited) == 1
+
+
+def test_without_a_policy_an_incomplete_run_is_still_deposited_as_before(tmp_path, monkeypatch):
+    deposited = _catalog(monkeypatch)
+    scope = _scope()
+    _run(scope, tmp_path, scan_shape=(4, 4), stop_requested=_stop_after(scope, 3))
+    assert len(deposited) == 1

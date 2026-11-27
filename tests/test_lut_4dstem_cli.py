@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from nimbus.microscopes.mock import DetectorMockMicroscope
 from nimbus.microscopes.specimen_sim import SpecimenPhantom
 from nimbus.tools import lut_4dstem as cli
@@ -102,3 +104,31 @@ def test_the_point_options_reach_the_hold(tmp_path, monkeypatch):
              ask=lambda prompt: "scan")
     (begin,) = [kw for name, kw in scope.calls if name == "mdp_hold_begin"]
     assert begin["point_settle_s"] == 0.05 and begin["setup_once"] is False
+
+
+def test_operator_stop_counts_presses_and_only_the_third_aborts():
+    said = []
+    stop = cli.OperatorStop(say=said.append)
+    assert stop() is False
+    stop._handle(2, None)
+    assert stop() is True and "finishing the pattern" in said[-1]
+    stop._handle(2, None)
+    assert "Still stopping" in said[-1]
+    with pytest.raises(KeyboardInterrupt):
+        stop._handle(2, None)
+
+
+def test_operator_stop_restores_the_previous_handler():
+    import signal
+
+    before = signal.getsignal(signal.SIGINT)
+    with cli.OperatorStop():
+        assert signal.getsignal(signal.SIGINT) != before
+    assert signal.getsignal(signal.SIGINT) == before
+
+
+def test_the_deposit_question_names_the_progress_and_defaults_to_no():
+    prompts = []
+    decide = cli._ask_to_deposit(lambda p: prompts.append(p) or "", {"done": 80, "total": 900})
+    assert decide(None) is False and "80/900" in prompts[0]
+    assert cli._ask_to_deposit(lambda p: "y", {})(None) is True

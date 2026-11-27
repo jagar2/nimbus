@@ -36,7 +36,7 @@ import os
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from ..metadata.conventions import validate_sample_id
 from ..metadata.operator import operator_directory
@@ -214,6 +214,7 @@ def archived_run(
     sink: Any = None,
     preview: str | None = "png",
     resume_from: str | Path | None = None,
+    deposit_incomplete: "bool | Callable[[RunArchive], bool]" = True,
 ) -> "Iterator[RunArchive]":
     """Open a run directory and a sink; package and describe it on exit.
 
@@ -251,6 +252,14 @@ def archived_run(
     previously left only the working store, which is not deposited, not
     NXem-validatable and unreadable by every NeXus tool — so a crash at
     particle 28 of 30 discarded all 28.
+
+    ``deposit_incomplete`` decides whether a run that did not finish is
+    deposited. ``True`` (the default) keeps the rule above: deposited and
+    marked incomplete. A callable is asked at teardown -- only when a catalog
+    is configured -- and an interactive tool uses it to let the operator
+    choose (2026-11-26: a Ctrl-C at 80/900 put a 1.9 GB mostly-empty cube into
+    Kadi unasked). A run not deposited says so in the manifest and can be
+    deposited later with ``nimbus deposit``.
 
     Passing ``sink`` hands archiving to the caller entirely: nothing is written
     to the data root and ``directory`` comes back ``None``.
@@ -311,6 +320,7 @@ def archived_run(
                 sample_id=sample_id,
                 preview=preview,
                 resume_from=resume_from,
+                deposit_incomplete=deposit_incomplete,
             )
 
 
@@ -349,6 +359,7 @@ def _finish_run(
     sample_id: str,
     preview: str | None,
     resume_from: str | Path | None,
+    deposit_incomplete: "bool | Callable[[RunArchive], bool]" = True,
 ) -> None:
     """Package, preview, deposit and describe a run — finished or not."""
     from ..nxem.package import package
@@ -384,9 +395,16 @@ def _finish_run(
     # idempotent on run id, so resuming and re-depositing replaces this record
     # rather than adding a second one for the same acquisition.
     with _teardown_step("depositing into the catalog"):
-        archive.deposit = deposit_run(
-            directory, sample_id=sample_id, run_id=archive.run_id
-        )
+        if _deposit_wanted(archive, deposit_incomplete):
+            archive.deposit = deposit_run(
+                directory, sample_id=sample_id, run_id=archive.run_id
+            )
+        else:
+            archive.deposit = {
+                "identifier": None, "error": None,
+                "skipped": ("incomplete run, not deposited (operator's choice); "
+                            f"`nimbus deposit {directory}` deposits it"),
+            }
 
     # Last, and separately guarded: the manifest is how a run is found without
     # opening HDF5, so it is the one thing worth writing even if everything
@@ -398,6 +416,24 @@ def _finish_run(
             sample_id=sample_id,
             snapshot=archive.snapshot,
         )
+
+
+def _deposit_wanted(archive: RunArchive,
+                    policy: "bool | Callable[[RunArchive], bool]") -> bool:
+    """Should this run be deposited? Finished runs always; the rest by ``policy``.
+
+    The callable is consulted only when a catalog is configured, so nobody is
+    asked about something their lab does not have.
+    """
+    if not bool(getattr(archive.sink, "_failed", False)) or policy is True:
+        return True
+    if policy is False:
+        return False
+    from ..catalog import CatalogConfig
+
+    if CatalogConfig.from_env() is None:
+        return True                     # deposit_run returns None: nothing happens
+    return bool(policy(archive))
 
 
 def _deposit_large(backend: Any, identifier: str, archive_path: Path, size: int, *,

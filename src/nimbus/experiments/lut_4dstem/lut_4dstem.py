@@ -39,7 +39,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -207,6 +207,8 @@ class LUT4DResult:
     resumed: bool = False
     directory: Path | None = None
     notes: list[str] = field(default_factory=list)
+    #: True when ``stop_requested`` ended the scan early (an operator's stop).
+    stopped: bool = False
     #: Always empty: no drift is measured on this route yet. Kept so callers
     #: written for ``Pointwise4DResult`` read it unchanged.
     drift_log: list[tuple[int, float, float, float, bool]] = field(default_factory=list)
@@ -314,6 +316,8 @@ def run_lut_4dstem(
     hold_mdp: bool = True,
     point_settle_s: float | None = 0.1,
     setup_once: bool = True,
+    stop_requested: Callable[[], bool] | None = None,
+    deposit_incomplete: bool | Callable[[Any], bool] = True,
 ) -> LUT4DResult:
     """One MDP survey, a targeting check, the HAADF out once, a pattern per point.
 
@@ -331,6 +335,13 @@ def run_lut_4dstem(
     each point (the server's 0.5 s when None) and the MDP dwell and scan mode
     set once per hold instead of per point. What the server actually applied
     is archived, not what was asked.
+
+    ``stop_requested()`` is polled between patterns (2026-11-26: a Ctrl-C
+    raised inside a server call, and a second one broke the HAADF re-insert).
+    When it answers True the scan ends after the pattern in hand and takes
+    the ordinary way out -- hold released, HAADF back, after-check, cube
+    described -- and the run is marked incomplete. ``deposit_incomplete`` goes
+    to ``archived_run``: whether such a run is deposited, or who is asked.
     """
     if region_px is not None and step_m is not None:
         raise ValueError("give region_px or step_m, not both")
@@ -367,7 +378,8 @@ def run_lut_4dstem(
     stored_run_id = _stored_run_id(resume_from) if resume_from is not None else None
 
     with archived_run("lut_4dstem", sample_id=sample_id, run_id=stored_run_id or run_id,
-                      data_root=data_root, sink=sink, resume_from=resume_from) as run_files:
+                      data_root=data_root, sink=sink, resume_from=resume_from,
+                      deposit_incomplete=deposit_incomplete) as run_files:
         with run_context("lut_4dstem", sink=run_files.sink, run_id=run_files.run_id,
                          sample_id=sample_id) as run:
             haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
@@ -386,7 +398,7 @@ def run_lut_4dstem(
                     sample_id=sample_id, note=note, sample_source=sample_source,
                     elements=elements, parameters=parameters, progress=progress,
                     hold_mdp=hold_mdp, point_settle_s=point_settle_s,
-                    setup_once=setup_once))
+                    setup_once=setup_once, stop_requested=stop_requested))
             finally:
                 haadf.restore()
 
@@ -428,6 +440,8 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
     taken = 0
     after = None
     mdp_held = False
+    stopped = False
+    stop = a.get("stop_requested")
     try:
         # One MDP session across every pattern (2026-11-22), released before
         # the HAADF goes back and before the after-check, which open their own.
@@ -439,6 +453,9 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             mask = cube.bf_mask(cube.writer.shape[2:])
             _report(a.get("progress"), cube, len(points))
             for index, (r, c) in todo:
+                if stop is not None and _asked_to_stop(stop):
+                    stopped = True
+                    break
                 pos = cube.position(r, c)
                 t0 = time.monotonic()
                 held = microscope.acquire_ed_at(pos, **a["ed_kwargs"])
@@ -453,6 +470,13 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         # is put back, and whatever was taken is checked and described. The
         # hold was released when the ``with`` above exited, before this.
         haadf.restore()
+        if stopped:
+            done_now = int(cube.writer.done_mask().sum()) if cube is not None else 0
+            notes.append(f"stopped by the operator after {done_now} of {len(points)} "
+                         "patterns; the run is incomplete")
+            mark = getattr(run_files.sink, "mark_incomplete", None)
+            if mark is not None:
+                mark()
         if cube is not None:
             after = _targeting_after(microscope, haadf, targets, a, notes)
             done = cube.writer.done_mask()
@@ -476,7 +500,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         targeting_after=after, hold_correlation=r_hold, lut_moved=cube.lut_moved,
         seconds_per_point=cube.seconds, run_id=run_files.run_id, points_taken=taken,
         resumed=a["resume_from"] is not None,
-        directory=getattr(run_files, "directory", None), notes=notes,
+        directory=getattr(run_files, "directory", None), notes=notes, stopped=stopped,
     )
 
 
@@ -500,6 +524,14 @@ def _mdp_hold(microscope: Any, a: dict):
     with held_mdp(lease, point_settle_s=a.get("point_settle_s"),
                   setup_once=bool(a.get("setup_once", False))) as held:
         yield bool(held)
+
+
+def _asked_to_stop(stop: Callable[[], bool]) -> bool:
+    """The caller's stop flag; a flag that raises must not end the scan uncleanly."""
+    try:
+        return bool(stop())
+    except Exception:  # noqa: BLE001 - a broken flag is not a stop
+        return False
 
 
 def _hold_options_applied(microscope: Any, held: bool) -> dict[str, Any]:
@@ -619,6 +651,11 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
     metadata = acquisition_metadata(microscope, sample_id=a["sample_id"], note=a["note"],
                                     sample_source=a["sample_source"], elements=a["elements"],
                                     parameters=a["parameters"])
+    # The manifest's start time, vendor, model and note come from here: the
+    # datacube writer bypasses the sink's per-step snapshot, so run.json read
+    # all four as null (2026-11-26).
+    if hasattr(run_files, "snapshot"):
+        run_files.snapshot = metadata
     pixel = float(survey.pixel_size_m)
     axes = ((rows_px - shape[0] / 2.0) * pixel, (cols_px - shape[1] / 2.0) * pixel)
     dtype = str(frame0.dtype) if frame0.dtype.kind in "ui" else "float32"

@@ -114,6 +114,63 @@ def _print_progress(done: int, total: int, seconds_per_point: float | None) -> N
     sys.stdout.flush()
 
 
+class OperatorStop:
+    """Ctrl-C as a request, not an exception (2026-11-26).
+
+    A raised KeyboardInterrupt landed inside a server call, and a second one
+    broke the HAADF re-insert. Installed for the scan: the first Ctrl-C asks the
+    scan to stop after the pattern in hand, the second says the cleanup is
+    running, the third aborts the way Ctrl-C used to. A ZMQ wait interrupted by
+    a handler that does not raise simply continues.
+    """
+
+    ABORT_AFTER = 3
+
+    def __init__(self, say: Callable[[str], None] = print) -> None:
+        self.presses = 0
+        self.say = say
+        self._previous: Any = None
+
+    def __call__(self) -> bool:
+        return self.presses > 0
+
+    def _handle(self, signum: int, frame: Any) -> None:
+        self.presses += 1
+        if self.presses >= self.ABORT_AFTER:
+            self.say("\nCtrl-C x3: aborting now -- check the HAADF and the MDP by hand.")
+            raise KeyboardInterrupt
+        if self.presses == 1:
+            self.say("\nStop requested: finishing the pattern in hand, then the HAADF goes "
+                     "back and the run is saved. Please wait.")
+        else:
+            self.say("\nStill stopping (putting the HAADF back, saving). Ctrl-C once more "
+                     "aborts without that.")
+
+    def __enter__(self) -> "OperatorStop":
+        import signal
+
+        self._previous = signal.signal(signal.SIGINT, self._handle)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        import signal
+
+        signal.signal(signal.SIGINT, self._previous)
+
+
+def _ask_to_deposit(ask: Callable[[str], str], progress: dict) -> Callable[[Any], bool]:
+    def decide(archive: Any) -> bool:
+        done, total = progress.get("done"), progress.get("total")
+        where = f" ({done}/{total} patterns)" if done is not None else ""
+        try:
+            answer = str(ask(f"\nThe run is incomplete{where}. Deposit it to the catalog "
+                             "now? [y/N] ")).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        return answer in ("y", "yes")
+    return decide
+
+
 def main(argv: list[str] | None = None, *, microscope: Any = None,
          ask: Callable[[str], str] = input) -> int:
     args = build_parser().parse_args(argv)
@@ -135,28 +192,39 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
 
     from ..experiments.lut_4dstem import run_lut_4dstem
 
+    progress: dict = {}
+
+    def report(done: int, total: int, seconds_per_point: float | None) -> None:
+        progress.update(done=done, total=total)
+        _print_progress(done, total, seconds_per_point)
+
     own = microscope is None
     if own:
         from ..microscopes.jeol import F200Microscope
 
         microscope = F200Microscope.connect(host=args.host, port=args.port)
     try:
-        result = run_lut_4dstem(
-            microscope, sample_id=args.sample_id, scan_shape=tuple(args.scan_shape),
-            step_m=args.step_m, centre_m=tuple(args.centre_m), region_px=args.region,
-            ed_exposure=args.exposure, survey_dwell=args.survey_dwell,
-            survey_shape=tuple(args.survey_shape), ed_binning=args.binning,
-            ed_image_size=args.image_size, min_targeting_ratio=args.min_targeting_ratio,
-            allow_failed_targeting=args.allow_failed_targeting,
-            max_saturated_fraction=args.max_saturated_fraction,
-            resume_from=args.resume_from, note=args.note, progress=_print_progress,
-            hold_mdp=not args.no_mdp_hold, point_settle_s=args.point_settle,
-            setup_once=not args.setup_every_point,
-        )
+        with OperatorStop() as stop:
+            result = run_lut_4dstem(
+                microscope, sample_id=args.sample_id, scan_shape=tuple(args.scan_shape),
+                step_m=args.step_m, centre_m=tuple(args.centre_m), region_px=args.region,
+                ed_exposure=args.exposure, survey_dwell=args.survey_dwell,
+                survey_shape=tuple(args.survey_shape), ed_binning=args.binning,
+                ed_image_size=args.image_size, min_targeting_ratio=args.min_targeting_ratio,
+                allow_failed_targeting=args.allow_failed_targeting,
+                max_saturated_fraction=args.max_saturated_fraction,
+                resume_from=args.resume_from, note=args.note, progress=report,
+                hold_mdp=not args.no_mdp_hold, point_settle_s=args.point_settle,
+                setup_once=not args.setup_every_point, stop_requested=stop,
+                deposit_incomplete=_ask_to_deposit(ask, progress),
+            )
     finally:
         if own:
             microscope.close()
 
+    if result.stopped:
+        print(f"\nstopped by the operator: {int(result.done.sum())}/{result.done.size} "
+              f"patterns kept; resume with --resume-from {result.directory}/store.zarr")
     t = result.targeting_before
     seconds = result.seconds_per_point[np.isfinite(result.seconds_per_point)]
     print(f"\n{int(result.done.sum())}/{result.done.size} patterns, cube {result.cube_shape}")
