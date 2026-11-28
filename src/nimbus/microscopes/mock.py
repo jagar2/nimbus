@@ -743,22 +743,36 @@ class DetectorMockMicroscope(MockMicroscope):
         if self.haadf_inserted:
             raise RuntimeError("the HAADF is inserted and the camera cannot see past it "
                                "(as the JEOL client refuses)")
+        import time as _time
+
+        # The per-call timing fields the server sends (2026-11-27), measured
+        # here for real on the mock's own steps -- not invented numbers.
+        t_start = _time.monotonic()
+        t = _time.monotonic()
         x_m, y_m = self._lut_to_m(position)
         signal = self._signal_m(x_m, y_m)
         self.parked_m = (x_m + self.lut_hold_offset_m[0], y_m + self.lut_hold_offset_m[1])
+        place_s = _time.monotonic() - t
         kwargs = {}
         if image_size is not None:
             kwargs["image_size"] = image_size
         if binning is not None:
             kwargs["binning"] = binning
+        t = _time.monotonic()
         frame = MockMicroscope.acquire_ed(self, exposure, **kwargs)
+        frame_s = _time.monotonic() - t
         self.calls.pop()
         point = [[float(position[0]), float(position[1])]] * 2
+        handler_s = _time.monotonic() - t_start
         return HeldBeamPattern(frame=frame, beam={
             "requested": [float(position[0]), float(position[1])], "signal": signal,
             "samples": int(samples), "dwell_us": dwell * 1e6,
             "lut_position_before": point, "lut_position_after": point,
             "camera_call_s": float(exposure),
+            "calls_s": [["mock.place_beam", place_s], ["mock.frame", frame_s]],
+            "handler_s": handler_s,
+            "client_call_s": _time.monotonic() - t_start,
+            "client_decode_s": 0.0,
         })
 
     def get_detector_inserted(self) -> bool:

@@ -676,3 +676,29 @@ def test_a_failed_illumination_read_is_none_not_a_guess():
     control = _control(_FakeCamera(raw=image.tobytes()))
     out = control.acquire_ed(0.1)          # the fake EOS has no GetProbeMode
     assert out["probe_mode_raw"] is None and out["imaging_mode"] == "TEM"
+
+
+# --- per-call timing (2026-11-27) ------------------------------------------
+
+
+def test_the_camera_frame_and_its_reply_time_each_call():
+    """The real ``_read_camera_frame`` and ``_diffraction_reply``: every camera
+    call and every per-pattern read is timed on its own, in order."""
+    camera = _FakeCamera(raw=np.zeros((2048, 2048), dtype="<u2").tobytes())
+    control = _control(camera)
+    calls = []
+    image, settings, actual_us, output = control._read_camera_frame(
+        camera, CAMERA, 0.05, calls=calls)
+    control._diffraction_reply(CAMERA, image, settings, actual_us, output, calls=calls)
+    names = [n for n, _ in calls]
+    assert names == ["camera.livestart", "camera.set_exposure", "camera.get_settings",
+                     "camera.snapshot", "camera.livestop", "camera.decode",
+                     "reply.camera_length", "reply.high_tension", "reply.illumination"]
+    assert all(t >= 0 for _, t in calls)
+
+
+def test_without_a_call_list_nothing_changes():
+    camera = _FakeCamera(raw=np.zeros((2048, 2048), dtype="<u2").tobytes())
+    control = _control(camera)
+    control.acquire_ed(0.1)
+    assert camera.events == ["livestart", "snapshot", "livestop"]

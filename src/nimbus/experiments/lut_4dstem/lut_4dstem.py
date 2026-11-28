@@ -53,6 +53,7 @@ from ...processing.drift import measure_drift
 from ...processing.probe_metrics import measure_disc
 from ...runs import Sink, run_context
 from ...runs.storage import archived_run
+from ...processing.point_timing import PointTimings
 from ..pointwise_4dstem.pointwise_4dstem import (
     HAADF_SETTLE_S,
     CameraProtectionStop,  # noqa: F401 - re-exported
@@ -203,6 +204,9 @@ class LUT4DResult:
     lut_moved: np.ndarray
     seconds_per_point: np.ndarray
     run_id: str | None = None
+    #: Where each point's time went, call by call (``processing.point_timing.PointTimings``);
+    #: since the last resume only, when the run was resumed.
+    timing: dict[str, Any] | None = None
     points_taken: int = 0
     resumed: bool = False
     directory: Path | None = None
@@ -229,7 +233,14 @@ class _Cube:
     lut_moved: np.ndarray
     vbf: np.ndarray
     vdf: np.ndarray
+    #: Per point (2026-11-27): the server's time, the transport (round trip
+    #: minus server), the write, and the wall period from the previous start.
+    seconds_server: np.ndarray
+    seconds_transport: np.ndarray
+    seconds_write: np.ndarray
+    seconds_period: np.ndarray
     shift_px: tuple[float, float] = (0.0, 0.0)
+    timing: PointTimings = field(default_factory=PointTimings)
 
     def position(self, r: int, c: int) -> tuple[float, float]:
         return lut_position(self.rows_px[r] + self.shift_px[0], self.cols_px[c] + self.shift_px[1],
@@ -241,8 +252,16 @@ class _Cube:
         return np.hypot(xx - x, yy - y) <= max(diameter / 2, 1.0) * 1.2
 
     def store(self, r: int, c: int, frame: np.ndarray, pos: tuple[float, float],
-              beam: dict, dt: float, mask: np.ndarray) -> None:
+              beam: dict, dt: float, mask: np.ndarray, started: float | None = None) -> None:
+        t_write = time.monotonic()
         self.writer.write(r, c, frame)
+        write_s = time.monotonic() - t_write
+        row = self.timing.add(beam, started=time.monotonic() - dt if started is None else started,
+                              write_s=write_s)
+        self.seconds_server[r, c] = row["server"]
+        self.seconds_transport[r, c] = row["transport"]
+        self.seconds_write[r, c] = row["write"]
+        self.seconds_period[r, c] = row["period"]
         self.positions[r, c] = pos
         self.signal[r, c] = float(beam.get("signal", np.nan))
         before, after = beam.get("lut_position_before"), beam.get("lut_position_after")
@@ -264,6 +283,15 @@ class _Cube:
             positions_lut=self.positions, beam_signal=self.signal,
             lut_moved_during_exposure=self.lut_moved.astype(np.uint8),
             seconds_per_point=self.seconds,
+            seconds_server=self.seconds_server, seconds_transport=self.seconds_transport,
+            seconds_write=self.seconds_write, seconds_period=self.seconds_period,
+            call_timings=json.dumps(self.timing.summary()),
+            timing_note=("seconds_per_point: the client's call and decode, start to "
+                         "return; seconds_server: the server's own time for the point; "
+                         "seconds_transport: the difference (serialising, network); "
+                         "seconds_write: the store; seconds_period: start to start. "
+                         "call_timings: each PyJEM call per point (median / p90 / max), "
+                         "since the last resume."),
             virtual_bright_field=self.vbf, virtual_dark_field=self.vdf,
             bright_field_disc_px=list(self.bf_disc),
             grid_rows_px=self.rows_px, grid_cols_px=self.cols_px,
@@ -461,7 +489,8 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
                 held = microscope.acquire_ed_at(pos, **a["ed_kwargs"])
                 frame = np.asarray(held.frame.image)
                 _check_saturation(frame, a["max_saturated_fraction"], index)
-                cube.store(r, c, frame, pos, held.beam, time.monotonic() - t0, mask)
+                cube.store(r, c, frame, pos, held.beam, time.monotonic() - t0, mask,
+                           started=t0)
                 taken += 1
                 run.step_done()
                 _report(a.get("progress"), cube, len(points))
@@ -498,7 +527,8 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         positions_m=_positions_m(cube),
         virtual_bf=cube.vbf, virtual_df=cube.vdf, targeting_before=before,
         targeting_after=after, hold_correlation=r_hold, lut_moved=cube.lut_moved,
-        seconds_per_point=cube.seconds, run_id=run_files.run_id, points_taken=taken,
+        seconds_per_point=cube.seconds, timing=cube.timing.summary(),
+        run_id=run_files.run_id, points_taken=taken,
         resumed=a["resume_from"] is not None,
         directory=getattr(run_files, "directory", None), notes=notes, stopped=stopped,
     )
@@ -626,7 +656,11 @@ def _empty(n_rows: int, n_cols: int) -> dict[str, np.ndarray]:
                 signal=np.full((n_rows, n_cols), np.nan),
                 seconds=np.full((n_rows, n_cols), np.nan),
                 lut_moved=np.zeros((n_rows, n_cols), dtype=bool),
-                vbf=np.zeros((n_rows, n_cols)), vdf=np.zeros((n_rows, n_cols)))
+                vbf=np.zeros((n_rows, n_cols)), vdf=np.zeros((n_rows, n_cols)),
+                seconds_server=np.full((n_rows, n_cols), np.nan),
+                seconds_transport=np.full((n_rows, n_cols), np.nan),
+                seconds_write=np.full((n_rows, n_cols), np.nan),
+                seconds_period=np.full((n_rows, n_cols), np.nan))
 
 
 def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _Cube:
@@ -638,6 +672,9 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
     t0 = time.monotonic()
     held = microscope.acquire_ed_at(pos0, **a["ed_kwargs"])
     frame0 = np.asarray(held.frame.image)
+    # Timed here, not at store(): the size check, disc, metadata and cube creation
+    # below are setup, and once put ~0.4 s into the first point's time.
+    dt0 = time.monotonic() - t0
     n_rows, n_cols = len(rows_px), len(cols_px)
     cube_bytes = n_rows * n_cols * frame0.nbytes
     if cube_bytes > a["max_bytes"]:
@@ -668,8 +705,8 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
                  pixel_size_m=pixel,
                  bf_disc=(float(disc.x), float(disc.y), float(disc.diameter_px)),
                  **_empty(n_rows, n_cols))
-    cube.store(r0, c0, frame0, pos0, held.beam, time.monotonic() - t0,
-               cube.bf_mask(frame0.shape))
+    cube.store(r0, c0, frame0, pos0, held.beam, dt0, cube.bf_mask(frame0.shape),
+               started=t0)
     # Written now, not at save(): an interrupted scan must still say what camera
     # length its patterns were taken at, or it cannot be calibrated later
     # (2026-11-20: the first Au scan archived none of this).
@@ -730,7 +767,10 @@ def _reopen(sink, rows_px, cols_px, points, survey, min_confidence, allow_unregi
     arrays = _empty(n_rows, n_cols)
     for key, name in (("positions", "positions_lut"), ("signal", "beam_signal"),
                       ("seconds", "seconds_per_point"), ("vbf", "virtual_bright_field"),
-                      ("vdf", "virtual_dark_field"), ("lut_moved", "lut_moved_during_exposure")):
+                      ("vdf", "virtual_dark_field"), ("lut_moved", "lut_moved_during_exposure"),
+                      ("seconds_server", "seconds_server"),
+                      ("seconds_transport", "seconds_transport"),
+                      ("seconds_write", "seconds_write"), ("seconds_period", "seconds_period")):
         value = meta(name)
         if value is not None:
             arrays[key] = np.asarray(value, dtype=arrays[key].dtype)

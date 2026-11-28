@@ -82,8 +82,10 @@ def _control(moves=False, camera_fails=False):
     def _unblanked():
         yield
 
-    def _frame(det, name, exposure_s, image_size=None, binning=None):
+    def _frame(det, name, exposure_s, image_size=None, binning=None, calls=None):
         log.append("camera")
+        if calls is not None:
+            calls.append(["camera.snapshot", 0.0])
         if camera_fails:
             raise RuntimeError("camera timed out")
         return np.zeros((4, 4), np.uint16), {}, exposure_s * 1e6, {}
@@ -95,7 +97,7 @@ def _control(moves=False, camera_fails=False):
     control._read_camera_frame = _frame
     control.waits = []
 
-    def _wait(det, n, dwell, settle_s=None):
+    def _wait(det, n, dwell, settle_s=None, calls=None):
         log.append("wait")
         control.waits.append(settle_s)
         return {"ExposureTimeValue": control.dwell_readback(dwell)}, 0.0
@@ -104,7 +106,7 @@ def _control(moves=False, camera_fails=False):
     control._wait_for_mdp_scan = _wait
     control._decode_mdp_samples = lambda raw, n, det: np.frombuffer(raw, "<i2").astype(float)
     control._require_ok = lambda reply, what: reply
-    control._diffraction_reply = lambda name, image, s, us, out: {
+    control._diffraction_reply = lambda name, image, s, us, out, calls=None: {
         "image": image, "camera_name": name, "exposure_s": us / 1e6}
     return control
 
@@ -198,6 +200,33 @@ def test_a_reply_says_how_long_each_phase_took():
     control.mdp_hold_begin()
     held = control.acquire_ed_at(0.0, 0.0, 0.05)["beam"]
     assert "session_open_s" not in held["timings_s"] and "camera_s" in held["timings_s"]
+
+
+def test_a_reply_times_every_call_of_the_point_in_order():
+    """Per-call timing (2026-11-27): each PyJEM call on its own, a repeated call
+    kept twice, and the server's whole time for the point."""
+    control = _control()
+    control.mdp_hold_begin()
+    beam = control.acquire_ed_at(0.0, 0.0, 0.05)["beam"]
+    names = [n for n, _ in beam["calls_s"]]
+    for name in ("camera.open_handle", "blanker.read", "mdp.set_lut", "mdp.livestart",
+                 "mdp.get_selectdata", "camera.snapshot", "mdp.livestop", "mdp.decode"):
+        assert name in names, name
+    assert names.count("mdp.get_lut_position") == 2
+    assert names.index("mdp.set_lut") < names.index("mdp.livestart") \
+        < names.index("mdp.get_selectdata") < names.index("camera.snapshot") \
+        < names.index("mdp.livestop")
+    assert all(t >= 0 for _, t in beam["calls_s"])
+    assert beam["handler_s"] >= sum(t for _, t in beam["calls_s"]) - 1e-6
+
+
+def test_a_failing_call_is_still_timed():
+    calls = []
+    from nimbus.servers.jeol.server import _timed
+    with pytest.raises(RuntimeError):
+        with _timed(calls, "camera.snapshot"):
+            raise RuntimeError("camera timed out")
+    assert calls and calls[0][0] == "camera.snapshot"
 
 
 def test_an_expired_lease_releases_the_mdp():

@@ -119,6 +119,22 @@
   simulator now models astigmatism physically: round at best focus, the long
   axis turning 90° through it. `SpotMeasurement.size_valid` (and the camera
   observer's `size_valid` value) says when a size can be trusted.
+- **Per-call timing of LUT 4D-STEM points.** The JEOL server times each PyJEM
+  call of an `acquire_ed_at` point on its own. That covers the LUT load, the
+  MDP setters, livestart, the wait, `get_selectdata`, both LUT-position reads,
+  each camera call, the camera-length, high-tension and illumination reads,
+  opening the camera handle and the blanker read. The reply carries them in
+  order (`beam.calls_s`), with the server's whole time (`beam.handler_s`). The
+  client adds its round trip and decode. `lut-4dstem` stores per point the
+  server time, the transport (round trip minus server), the write and the wall
+  period, plus a per-call summary (median / p90 / max). It prints the table at
+  the end of a scan. A server staged before this sends no per-call timing, and
+  the summary says so. The existing phase timings are unchanged. Server
+  change: re-stage.
+- **The first LUT 4D point's time no longer includes the cube setup.** It was
+  taken after the size check, disc measurement, metadata read and datacube
+  creation, which put ~0.4 s into `seconds_per_point[0]`. It is now taken at
+  the call, like every other point. Earlier archives keep the inflated value.
 - `SAFETY.md` documents the condenser setters; `EXCLUDED_CALLS` now also
   covers `Def3.SetScan1/2`, `Def3.SetStemIS`, `Lens3.SetOLc/SetOLf` and the
   bulk calls `SetFLCSwAllLens`, `SetStdFocus` and `SetNtrl`.

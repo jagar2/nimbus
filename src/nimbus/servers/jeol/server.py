@@ -35,6 +35,27 @@ import zmq
 from ..lutscan import point_lut
 from ..runlock import RunLock, dispatch_routes, server_build
 
+
+@contextlib.contextmanager
+def _timed(calls, name):
+    """Append ``[name, seconds]`` to ``calls`` for the block (nothing if None).
+
+    The per-call timing of a 4D point (2026-11-27): the phase timings said
+    where 2.2 s went in four lumps, and every speed-up estimate rested on how
+    those lumps split. A list, not a dict, so a call made twice (the LUT
+    position before and after) keeps both, in order. Times even when the
+    block raises, so a failing call is still seen.
+    """
+    import time as _time
+
+    t = _time.monotonic()
+    try:
+        yield
+    finally:
+        if calls is not None:
+            calls.append([name, _time.monotonic() - t])
+
+
 #: Seconds before a PyJEM HTTP call to TEM Center gives up.
 #:
 #: **PyJEM talks to TEM Center over HTTP and sets no socket timeout**, so a
@@ -1955,7 +1976,7 @@ class JEOLControl:
         }
 
     @contextlib.contextmanager
-    def _camera_live(self, det, name):
+    def _camera_live(self, det, name, calls=None):
         """Activate the camera for the duration, and stop it on every path.
 
         **``livestart()`` is the activation gate, not a convenience.** Without
@@ -1969,12 +1990,14 @@ class JEOLControl:
         runs on every path including the failure one — same discipline as
         ``_mdp_session``.
         """
-        det.livestart()
+        with _timed(calls, "camera.livestart"):
+            det.livestart()
         try:
             yield det
         finally:
             try:
-                det.livestop()
+                with _timed(calls, "camera.livestop"):
+                    det.livestop()
             except Exception as exc:
                 print(
                     "[ERROR] livestop() failed for %r: %s: %s — the camera may "
@@ -2094,16 +2117,18 @@ class JEOLControl:
         return self._diffraction_reply(name, image, settings, actual_us, output)
 
     def _read_camera_frame(self, det, name, exposure_s, image_size=None,
-                           binning=None):
+                           binning=None, calls=None):
         """Live, set, read back, snapshot, stop. Shared by every camera.
 
         Returns ``(image, settings, actual_exposure_us, output_info)``.
         """
-        with self._camera_live(det, name):
+        with self._camera_live(det, name, calls):
             if binning is not None:
-                self._set_binning_or_refuse(det, name, int(binning))
+                with _timed(calls, "camera.binning"):
+                    self._set_binning_or_refuse(det, name, int(binning))
             if image_size is not None:
-                det.set_imaging_area(Width=int(image_size), Height=int(image_size))
+                with _timed(calls, "camera.set_imaging_area"):
+                    det.set_imaging_area(Width=int(image_size), Height=int(image_size))
 
             # **THE SETTER'S REPLY IS NOT THE VALUE.** Measured 2026-08-31:
             # set_exposuretime_value(200000.0) returns {'ExposureTimeValue': 12}
@@ -2116,9 +2141,11 @@ class JEOLControl:
             # became 206.656 ms and 100 ms became 103.328 ms, both +3.3%. The
             # request is not a record of the experiment. Only the read-back is.
             requested_us = float(exposure_s) * 1e6
-            det.set_exposuretime_value(requested_us)
+            with _timed(calls, "camera.set_exposure"):
+                det.set_exposuretime_value(requested_us)
 
-            settings = det.get_detectorsetting() or {}
+            with _timed(calls, "camera.get_settings"):
+                settings = det.get_detectorsetting() or {}
             actual_us = self._exposure_readback_us(settings, name)
             if abs(float(actual_us) - requested_us) > 0.01 * requested_us:
                 print(
@@ -2129,7 +2156,8 @@ class JEOLControl:
                 )
 
             output = settings.get("OutputImageInformation") or {}
-            raw = det.snapshot_rawdata()
+            with _timed(calls, "camera.snapshot"):
+                raw = det.snapshot_rawdata()
 
         width, height, source = self._camera_frame_geometry(raw, settings)
         if source != "ImageSize":
@@ -2137,7 +2165,8 @@ class JEOLControl:
                 "[INFO] %r frame shaped %dx%d from %s: ImageSize reports %r"
                 % (name, width, height, source, output.get("ImageSize"))
             )
-        image = self._decode_camera_frame(raw, width, height)
+        with _timed(calls, "camera.decode"):
+            image = self._decode_camera_frame(raw, width, height)
         return image, settings, actual_us, {**output, "frame_geometry_source": source}
 
     @staticmethod
@@ -2242,7 +2271,7 @@ class JEOLControl:
         )
         return float(value)
 
-    def _diffraction_reply(self, name, image, settings, actual_us, output):
+    def _diffraction_reply(self, name, image, settings, actual_us, output, calls=None):
         """What a diffraction pattern is archived with."""
         # Sensor pixel pitch, real space on the detector. NOT a reciprocal
         # quantity, and recorded as an input to a calibration rather than as
@@ -2265,13 +2294,19 @@ class JEOLControl:
         # setter's reply was the index and only the read-back was the value.
         binning = self._binning_of(settings)
 
+        with _timed(calls, "reply.camera_length"):
+            camera_length_m = self._nominal_camera_length_m()
+        with _timed(calls, "reply.high_tension"):
+            high_tension_v = self._read_or_none(self._ht.GetHtValue)
+        with _timed(calls, "reply.illumination"):
+            illumination = self._illumination_reads()
         return {
             "image": image,
             "exposure_s": float(actual_us) / 1e6,
             "sensor_pitch_m": sensor_pitch_m,
             "binning": binning,
-            "camera_length_m": self._nominal_camera_length_m(),
-            "high_tension_v": self._read_or_none(self._ht.GetHtValue),
+            "camera_length_m": camera_length_m,
+            "high_tension_v": high_tension_v,
             "pixel_to_inv_nm": None,
             "calibration_source": None,
             "camera_name": name,
@@ -2279,7 +2314,7 @@ class JEOLControl:
             # The illumination the pattern was formed under, VERBATIM: the
             # client turns it into the ED calibration key (2026-11-22). Read
             # per pattern because an operator can change mode between them.
-            **self._illumination_reads(),
+            **illumination,
         }
 
     def _illumination_reads(self):
@@ -3346,26 +3381,32 @@ class JEOLControl:
         """
         import time as _time
 
+        t_handler = _time.monotonic()
+        calls = []
         table = point_lut(float(x), float(y), int(samples))
         ext = self._detectorext()
-        cam, cam_name = self._ed_camera(camera_name)
+        with _timed(calls, "camera.open_handle"):
+            cam, cam_name = self._ed_camera(camera_name)
         timings = {}
         hold = getattr(self, "_mdp_hold", None)
         if hold is not None:
             # Inside an open hold: no enable/assign/release, only the point.
             hold["deadline"] = _time.monotonic() + hold["lease_s"]
-            self._reassert_unblanked("before the held-beam pattern")
+            with _timed(calls, "blanker.read"):
+                self._reassert_unblanked("before the held-beam pattern")
             point = self._lut_point(hold["det"], ext, cam, cam_name, table, exposure_s,
-                                    image_size, binning, dwell_us, timings, hold=hold)
+                                    image_size, binning, dwell_us, timings, hold=hold,
+                                    calls=calls)
             hold["points"] += 1
             hold["deadline"] = _time.monotonic() + hold["lease_s"]
         else:
             t_open = _time.monotonic()
             with self._beam_unblanked(), self._mdp_session() as det:
                 timings["session_open_s"] = _time.monotonic() - t_open
-                self._reassert_unblanked("before the held-beam pattern")
+                with _timed(calls, "blanker.read"):
+                    self._reassert_unblanked("before the held-beam pattern")
                 point = self._lut_point(det, ext, cam, cam_name, table, exposure_s,
-                                        image_size, binning, dwell_us, timings)
+                                        image_size, binning, dwell_us, timings, calls=calls)
                 t_close = _time.monotonic()
             timings["session_close_s"] = _time.monotonic() - t_close
         raw, det, before, after, image, settings, actual_us, output = point
@@ -3375,8 +3416,9 @@ class JEOLControl:
 
         import numpy as np
 
-        values = self._decode_mdp_samples(raw, len(table), det)
-        reply = self._diffraction_reply(cam_name, image, settings, actual_us, output)
+        with _timed(calls, "mdp.decode"):
+            values = self._decode_mdp_samples(raw, len(table), det)
+        reply = self._diffraction_reply(cam_name, image, settings, actual_us, output, calls=calls)
         reply["beam"] = {
             "requested": [float(x), float(y)],
             "signal": float(np.mean(np.asarray(values, dtype=float))),
@@ -3387,6 +3429,12 @@ class JEOLControl:
             "camera_call_s": float(timings.get("camera_s", float("nan"))),
             "held_session": hold is not None,
             "timings_s": {k: float(v) for k, v in timings.items()},
+            # Every PyJEM call of the point on its own, in order (2026-11-27),
+            # and the server's whole time for the point, up to the reply being
+            # built. What the client measures beyond that is serialising, the
+            # network and its own decode.
+            "calls_s": [[str(n), float(t)] for n, t in calls],
+            "handler_s": float(_time.monotonic() - t_handler),
         }
         if hold is not None:
             # What this point did, so a run's archive can say which way it ran.
@@ -3397,7 +3445,7 @@ class JEOLControl:
         return reply
 
     def _lut_point(self, det, ext, cam, cam_name, table, exposure_s, image_size,
-                   binning, dwell_us, timings, hold=None):
+                   binning, dwell_us, timings, hold=None, calls=None):
         """One point inside an MDP session: LUT, run it, the frame, livestop.
 
         Shared by the one-off and the held path, so they cannot differ in what
@@ -3429,39 +3477,49 @@ class JEOLControl:
 
         t = _time.monotonic()
         if not reuse:
+            with _timed(calls, "mdp.set_dwell"):
+                self._require_ok(
+                    det.set_exposuretime_value(float(dwell_us)),
+                    "set_exposuretime_value(%r)" % (dwell_us,),
+                )
+        with _timed(calls, "mdp.set_lut"):
             self._require_ok(
-                det.set_exposuretime_value(float(dwell_us)),
-                "set_exposuretime_value(%r)" % (dwell_us,),
+                ext.set_LUTscansetting(lut_scan_settings(table)),
+                "set_LUTscansetting(%d points)" % (len(table),),
             )
-        self._require_ok(
-            ext.set_LUTscansetting(lut_scan_settings(table)),
-            "set_LUTscansetting(%d points)" % (len(table),),
-        )
         if not reuse:
-            self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
+            with _timed(calls, "mdp.set_scanmode"):
+                self._require_ok(det.set_scanmode(4), "set_scanmode(4)")  # 4 = free/LUT
             if hold is not None and hold.get("setup_once"):
                 hold["setup_dwell_us"] = float(dwell_us)
         if hold is not None:
             hold["last_setup"] = "reused" if reuse else "set"
         timings["lut_s"] = _time.monotonic() - t
         t = _time.monotonic()
-        det.livestart()
+        with _timed(calls, "mdp.livestart"):
+            det.livestart()
         try:
-            waited = self._wait_for_mdp_scan(det, len(table), dwell_us, settle_s=settle_s)
+            waited = self._wait_for_mdp_scan(det, len(table), dwell_us, settle_s=settle_s,
+                                             calls=calls)
             if reuse:
                 self._check_held_dwell(hold, (waited or (None,))[0], dwell_us)
-            raw = det.get_selectdata(0, len(table) - 1)
+            with _timed(calls, "mdp.get_selectdata"):
+                raw = det.get_selectdata(0, len(table) - 1)
             timings["scan_s"] = _time.monotonic() - t
-            before = self._lut_position(ext)
+            with _timed(calls, "mdp.get_lut_position"):
+                before = self._lut_position(ext)
             t = _time.monotonic()
             image, settings, actual_us, output = self._read_camera_frame(
-                cam, cam_name, exposure_s, image_size=image_size, binning=binning)
+                cam, cam_name, exposure_s, image_size=image_size, binning=binning,
+                calls=calls)
             timings["camera_s"] = _time.monotonic() - t
-            after = self._lut_position(ext)
+            with _timed(calls, "mdp.get_lut_position"):
+                after = self._lut_position(ext)
         finally:
             t = _time.monotonic()
             try:
-                det.livestop()
+                with _timed(calls, "mdp.livestop"):
+                    det.livestop()
             except Exception as exc:
                 print("[WARN] livestop after the held-beam pattern failed: "
                       "%s: %s" % (type(exc).__name__, exc))
@@ -3721,7 +3779,7 @@ class JEOLControl:
             )
         return image, pixel_size
 
-    def _wait_for_mdp_scan(self, det, points, dwell_us, settle_s=None):
+    def _wait_for_mdp_scan(self, det, points, dwell_us, settle_s=None, calls=None):
         """Wait one pass of the lookup table, then let the caller read.
 
         Returns ``(settings, wait_s)``: the detector settings read for the
@@ -3752,7 +3810,8 @@ class JEOLControl:
         """
         import time
 
-        settings = det.get_detectorsetting() or {}
+        with _timed(calls, "mdp.get_settings"):
+            settings = det.get_detectorsetting() or {}
         frame = settings.get("ScanFrameTime") or {}
         by_frame_time = float(frame.get("FrameTime50Hz") or 0.0) / 1000.0
         by_points = points * float(dwell_us) / 1e6
@@ -3773,7 +3832,8 @@ class JEOLControl:
             "(frame time %.2fs, points x dwell %.2fs); waiting %.2fs"
             % (points, expected_s, by_frame_time, by_points, wait_s)
         )
-        time.sleep(wait_s)
+        with _timed(calls, "mdp.wait_sleep"):
+            time.sleep(wait_s)
         return settings, wait_s
 
     #: Fraction over the expected pass to allow before reading. The raster does

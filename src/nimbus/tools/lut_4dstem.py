@@ -238,6 +238,10 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
           f"LUT moved during {int(result.lut_moved.sum())} exposure(s)")
     if seconds.size:
         print(f"time per point  : median {np.median(seconds):.2f} s, max {seconds.max():.2f} s")
+    if result.timing:
+        from ..processing.point_timing import format_summary
+
+        print("\n" + format_summary(result.timing))
     for note in result.notes:
         print(f"note: {note}")
     print(f"archive: {result.directory}")

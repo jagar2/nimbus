@@ -26,6 +26,7 @@ while looking entirely reasonable.
 from __future__ import annotations
 
 import math
+import time
 import contextlib
 import warnings
 from typing import Any
@@ -1101,6 +1102,7 @@ class JEOLMicroscopeBase:
         self.require_capability("ed_camera", "a pattern at a LUT position")
         self._refuse_camera_behind_haadf()
         x, y = float(position[0]), float(position[1])
+        t_call = time.monotonic()
         data = self._call(
             "acquire_ed_at",
             x=x,
@@ -1112,9 +1114,18 @@ class JEOLMicroscopeBase:
             dwell_us=s_to_us(dwell),
             samples=int(samples),
         )
+        call_s = time.monotonic() - t_call
         if not data:
             raise RuntimeError("the held-beam pattern returned no data -- check the server console.")
-        return HeldBeamPattern(frame=self._diffraction_frame(data), beam=dict(data.get("beam") or {}))
+        t_decode = time.monotonic()
+        frame = self._diffraction_frame(data)
+        beam = dict(data.get("beam") or {})
+        # Per-call timing (2026-11-27): the round trip as this client saw it,
+        # and its own decode. Round trip minus the server's ``handler_s`` is
+        # serialising, the network and deserialising.
+        beam["client_call_s"] = float(call_s)
+        beam["client_decode_s"] = float(time.monotonic() - t_decode)
+        return HeldBeamPattern(frame=frame, beam=beam)
 
     def mdp_hold_begin(self, lease_s: float | None = None, *,
                        point_settle_s: float | None = None, setup_once: bool = False) -> dict:
