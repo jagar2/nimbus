@@ -346,8 +346,17 @@ def stage(
     python_dir: str | None = None,
     root: str = r"D:\nimbus",
     ed_camera: str | None = None,
+    allow_no_revision: bool = False,
 ) -> list[Path]:
     """Write the bundle under ``dest/nimbus``. Returns the files written.
+
+    **Refused when the package it builds from has no git revision**, unless
+    ``allow_no_revision``. On 2026-11-26 pcstem44 imported a non-editable
+    site-packages snapshot: ``git pull`` updated ``~/apps/nimbus``, and the
+    bundle was copied from the stale snapshot (the files come from the
+    *imported* package, not the checkout). The ``stage-f200`` helper printed
+    the checkout's revision, so nothing looked wrong, and the whole morning ran
+    old server code. A package with no revision is exactly that case.
 
     ``port`` defaults to the vendor's own (7002 JEOL, 7001 TFS) rather than to
     a constant, because a bundle staged on the wrong port fails as a connection
@@ -375,6 +384,17 @@ def stage(
         )
 
     package_root = Path(__file__).resolve().parent.parent
+    if not allow_no_revision:
+        from ..metadata.provenance import source_revision
+
+        if source_revision() is None:
+            raise ValueError(
+                f"the package this would stage from, {package_root}, has no git "
+                "revision, so it is not a checkout: likely a non-editable install "
+                "that `git pull` never reaches (pcstem44, 2026-11-26). Install the "
+                "checkout editable (`pip install -e <checkout>`) and check "
+                "`python -c \"import nimbus; print(nimbus.__file__)\"` points into "
+                "it, or pass --allow-no-revision to stage it anyway.")
     bundle = Path(dest) / "nimbus"
     server_root = bundle / "server" / "nimbus"
 
@@ -514,6 +534,15 @@ def main(argv: list[str] | None = None) -> int:
         default=r"D:\nimbus",
         help="where the bundle will live ON THE MICROSCOPE PC",
     )
+    parser.add_argument(
+        "--allow-no-revision",
+        action="store_true",
+        help=(
+            "stage even when the package has no git revision (not a checkout). "
+            "Refused by default: that is how a stale site-packages snapshot was "
+            "staged on 2026-11-26 while the checkout had been pulled"
+        ),
+    )
     args = parser.parse_args(argv)
 
     # JEOL's server requires --model and has always defaulted to f200 here.
@@ -535,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             root=args.root,
             ed_camera=args.ed_camera,
+            allow_no_revision=args.allow_no_revision,
         )
     except ValueError as exc:
         print(f"refused: {exc}")
@@ -542,6 +572,12 @@ def main(argv: list[str] | None = None) -> int:
 
     spec = VENDORS[args.vendor]
     bundle = Path(args.dest).expanduser() / "nimbus"
+    # What the files were copied FROM, not the checkout a helper script sits
+    # in: on 2026-11-26 the two differed and only this would have shown it.
+    from ..metadata.provenance import source_revision
+
+    package_root = Path(__file__).resolve().parent.parent
+    print(f"built from {package_root} at revision {source_revision() or 'NONE'}")
     print(f"staged {len(written)} files in {bundle}")
     for path in written:
         print(f"  {path.relative_to(bundle.parent)}")

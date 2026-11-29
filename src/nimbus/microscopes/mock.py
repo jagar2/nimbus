@@ -663,6 +663,14 @@ class DetectorMockMicroscope(MockMicroscope):
         #: False: a server with the hold but older than its point options
         #: (2026-11-26): it ignores them and its reply lacks them.
         self.supports_mdp_hold_options = True
+        #: False: a server older than the cached-reads / live-camera options
+        #: (2026-11-29): it ignores them and its reply lacks them.
+        self.supports_camera_hold_options = True
+        #: Fault injection for a live camera: each snapshot returns the frame
+        #: exposed this many snapshots earlier (0 = always the current beam).
+        #: A lag the per-point discards do not cover is carry-over.
+        self.live_camera_lag = 0
+        self._live_exposures: list[tuple[float, float]] = []
 
     # --- the MDP lookup-table route (LUTPositioner) -------------------------
 
@@ -691,7 +699,8 @@ class DetectorMockMicroscope(MockMicroscope):
         level = self.specimen.haadf_at(x_m, y_m) if self.specimen is not None else 1.0
         return float(self.MDP_GAIN * level + self._rng.normal(0.0, 20.0))
 
-    def mdp_hold_begin(self, lease_s=None, *, point_settle_s=None, setup_once=False):
+    def mdp_hold_begin(self, lease_s=None, *, point_settle_s=None, setup_once=False,
+                       cache_reads=False, camera_live=False, discard_frames=1):
         import warnings
 
         from .server_build import StaleServerError
@@ -699,9 +708,22 @@ class DetectorMockMicroscope(MockMicroscope):
         if not self.supports_mdp_hold:
             raise StaleServerError("the server does not handle 'mdp_hold_begin'")
         self._record("mdp_hold_begin", lease_s=lease_s, point_settle_s=point_settle_s,
-                     setup_once=setup_once)
+                     setup_once=setup_once, cache_reads=cache_reads, camera_live=camera_live,
+                     discard_frames=discard_frames)
         self.mdp_held = True
+        live = bool(camera_live) and self.supports_camera_hold_options
+        self.mdp_hold_options = {"camera_live": live,
+                                 "discard_frames": int(discard_frames) if live else 0}
+        self._live_exposures = []
         reply = {"held": True, "lease_s": lease_s}
+        if self.supports_camera_hold_options:
+            reply.update(cache_reads=bool(cache_reads), cache_refresh_points=25,
+                         camera_live=live, discard_frames=int(discard_frames) if live else 0)
+        elif cache_reads or camera_live:
+            warnings.warn("this server ignored the cached-reads / live-camera options",
+                          RuntimeWarning, stacklevel=2)
+            reply.update(cache_reads=False, camera_live=False, discard_frames=0,
+                         camera_options_ignored=True)
         if self.supports_mdp_hold_options:
             reply.update(point_settle_s=0.5 if point_settle_s is None else float(point_settle_s),
                          setup_once=bool(setup_once))
@@ -714,14 +736,19 @@ class DetectorMockMicroscope(MockMicroscope):
 
     def mdp_hold_end(self):
         self._record("mdp_hold_end")
+        self.mdp_hold_options = {"camera_live": False, "discard_frames": 0}
+        self._live_exposures = []
         was, self.mdp_held = self.mdp_held, False
         return {"held": False, "released": was}
 
-    def held_mdp(self, lease_s=None, *, point_settle_s=None, setup_once=False):
+    def held_mdp(self, lease_s=None, *, point_settle_s=None, setup_once=False,
+                 cache_reads=False, camera_live=False, discard_frames=1):
         from .jeol.base import JEOLMicroscopeBase
 
         return JEOLMicroscopeBase.held_mdp(self, lease_s, point_settle_s=point_settle_s,
-                                           setup_once=setup_once)
+                                           setup_once=setup_once, cache_reads=cache_reads,
+                                           camera_live=camera_live,
+                                           discard_frames=discard_frames)
 
     def _end_hold(self):
         # The server ends a hold before any other MDP instruction.
@@ -759,7 +786,20 @@ class DetectorMockMicroscope(MockMicroscope):
         if binning is not None:
             kwargs["binning"] = binning
         t = _time.monotonic()
-        frame = MockMicroscope.acquire_ed(self, exposure, **kwargs)
+        options = getattr(self, "mdp_hold_options", None) or {}
+        live = bool(self.mdp_held and options.get("camera_live"))
+        discards = int(options.get("discard_frames", 0)) if live else 0
+        if not live:
+            self._live_exposures = []          # a camera started afresh holds nothing
+        for _ in range(discards + 1):
+            self._live_exposures.append(self.parked_m)
+        lag = self.live_camera_lag if live else 0
+        shown = self._live_exposures[max(0, len(self._live_exposures) - 1 - lag)]
+        here, self.parked_m = self.parked_m, shown
+        try:
+            frame = MockMicroscope.acquire_ed(self, exposure, **kwargs)
+        finally:
+            self.parked_m = here
         frame_s = _time.monotonic() - t
         self.calls.pop()
         point = [[float(position[0]), float(position[1])]] * 2
@@ -770,6 +810,7 @@ class DetectorMockMicroscope(MockMicroscope):
             "lut_position_before": point, "lut_position_after": point,
             "camera_call_s": float(exposure),
             "calls_s": [["mock.place_beam", place_s], ["mock.frame", frame_s]],
+            "reads_cached": False, "camera_live": live, "frames_discarded": discards,
             "handler_s": handler_s,
             "client_call_s": _time.monotonic() - t_start,
             "client_decode_s": 0.0,

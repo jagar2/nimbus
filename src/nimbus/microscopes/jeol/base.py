@@ -1128,7 +1128,9 @@ class JEOLMicroscopeBase:
         return HeldBeamPattern(frame=frame, beam=beam)
 
     def mdp_hold_begin(self, lease_s: float | None = None, *,
-                       point_settle_s: float | None = None, setup_once: bool = False) -> dict:
+                       point_settle_s: float | None = None, setup_once: bool = False,
+                       cache_reads: bool = False, camera_live: bool = False,
+                       discard_frames: int = 1) -> dict:
         """Open one MDP session on the server for the points that follow.
 
         ``point_settle_s`` (the wait after ``livestart`` at each held point,
@@ -1136,6 +1138,12 @@ class JEOLMicroscopeBase:
         first point only) are the 2026-11-26 speed-ups. A server older than
         them ignores the fields; its reply then lacks ``setup_once`` and this
         warns, so a run never claims options that were not applied.
+
+        ``cache_reads`` (camera handle, camera length, HT and illumination read
+        once per hold, refreshed every few points) and ``camera_live`` (the
+        camera started once per hold; ``discard_frames`` thrown away at each
+        point before the one kept) are the 2026-11-29 options, off by default
+        and checked the same way.
         """
         self.require_capability("external_scan_controller", "holding the MDP for a scan")
         fields: dict[str, Any] = {"lease_s": None if lease_s is None else float(lease_s)}
@@ -1143,6 +1151,11 @@ class JEOLMicroscopeBase:
             fields["point_settle_s"] = float(point_settle_s)
         if setup_once:
             fields["setup_once"] = True
+        if cache_reads:
+            fields["cache_reads"] = True
+        if camera_live:
+            fields["camera_live"] = True
+            fields["discard_frames"] = int(discard_frames)
         reply = dict(self._call("mdp_hold_begin", **fields) or {})
         if (point_settle_s is not None or setup_once) and "setup_once" not in reply:
             warnings.warn("this server ignored the held-point options (point settle, setup "
@@ -1151,6 +1164,13 @@ class JEOLMicroscopeBase:
             reply.setdefault("point_settle_s", None)
             reply["setup_once"] = False
             reply["options_ignored"] = True
+        if (cache_reads or camera_live) and "camera_live" not in reply:
+            warnings.warn("this server ignored the cached-reads / live-camera options: it "
+                          "predates them (2026-11-29), so every point opens the camera, "
+                          "starts and stops it, and reads the reply values. Re-stage it.",
+                          RuntimeWarning, stacklevel=2)
+            reply.update(cache_reads=False, camera_live=False, discard_frames=0,
+                         camera_options_ignored=True)
         self.mdp_hold_reply = reply
         return reply
 
@@ -1160,7 +1180,9 @@ class JEOLMicroscopeBase:
 
     @contextlib.contextmanager
     def held_mdp(self, lease_s: float | None = None, *,
-                 point_settle_s: float | None = None, setup_once: bool = False):
+                 point_settle_s: float | None = None, setup_once: bool = False,
+                 cache_reads: bool = False, camera_live: bool = False,
+                 discard_frames: int = 1):
         """Hold the MDP across a block of ``acquire_ed_at`` calls; always released.
 
         Yields True when held, False when the server predates the hold -- the
@@ -1172,7 +1194,9 @@ class JEOLMicroscopeBase:
 
         self.mdp_hold_reply = None
         try:
-            self.mdp_hold_begin(lease_s, point_settle_s=point_settle_s, setup_once=setup_once)
+            self.mdp_hold_begin(lease_s, point_settle_s=point_settle_s, setup_once=setup_once,
+                                cache_reads=cache_reads, camera_live=camera_live,
+                                discard_frames=discard_frames)
         except StaleServerError:
             warnings.warn("this server has no MDP hold (re-stage it): every point opens and "
                           "releases its own MDP session, ~2.4 s each", RuntimeWarning,

@@ -67,6 +67,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--setup-every-point", action="store_true",
                         help="set the MDP dwell and scan mode at every point, as on "
                              "2026-11-26, instead of once per hold")
+    parser.add_argument("--cache-reads", action="store_true",
+                        help="open the camera handle and read camera length, HT and "
+                             "illumination once per hold (refreshed every 25 points) "
+                             "instead of at every point. Held session only; off by default")
+    parser.add_argument("--camera-live", action="store_true",
+                        help="keep the camera live across the hold, discarding "
+                             "--discard-frames per point, instead of starting and stopping "
+                             "it per point. A carry-over check runs first and the scan "
+                             "falls back to the per-point camera unless it passes. Off by "
+                             "default; unverified on the column")
+    parser.add_argument("--discard-frames", type=int, default=1, metavar="N",
+                        help="with --camera-live: frames thrown away at each point before "
+                             "the one kept (default 1, at most 5)")
     parser.add_argument("--note", default=None)
     return parser
 
@@ -88,6 +101,13 @@ def plan_text(args: argparse.Namespace) -> str:
                                f"point settle {getattr(args, 'point_settle', 0.1):g} s, dwell/scan "
                                "mode " + ("every point" if getattr(args, "setup_every_point", False)
                                           else "set once")),
+        *([] if getattr(args, "no_mdp_hold", False) else [
+            "  reads       : " + ("once per hold, refreshed every 25 points"
+                                  if getattr(args, "cache_reads", False) else "every point"),
+            "  camera      : " + (f"LIVE across the hold, {getattr(args, 'discard_frames', 1)} "
+                                  "frame(s) discarded per point, if the carry-over check "
+                                  "passes" if getattr(args, "camera_live", False)
+                                  else "started and stopped per point")]),
         "  drift       : not measured on this route",
         "  before 'scan': camera length set, screen UP, a scientist present",
     ])
@@ -185,6 +205,13 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
               "date being the PREPARATION date; a new material needs "
               "`nimbus materials add <name> --elements <symbols>`.")
         return 2
+    if args.camera_live and not 0 <= args.discard_frames <= 5:
+        print(f"refused: --discard-frames must be 0 to 5, got {args.discard_frames}")
+        return 2
+    if args.camera_live and args.no_mdp_hold:
+        print("refused: --camera-live keeps the camera live across an MDP hold, and "
+              "--no-mdp-hold turns the hold off")
+        return 2
     print(plan_text(args))
     if str(ask("Type 'scan' to start, anything else to stop: ")).strip().lower() != "scan":
         print("nothing moved")
@@ -215,7 +242,9 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
                 max_saturated_fraction=args.max_saturated_fraction,
                 resume_from=args.resume_from, note=args.note, progress=report,
                 hold_mdp=not args.no_mdp_hold, point_settle_s=args.point_settle,
-                setup_once=not args.setup_every_point, stop_requested=stop,
+                setup_once=not args.setup_every_point, cache_reads=args.cache_reads,
+                camera_live=args.camera_live, discard_frames=args.discard_frames,
+                stop_requested=stop,
                 deposit_incomplete=_ask_to_deposit(ask, progress),
             )
     finally:
@@ -236,6 +265,12 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
     hold = result.hold_correlation
     print(f"hold correlation: {'n/a' if hold is None else f'{hold:.2f}'}; "
           f"LUT moved during {int(result.lut_moved.sum())} exposure(s)")
+    if result.carry_over is not None:
+        co = result.carry_over
+        scores = co.get("scores")
+        print(f"carry-over check: {co['verdict']}"
+              + (f" (scores {min(scores):+.2f} to {max(scores):+.2f}; own point +0.5, "
+                 "previous point -0.5)" if scores else f" ({co.get('why')})"))
     if seconds.size:
         print(f"time per point  : median {np.median(seconds):.2f} s, max {seconds.max():.2f} s")
     if result.timing:

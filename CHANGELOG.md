@@ -131,6 +131,42 @@
   the end of a scan. A server staged before this sends no per-call timing, and
   the summary says so. The existing phase timings are unchanged. Server
   change: re-stage.
+- **Two opt-in speed-ups for held LUT 4D points, off by default and not yet
+  run on the column.**
+  - `--cache-reads` opens the camera handle and reads camera length, HT and
+    illumination once per MDP hold instead of at every point. They are read
+    again every 25 points, so a panel change shows within 25 patterns.
+  - `--camera-live` keeps the camera live across the hold, sets binning, area
+    and exposure once, and throws away `--discard-frames` (default 1, at most
+    5) frames per point before keeping one. It is stopped when the hold is
+    released, on every path. The registration stays one request per point.
+  - A **carry-over check** runs before a live scan. Two templates each at the
+    bright and dark targeting points are taken with the camera started per
+    point. Then frames alternating between the two points are taken live. Each
+    frame is scored between its own point's template (+0.5) and the other's
+    (-0.5), and the scan uses the live camera only if every frame scores at
+    least 0.25. Otherwise it falls back to the per-point camera and says why.
+  - The archive records `camera_mode`, `mdp_reads`, `carry_over_check` and the
+    run's `synchronisation` ("per-point request (software) ... no hardware
+    trigger"). Each point's reply says whether its reads were cached and how
+    many frames were discarded.
+  - A server older than the options ignores them; the client warns and
+    archives the run as it actually ran. The mock can inject a live-camera lag
+    (`live_camera_lag`). Server change: re-stage.
+- **Session guards.**
+  - `nbd-session` s00/n00 stops when the client reports no git revision. That
+    was the tell of the stale site-packages snapshot on pcstem44 (2026-11-26),
+    and the build check had stayed silent because the comparison needed both
+    revisions. The build check now names a client with no revision too.
+  - n04 does not finish until the spot size reads back as it started. It asks
+    again up to three times, then stops and says the condenser is not as it
+    was.
+  - `nimbus stage-server` prints the package it copies the server from and its
+    revision. It refuses a package with no git revision (a non-editable
+    install that `git pull` never reaches) unless given `--allow-no-revision`.
+- `test_cli`: `ed_calibration_fit.py` is named as a helper of
+  `nimbus ed-calibration fit`, and checked to have no `main()`, instead of
+  failing as a tool missing from the command table.
 - **The first LUT 4D point's time no longer includes the cube setup.** It was
   taken after the size check, disc measurement, metadata read and datacube
   creation, which put ~0.4 s into `seconds_per_point[0]`. It is now taken at

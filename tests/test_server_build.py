@@ -174,3 +174,15 @@ def test_check_link_shows_both_revisions_and_fails_a_stale_server():
     check = _server_build(Old())
     assert not check.ok and "stage-server" in check.remedy
     assert any(line.startswith("client : nimbus") for line in check.extra)
+
+
+def test_a_client_with_no_revision_is_named():
+    """2026-11-26: pcstem44 ran a site-packages snapshot; the client's revision was
+    null, so the revision comparison needed both sides and said nothing."""
+    from nimbus.microscopes.server_build import CLIENT_NO_REVISION, ServerBuild
+
+    build = ServerBuild(build={"version": "2.1.0", "revision": "abc1234"},
+                        routes=frozenset({"identify"}), client_version="2.1.0",
+                        client_revision=None)
+    assert CLIENT_NO_REVISION in build.problems()
+    assert "pip install -e" in CLIENT_NO_REVISION

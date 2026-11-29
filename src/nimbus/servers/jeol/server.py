@@ -2271,8 +2271,13 @@ class JEOLControl:
         )
         return float(value)
 
-    def _diffraction_reply(self, name, image, settings, actual_us, output, calls=None):
-        """What a diffraction pattern is archived with."""
+    def _diffraction_reply(self, name, image, settings, actual_us, output, calls=None,
+                           reads=None):
+        """What a diffraction pattern is archived with.
+
+        ``reads`` (from ``_reply_reads``) is passed by a hold that caches them;
+        None reads them now.
+        """
         # Sensor pixel pitch, real space on the detector. NOT a reciprocal
         # quantity, and recorded as an input to a calibration rather than as
         # one. PixelsPerMeter is the same field name that read as a specimen
@@ -2294,12 +2299,11 @@ class JEOLControl:
         # setter's reply was the index and only the read-back was the value.
         binning = self._binning_of(settings)
 
-        with _timed(calls, "reply.camera_length"):
-            camera_length_m = self._nominal_camera_length_m()
-        with _timed(calls, "reply.high_tension"):
-            high_tension_v = self._read_or_none(self._ht.GetHtValue)
-        with _timed(calls, "reply.illumination"):
-            illumination = self._illumination_reads()
+        if reads is None:
+            reads = self._reply_reads(calls)
+        camera_length_m = reads["camera_length_m"]
+        high_tension_v = reads["high_tension_v"]
+        illumination = reads["illumination"]
         return {
             "image": image,
             "exposure_s": float(actual_us) / 1e6,
@@ -2316,6 +2320,17 @@ class JEOLControl:
             # per pattern because an operator can change mode between them.
             **illumination,
         }
+
+    def _reply_reads(self, calls=None):
+        """The reads a pattern's reply carries that are not about the frame."""
+        with _timed(calls, "reply.camera_length"):
+            camera_length_m = self._nominal_camera_length_m()
+        with _timed(calls, "reply.high_tension"):
+            high_tension_v = self._read_or_none(self._ht.GetHtValue)
+        with _timed(calls, "reply.illumination"):
+            illumination = self._illumination_reads()
+        return {"camera_length_m": camera_length_m, "high_tension_v": high_tension_v,
+                "illumination": illumination}
 
     def _illumination_reads(self):
         """``imaging_mode``, ``function_mode_raw``, ``probe_mode_raw`` or None each.
@@ -3385,10 +3400,9 @@ class JEOLControl:
         calls = []
         table = point_lut(float(x), float(y), int(samples))
         ext = self._detectorext()
-        with _timed(calls, "camera.open_handle"):
-            cam, cam_name = self._ed_camera(camera_name)
-        timings = {}
         hold = getattr(self, "_mdp_hold", None)
+        cam, cam_name = self._held_camera_handle(hold, camera_name, calls)
+        timings = {}
         if hold is not None:
             # Inside an open hold: no enable/assign/release, only the point.
             hold["deadline"] = _time.monotonic() + hold["lease_s"]
@@ -3418,7 +3432,10 @@ class JEOLControl:
 
         with _timed(calls, "mdp.decode"):
             values = self._decode_mdp_samples(raw, len(table), det)
-        reply = self._diffraction_reply(cam_name, image, settings, actual_us, output, calls=calls)
+        reads, reads_cached = self._held_reply_reads(hold, calls)
+        extra = {} if reads is None else {"reads": reads}
+        reply = self._diffraction_reply(cam_name, image, settings, actual_us, output,
+                                        calls=calls, **extra)
         reply["beam"] = {
             "requested": [float(x), float(y)],
             "signal": float(np.mean(np.asarray(values, dtype=float))),
@@ -3434,6 +3451,11 @@ class JEOLControl:
             # built. What the client measures beyond that is serialising, the
             # network and its own decode.
             "calls_s": [[str(n), float(t)] for n, t in calls],
+            # The hold's 2026-11-29 options, as this point ran them.
+            "reads_cached": bool(reads_cached),
+            "camera_live": bool(hold is not None and hold.get("camera_live")),
+            "frames_discarded": int(hold.get("discard_frames", 0))
+            if hold is not None and hold.get("camera_live") else 0,
             "handler_s": float(_time.monotonic() - t_handler),
         }
         if hold is not None:
@@ -3509,9 +3531,14 @@ class JEOLControl:
             with _timed(calls, "mdp.get_lut_position"):
                 before = self._lut_position(ext)
             t = _time.monotonic()
-            image, settings, actual_us, output = self._read_camera_frame(
-                cam, cam_name, exposure_s, image_size=image_size, binning=binning,
-                calls=calls)
+            if hold is not None and hold.get("camera_live"):
+                image, settings, actual_us, output = self._read_live_camera_frame(
+                    hold, cam, cam_name, exposure_s, image_size=image_size,
+                    binning=binning, calls=calls)
+            else:
+                image, settings, actual_us, output = self._read_camera_frame(
+                    cam, cam_name, exposure_s, image_size=image_size, binning=binning,
+                    calls=calls)
             timings["camera_s"] = _time.monotonic() - t
             with _timed(calls, "mdp.get_lut_position"):
                 after = self._lut_position(ext)
@@ -3525,6 +3552,103 @@ class JEOLControl:
                       "%s: %s" % (type(exc).__name__, exc))
             timings["livestop_s"] = _time.monotonic() - t
         return raw, det, before, after, image, settings, actual_us, output
+
+    #: With ``cache_reads``, the reply reads are taken again after this many
+    #: points, so a camera length or mode changed on the panel mid-scan shows
+    #: within this many patterns rather than never.
+    MDP_CACHE_REFRESH_POINTS = 25
+
+    #: The most frames a live-camera hold may discard per point.
+    MDP_DISCARD_FRAMES_MAX = 5
+
+    def _held_camera_handle(self, hold, camera_name, calls):
+        """The camera handle: opened per point, or once per hold when cached.
+
+        A live camera is one handle for the whole hold by necessity (it is the
+        handle that is live), so ``camera_live`` caches it too.
+        """
+        if hold is None or not (hold.get("cache_reads") or hold.get("camera_live")):
+            with _timed(calls, "camera.open_handle"):
+                return self._ed_camera(camera_name)
+        handles = hold.setdefault("camera_handles", {})
+        key = camera_name or getattr(self, "ed_camera_name", None) or ""
+        if key not in handles:
+            with _timed(calls, "camera.open_handle"):
+                handles[key] = self._ed_camera(camera_name)
+        return handles[key]
+
+    def _held_reply_reads(self, hold, calls):
+        """``(reads, cached)``: camera length, HT, illumination, maybe from the hold.
+
+        ``reads`` is None when the reply should read them itself.
+
+        Without ``cache_reads`` they are read for every pattern, as before. With
+        it, once per hold and again every ``MDP_CACHE_REFRESH_POINTS`` points.
+        """
+        if hold is None or not hold.get("cache_reads"):
+            return None, False  # the reply reads them, as for every pattern
+        cached = hold.get("reads")
+        if cached is not None and hold["points"] - cached["at_point"] < self.MDP_CACHE_REFRESH_POINTS:
+            return cached["reads"], True
+        reads = self._reply_reads(calls)
+        hold["reads"] = {"reads": reads, "at_point": hold["points"]}
+        return reads, False
+
+    def _read_live_camera_frame(self, hold, det, name, exposure_s, image_size=None,
+                                binning=None, calls=None):
+        """A frame from a camera kept live across the hold (2026-11-29, opt-in).
+
+        The camera is started and set up (binning, area, exposure) at the hold's
+        first point, or again when a point asks for other settings, and stopped
+        when the hold is released, on every path (the hold's exit stack). Each
+        point then throws away ``discard_frames`` snapshots before keeping one:
+        a live camera may hand back a frame exposed before the beam moved, and
+        whether one discard is enough is what the carry-over check measures.
+        Unverified on the column; the per-point start/stop stays the default.
+        """
+        key = (name, float(exposure_s), image_size, binning)
+        live = hold.get("live_camera")
+        if live is not None and live["name"] != name:
+            raise ValueError("a live-camera hold uses one camera: it runs %r, this point "
+                             "asks for %r. End the hold first." % (live["name"], name))
+        if live is None:
+            with _timed(calls, "camera.livestart"):
+                det.livestart()
+
+            def stop(det=det, name=name):
+                try:
+                    det.livestop()
+                except Exception as exc:
+                    print("[ERROR] livestop() failed for the live %r: %s: %s -- the camera "
+                          "may still be running" % (name, type(exc).__name__, exc))
+
+            hold["stack"].callback(stop)
+            live = hold["live_camera"] = {"name": name, "key": None}
+        if live["key"] != key:
+            if binning is not None:
+                with _timed(calls, "camera.binning"):
+                    self._set_binning_or_refuse(det, name, int(binning))
+            if image_size is not None:
+                with _timed(calls, "camera.set_imaging_area"):
+                    det.set_imaging_area(Width=int(image_size), Height=int(image_size))
+            requested_us = float(exposure_s) * 1e6
+            with _timed(calls, "camera.set_exposure"):
+                det.set_exposuretime_value(requested_us)
+            with _timed(calls, "camera.get_settings"):
+                settings = det.get_detectorsetting() or {}
+            actual_us = self._exposure_readback_us(settings, name)
+            live.update(key=key, settings=settings, actual_us=actual_us,
+                        output=settings.get("OutputImageInformation") or {})
+        for _ in range(int(hold.get("discard_frames", 0))):
+            with _timed(calls, "camera.discard"):
+                det.snapshot_rawdata()
+        with _timed(calls, "camera.snapshot"):
+            raw = det.snapshot_rawdata()
+        settings, output = live["settings"], live["output"]
+        width, height, source = self._camera_frame_geometry(raw, settings)
+        with _timed(calls, "camera.decode"):
+            image = self._decode_camera_frame(raw, width, height)
+        return image, settings, live["actual_us"], {**output, "frame_geometry_source": source}
 
     def _check_held_dwell(self, hold, settings, dwell_us):
         """With ``setup_once``: is the MDP dwell still the one set at the start?
@@ -3558,7 +3682,8 @@ class JEOLControl:
     #: shorten the 0.5 s settle; a value this long is a typo, not a choice.
     MDP_POINT_SETTLE_MAX_S = 2.0
 
-    def mdp_hold_begin(self, lease_s=None, point_settle_s=None, setup_once=False):
+    def mdp_hold_begin(self, lease_s=None, point_settle_s=None, setup_once=False,
+                       cache_reads=False, camera_live=False, discard_frames=1):
         """Open ONE MDP session for the points that follow, with a lease.
 
         ``point_settle_s`` and ``setup_once`` speed up each held point (see
@@ -3585,6 +3710,10 @@ class JEOLControl:
         if settle is not None and not (0.0 <= settle <= self.MDP_POINT_SETTLE_MAX_S):
             raise ValueError("point_settle_s must be between 0 and %g s, got %r"
                              % (self.MDP_POINT_SETTLE_MAX_S, point_settle_s))
+        discard = int(discard_frames)
+        if camera_live and not (0 <= discard <= self.MDP_DISCARD_FRAMES_MAX):
+            raise ValueError("discard_frames must be between 0 and %d, got %r"
+                             % (self.MDP_DISCARD_FRAMES_MAX, discard_frames))
         stack = _contextlib.ExitStack()
         t = _time.monotonic()
         try:
@@ -3598,13 +3727,25 @@ class JEOLControl:
                           "deadline": _time.monotonic() + lease, "points": 0,
                           "opened_at": _time.time(), "point_settle_s": settle,
                           "setup_once": bool(setup_once), "setup_dwell_us": None,
-                          "last_setup": None}
+                          "last_setup": None, "cache_reads": bool(cache_reads),
+                          "camera_live": bool(camera_live),
+                          "discard_frames": discard if camera_live else 0}
         applied_settle = self._MDP_SCAN_SETTLE_S if settle is None else settle
         print("[INFO] MDP held (lease %.0f s; opened in %.2f s; point settle %.2f s; "
               "dwell/scan mode %s)" % (lease, opened_s, applied_settle,
                                        "set once" if setup_once else "set every point"))
+        if cache_reads or camera_live:
+            print("[INFO]   reads %s; camera %s" % (
+                "cached (refreshed every %d points)" % self.MDP_CACHE_REFRESH_POINTS
+                if cache_reads else "every point",
+                "live across the hold, %d frame(s) discarded per point" % discard
+                if camera_live else "started per point"))
         return {"held": True, "lease_s": lease, "session_open_s": opened_s,
-                "point_settle_s": applied_settle, "setup_once": bool(setup_once)}
+                "point_settle_s": applied_settle, "setup_once": bool(setup_once),
+                "cache_reads": bool(cache_reads),
+                "cache_refresh_points": self.MDP_CACHE_REFRESH_POINTS,
+                "camera_live": bool(camera_live),
+                "discard_frames": discard if camera_live else 0}
 
     def mdp_hold_end(self, reason="closed by the client"):
         """Release the held MDP session, if there is one. Never raises."""
@@ -5248,7 +5389,10 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok",
                 "reply_data": microscope.mdp_hold_begin(
                     msg.get("lease_s"), point_settle_s=msg.get("point_settle_s"),
-                    setup_once=bool(msg.get("setup_once", False)))}
+                    setup_once=bool(msg.get("setup_once", False)),
+                    cache_reads=bool(msg.get("cache_reads", False)),
+                    camera_live=bool(msg.get("camera_live", False)),
+                    discard_frames=int(msg.get("discard_frames", 1)))}
     elif instruction == "mdp_hold_end":
         return {"reply_message": "ok", "reply_data": microscope.mdp_hold_end()}
     elif instruction == "release_mdp":

@@ -166,6 +166,108 @@ def targeting_check(microscope: Any, targets: dict[str, Any], *, min_ratio: floa
             "time_unix": time.time()}
 
 
+#: A carry-over frame must score at least this on its own point's side
+#: (+0.5 is the template itself, -0.5 the other point's): below it, part of
+#: the frame may be the previous point's.
+CARRY_OVER_MIN_SCORE = 0.25
+
+#: Alternating A/B pairs the carry-over check takes with the live camera.
+CARRY_OVER_PAIRS = 4
+
+#: How a 4D point and its frame are kept in step: there is no hardware
+#: trigger (user decision, 2026-11-27), so the guarantee is the request.
+SYNC_SCHEME = ("per-point request (software): the MDP lookup table places the beam, the "
+               "server waits for it, then requests one camera frame for that point; no "
+               "hardware trigger")
+
+
+def carry_over_scores(templates_a: list[np.ndarray], templates_b: list[np.ndarray],
+                      labels: list[str], frames: list[np.ndarray]) -> list[float]:
+    """Where each frame lies between its own point's template and the other's.
+
+    The frame minus the templates' midpoint, projected on (A - B) and scaled
+    so a frame of A scores +0.5 and one of B -0.5 (then signed by the frame's
+    own label). A projection rather than a correlation: on Au the direct
+    beam dominates every pattern, so any two frames correlate near 1. The
+    difference of the templates is what differs, and the projection
+    averages the shot noise over every pixel of it.
+
+    **Two templates per point, crossed** (midpoint and scale from the first
+    pair, direction from the second): with one, the templates' own noise
+    inflates |A - B|^2 and shrinks every score toward 0, so a dim pattern
+    would read inconclusive. Independent noise averages out of the cross
+    products, so the scale is unbiased at +-0.5.
+    """
+    a1, a2 = (np.asarray(t, dtype=float) for t in templates_a[:2])
+    b1, b2 = (np.asarray(t, dtype=float) for t in templates_b[:2])
+    mid = (a1 + b1) / 2.0
+    direction = a2 - b2
+    norm = float(np.sum((a1 - b1) * direction))
+    if norm <= 0:
+        return [0.0 for _ in frames]
+    out = []
+    for label, frame in zip(labels, frames):
+        p = float(np.sum((np.asarray(frame, dtype=float) - mid) * direction)) / norm
+        out.append(p if label == "A" else -p)
+    return out
+
+
+def judge_carry_over(scores: list[float], min_score: float = CARRY_OVER_MIN_SCORE
+                     ) -> str:
+    """``pass`` (every frame its own point's), ``carry-over``, or ``inconclusive``."""
+    if not scores:
+        return "inconclusive"
+    if min(scores) >= min_score:
+        return "pass"
+    if float(np.median(scores)) < 0:
+        return "carry-over"
+    return "inconclusive"
+
+
+def carry_over_check(microscope: Any, targets: dict[str, Any], a: dict,
+                     pairs: int = CARRY_OVER_PAIRS) -> dict[str, Any]:
+    """Does the live camera hand back the frame of the point the beam is at?
+
+    Two templates each at the bright (A) and dark (B) point are taken the
+    proven way, in a hold with the camera started and stopped per point. Then a hold with
+    the camera live, as the scan would run it, alternates A, B, A, B: a frame
+    that lags its point by one scores -0.5 instead of +0.5. Nothing here is
+    stored in the cube; the result is archived with the run.
+    """
+    held_mdp = getattr(microscope, "held_mdp", None)
+    if held_mdp is None:
+        return {"verdict": "inconclusive", "why": "this microscope cannot hold the MDP"}
+    lease = max(30.0, 20.0 * float(a["ed_kwargs"].get("exposure", 0.0)) + 10.0)
+    common = {"point_settle_s": a.get("point_settle_s"),
+              "setup_once": bool(a.get("setup_once", False)),
+              "cache_reads": bool(a.get("cache_reads", False))}
+    lut = {"A": tuple(targets["bright"]["lut"]), "B": tuple(targets["dark"]["lut"])}
+    with held_mdp(lease, **common) as held:
+        if not held:
+            return {"verdict": "inconclusive", "why": "the server has no MDP hold"}
+        template: dict[str, list[np.ndarray]] = {"A": [], "B": []}
+        for k in ("A", "B", "A", "B"):
+            template[k].append(np.asarray(
+                microscope.acquire_ed_at(lut[k], **a["ed_kwargs"]).frame.image))
+    labels = ["A", "B"] * int(pairs)
+    frames = []
+    with held_mdp(lease, camera_live=True, discard_frames=int(a.get("discard_frames", 1)),
+                  **common) as held:
+        reply = getattr(microscope, "mdp_hold_reply", None) or {}
+        if not held or not reply.get("camera_live"):
+            return {"verdict": "inconclusive",
+                    "why": "the server did not run the camera live (predates the option)"}
+        for label in labels:
+            frames.append(np.asarray(microscope.acquire_ed_at(lut[label],
+                                                              **a["ed_kwargs"]).frame.image))
+    scores = carry_over_scores(template["A"], template["B"], labels, frames)
+    return {"verdict": judge_carry_over(scores), "scores": [round(v, 3) for v in scores],
+            "labels": labels, "min_score": CARRY_OVER_MIN_SCORE,
+            "discard_frames": int(a.get("discard_frames", 1)),
+            "a_grid_index": targets["bright"]["grid_index"],
+            "b_grid_index": targets["dark"]["grid_index"]}
+
+
 def hold_correlation(survey: np.ndarray, rows: np.ndarray, cols: np.ndarray,
                      vdf: np.ndarray, done: np.ndarray) -> float | None:
     """Pearson r between the survey at the grid points and the virtual dark field.
@@ -207,6 +309,8 @@ class LUT4DResult:
     #: Where each point's time went, call by call (``processing.point_timing.PointTimings``);
     #: since the last resume only, when the run was resumed.
     timing: dict[str, Any] | None = None
+    #: ``carry_over_check``'s result when a live camera was asked for, else None.
+    carry_over: dict[str, Any] | None = None
     points_taken: int = 0
     resumed: bool = False
     directory: Path | None = None
@@ -344,6 +448,9 @@ def run_lut_4dstem(
     hold_mdp: bool = True,
     point_settle_s: float | None = 0.1,
     setup_once: bool = True,
+    cache_reads: bool = False,
+    camera_live: bool = False,
+    discard_frames: int = 1,
     stop_requested: Callable[[], bool] | None = None,
     deposit_incomplete: bool | Callable[[Any], bool] = True,
 ) -> LUT4DResult:
@@ -396,6 +503,8 @@ def run_lut_4dstem(
         "max_saturated_fraction": max_saturated_fraction, "move_haadf": move_haadf,
         "detector_settle_s": detector_settle_s, "beam_positioning": "MDP lookup table",
         "hold_mdp": hold_mdp, "point_settle_s": point_settle_s, "setup_once": setup_once,
+        "cache_reads": cache_reads, "camera_live": camera_live,
+        "discard_frames": discard_frames,
     }
     ed_kwargs: dict[str, Any] = {"exposure": ed_exposure, "dwell": beam_dwell,
                                  "samples": beam_samples}
@@ -426,7 +535,9 @@ def run_lut_4dstem(
                     sample_id=sample_id, note=note, sample_source=sample_source,
                     elements=elements, parameters=parameters, progress=progress,
                     hold_mdp=hold_mdp, point_settle_s=point_settle_s,
-                    setup_once=setup_once, stop_requested=stop_requested))
+                    setup_once=setup_once, cache_reads=cache_reads,
+                    camera_live=camera_live, discard_frames=discard_frames,
+                    stop_requested=stop_requested))
             finally:
                 haadf.restore()
 
@@ -465,6 +576,19 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         notes.append(message + " Continued: allow_failed_targeting.")
 
     haadf.put(False, "all patterns")
+    carry_over = None
+    if a.get("camera_live") and not a.get("hold_mdp", True):
+        notes.append("live camera NOT used: it lives in an MDP hold, and the hold was off.")
+        a["camera_live"] = False
+    if a.get("camera_live"):
+        # A live camera only for a scan it has been shown not to lag
+        # (2026-11-29): anything else falls back to the per-point camera.
+        carry_over = carry_over_check(microscope, targets, a)
+        if carry_over["verdict"] != "pass":
+            notes.append(f"live camera NOT used: carry-over check {carry_over['verdict']} "
+                         f"({carry_over.get('why') or carry_over.get('scores')}); the "
+                         "camera was started and stopped per point.")
+            a["camera_live"] = False
     taken = 0
     after = None
     mdp_held = False
@@ -515,6 +639,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             cube.save(haadf, targeting_before=before, targeting_after=after,
                       hold_correlation=r_hold if r_hold is not None else float("nan"),
                       notes=notes, beam_positioning="MDP lookup table",
+                      synchronisation=SYNC_SCHEME, carry_over_check=carry_over,
                       mdp_session="held across points" if mdp_held else "one per point",
                       **_hold_options_applied(microscope, mdp_held),
                       routed_from=a["parameters"].get("routed_from") or "none",
@@ -528,7 +653,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         virtual_bf=cube.vbf, virtual_df=cube.vdf, targeting_before=before,
         targeting_after=after, hold_correlation=r_hold, lut_moved=cube.lut_moved,
         seconds_per_point=cube.seconds, timing=cube.timing.summary(),
-        run_id=run_files.run_id, points_taken=taken,
+        carry_over=carry_over, run_id=run_files.run_id, points_taken=taken,
         resumed=a["resume_from"] is not None,
         directory=getattr(run_files, "directory", None), notes=notes, stopped=stopped,
     )
@@ -552,7 +677,10 @@ def _mdp_hold(microscope: Any, a: dict):
         return
     lease = max(30.0, 20.0 * float(a["ed_kwargs"].get("exposure", 0.0)) + 10.0)
     with held_mdp(lease, point_settle_s=a.get("point_settle_s"),
-                  setup_once=bool(a.get("setup_once", False))) as held:
+                  setup_once=bool(a.get("setup_once", False)),
+                  cache_reads=bool(a.get("cache_reads", False)),
+                  camera_live=bool(a.get("camera_live", False)),
+                  discard_frames=int(a.get("discard_frames", 1))) as held:
         yield bool(held)
 
 
@@ -572,10 +700,17 @@ def _hold_options_applied(microscope: Any, held: bool) -> dict[str, Any]:
     """
     reply = getattr(microscope, "mdp_hold_reply", None) if held else None
     if not reply:
-        return {"mdp_point_settle_s": float("nan"), "mdp_point_setup": "every point"}
+        return {"mdp_point_settle_s": float("nan"), "mdp_point_setup": "every point",
+                "mdp_reads": "every point", "camera_mode": "started and stopped per point"}
     settle = reply.get("point_settle_s")
     return {"mdp_point_settle_s": float("nan") if settle is None else float(settle),
-            "mdp_point_setup": "once per hold" if reply.get("setup_once") else "every point"}
+            "mdp_point_setup": "once per hold" if reply.get("setup_once") else "every point",
+            "mdp_reads": (f"cached per hold, refreshed every "
+                          f"{reply.get('cache_refresh_points')} points")
+            if reply.get("cache_reads") else "every point",
+            "camera_mode": (f"live across the hold, {reply.get('discard_frames')} frame(s) "
+                            "discarded per point") if reply.get("camera_live")
+            else "started and stopped per point"}
 
 
 def _report(progress, cube: _Cube, total: int) -> None:

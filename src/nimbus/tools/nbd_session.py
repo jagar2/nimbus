@@ -161,6 +161,14 @@ def s00_server(s: Session, routes: frozenset = ROUTES_USED) -> dict:
     if missing:
         s.record("s00_server", {**entry, "status": "stale"})
         raise Stop(f"the server lacks {missing}: re-stage it from this branch first")
+    if not build.client_revision:
+        # 2026-11-26: n00 passed with client_revision null while pcstem44 ran a
+        # stale site-packages snapshot; the whole morning ran old code.
+        s.record("s00_server", {**entry, "status": "stale", "why": "client has no revision"})
+        raise Stop("the client reports no git revision, so it is not the checkout you "
+                   "pulled. Check `python -c \"import nimbus; print(nimbus.__file__)\"` "
+                   "is under the checkout; if not, `pip install -e <checkout>`, then "
+                   "re-stage the server and restart")
     return entry
 
 
@@ -624,6 +632,10 @@ def n03_camera_centre(s: Session) -> dict:
             "restore_complete": bool(optics.restore_report and optics.restore_report.complete)}
 
 
+#: How many more times n04 asks for the probe size back before it stops.
+N04_RETURN_TRIES = 3
+
+
 def n04_probe_size_follow_up(s: Session) -> dict:
     """What pressing probe size does while CL1/CL2 are under FLC.
 
@@ -650,6 +662,21 @@ def n04_probe_size_follow_up(s: Session) -> dict:
     seen = s.text("What did the probe do on the screen?", "")
     s.ready(f"Set probe size back to {original}.")
     after = read()
+    # The operator's "done" is a claim; the read-back is the check. On
+    # 2026-11-26 n04 finished with the spot left at index 4, and the next step
+    # ran on the wrong probe size.
+    tries = 0
+    while after["spot_size_index"] != before["spot_size_index"]:
+        tries += 1
+        if tries > N04_RETURN_TRIES:
+            raise Stop(
+                f"n04: the spot size still reads index {after['spot_size_index']}, not "
+                f"{before['spot_size_index']} as it started. Set probe size back to "
+                f"{original} by hand before going on; the condenser is not as it was.")
+        s.say(f"  the spot size reads index {after['spot_size_index']}, but it started at "
+              f"{before['spot_size_index']}")
+        s.ready(f"Probe size is not back yet: set it to {original}.")
+        after = read()
     changed = sorted(k for k in before if before[k] != at_other[k])
     return {"before": before, "at_other_size": at_other, "after_return": after,
             "changed_at_other_size": changed, "back_as_before": after == before,

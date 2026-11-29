@@ -112,6 +112,23 @@ def test_a_stale_server_stops_the_session_before_anything_else(tmp_path):
     assert set(results) == {"s00_server"}
 
 
+
+def test_a_client_with_no_revision_stops_the_session(tmp_path):
+    """2026-11-26: n00 passed with client_revision null while a stale snapshot ran."""
+    from nimbus.microscopes.server_build import ServerBuild
+    from nimbus.tools.nbd_session import ROUTES_USED
+
+    scope = _scope()
+    scope.server_build = ServerBuild(build={"version": "2.1.0", "revision": "abc1234"},
+                                     routes=frozenset(ROUTES_USED), client_version="2.1.0",
+                                     client_revision=None)
+    ask, _ = _operator()
+    run_session(scope, ask=ask, out=tmp_path)
+    results = json.loads((tmp_path / "session.json").read_text())
+    assert results["s00_server"]["status"] == "stale"
+    assert results["s00_server"]["why"] == "client has no revision"
+    assert set(results) == {"s00_server"}
+
 def test_an_error_in_one_step_is_recorded_and_the_session_goes_on(tmp_path):
     scope = _scope()
 
@@ -376,3 +393,51 @@ def test_s12_with_no_camera_steps_is_the_recorded_manual_alignment(tmp_path):
     assert entry["completed"], entry["reason"]
     assert entry["judged_by_camera"] == [] and entry["supervise"] == "off"
     assert not any("Apply?" in p or "Type 'go'" in p for p in asked)
+
+
+def _n04_operator(scope, returns_on_try):
+    """Presses the probe size to index 4; sets it back only on try ``returns_on_try``."""
+    state = {"back_tries": 0}
+
+    def spot(index):
+        scope._optics_here()["preset"]["spot_size_index"] = index
+
+    start = scope.get_optics_state()["spot_size_index"]
+    default, _ = _operator()
+
+    def ask(prompt):
+        if "Press probe size" in prompt:
+            spot(4)
+            return "done"
+        if "probe size" in prompt.lower() and "'done'" in prompt:
+            state["back_tries"] += 1
+            if state["back_tries"] >= returns_on_try:
+                spot(start)
+            return "done"
+        return default(prompt)
+    return ask, state
+
+
+def test_n04_does_not_finish_until_the_spot_size_reads_back(tmp_path):
+    """2026-11-26: n04 finished with the spot left at index 4."""
+    from nimbus.tools.nbd_session import NEXT_STEPS
+
+    scope = _scope()
+    ask, state = _n04_operator(scope, returns_on_try=2)
+    steps = [s for s in NEXT_STEPS if s[0] == "n04_probe_size_follow_up"]
+    run_session(scope, ask=ask, out=tmp_path, steps=steps)
+    entry = json.loads((tmp_path / "session.json").read_text())["n04_probe_size_follow_up"]
+    assert entry["status"] == "done" and entry["back_as_before"] is True
+    assert state["back_tries"] == 2
+
+
+def test_n04_stops_when_the_spot_size_never_comes_back(tmp_path):
+    from nimbus.tools.nbd_session import N04_RETURN_TRIES, NEXT_STEPS
+
+    scope = _scope()
+    ask, state = _n04_operator(scope, returns_on_try=99)
+    steps = [s for s in NEXT_STEPS if s[0] == "n04_probe_size_follow_up"]
+    run_session(scope, ask=ask, out=tmp_path, steps=steps)
+    entry = json.loads((tmp_path / "session.json").read_text())["n04_probe_size_follow_up"]
+    assert entry["status"] == "stopped" and "index 4" in entry["why"]
+    assert state["back_tries"] == 1 + N04_RETURN_TRIES

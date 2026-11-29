@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import nimbus.tools.stage_server
 
 from nimbus.tools.stage_server import LAUNCHER_NAME, SERVER_FILES, stage
@@ -409,3 +411,32 @@ def test_staging_works_on_a_share_that_refuses_chmod(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "chmod", refuse)
     stage(tmp_path)
     assert (tmp_path / "nimbus" / "server").is_dir()
+
+
+def test_a_package_with_no_git_revision_is_refused(tmp_path, monkeypatch):
+    """2026-11-26: pcstem44 imported a site-packages snapshot with no revision;
+    the checkout was pulled, the bundle was copied from the stale snapshot."""
+    import nimbus.metadata.provenance as provenance
+
+    monkeypatch.setattr(provenance, "source_revision", lambda: None)
+    with pytest.raises(ValueError, match="no git revision"):
+        stage(tmp_path)
+    assert not (tmp_path / "nimbus").exists()
+    stage(tmp_path, allow_no_revision=True)
+    assert (tmp_path / "nimbus" / "server").is_dir()
+
+
+def test_the_cli_names_the_package_it_builds_from(tmp_path, monkeypatch, capsys):
+    import nimbus.metadata.provenance as provenance
+    from nimbus.tools.stage_server import main
+
+    monkeypatch.setattr(provenance, "source_revision", lambda: "abc1234")
+    assert main(["--dest", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "built from " in out and "at revision abc1234" in out
+
+    monkeypatch.setattr(provenance, "source_revision", lambda: None)
+    assert main(["--dest", str(tmp_path)]) == 2
+    assert "refused:" in capsys.readouterr().out
+    assert main(["--dest", str(tmp_path), "--allow-no-revision"]) == 0
+    assert "at revision NONE" in capsys.readouterr().out

@@ -387,3 +387,128 @@ def test_the_settle_shortens_only_the_fixed_part_of_the_wait(monkeypatch):
     assert slept[0] == pytest.approx(8 * 30e-6 * 1.25 + 0.5)
     assert slept[1] == pytest.approx(8 * 30e-6 * 1.25 + 0.1)
     assert slept[2] == pytest.approx(262144 * 30e-6 * 1.25 + 0.1)
+
+
+# --- 2026-11-29 hold options: cached reads, a live camera ------------------------------
+
+
+class _Cam:
+    def __init__(self, log):
+        self.log = log
+
+    def livestart(self):
+        self.log.append("cam_live")
+
+    def livestop(self):
+        self.log.append("cam_stop")
+
+    def set_imaging_area(self, Width, Height):
+        self.log.append("cam_area")
+
+    def set_exposuretime_value(self, us):
+        self.log.append("cam_exposure")
+
+    def get_detectorsetting(self):
+        return {"ExposureTimeValue": 50}
+
+    def snapshot_rawdata(self):
+        self.log.append("cam_snap")
+        return b"\0" * 32
+
+
+def _held_control():
+    control = _control()
+    cam = _Cam(control.log)
+    opened = []
+    control._ed_camera = lambda name=None: (opened.append(1), (cam, "TVCAM_B"))[1]
+    control.opened = opened
+    control._set_binning_or_refuse = lambda det, name, b: control.log.append("cam_binning")
+    control._exposure_readback_us = lambda settings, name: 50000.0
+    control._camera_frame_geometry = lambda raw, settings: (4, 4, "ImageSize")
+    control._decode_camera_frame = lambda raw, w, h: np.zeros((h, w), np.uint16)
+    reads = []
+    control._reply_reads = lambda calls=None: (reads.append(1), {
+        "camera_length_m": 0.12, "high_tension_v": 2e5, "illumination": {}})[1]
+    control.reads = reads
+    control._diffraction_reply = lambda name, image, s, us, out, calls=None, reads=None: {
+        "image": image, "camera_name": name, "exposure_s": us / 1e6, "reads": reads}
+    return control
+
+
+def test_cached_reads_open_the_camera_once_and_refresh_the_reads():
+    control = _held_control()
+    reply = control.mdp_hold_begin(lease_s=60, cache_reads=True)
+    assert reply["cache_reads"] is True and reply["camera_live"] is False
+    n = control.MDP_CACHE_REFRESH_POINTS + 1
+    beams = [control.acquire_ed_at(0.0, 0.0, 0.05)["beam"] for _ in range(n)]
+    assert len(control.opened) == 1
+    assert len(control.reads) == 2                 # the first point, then after the refresh
+    assert [b["reads_cached"] for b in beams] == [False] + [True] * (n - 2) + [False]
+    control.mdp_hold_end()
+
+
+def test_without_cached_reads_every_point_opens_and_reads():
+    control = _held_control()
+    control.mdp_hold_begin(lease_s=60)
+    for _ in range(3):
+        beam = control.acquire_ed_at(0.0, 0.0, 0.05)["beam"]
+    assert len(control.opened) == 3 and control.reads == []   # the reply reads them
+    assert beam["reads_cached"] is False and beam["camera_live"] is False
+    control.mdp_hold_end()
+
+
+def test_a_live_camera_starts_once_discards_per_point_and_stops_with_the_hold():
+    control = _held_control()
+    reply = control.mdp_hold_begin(lease_s=60, camera_live=True, discard_frames=2)
+    assert reply["camera_live"] is True and reply["discard_frames"] == 2
+    for _ in range(3):
+        beam = control.acquire_ed_at(0.0, 0.0, 0.05, image_size=4, binning=2)["beam"]
+    log = control.log
+    assert log.count("cam_live") == 1 and log.count("cam_stop") == 0
+    assert log.count("cam_exposure") == 1 and log.count("cam_binning") == 1
+    assert log.count("cam_snap") == 3 * 3          # two discarded, one kept, per point
+    names = [n for n, _ in beam["calls_s"]]
+    assert names.count("camera.discard") == 2 and names.count("camera.snapshot") == 1
+    assert "camera.livestart" not in names and beam["frames_discarded"] == 2
+    # Every frame is still read inside the MDP pass: before the MDP livestop.
+    point = log[log.index("cam_snap", len(log) - 12):]
+    assert point.index("cam_snap") < point.index("livestop")
+    control.mdp_hold_end()
+    assert log.count("cam_stop") == 1
+    assert log.index("cam_stop") < len(log) - 1 - log[::-1].index("mdp_off")
+
+
+def test_a_live_camera_is_set_up_again_when_a_point_changes_its_settings():
+    control = _held_control()
+    control.mdp_hold_begin(lease_s=60, camera_live=True)
+    control.acquire_ed_at(0.0, 0.0, 0.05)
+    control.acquire_ed_at(0.0, 0.0, 0.10)
+    assert control.log.count("cam_exposure") == 2 and control.log.count("cam_live") == 1
+    control.mdp_hold_end()
+
+
+def test_a_live_camera_stops_when_the_lease_expires():
+    import time
+
+    control = _held_control()
+    control.mdp_hold_begin(lease_s=5, camera_live=True)
+    control.acquire_ed_at(0.0, 0.0, 0.05)
+    control.expire_mdp_hold(now=time.monotonic() + 60)
+    assert control.log.count("cam_stop") == 1
+
+
+def test_discard_frames_out_of_range_is_refused():
+    control = _held_control()
+    with pytest.raises(ValueError, match="discard_frames"):
+        control.mdp_hold_begin(lease_s=60, camera_live=True,
+                               discard_frames=control.MDP_DISCARD_FRAMES_MAX + 1)
+    assert getattr(control, "_mdp_hold", None) is None
+
+
+def test_dispatch_passes_the_new_hold_options():
+    control = _held_control()
+    out = _dispatch(control, {"type": "mdp_hold_begin", "lease_s": 60, "cache_reads": True,
+                              "camera_live": True, "discard_frames": 3})
+    data = out["reply_data"]
+    assert data["cache_reads"] and data["camera_live"] and data["discard_frames"] == 3
+    control.mdp_hold_end()

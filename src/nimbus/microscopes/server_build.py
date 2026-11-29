@@ -31,6 +31,17 @@ ALWAYS_ALLOWED = frozenset({"ping", "identify", "acquire_lock", "release_lock", 
 RESTAGE = "re-stage it: `nimbus stage-server` on the control PC, then restart it"
 
 
+#: A client with no git revision is not running a checkout. On 2026-11-26
+#: pcstem44 imported a non-editable site-packages snapshot: ``git pull``
+#: updated the checkout, never the running code, and every check that compares
+#: revisions passed silently because one side was missing.
+CLIENT_NO_REVISION = (
+    "this client reports no git revision, so it is not running a checkout: likely a "
+    "non-editable install that `git pull` never reaches. Check `python -c \"import "
+    "nimbus; print(nimbus.__file__)\"` points into the checkout, and if not, "
+    "`pip install -e <checkout>`")
+
+
 class StaleServerWarning(UserWarning):
     """The server may be older than this client."""
 
@@ -63,6 +74,10 @@ class ServerBuild:
                     + RESTAGE]
         out = []
         server_rev, client_rev = self.server_revision, self.client_revision
+        if not client_rev:
+            # 2026-11-26: the tell of a stale site-packages snapshot. The
+            # comparison below needs both revisions, so it said nothing.
+            out.append(CLIENT_NO_REVISION)
         if server_rev and client_rev and server_rev != client_rev:
             out.append(f"the server runs revision {server_rev}, this client {client_rev}; "
                        "if the server code changed in between, " + RESTAGE)
