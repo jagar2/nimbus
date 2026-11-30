@@ -143,6 +143,7 @@ def run_single_frame(
 
         with run_context(
             "single_frame",
+            blank_on_failure=microscope,
             sink=run_files.sink,
             snapshot=metadata,
             run_id=run_files.run_id,

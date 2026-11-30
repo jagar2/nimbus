@@ -11,6 +11,7 @@ class lookup paths updated for the new module location.
 from __future__ import annotations
 
 import sys as _sys
+from pathlib import Path
 from typing import Optional
 
 
@@ -204,8 +205,51 @@ def save_quantem(
         if eds_cube_dispersion_ev is None:
             acq.eds_map.units = ["m", "m", "channel"]
 
-    acq.save(str(path), mode=mode, store=store, compression_level=compression_level)
+    def write(target: str, write_mode: str) -> None:
+        acq.save(target, mode=write_mode, store=store, compression_level=compression_level)
+
+    _save_atomically(path, mode, write)
     print(f"Saved quantem archive → {path}")
+
+
+def _remove(path: Path) -> None:
+    import shutil
+
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():
+        path.unlink()
+
+
+def _save_atomically(path, mode: str, write) -> None:
+    """Write to a temporary name beside ``path``, then rename it into place.
+
+    The ``datasave/`` audit (H-5, 2026-11-30): ``save`` wrote straight to the
+    final name, so a failure partway -- a full disk, a Ctrl-C -- left a
+    truncated archive under the name of a good one, with nothing to say so.
+    Now the final name appears only once the archive is complete, and a
+    failed write leaves nothing behind. ``mode="w"`` refuses an existing
+    archive here (the temporary name is always new), ``"o"`` replaces it;
+    any other mode is passed to quantem unchanged and not made atomic.
+    """
+    import os
+
+    path = Path(path)
+    if mode not in ("w", "o"):
+        write(str(path), mode)
+        return
+    if mode == "w" and path.exists():
+        raise FileExistsError(f"{path} exists; mode='o' overwrites it")
+    temporary = path.with_name(f".{path.stem}.partial-{os.getpid()}{path.suffix}")
+    _remove(temporary)
+    try:
+        write(str(temporary), "w")
+    except BaseException:
+        _remove(temporary)
+        raise
+    if path.is_dir():
+        _remove(path)
+    os.replace(temporary, path)
 
 
 # ---------------------------------------------------------------------------

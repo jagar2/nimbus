@@ -512,6 +512,44 @@ class JEOLMicroscopeBase:
         """
         return self._call("discover_currents") or {}
 
+    #: Seconds the client waits for any reply before raising
+    #: ``ServerReplyTimeout``; ``NIMBUS_REPLY_TIMEOUT_S`` overrides it, 0 = no
+    #: bound. Ten minutes: far past the slowest single call seen on the F200
+    #: (a 2048x2048 survey at 100 us is ~7 min), and far short of "for ever",
+    #: which is what a dead server cost before 2026-11-30.
+    REPLY_TIMEOUT_S: float = 600.0
+
+    #: Instructions whose length the server bounds itself from the request
+    #: (an EDS map's sweeps x pixels): no client deadline unless the caller
+    #: passes ``timeout_s``, which is then added to the default.
+    _SELF_BOUNDED = frozenset({"acquire_eds_map"})
+
+    def reply_deadline_s(self, msg_type: str, kwargs: dict[str, Any]) -> float | None:
+        """How long to wait for this instruction's reply; None = no bound.
+
+        The default plus every duration the request carries (keys ending in
+        ``_s``: a dwell, an exposure, a server-side timeout), so a call asked to
+        take longer is given longer.
+        """
+        import os
+
+        override = getattr(self, "reply_timeout_override_s", None)
+        if override is not None:
+            # ``runs.safe_state.bounded_replies``: the failure path's blank.
+            return float(override) if override > 0 else None
+        raw = os.environ.get("NIMBUS_REPLY_TIMEOUT_S")
+        base = float(raw) if raw not in (None, "") else float(self.REPLY_TIMEOUT_S)
+        if base <= 0:
+            return None
+        if msg_type in self._SELF_BOUNDED and kwargs.get("timeout_s") is None:
+            return None
+        extra = 0.0
+        for key, value in kwargs.items():
+            if key.endswith("_s") and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+                extra += float(value)
+        return base + extra
+
     def _call(self, msg_type: str, **kwargs: Any) -> Any:
         """Send one instruction and return its data, raising on a server error.
 
@@ -532,7 +570,12 @@ class JEOLMicroscopeBase:
         build = getattr(self, "server_build", None)
         if build is not None:
             build.require(msg_type)
-        reply = self._transport.send({"type": msg_type, **kwargs})
+        message = {"type": msg_type, **kwargs}
+        if getattr(self._transport, "supports_reply_timeout", False):
+            reply = self._transport.send(
+                message, timeout_s=self.reply_deadline_s(msg_type, kwargs))
+        else:
+            reply = self._transport.send(message)
         message = str(reply.get("reply_message") or "")
         if message.startswith("error"):
             raise RuntimeError(

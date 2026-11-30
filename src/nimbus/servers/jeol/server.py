@@ -1098,7 +1098,7 @@ class JEOLControl:
 
     #: What a current-like reading might be called. Matched against names that
     #: actually exist on the live objects, never used to construct a call.
-    _CURRENT_WORDS = ("current", "screen", "faraday", "dose")
+    _CURRENT_WORDS = ("current", "screen", "faraday", "dose", "density")
 
     def discover_currents(self):
         """Report which current-like readings this PyJEM actually exposes.
@@ -1129,8 +1129,22 @@ class JEOLControl:
             "Detector3": self._det3,
             "Def3": self._def3,
         }
-
+        # Camera3 holds GetCurrentDensity ("converted value to film plane",
+        # pA/cm2, PyJEM docs) -- missed until 2026-11-30 because the sweep
+        # never looked here. Opened only for this sweep, so a Camera3 that
+        # will not open costs the finding, not the server's start.
         findings = []
+        camera3 = getattr(self, "_camera3", None)
+        if camera3 is None:
+            try:
+                camera3 = self._camera3 = self._tem3.Camera3()
+            except Exception as exc:
+                findings.append({"owner": "Camera3", "name": "(object)", "value": None,
+                                 "error": "could not open Camera3: %s: %s"
+                                          % (type(exc).__name__, exc)})
+        if camera3 is not None:
+            objects["Camera3"] = camera3
+
         for owner, obj in objects.items():
             for name in sorted(dir(obj)):
                 if not name.startswith("Get"):

@@ -73,6 +73,7 @@ from ...processing.drift import measure_drift
 from ...processing.probe_metrics import measure_disc
 from ...runs import Sink, run_context
 from ...runs.storage import archived_run
+from ...runs.teardown import not_masking
 
 
 class CameraProtectionStop(RuntimeError):
@@ -321,7 +322,7 @@ def run_pointwise_4dstem(
                       run_id=stored_run_id or run_id, data_root=data_root, sink=sink,
                       resume_from=resume_from) as run_files:
         with run_context("pointwise_4dstem", sink=run_files.sink, run_id=run_files.run_id,
-                         sample_id=sample_id) as run:
+                         sample_id=sample_id, blank_on_failure=microscope) as run:
             haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
             try:
                 return _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs,
@@ -374,6 +375,7 @@ def _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs, survey_d
         taken = 1
 
     mask = scan.bf_mask(scan.writer.shape[2:])
+    failure: BaseException | None = None
     try:
         for index, (r, c) in todo:
             if drift_every and index % drift_every == 0:
@@ -395,11 +397,15 @@ def _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs, survey_d
             scan.store(r, c, frame, target, time.monotonic() - t0, mask)
             taken += 1
             run.step_done()
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
         # Whatever was taken is described, including on a stop, and the
         # HAADF is back where it was before the description is written.
         haadf.restore()
-        scan.save(haadf)
+        with not_masking(failure, "describing the cube"):
+            scan.save(haadf)
 
     return Pointwise4DResult(
         survey=survey, cube_shape=scan.writer.shape, done=scan.writer.done_mask(),

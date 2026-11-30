@@ -95,3 +95,34 @@ def test_without_a_hold_the_setup_is_recorded_as_unknown(tmp_path):
     _run(_scope(), tmp_path, hold_mdp=False)
     setup = np.asarray(_acquisition(tmp_path)["mdp_point_setup_applied"][...])
     assert (setup == -1).all()
+
+
+# --- the dose-rate figure (camera dose, 2026-11-30) --------------------------------------
+
+
+def test_each_pattern_records_its_peak_counts_per_pixel_per_second(tmp_path):
+    result = _run(_scope(), tmp_path)
+    acq = _acquisition(tmp_path)
+    peak = np.asarray(acq["peak_counts"][...])
+    rate = np.asarray(acq["peak_counts_per_s"][...])
+    assert np.isfinite(peak).all() and (peak > 0).all()
+    assert rate == pytest.approx(peak / 0.05)
+    assert float(acq.attrs["_field_exposure_s"]) == pytest.approx(0.05)
+    assert any(n.startswith("peak counts/pixel/s") for n in result.notes)
+
+
+def test_patterns_near_full_scale_are_named_in_the_notes(tmp_path, monkeypatch):
+    from nimbus.experiments.lut_4dstem import lut_4dstem
+
+    original = lut_4dstem._Cube.store
+
+    def bright(self, r, c, frame, *args, **kwargs):
+        frame = np.asarray(frame).copy()
+        if (r, c) == (1, 1):
+            frame.flat[0] = int(0.95 * np.iinfo(frame.dtype).max)
+        return original(self, r, c, frame, *args, **kwargs)
+
+    monkeypatch.setattr(lut_4dstem._Cube, "store", bright)
+    result = _run(_scope(), tmp_path, max_saturated_fraction=1.0)
+    (note,) = [n for n in result.notes if n.startswith("peak counts/pixel/s")]
+    assert "1 pattern(s) reached 90% of full scale" in note

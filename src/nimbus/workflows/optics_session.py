@@ -125,6 +125,18 @@ class RestoreReport:
         return not self.errors and not self.mismatches
 
 
+def _link_lost(exc: BaseException) -> bool:
+    """The server is unreachable or not answering: no later write will land."""
+    return isinstance(exc, (ConnectionError, TimeoutError))
+
+
+def _abandoned(report: "RestoreReport") -> "RestoreReport":
+    report.errors.append("restore abandoned: the link to the microscope is gone; put the "
+                         "optics back at the console (the session's events list every "
+                         "write made)")
+    return report
+
+
 def _fold(name: Any) -> str:
     return "".join(ch for ch in str(name).upper() if ch not in " -_")
 
@@ -398,22 +410,33 @@ class OpticsSession:
         back and compared -- a per-mode register can only be checked in its
         own mode.
         """
+        from ..runs.safe_state import BLANK_REPLY_S, bounded_replies
+
         report = RestoreReport()
         if self._initial is None:
             return report
-        start_key = self._visit_order[0]
-        for key in self._visit_order[1:] + [start_key]:
-            baseline = self._baselines[key]
+        # Each reply bounded, and the restore abandoned once the link is gone
+        # (H-5, 2026-11-30): against a dead server every write would otherwise
+        # wait out the client's ten-minute deadline, one after another. What
+        # was not put back is in the report, and the operator restores it.
+        with bounded_replies(self.microscope, BLANK_REPLY_S):
+            start_key = self._visit_order[0]
+            for key in self._visit_order[1:] + [start_key]:
+                baseline = self._baselines[key]
+                try:
+                    self._go_to(baseline, report)
+                    self._restore_per_mode(baseline, report)
+                except Exception as exc:  # noqa: BLE001 - restore must not raise
+                    report.errors.append(f"mode {key}: {type(exc).__name__}: {exc}")
+                    if _link_lost(exc):
+                        return _abandoned(report)
             try:
-                self._go_to(baseline, report)
-                self._restore_per_mode(baseline, report)
-            except Exception as exc:  # noqa: BLE001 - restore must not raise
-                report.errors.append(f"mode {key}: {type(exc).__name__}: {exc}")
-        try:
-            self._restore_global(report)
-        except Exception as exc:  # noqa: BLE001
-            report.errors.append(f"global optics: {type(exc).__name__}: {exc}")
-        self._verify(report)
+                self._restore_global(report)
+            except Exception as exc:  # noqa: BLE001
+                report.errors.append(f"global optics: {type(exc).__name__}: {exc}")
+                if _link_lost(exc):
+                    return _abandoned(report)
+            self._verify(report)
         return report
 
     def _verify(self, report: RestoreReport) -> None:
@@ -459,6 +482,8 @@ class OpticsSession:
                     self.microscope.set_lens_flc(name, want["value"])
                     report.actions.append({"action": "set_lens_flc", "name": name, "value": want["value"]})
             except Exception as exc:  # noqa: BLE001
+                if _link_lost(exc):
+                    raise  # restore() records it and stops
                 report.errors.append(f"lens {name}: {type(exc).__name__}: {exc}")
         self._write_deflectors(SHARED_DEFLECTORS, self._initial, now, report)
 
@@ -476,6 +501,8 @@ class OpticsSession:
                 self.microscope.set_deflector(name, want[0], want[1])
                 report.actions.append({"action": "set_deflector", "name": name, "value": want})
             except Exception as exc:  # noqa: BLE001
+                if _link_lost(exc):
+                    raise  # restore() records it and stops
                 report.errors.append(f"deflector {name}: {type(exc).__name__}: {exc}")
 
 

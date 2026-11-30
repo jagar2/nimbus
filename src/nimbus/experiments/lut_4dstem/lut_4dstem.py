@@ -53,6 +53,7 @@ from ...processing.drift import measure_drift
 from ...processing.probe_metrics import measure_disc
 from ...runs import Sink, run_context
 from ...runs.storage import archived_run
+from ...runs.teardown import not_masking
 from ...processing.point_timing import PointTimings
 from ..pointwise_4dstem.pointwise_4dstem import (
     HAADF_SETTLE_S,
@@ -423,9 +424,15 @@ class _Cube:
     camera_stalled: np.ndarray
     frame_repeats_previous: np.ndarray
     point_setup: np.ndarray
+    #: Per point (2026-11-30, the camera-dose work, brief item 16): the
+    #: pattern's brightest pixel, usually the central beam. Divided by the
+    #: exposure it is a dose-rate number comparable from session to session.
+    peak_counts: np.ndarray
     shift_px: tuple[float, float] = (0.0, 0.0)
     timing: PointTimings = field(default_factory=PointTimings)
     camera_stall_s: float = CAMERA_STALL_MIN_S
+    exposure_s: float = float("nan")
+    _frame_dtype: Any = field(default=None, repr=False)
     _last_frame: np.ndarray | None = field(default=None, repr=False)
 
     def position(self, r: int, c: int) -> tuple[float, float]:
@@ -457,6 +464,8 @@ class _Cube:
         self._last_frame = frame
         self.point_setup[r, c] = POINT_SETUP_CODES.get(beam.get("point_setup"),
                                                        POINT_SETUP_UNKNOWN)
+        self.peak_counts[r, c] = float(np.max(frame)) if frame.size else np.nan
+        self._frame_dtype = frame.dtype
         if stalled or repeated:
             what = []
             if stalled:
@@ -493,6 +502,16 @@ class _Cube:
             camera_stall_threshold_s=float(self.camera_stall_s),
             frame_repeats_previous=self.frame_repeats_previous.astype(np.uint8),
             mdp_point_setup_applied=self.point_setup.astype(np.int8),
+            peak_counts=self.peak_counts,
+            peak_counts_per_s=self.peak_counts / self.exposure_s
+            if self.exposure_s > 0 else np.full_like(self.peak_counts, np.nan),
+            exposure_s=float(self.exposure_s),
+            dose_rate_note=("peak_counts: the brightest pixel of each pattern, usually "
+                            "the central beam; peak_counts_per_s: that over exposure_s, "
+                            "counts per pixel per second, a dose-rate figure to compare "
+                            "between sessions. Not a calibrated dose: the camera's "
+                            "counts-per-electron and its safe limit are not known to "
+                            "nimbus (2026-11-30)."),
             point_checks_note=("seconds_camera: the server's snapshot and discard time per "
                                "point; camera_stalled: 1 where it reached "
                                "camera_stall_threshold_s, whose pattern is unverified; "
@@ -629,7 +648,7 @@ def run_lut_4dstem(
                       data_root=data_root, sink=sink, resume_from=resume_from,
                       deposit_incomplete=deposit_incomplete) as run_files:
         with run_context("lut_4dstem", sink=run_files.sink, run_id=run_files.run_id,
-                         sample_id=sample_id) as run:
+                         sample_id=sample_id, blank_on_failure=microscope) as run:
             haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
             try:
                 return _scan(microscope, run_files, run, haadf, locals_=dict(
@@ -670,6 +689,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         cube, todo = _reopen(run_files.sink, rows_px, cols_px, points, survey,
                              a["drift_min_confidence"], a["allow_unregistered_resume"])
         cube.camera_stall_s = camera_stall_threshold_s(a["ed_kwargs"].get("exposure"))
+        cube.exposure_s = float(a["ed_kwargs"].get("exposure") or np.nan)
     else:
         cube, todo = None, list(enumerate(points))
     shift = cube.shift_px if cube is not None else (0.0, 0.0)
@@ -747,7 +767,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             if mark is not None:
                 mark()
         if cube is not None:
-            with _not_masking(failure, "describing the cube"):
+            with not_masking(failure, "describing the cube"):
                 after, r_hold = _describe(microscope, run_files, haadf, cube, targets,
                                           points, before, carry_over, mdp_held, a, notes)
 
@@ -773,6 +793,7 @@ def _describe(microscope, run_files, haadf, cube, targets, points, before, carry
                               cube.cols_px + cube.shift_px[1], cube.vdf, done)
     _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
     _note_point_checks(cube, points, notes)
+    _note_dose_rate(cube, notes)
     cube.save(haadf, targeting_before=before, targeting_after=after,
               hold_correlation=r_hold if r_hold is not None else float("nan"),
               notes=notes, beam_positioning="MDP lookup table",
@@ -784,31 +805,6 @@ def _describe(microscope, run_files, haadf, cube, targets, points, before, carry
               # datacube run, so what was asked for is kept here.
               run_parameters=a["parameters"])
     return after, r_hold
-
-
-@contextlib.contextmanager
-def _not_masking(failure: BaseException | None, what: str):
-    """On the failure path, a cleanup step's own error warns instead of replacing it.
-
-    Found by fault injection (H-5, 2026-11-30): with the disk gone read-only at
-    point 8, the error raised was the cube description's write in the
-    ``finally``, not the pattern's. Any cleanup error would have hidden the
-    fault that stopped the scan -- an EOS error at point 5 reported as a save
-    failure. With no failure in flight the step raises as usual: a run that
-    finished but could not be described must say so.
-    """
-    if failure is None:
-        yield
-        return
-    try:
-        yield
-    except Exception as exc:  # noqa: BLE001 - the scan's own failure is what is raised
-        import warnings
-
-        warnings.warn(f"the scan failed ({type(failure).__name__}: {failure}) and "
-                      f"{what} then failed too: {type(exc).__name__}: {exc}. The scan's "
-                      "failure is the one raised; the cube may lack its description.",
-                      RuntimeWarning, stacklevel=3)
 
 
 #: Up to this many points are also numbered on the preview; above it the box
@@ -926,6 +922,31 @@ def _judge_hold(r_hold, minimum, lut_moved, notes) -> None:
         warnings.warn(problem, RuntimeWarning, stacklevel=3)
 
 
+#: A pattern whose brightest pixel reaches this fraction of the camera's full
+#: scale is "near saturation": a warning, not the damage threshold (2026-11-30).
+NEAR_SATURATION = 0.9
+
+
+def _note_dose_rate(cube: _Cube, notes: list[str]) -> None:
+    """The run's peak counts/pixel/s, and how many patterns came near full scale."""
+    taken = np.isfinite(cube.peak_counts)
+    if not taken.any() or not cube.exposure_s > 0:
+        return
+    rate = cube.peak_counts[taken] / cube.exposure_s
+    note = (f"peak counts/pixel/s (brightest pixel over the {cube.exposure_s:g} s "
+            f"exposure): median {np.median(rate):.4g}, max {np.max(rate):.4g}.")
+    dtype = cube._frame_dtype
+    full = np.iinfo(dtype).max if dtype is not None and np.issubdtype(dtype, np.integer) \
+        else None
+    if full:
+        near = int((cube.peak_counts[taken] >= NEAR_SATURATION * full).sum())
+        if near:
+            note += (f" {near} pattern(s) reached {NEAR_SATURATION:.0%} of full scale "
+                     f"({full}): spread the beam, use the beam stop, or a weaker spot "
+                     "size or smaller condenser aperture.")
+    notes.append(note)
+
+
 def _note_point_checks(cube: _Cube, points, notes: list[str]) -> None:
     """Name the stalled and repeated points in the run's notes."""
     def listed(mask) -> str:
@@ -973,7 +994,8 @@ def _empty(n_rows: int, n_cols: int) -> dict[str, np.ndarray]:
                 seconds_camera=np.full((n_rows, n_cols), np.nan),
                 camera_stalled=np.zeros((n_rows, n_cols), dtype=bool),
                 frame_repeats_previous=np.zeros((n_rows, n_cols), dtype=bool),
-                point_setup=np.full((n_rows, n_cols), POINT_SETUP_UNKNOWN, dtype=np.int8))
+                point_setup=np.full((n_rows, n_cols), POINT_SETUP_UNKNOWN, dtype=np.int8),
+                peak_counts=np.full((n_rows, n_cols), np.nan))
 
 
 def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _Cube:
@@ -1018,6 +1040,7 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
                  pixel_size_m=pixel,
                  bf_disc=(float(disc.x), float(disc.y), float(disc.diameter_px)),
                  camera_stall_s=camera_stall_threshold_s(a["ed_kwargs"].get("exposure")),
+                 exposure_s=float(a["ed_kwargs"].get("exposure") or np.nan),
                  **_empty(n_rows, n_cols))
     cube.store(r0, c0, frame0, pos0, held.beam, dt0, cube.bf_mask(frame0.shape),
                started=t0)
@@ -1087,7 +1110,8 @@ def _reopen(sink, rows_px, cols_px, points, survey, min_confidence, allow_unregi
                       ("seconds_write", "seconds_write"), ("seconds_period", "seconds_period"),
                       ("seconds_camera", "seconds_camera"), ("camera_stalled", "camera_stalled"),
                       ("frame_repeats_previous", "frame_repeats_previous"),
-                      ("point_setup", "mdp_point_setup_applied")):
+                      ("point_setup", "mdp_point_setup_applied"),
+                      ("peak_counts", "peak_counts")):
         value = meta(name)
         if value is not None:
             arrays[key] = np.asarray(value, dtype=arrays[key].dtype)

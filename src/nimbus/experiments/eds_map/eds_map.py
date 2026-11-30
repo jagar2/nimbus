@@ -250,6 +250,7 @@ def run_eds_map(
 
         with run_context(
             "eds_map",
+            blank_on_failure=microscope,
             sink=sink,
             run_id=run_files.run_id,
             sample_id=sample_id,
