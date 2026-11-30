@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+import numpy as np
+
 from ...metadata.conventions import canonical_sample_id
 from ...metadata.sample import SampleSource
 from ...metadata.snapshot import acquisition_metadata
@@ -252,17 +254,115 @@ def run_eds_map(
             run_id=run_files.run_id,
             sample_id=sample_id,
         ) as run:
-            if method == "rastered":
-                eds_map = eds_map_scan(
+            def _archive_map(eds_map, partial: bool = False) -> None:
+                """Preview, metadata and the one append; for a partial map too."""
+                # A MAP GETS A PREVIEW, WITH ITS REGION DRAWN ON IT.
+                #
+                # This experiment wrote no preview at all while every other one
+                # did, so the only quick-look for a spectrum image was nothing —
+                # and the question an operator has a month later is not what the
+                # cube contains but which part of the specimen it came from. The
+                # survey answers that only once the box is on it.
+                survey = getattr(eds_map, "haadf", None)
+                if survey is not None and getattr(survey, "image", None) is not None:
+                    run_files.offer_preview(
+                        survey.image,
+                        getattr(survey, "pixel_size_m", None),
+                        region_px=getattr(eds_map, "region_px", None),
+                    )
+
+                map_metadata = acquisition_metadata(
                     microscope,
-                    scan_shape=scan_shape,
-                    eds_dwell=eds_dwell,
-                    haadf_dwell=haadf_dwell,
-                    haadf_shape=haadf_shape,
-                    offset=offset,
-                    dispersion_index=dispersion_index,
-                    spot_size=spot_size,
+                    sample_id=sample_id,
+                    note=note,
+                    sample_source=sample_source,
+                    elements=elements,
+                    parameters={
+                        "method": method,
+                        "scan_shape": eds_map.scan_shape,
+                        "eds_dwell_s": eds_dwell,
+                        "haadf_dwell_s": haadf_dwell,
+                        "dispersion_index": dispersion_index,
+                        "spot_size": spot_size,
+                        # A partial map: how many pixels hold a spectrum (the
+                        # rest are NaN). Absent from a finished map.
+                        **({"pixels_acquired": int(
+                            (~np.isnan(eds_map.cube)).all(axis=2).sum())}
+                           if partial else {}),
+                    },
                 )
+
+                if sink is not None:
+                    # One append, not one per scan position: the native mechanism is a
+                    # single server-side call that cannot be observed part-way, and the
+                    # rastered one is a whole cube by the time it returns (or the
+                    # part taken before a fault, unacquired pixels NaN). Phase 4's
+                    # streaming limitation starts here.
+                    sink.append(
+                        0,
+                        {
+                            # The map carries its own survey frame and calibration, so
+                            # the cube and its scale cannot be paired up wrongly here.
+                            "eds_map": eds_map,
+                            # Sent explicitly as well: build_nxem_tree writes the cube
+                            # from ``eds_cube`` and the image from ``haadf``, and takes
+                            # only calibration from the map's frame. Without this the
+                            # survey image is used to scale the cube and then dropped,
+                            # so the archive has a spectrum image and no picture of
+                            # where it came from.
+                            "haadf": eds_map.haadf,
+                            "metadata": map_metadata,
+                            "_filename": save_basename,
+                        },
+                    )
+
+                if save_dir is not None:
+                    from pathlib import Path
+
+                    from ...datasave.save import save_quantem
+
+                    Path(save_dir).mkdir(parents=True, exist_ok=True)
+                    save_quantem(
+                        str(Path(save_dir) / f"{save_basename}.zip"),
+                        haadf_image=eds_map.haadf.image,
+                        pixel_to_m=eds_map.haadf.pixel_size_m,
+                        eds_cube=eds_map.cube,
+                        eds_cube_pixel_to_m=eds_map.haadf.pixel_size_m,
+                        eds_cube_dispersion_ev=eds_map.dispersion_ev,
+                        metadata=map_metadata,
+                        mode="o",
+                    )
+
+            if method == "rastered":
+                try:
+                    eds_map = eds_map_scan(
+                        microscope,
+                        scan_shape=scan_shape,
+                        eds_dwell=eds_dwell,
+                        haadf_dwell=haadf_dwell,
+                        haadf_shape=haadf_shape,
+                        offset=offset,
+                        dispersion_index=dispersion_index,
+                        spot_size=spot_size,
+                    )
+                except BaseException as exc:
+                    # The spectra taken before the fault are archived, unacquired
+                    # pixels NaN, and the run is marked incomplete by run_context
+                    # (H-5, 2026-11-30). A failure to archive them warns: the
+                    # fault that stopped the map is what is raised.
+                    partial = getattr(exc, "partial_eds_map", None)
+                    if partial is not None:
+                        try:
+                            _archive_map(partial, partial=True)
+                        except Exception as archive_exc:  # noqa: BLE001
+                            import warnings
+
+                            warnings.warn(
+                                f"the map failed ({type(exc).__name__}: {exc}) and "
+                                "archiving its partial spectra failed too: "
+                                f"{type(archive_exc).__name__}: {archive_exc}",
+                                RuntimeWarning, stacklevel=2)
+                    raise
             elif method == "native":
                 if not isinstance(microscope, EDSMapper):
                     raise TypeError(
@@ -318,77 +418,7 @@ def run_eds_map(
                     f"method must be 'rastered' or 'native', got {method!r}"
                 )
 
-            # A MAP GETS A PREVIEW, WITH ITS REGION DRAWN ON IT.
-            #
-            # This experiment wrote no preview at all while every other one
-            # did, so the only quick-look for a spectrum image was nothing —
-            # and the question an operator has a month later is not what the
-            # cube contains but which part of the specimen it came from. The
-            # survey answers that only once the box is on it.
-            survey = getattr(eds_map, "haadf", None)
-            if survey is not None and getattr(survey, "image", None) is not None:
-                run_files.offer_preview(
-                    survey.image,
-                    getattr(survey, "pixel_size_m", None),
-                    region_px=getattr(eds_map, "region_px", None),
-                )
-
-            map_metadata = acquisition_metadata(
-                microscope,
-                sample_id=sample_id,
-                note=note,
-                sample_source=sample_source,
-                elements=elements,
-                parameters={
-                    "method": method,
-                    "scan_shape": eds_map.scan_shape,
-                    "eds_dwell_s": eds_dwell,
-                    "haadf_dwell_s": haadf_dwell,
-                    "dispersion_index": dispersion_index,
-                    "spot_size": spot_size,
-                },
-            )
-
-            if sink is not None:
-                # One append, not one per scan position: the native mechanism is a
-                # single server-side call that cannot be observed part-way, and the
-                # rastered one is a whole cube by the time it returns. Phase 4's
-                # streaming limitation starts here.
-                sink.append(
-                    0,
-                    {
-                        # The map carries its own survey frame and calibration, so
-                        # the cube and its scale cannot be paired up wrongly here.
-                        "eds_map": eds_map,
-                        # Sent explicitly as well: build_nxem_tree writes the cube
-                        # from ``eds_cube`` and the image from ``haadf``, and takes
-                        # only calibration from the map's frame. Without this the
-                        # survey image is used to scale the cube and then dropped,
-                        # so the archive has a spectrum image and no picture of
-                        # where it came from.
-                        "haadf": eds_map.haadf,
-                        "metadata": map_metadata,
-                        "_filename": save_basename,
-                    },
-                )
-
-            if save_dir is not None:
-                from pathlib import Path
-
-                from ...datasave.save import save_quantem
-
-                Path(save_dir).mkdir(parents=True, exist_ok=True)
-                save_quantem(
-                    str(Path(save_dir) / f"{save_basename}.zip"),
-                    haadf_image=eds_map.haadf.image,
-                    pixel_to_m=eds_map.haadf.pixel_size_m,
-                    eds_cube=eds_map.cube,
-                    eds_cube_pixel_to_m=eds_map.haadf.pixel_size_m,
-                    eds_cube_dispersion_ev=eds_map.dispersion_ev,
-                    metadata=map_metadata,
-                    mode="o",
-                )
-
+            _archive_map(eds_map)
             run.step_done()
 
     return eds_map
