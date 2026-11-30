@@ -79,3 +79,53 @@ def test_main_prints_each_run(tmp_path, capsys):
     run = _run(tmp_path, stall={3: 30.0})
     assert check_points.main([str(run)]) == 0
     assert "scan index" in capsys.readouterr().out
+
+
+def test_robust_z_measures_from_the_median_in_mad_sigma():
+    ref = np.array([0.99, 0.995, 0.996, 0.997, 1.0])
+    z = check_points._robust_z(np.array([0.996, 0.9]), ref)
+    assert z[0] == 0.0 and z[1] < -5
+    assert np.isnan(check_points._robust_z(np.array([1.0]), np.ones(5))).all()
+
+
+def test_a_point_just_under_the_5th_percentile_is_not_unlike_its_neighbours(tmp_path):
+    """2026-11-30: r 0.979 against a 5th percentile of 0.983 was flagged; it is normal spread."""
+    rep = check_points.point_report(_run(tmp_path, stall={9: 30.0}))
+    (p,) = rep["stalled"]
+    assert "unlike" not in p["verdict"]
+    assert p["r_neighbours_percentile"] is not None
+    assert "sigma, above" in check_points.format_report(rep)
+
+
+def test_a_stalled_pattern_unlike_its_neighbours_is_called_so(tmp_path):
+    import h5py
+
+    from nimbus.tools.plot_4d import CUBE
+
+    run = _run(tmp_path, stall={9: 30.0})
+    rep = check_points.point_report(run)
+    r, c = rep["stalled"][0]["point"]
+    with h5py.File(run / "acquisition.nxs", "r+") as h:
+        cube = h[f"{CUBE}/image_4d/real"]
+        frame = np.asarray(cube[r, c])
+        noise = np.random.default_rng(0).permutation(frame.ravel()).reshape(frame.shape)
+        cube[r, c] = noise                                   # same counts, no structure
+    (p,) = check_points.point_report(run)["stalled"]
+    assert "unlike its neighbours" in p["verdict"] and p["r_neighbours_sigma"] < -5
+
+
+def test_a_run_without_a_cube_is_skipped_not_fatal(tmp_path, capsys):
+    import h5py
+
+    survey_only = tmp_path / "run-survey-only"
+    survey_only.mkdir()
+    with h5py.File(survey_only / "acquisition.nxs", "w") as h:
+        h.create_group("entry")
+    no_archive = tmp_path / "run-aborted"
+    no_archive.mkdir()
+    good = _run(tmp_path / "good")
+    assert check_points.main([str(survey_only), str(no_archive), str(good)]) == 0
+    out = capsys.readouterr().out
+    assert "skipped, no 4D-STEM cube" in out and "skipped, no acquisition.nxs" in out
+    assert "no stalled points" in out
+    assert check_points.main([str(survey_only)]) == 1

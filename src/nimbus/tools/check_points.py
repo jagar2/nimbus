@@ -10,7 +10,9 @@ For each stalled point it says whether the pattern is:
 - **stale**: byte-identical to another point's pattern;
 - **empty**: under a tenth of its neighbours' total counts;
 - **unlike its neighbours**: its correlation with the mean of its taken
-  4-neighbours is below the scan's 5th percentile;
+  4-neighbours sits more than 5 robust sigma below the scan's normal points
+  (not below their 5th percentile, which by definition one normal point in
+  twenty fails: two stalled points on 2026-11-30 were flagged that way);
 - **off the survey**: its virtual dark field departs from the survey's HAADF
   at that point by more than 5 robust sigma of the scan's fit;
 
@@ -18,6 +20,9 @@ or consistent with its neighbours and the survey. A consistent pattern is
 not proof of a fresh frame: a stall in a uniform region cannot be told from
 a good point this way. Any byte-identical pair anywhere in the scan is
 reported too.
+
+A path that holds no 4D-STEM cube (a survey-only or aborted run) is skipped
+with a note, so ``nimbus check-points run-*`` covers a whole sample folder.
 
 Stalls come from the archive's ``camera_stalled`` (runs from 2026-11-30 on),
 else its ``seconds_camera``, else ``seconds_server``: the per-point server
@@ -44,6 +49,23 @@ _SMALL = 64
 #: Robust sigma (1.4826 MAD) beyond which a point's vDF is "off the survey".
 #: Not 3: on a 4x4 mock scan a fresh point reached 3.2 against a 14-point fit.
 _VDF_SIGMA = 5.0
+
+#: Robust sigma below the normal points' median r beyond which a stalled point
+#: is "unlike its neighbours". The same 5 as the vDF.
+_R_SIGMA = 5.0
+
+
+class NoCube(ValueError):
+    """The path holds no 4D-STEM cube: skipped, not an error."""
+
+
+def _robust_z(values: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """(values - median) / (1.4826 MAD) of ``ref``; NaN where the spread is zero."""
+    med = float(np.median(ref))
+    sigma = 1.4826 * float(np.median(np.abs(ref - med)))
+    if not sigma > 0:
+        return np.full(np.shape(values), np.nan)
+    return (np.asarray(values, float) - med) / sigma
 
 
 def _small(frame: np.ndarray) -> np.ndarray:
@@ -79,7 +101,7 @@ def point_report(path: str | Path, threshold_s: float | None = None) -> dict[str
     path = _archive(path)
     with h5py.File(path, "r") as h:
         if f"{CUBE}/image_4d/real" not in h:
-            raise ValueError(f"{path} holds no 4D-STEM cube at {CUBE}")
+            raise NoCube(f"{path} holds no 4D-STEM cube at {CUBE}")
         cube = h[f"{CUBE}/image_4d/real"]
         acq = h[f"{CUBE}/acquisition"]
         rows, cols = cube.shape[:2]
@@ -137,7 +159,8 @@ def point_report(path: str | Path, threshold_s: float | None = None) -> dict[str
             if done[r, c] and nb:
                 r_nb[r, c] = _corr(small[r, c], np.mean([small[p] for p in nb], axis=0))
     normal = done & ~stalled & np.isfinite(r_nb)
-    r_floor = float(np.percentile(r_nb[normal], 5)) if normal.sum() >= 4 else float("nan")
+    r_ref = r_nb[normal]
+    r_z = _robust_z(r_nb, r_ref) if r_ref.size >= 4 else np.full((rows, cols), np.nan)
 
     resid_z = np.full((rows, cols), np.nan)
     if vdf is not None and survey is not None and grid_r is not None and grid_c is not None:
@@ -167,7 +190,7 @@ def point_report(path: str | Path, threshold_s: float | None = None) -> dict[str
             found.append("stale: identical to " + ", ".join(map(str, same_as[p])))
         if np.isfinite(nb_total) and totals[p] < 0.1 * nb_total:
             found.append("empty")
-        if np.isfinite(r_floor) and np.isfinite(r_nb[p]) and r_nb[p] < r_floor:
+        if np.isfinite(r_z[p]) and r_z[p] < -_R_SIGMA:
             found.append("unlike its neighbours")
         if np.isfinite(resid_z[p]) and abs(resid_z[p]) > _VDF_SIGMA:
             found.append("off the survey")
@@ -175,37 +198,59 @@ def point_report(path: str | Path, threshold_s: float | None = None) -> dict[str
             "point": list(p), "scan_index": index_of.get(p),
             "seconds": None if seconds is None else float(seconds[p]),
             "total_vs_neighbours": float(totals[p] / nb_total) if nb_total else None,
-            "r_neighbours": float(r_nb[p]), "vdf_residual_sigma": float(resid_z[p]),
+            "r_neighbours": float(r_nb[p]), "r_neighbours_sigma": float(r_z[p]),
+            "r_neighbours_percentile": (float(100.0 * np.mean(r_ref < r_nb[p]))
+                                        if r_ref.size and np.isfinite(r_nb[p]) else None),
+            "vdf_residual_sigma": float(resid_z[p]),
             "verdict": "; ".join(found) or "consistent with its neighbours and the survey",
         })
     return {
         "path": str(path), "scan_shape": [rows, cols], "points_taken": int(done.sum()),
         "stall_source": source, "threshold_s": threshold, "stalled": points,
-        "r_neighbours_median": float(np.median(r_nb[normal])) if normal.any() else None,
-        "r_neighbours_floor": r_floor,
+        "r_neighbours_median": float(np.median(r_ref)) if r_ref.size else None,
+        "r_neighbours_p5": float(np.percentile(r_ref, 5)) if r_ref.size else None,
         "identical_patterns": [[list(p) for p in g] for g in identical],
     }
 
 
 def format_report(rep: dict[str, Any]) -> str:
+    if "skipped" in rep:
+        return f"{rep['path']}: skipped, {rep['skipped']}"
     lines = [f"{rep['path']}: {rep['points_taken']} of "
              f"{rep['scan_shape'][0] * rep['scan_shape'][1]} points taken; stalls from "
              f"{rep['stall_source']}"]
     if rep["r_neighbours_median"] is not None:
         lines.append(f"  normal points: r with neighbours median "
                      f"{rep['r_neighbours_median']:.3f}, 5th percentile "
-                     f"{rep['r_neighbours_floor']:.3f}")
+                     f"{rep['r_neighbours_p5']:.3f}")
     if not rep["stalled"]:
         lines.append("  no stalled points")
     for p in rep["stalled"]:
         secs = "-" if p["seconds"] is None else f"{p['seconds']:.1f} s"
         ratio = "-" if p["total_vs_neighbours"] is None else f"{p['total_vs_neighbours']:.2f}"
         lines.append(f"  point {tuple(p['point'])} (scan index {p['scan_index']}): {secs}; "
-                     f"counts x{ratio} of neighbours, r {p['r_neighbours']:.3f}, vDF "
+                     f"counts x{ratio} of neighbours, r {p['r_neighbours']:.3f} "
+                     f"({_rank(p)}), vDF "
                      f"{p['vdf_residual_sigma']:+.1f} sigma -> {p['verdict']}")
     for group in rep["identical_patterns"]:
         lines.append("  byte-identical patterns: " + ", ".join(str(tuple(p)) for p in group))
     return "\n".join(lines)
+
+
+def _rank(p: dict[str, Any]) -> str:
+    z, pct = p.get("r_neighbours_sigma"), p.get("r_neighbours_percentile")
+    if z is None or not np.isfinite(z):
+        return "no spread to compare"
+    rank = "" if pct is None else f", above {pct:.0f}% of normal points"
+    return f"{z:+.1f} sigma{rank}"
+
+
+def _report_or_skip(path: str, threshold_s: float | None) -> dict[str, Any]:
+    try:
+        return point_report(path, threshold_s)
+    except (NoCube, FileNotFoundError) as exc:
+        reason = "no 4D-STEM cube" if isinstance(exc, NoCube) else "no acquisition.nxs"
+        return {"path": str(path), "skipped": reason}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,12 +262,12 @@ def main(argv: list[str] | None = None) -> int:
                              "exposures, at least 5 s; overrides camera_stalled)")
     parser.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args(argv)
-    reports = [point_report(p, args.threshold) for p in args.path]
+    reports = [_report_or_skip(p, args.threshold) for p in args.path]
     if args.json:
         print(json.dumps(reports if len(reports) > 1 else reports[0], indent=2))
     else:
         print("\n\n".join(format_report(r) for r in reports))
-    return 0
+    return 0 if any("skipped" not in r for r in reports) else 1
 
 
 if __name__ == "__main__":  # pragma: no cover
