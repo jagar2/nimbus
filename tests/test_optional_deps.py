@@ -377,6 +377,8 @@ def test_a_lazy_name_survives_being_looked_up_twice():
 
 def test_every_export_resolves_when_the_stack_is_present():
     """With the extra installed, every lazy name still reaches its object."""
+    for module in ANALYSIS_MODULES:
+        pytest.importorskip(module, reason="the `analysis` extra")
     import nimbus.processing as processing
     import nimbus.workflows as workflows
 

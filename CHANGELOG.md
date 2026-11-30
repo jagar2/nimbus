@@ -4,6 +4,14 @@
 
 ### Added
 
+- **CI** (`.github/workflows/ci.yml`): lint; the suite on a bare install
+  (Python 3.11 and 3.14) and with every extra the tests use (3.14, where NXem
+  validation may not skip); the staged servers under the microscope PCs' own
+  Python, NumPy and pyzmq on Windows; and a weekly non-blocking run against
+  the newest numpy, zarr, h5py and pynxtools.
+- **`tests/test_declared_dependencies.py`**: every third-party import in `src/`
+  is declared in the group the table says, vendor modules stay in the
+  servers, and every declared dependency is used.
 - **JEOL function-mode switching by name.** `select_function_mode("MAG")`
   drives `EOS3.SelectFunctionMode` within the current imaging mode — MAG /
   MAG2 / LowMAG / SAMAG / DIFF in TEM, Align / SM-LMAG / SM-MAG / AMAG /
@@ -79,6 +87,26 @@
   it) and `microscopes.specimen_sim` (a phantom specimen).
 
 ### Changed
+
+- **Python 3.11 or later is required** (was 3.10). zarr 3, a core dependency,
+  already required 3.11, so 3.10 could never install the package; 3.10 also
+  reached end of life in October 2026. The staged microscope-PC servers are
+  unaffected: they never install nimbus (Python 3.8 on the Themis, 3.12 on the
+  F200), and CI now runs them under those versions.
+- **Pillow is a core dependency.** It draws the archive's preview image, which
+  every run writes by default, yet it was declared nowhere: an install without
+  it silently wrote no preview. A missing Pillow is now reported.
+- **`mrcfile` joins the `analysis` extra**, for `save_aligned_stack(...,
+  "x.mrc")`; it was imported but undeclared.
+- **The HyperSpy savers are removed** (`save_hyperspy`, `load_hyperspy`, the
+  `hyperspy` extra). The NXem `acquisition.nxs` is the archive of every run;
+  `save_quantem` stays.
+- **The LUT 4D-STEM scan no longer needs scipy.** The survey smoothing that
+  picks the targeting points was the one scipy call on that acquisition path,
+  so a bare install could not take a 4D scan. It is now numpy, the same filter
+  as `scipy.ndimage.gaussian_filter` (checked against it in the tests).
+- Tilt-stack alignment, eucentric height and ED ring fitting now name the
+  `analysis` extra when it is missing, instead of a bare `ModuleNotFoundError`.
 
 - **Archives of 250 MB and more are no longer uploaded into the catalog.**
   `CatalogConfig.upload_max_bytes` now defaults to 250 MB (was unset, so

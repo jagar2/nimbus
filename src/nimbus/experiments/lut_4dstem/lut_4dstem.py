@@ -121,10 +121,33 @@ def lut_position(row_px: float, col_px: float, shape: tuple[int, int], rot90_k: 
     return tuple(float(v) for v in pixel_to_normalised((row_px, col_px), shape, rot90_k))
 
 
-def _smoothed(image: np.ndarray) -> np.ndarray:
-    from scipy.ndimage import gaussian_filter
+#: Gaussian sigma (pixels) for smoothing the survey before picking targets.
+SMOOTH_SIGMA_PX = 2.0
 
-    return gaussian_filter(np.asarray(image, dtype=float), 2.0)
+
+def _smoothed(image: np.ndarray, sigma: float = SMOOTH_SIGMA_PX) -> np.ndarray:
+    """The survey smoothed by a Gaussian; numpy only.
+
+    The same filter as ``scipy.ndimage.gaussian_filter(image, sigma)``: the
+    same kernel, truncated at 4 sigma, with the same ``reflect`` edges (numpy's
+    ``symmetric`` pad), applied along each axis in turn. It replaced that call
+    on 2026-11-30, because this is the acquisition path and scipy belongs to
+    the ``analysis`` extra: without it the bare install could not take a 4D
+    scan. ``tests/test_lut_4dstem.py`` checks the two agree.
+    """
+    out = np.asarray(image, dtype=float)
+    radius = int(4.0 * sigma + 0.5)
+    x = np.arange(-radius, radius + 1, dtype=float)
+    kernel = np.exp(-0.5 * (x / sigma) ** 2)
+    kernel /= kernel.sum()
+    for axis in range(out.ndim):
+        pad = [(0, 0)] * out.ndim
+        pad[axis] = (radius, radius)
+        padded = np.pad(out, pad, mode="symmetric")
+        out = np.apply_along_axis(
+            lambda line: np.convolve(line, kernel, mode="valid"), axis, padded
+        )
+    return out
 
 
 def _sample(image: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:

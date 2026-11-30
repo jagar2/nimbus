@@ -34,6 +34,22 @@ from typing import Any
 
 import numpy as np
 
+from .._optional import missing
+
+
+def _scipy():
+    """scipy's ``ndimage`` and ``signal``, or an error naming the extra.
+
+    Imported lazily so the CLI that reaches this module still starts without
+    the ``analysis`` extra; a bare ``ModuleNotFoundError`` would not say how
+    to fix it.
+    """
+    try:
+        from scipy import ndimage, signal
+    except ImportError as exc:
+        raise missing("ED ring and spot fitting", exc) from exc
+    return ndimage, signal
+
 #: Au lattice parameter, nm (room temperature; 4.0782 A).
 AU_LATTICE_NM = 0.40782
 
@@ -102,7 +118,7 @@ class RingFit:
 
 def find_disc(pattern: np.ndarray) -> tuple[tuple[float, float], float]:
     """Weighted centroid and equivalent radius of the brightest blob (the direct beam)."""
-    from scipy import ndimage
+    ndimage, _ = _scipy()
 
     img = ndimage.gaussian_filter(np.asarray(pattern, dtype=float), 2.0)
     peak = float(img.max())
@@ -120,7 +136,7 @@ def find_spots(pattern: np.ndarray, centre_rc: tuple[float, float], exclude_radi
                *, min_separation: int = 6, threshold_sigma: float = 6.0,
                max_spots: int = 200, edge: int = 8) -> np.ndarray:
     """``(n, 3)`` rows of (row, col, strength): band-pass maxima outside the disc."""
-    from scipy import ndimage
+    ndimage, _ = _scipy()
 
     img = np.asarray(pattern, dtype=float)
     band = ndimage.gaussian_filter(img, 1.5) - ndimage.gaussian_filter(img, 12.0)
@@ -198,8 +214,8 @@ def ring_peaks(pattern: np.ndarray, centre_rc: tuple[float, float], exclude_radi
     alone keeps the band-pass filter's own ripples; a peak must also reach
     ``min_relative`` of the strongest one's prominence.
     """
-    from scipy import ndimage
-    from scipy.signal import find_peaks
+    ndimage, signal = _scipy()
+    find_peaks = signal.find_peaks
 
     img = np.asarray(pattern, dtype=float)
     band = ndimage.gaussian_filter(img, 1.5) - ndimage.gaussian_filter(img, 12.0)

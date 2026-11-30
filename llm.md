@@ -400,16 +400,25 @@ and undetectable downstream. Where nobody has identified themselves the
 `NXuser` group is absent rather than guessed.
 
 **Dependencies.** Core is deliberately small — `numpy`, `pyzmq`, `tqdm`,
-`zarr>=3`, `h5py>=3`. The two storage libraries are core rather than optional
-because archiving is the default path for every experiment, and a package
-whose default path raises `ImportError` is broken.
+`zarr>=3`, `h5py>=3`, `pillow`. The storage libraries and Pillow (the
+archive's preview image) are core rather than optional because archiving is
+the default path for every experiment, and a package whose default path raises
+`ImportError` — or silently skips a step — is broken. Python ≥ 3.11 (zarr 3
+requires it); the microscope-PC servers are a staged copy and never install
+the package.
+
+**A new runtime dependency** must be used on a path that matters and have no
+stdlib/numpy equivalent of reasonable size. It goes in core only if the default
+acquisition → archive path needs it; otherwise in an extra, imported lazily,
+with the error naming the extra. `tests/test_declared_dependencies.py` fails
+on any third-party import in `src/` that pyproject does not declare.
 
 Extras, reported through `_optional.py` when absent: `analysis`
-(scikit-image/learn, scipy, opencv-headless — for *deciding where to point the
-beam*, never for acquiring), `catalog` (kadi-apy), `largetier` (boto3, for the
+(scikit-image/learn, scipy, opencv-headless, mrcfile — for *deciding where to
+point the beam* and for aligned tilt stacks, never for acquiring), `catalog` (kadi-apy), `largetier` (boto3, for the
 MinIO upload), `nxem` (pynxtools, pinned, for validation), `companion`
-(fastapi/uvicorn), `quantem`, `hyperspy`, `zarr` (a redundant alias of the core
-pins), `dev` (pytest).
+(fastapi/uvicorn), `quantem`, `plot` (matplotlib), `zarr` (a redundant alias
+of the core pins), `dev` (pytest). CI pins ruff itself; it is not a dependency.
 
 The acquisition half must stay importable without any extra, because it runs
 where installing things may be impossible. `opencv-python-headless`

@@ -593,3 +593,36 @@ def test_without_a_policy_an_incomplete_run_is_still_deposited_as_before(tmp_pat
     scope = _scope()
     _run(scope, tmp_path, scan_shape=(4, 4), stop_requested=_stop_after(scope, 3))
     assert len(deposited) == 1
+
+
+# --- the survey smoothing is scipy's filter, without scipy ---------------------
+
+
+@pytest.mark.parametrize("shape", [(64, 64), (37, 51), (5, 9)])
+def test_the_survey_smoothing_matches_scipy(shape):
+    """``_smoothed`` replaced ``scipy.ndimage.gaussian_filter(image, 2.0)``.
+
+    It is on the acquisition path (it picks the targeting points), so it must
+    not need the ``analysis`` extra; and the targets picked on the column must
+    not move because of the swap. A 5x9 image is smaller than the kernel, which
+    exercises reflection more than once.
+    """
+    gaussian_filter = pytest.importorskip("scipy.ndimage").gaussian_filter
+    from nimbus.experiments.lut_4dstem.lut_4dstem import _smoothed
+
+    image = np.random.default_rng(7).random(shape) * 4095
+    assert np.allclose(_smoothed(image), gaussian_filter(image, 2.0), rtol=0, atol=1e-9)
+
+
+def test_the_acquisition_module_does_not_import_scipy():
+    import ast
+    import pathlib
+
+    import nimbus.experiments.lut_4dstem.lut_4dstem as module
+
+    tree = ast.parse(pathlib.Path(module.__file__).read_text())
+    names = {
+        alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    assert not any(n.split(".")[0] == "scipy" for n in names)
