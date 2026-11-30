@@ -702,9 +702,10 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
                          "camera was started and stopped per point.")
             a["camera_live"] = False
     taken = 0
-    after = None
+    after = r_hold = None
     mdp_held = False
     stopped = False
+    failure: BaseException | None = None
     stop = a.get("stop_requested")
     try:
         # One MDP session across every pattern (2026-11-22), released before
@@ -730,6 +731,9 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
                 taken += 1
                 run.step_done()
                 _report(a.get("progress"), cube, len(points))
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
         # Runs on a stop too (camera protection, a refused pattern): the HAADF
         # is put back, and whatever was taken is checked and described. The
@@ -743,25 +747,13 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             if mark is not None:
                 mark()
         if cube is not None:
-            after = _targeting_after(microscope, haadf, targets, a, notes)
-            done = cube.writer.done_mask()
-            r_hold = hold_correlation(cube.reference, cube.rows_px + cube.shift_px[0],
-                                      cube.cols_px + cube.shift_px[1], cube.vdf, done)
-            _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
-            _note_point_checks(cube, points, notes)
-            cube.save(haadf, targeting_before=before, targeting_after=after,
-                      hold_correlation=r_hold if r_hold is not None else float("nan"),
-                      notes=notes, beam_positioning="MDP lookup table",
-                      synchronisation=SYNC_SCHEME, carry_over_check=carry_over,
-                      mdp_session="held across points" if mdp_held else "one per point",
-                      **_hold_options_applied(microscope, mdp_held),
-                      routed_from=a["parameters"].get("routed_from") or "none",
-                      # The snapshot's ``parameters`` reach no NXem field for a
-                      # datacube run, so what was asked for is kept here.
-                      run_parameters=a["parameters"])
+            with _not_masking(failure, "describing the cube"):
+                after, r_hold = _describe(microscope, run_files, haadf, cube, targets,
+                                          points, before, carry_over, mdp_held, a, notes)
 
     return LUT4DResult(
-        survey=survey, cube_shape=cube.writer.shape, done=done, positions_lut=cube.positions,
+        survey=survey, cube_shape=cube.writer.shape, done=cube.writer.done_mask(),
+        positions_lut=cube.positions,
         positions_m=_positions_m(cube),
         virtual_bf=cube.vbf, virtual_df=cube.vdf, targeting_before=before,
         targeting_after=after, hold_correlation=r_hold, lut_moved=cube.lut_moved,
@@ -770,6 +762,53 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         resumed=a["resume_from"] is not None,
         directory=getattr(run_files, "directory", None), notes=notes, stopped=stopped,
     )
+
+
+def _describe(microscope, run_files, haadf, cube, targets, points, before, carry_over,
+              mdp_held, a, notes):
+    """The after-check, the hold judgement, and the cube's description; on every exit."""
+    after = _targeting_after(microscope, haadf, targets, a, notes)
+    done = cube.writer.done_mask()
+    r_hold = hold_correlation(cube.reference, cube.rows_px + cube.shift_px[0],
+                              cube.cols_px + cube.shift_px[1], cube.vdf, done)
+    _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
+    _note_point_checks(cube, points, notes)
+    cube.save(haadf, targeting_before=before, targeting_after=after,
+              hold_correlation=r_hold if r_hold is not None else float("nan"),
+              notes=notes, beam_positioning="MDP lookup table",
+              synchronisation=SYNC_SCHEME, carry_over_check=carry_over,
+              mdp_session="held across points" if mdp_held else "one per point",
+              **_hold_options_applied(microscope, mdp_held),
+              routed_from=a["parameters"].get("routed_from") or "none",
+              # The snapshot's ``parameters`` reach no NXem field for a
+              # datacube run, so what was asked for is kept here.
+              run_parameters=a["parameters"])
+    return after, r_hold
+
+
+@contextlib.contextmanager
+def _not_masking(failure: BaseException | None, what: str):
+    """On the failure path, a cleanup step's own error warns instead of replacing it.
+
+    Found by fault injection (H-5, 2026-11-30): with the disk gone read-only at
+    point 8, the error raised was the cube description's write in the
+    ``finally``, not the pattern's. Any cleanup error would have hidden the
+    fault that stopped the scan -- an EOS error at point 5 reported as a save
+    failure. With no failure in flight the step raises as usual: a run that
+    finished but could not be described must say so.
+    """
+    if failure is None:
+        yield
+        return
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - the scan's own failure is what is raised
+        import warnings
+
+        warnings.warn(f"the scan failed ({type(failure).__name__}: {failure}) and "
+                      f"{what} then failed too: {type(exc).__name__}: {exc}. The scan's "
+                      "failure is the one raised; the cube may lack its description.",
+                      RuntimeWarning, stacklevel=3)
 
 
 #: Up to this many points are also numbered on the preview; above it the box

@@ -147,6 +147,26 @@ class MockMicroscope:
 
     def _record(self, name: str, /, **kwargs):
         self.calls.append((name, kwargs))
+        # Fault injection (H-5): every mock method records itself first, so
+        # this is the one place a scheduled fault can fire from.
+        faults = self.__dict__.get("_faults")
+        if faults:
+            counts = self.__dict__.setdefault("_fault_counts", {})
+            n = counts.get(name, 0)
+            counts[name] = n + 1
+            fault = faults.get(name, {}).pop(n, None)
+            if fault is not None:
+                raise fault
+
+    def inject(self, method: str, fault: BaseException, *, at: int = 0) -> None:
+        """Raise ``fault`` from the ``at``-th call (0-based) of ``method``, once.
+
+        ``nimbus.microscopes.faults`` builds the exceptions the real client
+        raises. Calls are counted from the first injection onwards, per method.
+        """
+        faults = self.__dict__.setdefault("_faults", {})
+        counts = self.__dict__.setdefault("_fault_counts", {})
+        faults.setdefault(method, {})[counts.get(method, 0) + int(at)] = fault
 
     def get_stage_position(self) -> StagePosition:
         self._record("get_stage_position")
