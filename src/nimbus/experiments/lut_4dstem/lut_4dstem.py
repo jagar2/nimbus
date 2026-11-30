@@ -304,6 +304,55 @@ def hold_correlation(survey: np.ndarray, rows: np.ndarray, cols: np.ndarray,
     return float(np.corrcoef(ref, got)[0, 1])
 
 
+# --- camera stalls -------------------------------------------------------------
+
+#: The shortest camera time per point counted as a stall, in seconds.
+#:
+#: 2026-11-30, F200: in three of four 10x10 runs one or two points took
+#: 30.0-30.3 s in ``camera.snapshot`` or ``camera.discard``, per-point and
+#: live camera alike, against ~0.2-0.5 s otherwise. A round 30 s is a wait
+#: inside TEM Center or the camera service (nimbus's own PyJEM HTTP bound is
+#: 120 s, and that would raise), and the call then returned a frame that
+#: nothing has checked. The beam stays on the point meanwhile, so the point
+#: also takes ~30 s of extra dose.
+CAMERA_STALL_MIN_S = 5.0
+
+#: Calls that make up a point's camera time on the server.
+_CAMERA_CALLS = ("camera.snapshot", "camera.discard")
+
+
+def camera_stall_threshold_s(exposure_s: float | None) -> float:
+    """Camera seconds per point above which a point is flagged as stalled.
+
+    Ten exposures, never under ``CAMERA_STALL_MIN_S``: a per-point camera
+    costs ~0.7 s at 0.05 s and a live one with five discards six exposures
+    plus their overhead, so a legitimate point stays well below it.
+    """
+    exposure = float(exposure_s) if exposure_s else 0.0
+    return max(CAMERA_STALL_MIN_S, 10.0 * exposure)
+
+
+def _camera_seconds(beam: dict) -> float:
+    """The server's camera time for a point: snapshots and discards.
+
+    From the per-call timings when the server sends them, else the camera
+    phase (``camera_call_s``) an older server reports; NaN with neither.
+    """
+    calls = beam.get("calls_s")
+    if calls:
+        times = [float(t) for name, t in calls if str(name) in _CAMERA_CALLS]
+        if times:
+            return float(sum(times))
+    value = beam.get("camera_call_s")
+    return float(value) if value is not None else float("nan")
+
+
+#: ``point_setup`` per point, as archived: what the server did, not what the
+#: hold asked for at its start (2026-11-30).
+POINT_SETUP_CODES = {"set": 1, "reused": 0}
+POINT_SETUP_UNKNOWN = -1
+
+
 # --- the scan -------------------------------------------------------------------
 
 
@@ -366,8 +415,18 @@ class _Cube:
     seconds_transport: np.ndarray
     seconds_write: np.ndarray
     seconds_period: np.ndarray
+    #: Per point (2026-11-30): the server's camera time (snapshots and
+    #: discards), whether it was a stall, whether the frame is byte-identical
+    #: to the previous point's (a stale frame), and the MDP setup the server
+    #: applied (``POINT_SETUP_CODES``; -1 unknown).
+    seconds_camera: np.ndarray
+    camera_stalled: np.ndarray
+    frame_repeats_previous: np.ndarray
+    point_setup: np.ndarray
     shift_px: tuple[float, float] = (0.0, 0.0)
     timing: PointTimings = field(default_factory=PointTimings)
+    camera_stall_s: float = CAMERA_STALL_MIN_S
+    _last_frame: np.ndarray | None = field(default=None, repr=False)
 
     def position(self, r: int, c: int) -> tuple[float, float]:
         return lut_position(self.rows_px[r] + self.shift_px[0], self.cols_px[c] + self.shift_px[1],
@@ -389,6 +448,23 @@ class _Cube:
         self.seconds_transport[r, c] = row["transport"]
         self.seconds_write[r, c] = row["write"]
         self.seconds_period[r, c] = row["period"]
+        camera_s = _camera_seconds(beam)
+        self.seconds_camera[r, c] = camera_s
+        stalled = bool(np.isfinite(camera_s) and camera_s >= self.camera_stall_s)
+        self.camera_stalled[r, c] = stalled
+        repeated = self._last_frame is not None and np.array_equal(frame, self._last_frame)
+        self.frame_repeats_previous[r, c] = repeated
+        self._last_frame = frame
+        self.point_setup[r, c] = POINT_SETUP_CODES.get(beam.get("point_setup"),
+                                                       POINT_SETUP_UNKNOWN)
+        if stalled or repeated:
+            what = []
+            if stalled:
+                what.append(f"camera took {camera_s:.1f} s")
+            if repeated:
+                what.append("pattern identical to the previous point's")
+            print(f"[WARN] point ({r}, {c}): {'; '.join(what)}. Flagged in the archive; "
+                  "check this pattern before using it.", flush=True)
         self.positions[r, c] = pos
         self.signal[r, c] = float(beam.get("signal", np.nan))
         before, after = beam.get("lut_position_before"), beam.get("lut_position_after")
@@ -412,6 +488,18 @@ class _Cube:
             seconds_per_point=self.seconds,
             seconds_server=self.seconds_server, seconds_transport=self.seconds_transport,
             seconds_write=self.seconds_write, seconds_period=self.seconds_period,
+            seconds_camera=self.seconds_camera,
+            camera_stalled=self.camera_stalled.astype(np.uint8),
+            camera_stall_threshold_s=float(self.camera_stall_s),
+            frame_repeats_previous=self.frame_repeats_previous.astype(np.uint8),
+            mdp_point_setup_applied=self.point_setup.astype(np.int8),
+            point_checks_note=("seconds_camera: the server's snapshot and discard time per "
+                               "point; camera_stalled: 1 where it reached "
+                               "camera_stall_threshold_s, whose pattern is unverified; "
+                               "frame_repeats_previous: 1 where the pattern is byte-identical "
+                               "to the previous point's (a stale frame); "
+                               "mdp_point_setup_applied: 1 dwell and scan mode set at this "
+                               "point, 0 reused from the hold, -1 not reported."),
             call_timings=json.dumps(self.timing.summary()),
             timing_note=("seconds_per_point: the client's call and decode, start to "
                          "return; seconds_server: the server's own time for the point; "
@@ -581,6 +669,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
     if a["resume_from"] is not None:
         cube, todo = _reopen(run_files.sink, rows_px, cols_px, points, survey,
                              a["drift_min_confidence"], a["allow_unregistered_resume"])
+        cube.camera_stall_s = camera_stall_threshold_s(a["ed_kwargs"].get("exposure"))
     else:
         cube, todo = None, list(enumerate(points))
     shift = cube.shift_px if cube is not None else (0.0, 0.0)
@@ -659,6 +748,7 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             r_hold = hold_correlation(cube.reference, cube.rows_px + cube.shift_px[0],
                                       cube.cols_px + cube.shift_px[1], cube.vdf, done)
             _judge_hold(r_hold, a["min_hold_correlation"], cube.lut_moved, notes)
+            _note_point_checks(cube, points, notes)
             cube.save(haadf, targeting_before=before, targeting_after=after,
                       hold_correlation=r_hold if r_hold is not None else float("nan"),
                       notes=notes, beam_positioning="MDP lookup table",
@@ -797,6 +887,28 @@ def _judge_hold(r_hold, minimum, lut_moved, notes) -> None:
         warnings.warn(problem, RuntimeWarning, stacklevel=3)
 
 
+def _note_point_checks(cube: _Cube, points, notes: list[str]) -> None:
+    """Name the stalled and repeated points in the run's notes."""
+    def listed(mask) -> str:
+        idx = [i for i, p in enumerate(points) if mask[p]]
+        shown = ", ".join(f"{i} {tuple(int(v) for v in points[i])}" for i in idx[:10])
+        return shown + (f", ... ({len(idx)} in all)" if len(idx) > 10 else "")
+
+    if cube.camera_stalled.any():
+        worst = float(np.nanmax(np.where(cube.camera_stalled, cube.seconds_camera, np.nan)))
+        notes.append(
+            f"camera stalled at {int(cube.camera_stalled.sum())} point(s) (scan index "
+            f"(row, col): {listed(cube.camera_stalled)}; up to {worst:.1f} s, threshold "
+            f"{cube.camera_stall_s:.1f} s). The beam stayed on each for that time. Their "
+            "patterns are unverified: `nimbus check-points <run dir>` compares them with "
+            "their neighbours and the survey (camera_stalled).")
+    if cube.frame_repeats_previous.any():
+        notes.append(
+            f"{int(cube.frame_repeats_previous.sum())} pattern(s) byte-identical to the "
+            f"previous point's ({listed(cube.frame_repeats_previous)}): stale frames, not "
+            "patterns of their own point (frame_repeats_previous).")
+
+
 def _targeting_after(microscope, haadf, targets, a, notes) -> dict[str, Any] | None:
     """Probe the two points again if the HAADF ended inserted. Never raises."""
     try:
@@ -818,7 +930,11 @@ def _empty(n_rows: int, n_cols: int) -> dict[str, np.ndarray]:
                 seconds_server=np.full((n_rows, n_cols), np.nan),
                 seconds_transport=np.full((n_rows, n_cols), np.nan),
                 seconds_write=np.full((n_rows, n_cols), np.nan),
-                seconds_period=np.full((n_rows, n_cols), np.nan))
+                seconds_period=np.full((n_rows, n_cols), np.nan),
+                seconds_camera=np.full((n_rows, n_cols), np.nan),
+                camera_stalled=np.zeros((n_rows, n_cols), dtype=bool),
+                frame_repeats_previous=np.zeros((n_rows, n_cols), dtype=bool),
+                point_setup=np.full((n_rows, n_cols), POINT_SETUP_UNKNOWN, dtype=np.int8))
 
 
 def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _Cube:
@@ -862,6 +978,7 @@ def _start(microscope, run_files, run, rows_px, cols_px, points, survey, a) -> _
                  reference=np.asarray(survey.image, dtype=np.float32), rot90_k=k,
                  pixel_size_m=pixel,
                  bf_disc=(float(disc.x), float(disc.y), float(disc.diameter_px)),
+                 camera_stall_s=camera_stall_threshold_s(a["ed_kwargs"].get("exposure")),
                  **_empty(n_rows, n_cols))
     cube.store(r0, c0, frame0, pos0, held.beam, dt0, cube.bf_mask(frame0.shape),
                started=t0)
@@ -928,7 +1045,10 @@ def _reopen(sink, rows_px, cols_px, points, survey, min_confidence, allow_unregi
                       ("vdf", "virtual_dark_field"), ("lut_moved", "lut_moved_during_exposure"),
                       ("seconds_server", "seconds_server"),
                       ("seconds_transport", "seconds_transport"),
-                      ("seconds_write", "seconds_write"), ("seconds_period", "seconds_period")):
+                      ("seconds_write", "seconds_write"), ("seconds_period", "seconds_period"),
+                      ("seconds_camera", "seconds_camera"), ("camera_stalled", "camera_stalled"),
+                      ("frame_repeats_previous", "frame_repeats_previous"),
+                      ("point_setup", "mdp_point_setup_applied")):
         value = meta(name)
         if value is not None:
             arrays[key] = np.asarray(value, dtype=arrays[key].dtype)

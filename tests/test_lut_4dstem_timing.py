@@ -59,6 +59,24 @@ def test_the_console_table_lists_per_point_then_calls():
     assert "(server time in no timed call)" in text
 
 
+
+def test_a_call_on_few_points_says_so_and_shows_its_own_cost():
+    """2026-11-30: a once-per-hold setter read as running every point."""
+    t = PointTimings()
+    for i in range(4):
+        calls = [["mdp.set_lut", 0.3], ["camera.snapshot", 0.2]]
+        if i == 0:
+            calls.append(["mdp.set_dwell", 0.016])
+        t.add(_beam(handler=0.6, calls=calls), started=float(i))
+    summary = t.summary()
+    dwell = next(c for c in summary["calls"] if c["name"] == "mdp.set_dwell")
+    assert dwell["points_run"] == 1 and dwell["median_s"] == pytest.approx(0.016)
+    lines = format_summary(summary).splitlines()
+    assert any("mdp.set_dwell" in line and line.endswith("on 1/4") for line in lines)
+    assert not any("mdp.set_lut" in line and "on " in line.split("mdp.set_lut")[1]
+                   for line in lines)
+
+
 SAMPLE = "fkf-au-20261118-01"
 
 

@@ -11,8 +11,12 @@ module turns a scan's worth of those into one summary:
   the server's time, the transport (round trip minus server: serialising, the
   network, deserialising), the client's decode and the write;
 - **per call**: median, 90th percentile and maximum of each call's time per
-  point, and how many times it ran per point, sorted by median, slowest
-  first;
+  point **that ran it**, how many times it ran in such a point, and on how
+  many points it ran, sorted by median, slowest first. A call that runs on
+  few points (a setter applied once per hold, a cached read refreshed every
+  25 points) shows its own cost, not a per-point average, and the table says
+  ``on n/N`` so it is not read as running every point (2026-11-30: the
+  once-per-hold dwell setter was read that way);
 - **untimed server time**: the server's time not covered by any timed call.
 
 A server staged before 2026-11-27 sends no ``calls_s``; the summary says so
@@ -98,6 +102,7 @@ class PointTimings:
             s = stats(values)
             s["name"] = name
             s["per_point"] = float(np.median(self.counts[name]))
+            s["points_run"] = len(values)
             calls.append(s)
         out["calls"] = sorted(calls, key=lambda c: c["median_s"], reverse=True)
         out["untimed_server"] = stats(self.untimed_server)
@@ -122,9 +127,13 @@ def format_summary(summary: dict[str, Any], *, top: int | None = None) -> str:
     if summary.get("note"):
         lines.append("  " + summary["note"])
         return "\n".join(lines)
-    lines.append("  calls (per point):")
+    lines.append("  calls (per point that ran it):")
+    every = summary.get("points_with_call_timing") or 0
     for call in summary["calls"][:top]:
         times = "" if call["per_point"] == 1 else f"  x{call['per_point']:g}"
+        ran = call.get("points_run", every)
+        if ran < every:
+            times += f"  on {ran}/{every}"
         lines.append(f"    {call['name']:31s}{ms(call)}{ms(call, 'p90_s')}"
                      f"{ms(call, 'max_s')}{times}")
     untimed = summary.get("untimed_server")

@@ -59,6 +59,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.plot_4d",
         "average diffraction pattern, survey and virtual images of a 4D-STEM run",
     ),
+    "check-points": (
+        "nimbus.tools.check_points",
+        "check a 4D-STEM run's stalled or stale patterns against their neighbours",
+    ),
     "check-link": (
         "nimbus.tools.check_link",
         "diagnose the link to a microscope, layer by layer",

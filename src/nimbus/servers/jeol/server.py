@@ -45,15 +45,20 @@ def _timed(calls, name):
     those lumps split. A list, not a dict, so a call made twice (the LUT
     position before and after) keeps both, in order. Times even when the
     block raises, so a failing call is still seen.
+
+    ``perf_counter``, not ``monotonic`` (2026-11-30): on Windows ``monotonic``
+    ticks every ~15.6 ms, and the F200 tables came back in steps of 15.6 ms
+    with every short call reading 0 or 16. Durations here use
+    ``perf_counter``; deadlines (the hold lease) stay on ``monotonic``.
     """
     import time as _time
 
-    t = _time.monotonic()
+    t = _time.perf_counter()
     try:
         yield
     finally:
         if calls is not None:
-            calls.append([name, _time.monotonic() - t])
+            calls.append([name, _time.perf_counter() - t])
 
 
 #: Seconds before a PyJEM HTTP call to TEM Center gives up.
@@ -3396,7 +3401,7 @@ class JEOLControl:
         """
         import time as _time
 
-        t_handler = _time.monotonic()
+        t_handler = _time.perf_counter()
         calls = []
         table = point_lut(float(x), float(y), int(samples))
         ext = self._detectorext()
@@ -3414,15 +3419,15 @@ class JEOLControl:
             hold["points"] += 1
             hold["deadline"] = _time.monotonic() + hold["lease_s"]
         else:
-            t_open = _time.monotonic()
+            t_open = _time.perf_counter()
             with self._beam_unblanked(), self._mdp_session() as det:
-                timings["session_open_s"] = _time.monotonic() - t_open
+                timings["session_open_s"] = _time.perf_counter() - t_open
                 with _timed(calls, "blanker.read"):
                     self._reassert_unblanked("before the held-beam pattern")
                 point = self._lut_point(det, ext, cam, cam_name, table, exposure_s,
                                         image_size, binning, dwell_us, timings, calls=calls)
-                t_close = _time.monotonic()
-            timings["session_close_s"] = _time.monotonic() - t_close
+                t_close = _time.perf_counter()
+            timings["session_close_s"] = _time.perf_counter() - t_close
         raw, det, before, after, image, settings, actual_us, output = point
         print("[INFO] pattern at LUT (%.4f, %.4f)%s: %s" % (
             x, y, " [held]" if hold is not None else "",
@@ -3456,7 +3461,7 @@ class JEOLControl:
             "camera_live": bool(hold is not None and hold.get("camera_live")),
             "frames_discarded": int(hold.get("discard_frames", 0))
             if hold is not None and hold.get("camera_live") else 0,
-            "handler_s": float(_time.monotonic() - t_handler),
+            "handler_s": float(_time.perf_counter() - t_handler),
         }
         if hold is not None:
             # What this point did, so a run's archive can say which way it ran.
@@ -3497,7 +3502,7 @@ class JEOLControl:
                  and hold.get("setup_dwell_us") == float(dwell_us))
         settle_s = None if hold is None else hold.get("point_settle_s")
 
-        t = _time.monotonic()
+        t = _time.perf_counter()
         if not reuse:
             with _timed(calls, "mdp.set_dwell"):
                 self._require_ok(
@@ -3516,8 +3521,8 @@ class JEOLControl:
                 hold["setup_dwell_us"] = float(dwell_us)
         if hold is not None:
             hold["last_setup"] = "reused" if reuse else "set"
-        timings["lut_s"] = _time.monotonic() - t
-        t = _time.monotonic()
+        timings["lut_s"] = _time.perf_counter() - t
+        t = _time.perf_counter()
         with _timed(calls, "mdp.livestart"):
             det.livestart()
         try:
@@ -3527,10 +3532,10 @@ class JEOLControl:
                 self._check_held_dwell(hold, (waited or (None,))[0], dwell_us)
             with _timed(calls, "mdp.get_selectdata"):
                 raw = det.get_selectdata(0, len(table) - 1)
-            timings["scan_s"] = _time.monotonic() - t
+            timings["scan_s"] = _time.perf_counter() - t
             with _timed(calls, "mdp.get_lut_position"):
                 before = self._lut_position(ext)
-            t = _time.monotonic()
+            t = _time.perf_counter()
             if hold is not None and hold.get("camera_live"):
                 image, settings, actual_us, output = self._read_live_camera_frame(
                     hold, cam, cam_name, exposure_s, image_size=image_size,
@@ -3539,18 +3544,18 @@ class JEOLControl:
                 image, settings, actual_us, output = self._read_camera_frame(
                     cam, cam_name, exposure_s, image_size=image_size, binning=binning,
                     calls=calls)
-            timings["camera_s"] = _time.monotonic() - t
+            timings["camera_s"] = _time.perf_counter() - t
             with _timed(calls, "mdp.get_lut_position"):
                 after = self._lut_position(ext)
         finally:
-            t = _time.monotonic()
+            t = _time.perf_counter()
             try:
                 with _timed(calls, "mdp.livestop"):
                     det.livestop()
             except Exception as exc:
                 print("[WARN] livestop after the held-beam pattern failed: "
                       "%s: %s" % (type(exc).__name__, exc))
-            timings["livestop_s"] = _time.monotonic() - t
+            timings["livestop_s"] = _time.perf_counter() - t
         return raw, det, before, after, image, settings, actual_us, output
 
     #: With ``cache_reads``, the reply reads are taken again after this many
@@ -3715,14 +3720,14 @@ class JEOLControl:
             raise ValueError("discard_frames must be between 0 and %d, got %r"
                              % (self.MDP_DISCARD_FRAMES_MAX, discard_frames))
         stack = _contextlib.ExitStack()
-        t = _time.monotonic()
+        t = _time.perf_counter()
         try:
             stack.enter_context(self._beam_unblanked())
             det = stack.enter_context(self._mdp_session())
         except Exception:
             stack.close()
             raise
-        opened_s = _time.monotonic() - t
+        opened_s = _time.perf_counter() - t
         self._mdp_hold = {"stack": stack, "det": det, "lease_s": lease,
                           "deadline": _time.monotonic() + lease, "points": 0,
                           "opened_at": _time.time(), "point_settle_s": settle,
@@ -3754,13 +3759,13 @@ class JEOLControl:
         hold, self._mdp_hold = getattr(self, "_mdp_hold", None), None
         if hold is None:
             return {"held": False}
-        t = _time.monotonic()
+        t = _time.perf_counter()
         try:
             hold["stack"].close()
         except Exception as exc:
             print("[ERROR] releasing the held MDP failed: %s: %s -- run release_mdp "
                   "or restart the server" % (type(exc).__name__, exc))
-        closed_s = _time.monotonic() - t
+        closed_s = _time.perf_counter() - t
         print("[INFO] MDP hold released (%s) after %d point(s)" % (reason, hold["points"]))
         return {"held": False, "released": True, "points": hold["points"],
                 "reason": reason, "session_close_s": closed_s}

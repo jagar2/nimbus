@@ -671,6 +671,16 @@ class DetectorMockMicroscope(MockMicroscope):
         #: A lag the per-point discards do not cover is carry-over.
         self.live_camera_lag = 0
         self._live_exposures: list[tuple[float, float]] = []
+        #: Fault injection for the camera stall (F200 2026-11-30: ~30 s in
+        #: ``camera.snapshot``, then a frame): ``acquire_ed_at`` call number
+        #: (0-based) -> the snapshot seconds to report. Reported, not slept.
+        self.camera_stall_at: dict[int, float] = {}
+        #: Fault injection: call numbers whose frame is the previous call's
+        #: (a stale frame, byte for byte).
+        self.stale_frame_at: set[int] = set()
+        self._ed_at_calls = 0
+        self._last_ed_frame = None
+        self._held_points = 0
 
     # --- the MDP lookup-table route (LUTPositioner) -------------------------
 
@@ -713,8 +723,10 @@ class DetectorMockMicroscope(MockMicroscope):
         self.mdp_held = True
         live = bool(camera_live) and self.supports_camera_hold_options
         self.mdp_hold_options = {"camera_live": live,
-                                 "discard_frames": int(discard_frames) if live else 0}
+                                 "discard_frames": int(discard_frames) if live else 0,
+                                 "setup_once": bool(setup_once)}
         self._live_exposures = []
+        self._held_points = 0
         reply = {"held": True, "lease_s": lease_s}
         if self.supports_camera_hold_options:
             reply.update(cache_reads=bool(cache_reads), cache_refresh_points=25,
@@ -802,14 +814,26 @@ class DetectorMockMicroscope(MockMicroscope):
             self.parked_m = here
         frame_s = _time.monotonic() - t
         self.calls.pop()
+        call_no, self._ed_at_calls = self._ed_at_calls, self._ed_at_calls + 1
+        if call_no in self.stale_frame_at and self._last_ed_frame is not None:
+            frame = self._last_ed_frame
+        self._last_ed_frame = frame
+        calls_s = [["mock.place_beam", place_s], ["mock.frame", frame_s]]
+        if call_no in self.camera_stall_at:
+            calls_s.append(["camera.snapshot", float(self.camera_stall_at[call_no])])
         point = [[float(position[0]), float(position[1])]] * 2
         handler_s = _time.monotonic() - t_start
-        return HeldBeamPattern(frame=frame, beam={
+        setup = {}
+        if self.mdp_held:
+            reuse = self._held_points > 0 and options.get("setup_once")
+            setup["point_setup"] = "reused" if reuse else "set"
+            self._held_points += 1
+        return HeldBeamPattern(frame=frame, beam={**setup,
             "requested": [float(position[0]), float(position[1])], "signal": signal,
             "samples": int(samples), "dwell_us": dwell * 1e6,
             "lut_position_before": point, "lut_position_after": point,
             "camera_call_s": float(exposure),
-            "calls_s": [["mock.place_beam", place_s], ["mock.frame", frame_s]],
+            "calls_s": calls_s,
             "reads_cached": False, "camera_live": live, "frames_discarded": discards,
             "handler_s": handler_s,
             "client_call_s": _time.monotonic() - t_start,
