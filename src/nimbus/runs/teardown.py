@@ -38,6 +38,44 @@ class RunContext:
         self._actions: list[tuple[str, Callable[[], Any]]] = []
         self._failure_actions: list[tuple[str, Callable[[], Any]]] = []
         self.teardown_errors: list[tuple[str, BaseException]] = []
+        #: Why the run was asked to stop between steps, once it was (H-5).
+        self.stop_reason: str | None = None
+        self._stops: list[Callable[[], Any]] = []
+        self._watch_root: Any = None
+        import time as _time
+
+        self.started = _time.time()
+
+    def add_stop(self, stop_requested: Callable[[], Any] | None) -> None:
+        """A caller's own stop flag (e.g. ``lut-4dstem``'s Ctrl-C handler)."""
+        if stop_requested is not None:
+            self._stops.append(stop_requested)
+
+    def should_stop(self) -> str | None:
+        """Why to stop before the next step, or None. Call between steps.
+
+        True for the caller's own ``stop_requested`` and for the watchdog's
+        stop file when it is newer than this run (2026-12-01): a run asked to
+        stop ends its loop the ordinary way, and ``run_context`` marks it
+        incomplete and records why. A broken flag is never a stop.
+        """
+        if self.stop_reason is not None:
+            return self.stop_reason
+        for stop in self._stops:
+            try:
+                if stop():
+                    self.stop_reason = (getattr(stop, "watchdog_reason", None)
+                                        or "the operator")
+                    break
+            except Exception:  # noqa: BLE001 - a broken flag is not a stop
+                pass
+        if self.stop_reason is None and self._watch_root is not None:
+            from .watchdog import stop_reason
+
+            self.stop_reason = stop_reason(self._watch_root, since=self.started)
+        if self.stop_reason is not None:
+            self.log.teardown("stop requested: " + self.stop_reason, ok=True)
+        return self.stop_reason
 
     def on_teardown(self, name: str, action: Callable[[], Any]) -> None:
         """Register cleanup. Called at most once, even if teardown fails."""
@@ -139,6 +177,8 @@ def run_context(
         if declaration is not None:
             check = ConditionCheck(declaration)
 
+    ctx._watch_root = getattr(sink, "nimbus_data_root", None)
+
     try:
         if check is not None:
             check.check_before(microscope)
@@ -150,6 +190,7 @@ def run_context(
         # The instrument first: blank before anything is written.
         ctx._run_failure_actions()
         _record_conditions(sink, check, log)
+        _record_run_events(sink, ctx, log)
         # Tell the sink the run did not finish, before teardown closes it.
         # Teardown runs on both paths, so without this a crashed store is
         # marked complete and nothing will offer to resume it.
@@ -159,6 +200,10 @@ def run_context(
         raise
     else:
         _record_conditions(sink, check, log)
+        if ctx.stop_reason is not None and sink is not None and hasattr(sink, "mark_incomplete"):
+            # Stopped between steps: an ordinary exit, but not a finished run.
+            sink.mark_incomplete()
+        _record_run_events(sink, ctx, log)
         ctx._run_teardown()
         log.finished(ctx.steps_completed)
         failed = check.postcondition_error() if check is not None else None
@@ -167,6 +212,27 @@ def run_context(
             # declared. Safe state, then stop whoever runs next.
             ctx._run_failure_actions()
             raise failed
+
+
+def _record_run_events(sink: Any, ctx: RunContext, log: Any) -> None:
+    """A stop between steps and the watchdog's events during the run, into the archive.
+
+    H-5: "watchdog events go into NXem as events". Never raises.
+    """
+    record = getattr(sink, "record_event", None)
+    if record is None:
+        return
+    try:
+        if ctx.stop_reason is not None:
+            record("stopped", {"reason": ctx.stop_reason,
+                               "after_steps": ctx.steps_completed})
+        if ctx._watch_root is not None:
+            from .watchdog import events_since
+
+            for event in events_since(ctx._watch_root, ctx.started):
+                record("watchdog", event)
+    except BaseException as exc:  # noqa: BLE001 - the run's own outcome comes first
+        log.teardown("record run events", ok=False, error=f"{type(exc).__name__}: {exc}")
 
 
 def _record_conditions(sink: Any, check: Any, log: Any) -> None:

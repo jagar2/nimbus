@@ -300,6 +300,12 @@ def archived_run(
             run_id=resolved_run_id,
             directory=directory,
         )
+    # Where the watchdog's stop file and event log are (runs.watchdog): the
+    # data root this run writes under, when one is known.
+    try:
+        archive.sink.nimbus_data_root = resolve_data_root(data_root)
+    except (RuntimeError, AttributeError):
+        pass
     refused = False
     try:
         yield archive

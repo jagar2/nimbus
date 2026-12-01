@@ -104,6 +104,8 @@ class Pointwise4DResult:
     resumed: bool = False
     #: The run directory, when the run was archived (None with a caller's sink).
     directory: Path | None = None
+    #: Why the scan stopped between points, or None when it ran to the end.
+    stopped: str | None = None
 
 
 def scan_grid_m(scan_shape: tuple[int, int], step_m: float,
@@ -378,6 +380,9 @@ def _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs, survey_d
     failure: BaseException | None = None
     try:
         for index, (r, c) in todo:
+            # The watchdog's stop file (2026-12-01): end after the point in hand.
+            if run.should_stop():
+                break
             if drift_every and index % drift_every == 0:
                 haadf.put(True, f"drift re-survey at point {index}")
                 again = microscope.acquire_haadf(dwell=survey_dwell, shape=survey_shape)
@@ -412,7 +417,7 @@ def _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs, survey_d
         positions_m=scan.positions, virtual_bf=scan.vbf, virtual_df=scan.vdf,
         drift_log=scan.drift_log, seconds_per_point=scan.seconds,
         run_id=run_files.run_id, points_taken=taken,
-        resumed=resume_from is not None,
+        resumed=resume_from is not None, stopped=run.stop_reason,
         directory=getattr(run_files, "directory", None),
     )
 

@@ -18,6 +18,8 @@ pass would key off.
 
 from __future__ import annotations
 
+from typing import Callable
+
 import numpy as np
 from tqdm.auto import tqdm
 
@@ -36,7 +38,8 @@ def eds_map_scan(
     offset: tuple[float, float] = (0.0, 0.0),
     dispersion_index: int | None = None,
     spot_size: int | None = None,
-) -> EDSMap:
+    should_stop: "Callable[[], object] | None" = None,
+) -> EDSMap | None:
     """Acquire an EDS map by stepping the beam over a grid, client-side.
 
     Parameters
@@ -95,6 +98,15 @@ def eds_map_scan(
         with tqdm(total=rows * cols, desc="EDS map scan") as bar:
             for r in range(rows):
                 for c in range(cols):
+                    if should_stop is not None and should_stop():
+                        # Stopped between pixels (2026-12-01): the map so far,
+                        # unreached pixels NaN, or None before the first.
+                        if cube is None:
+                            return None
+                        return EDSMap(cube=cube, dispersion_ev=dispersion_ev,
+                                      offset_ev=offset_ev, haadf=haadf,
+                                      beam_positions_m=beam_positions,
+                                      scan_shape=(rows, cols))
                     beam_x_m, beam_y_m = pixel_to_beam_position_m(
                         (int(round(row_px[r])), int(round(col_px[c]))),
                         haadf.image.shape,

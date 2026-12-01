@@ -738,7 +738,9 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
             mask = cube.bf_mask(cube.writer.shape[2:])
             _report(a.get("progress"), cube, len(points))
             for index, (r, c) in todo:
-                if stop is not None and _asked_to_stop(stop):
+                # The caller's flag (lut-4dstem's Ctrl-C), or the watchdog's
+                # stop file through the run (2026-12-01).
+                if (stop is not None and _asked_to_stop(stop)) or run.should_stop():
                     stopped = True
                     break
                 pos = cube.position(r, c)
@@ -761,7 +763,8 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
         haadf.restore()
         if stopped:
             done_now = int(cube.writer.done_mask().sum()) if cube is not None else 0
-            notes.append(f"stopped by the operator after {done_now} of {len(points)} "
+            who = run.stop_reason or "the operator"
+            notes.append(f"stopped by {who} after {done_now} of {len(points)} "
                          "patterns; the run is incomplete")
             mark = getattr(run_files.sink, "mark_incomplete", None)
             if mark is not None:

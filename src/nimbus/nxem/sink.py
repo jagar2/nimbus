@@ -172,6 +172,22 @@ class ZarrSink:
         for key, value in record.items():
             group.attrs[key] = value
 
+    def record_event(self, kind: str, record: dict[str, Any]) -> None:
+        """Append one run event (a stop, a watchdog alert) to ``entry/nimbus_events``.
+
+        Kept as a JSON list in an attribute, oldest first: NeXus has no class for
+        "what happened to the run", and these are few.
+        """
+        import json
+        import time
+
+        if self._root is None:
+            raise RuntimeError("record_event() before open()")
+        group = self._root.require_group("entry/nimbus_events")
+        events = json.loads(group.attrs.get("events", "[]"))
+        events.append({"kind": kind, "recorded_unix": time.time(), **record})
+        group.attrs["events"] = json.dumps(events, default=str)
+
     def append(self, step_index: int, payload: dict[str, Any]) -> None:
         if self.closed:
             raise RuntimeError("append() after close() — the run is finished")

@@ -156,6 +156,24 @@ def stop_reason(root: str | Path | None, *, since: float = 0.0) -> str | None:
     return f"{data.get('by', 'watchdog')}: {data.get('reason', 'stop requested')}"
 
 
+def events_since(root: str | Path, since: float) -> list[dict[str, Any]]:
+    """The watchdog's logged events from ``since`` (unix time) on, oldest first."""
+    path = control_dir(root) / "watchdog_events.jsonl"
+    out = []
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if float(event.get("time_unix", 0.0)) >= since:
+            out.append(event)
+    return out
+
+
 def clear_stop(root: str | Path) -> None:
     try:
         stop_file(root).unlink()

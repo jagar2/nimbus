@@ -14,7 +14,7 @@ optionally persists the result, and is the recommended entry point.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -113,7 +113,12 @@ def run_eds_map(
     sink: Optional[Sink] = None,
     run_id: Optional[str] = None,
     elements: Optional[list[str]] = None,
-) -> EDSMap:
+    #: Asked between pixels of a rastered map (a native map is one call and
+    #: cannot be stopped part-way); truthy ends it after the pixel in hand,
+    #: keeping the spectra taken, marked incomplete (2026-12-01). The
+    #: watchdog's stop file is honoured too.
+    stop_requested: Optional[Callable[[], bool]] = None,
+) -> Optional[EDSMap]:
     """Acquire an EDS map and optionally save it.
 
     Parameters
@@ -255,6 +260,8 @@ def run_eds_map(
             run_id=run_files.run_id,
             sample_id=sample_id,
         ) as run:
+            run.add_stop(stop_requested)
+
             def _archive_map(eds_map, partial: bool = False) -> None:
                 """Preview, metadata and the one append; for a partial map too."""
                 # A MAP GETS A PREVIEW, WITH ITS REGION DRAWN ON IT.
@@ -345,6 +352,7 @@ def run_eds_map(
                         offset=offset,
                         dispersion_index=dispersion_index,
                         spot_size=spot_size,
+                        should_stop=run.should_stop,
                     )
                 except BaseException as exc:
                     # The spectra taken before the fault are archived, unacquired
@@ -419,7 +427,10 @@ def run_eds_map(
                     f"method must be 'rastered' or 'native', got {method!r}"
                 )
 
-            _archive_map(eds_map)
+            if eds_map is None:
+                # Stopped before the first spectrum: nothing to archive.
+                return None
+            _archive_map(eds_map, partial=run.stop_reason is not None)
             run.step_done()
 
     return eds_map
