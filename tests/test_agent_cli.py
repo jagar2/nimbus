@@ -75,6 +75,7 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
     import httpx
+    import httpx2
 
     token = secrets.token_urlsafe(32)
     credentials = tmp_path / "credentials.json"
@@ -113,10 +114,10 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
                 break
 
         async def exercise():
-            async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as client:
+            async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as client:
                 async with streamable_http_client(
                     f"http://127.0.0.1:{port}/mcp", http_client=client,
-                ) as (read, write, _):
+                ) as (read, write):
                     async with ClientSession(read, write) as session:
                         initialized = await session.initialize()
                         tools = await session.list_tools()
@@ -190,16 +191,16 @@ def test_live_server_with_real_mcp_client_and_operator_approval(tmp_path):
                         os.write(master, f"approve {action_id}\n{action_id}\n".encode())
                         for _ in range(100):
                             status = await session.call_tool("get_action_status", {"action_id": action_id})
-                            assert not status.isError
-                            if status.structuredContent["status"] == "completed":
-                                assert len(status.structuredContent["artifacts"]) == 1
+                            assert not status.is_error
+                            if status.structured_content["status"] == "completed":
+                                assert len(status.structured_content["artifacts"]) == 1
                                 break
                             await asyncio.sleep(0.02)
                         else:
                             pytest.fail("operator approval did not complete")
                         state = await session.call_tool("get_state")
-                        assert state.structuredContent["hardware_enabled"] is False
-                        assert state.structuredContent["beam_blanked"] is True
+                        assert state.structured_content["hardware_enabled"] is False
+                        assert state.structured_content["beam_blanked"] is True
 
         asyncio.run(exercise())
         os.write(master, b"quit\n")

@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     phase = "configuration"
     try:
         import httpx
+        import httpx2
         if sys.version_info >= (3, 11):
             from builtins import ExceptionGroup
         else:
@@ -90,14 +91,16 @@ def main(argv: list[str] | None = None) -> int:
                 provider = OpenAICompatible(
                     model_client, args.model_url, args.model, key, host_model=args.host_model,
                 )
-                async with httpx.AsyncClient(
+                # The MCP SDK v2 client speaks httpx2 (H-3); the model
+                # client stays on httpx.
+                async with httpx2.AsyncClient(
                     headers={"Authorization": f"Bearer {token}"},
                     timeout=30, trust_env=False, follow_redirects=False, verify=mcp_tls,
                 ) as mcp_client:
                     phase = "local Nimbus MCP connection"
                     async with streamable_http_client(
                         mcp_url, http_client=mcp_client,
-                    ) as (read, write, _):
+                    ) as (read, write):
                         async with ClientSession(read, write) as session:
                             phase = "local Nimbus MCP initialization"
                             initialized = await session.initialize()
@@ -114,19 +117,21 @@ def main(argv: list[str] | None = None) -> int:
     except BridgeError as exc:
         print(f"Agent application stopped: {exc}", file=sys.stderr)
         return 1
-    except (httpx.HTTPError, OSError, RuntimeError, ExceptionGroup) as exc:
+    except (httpx.HTTPError, httpx2.HTTPError, OSError, RuntimeError, ExceptionGroup) as exc:
+        # The model client is httpx, the MCP SDK v2 client httpx2 (H-3): an
+        # MCP failure must be described as carefully as a model one.
         def describe(error: BaseException) -> list[str]:
             if isinstance(error, ExceptionGroup):
                 return [detail for child in error.exceptions for detail in describe(child)]
             if isinstance(error, BridgeError):
                 return [str(error)]
-            if isinstance(error, httpx.HTTPStatusError):
+            if isinstance(error, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
                 status = error.response.status_code
                 hint = " Check the local agent token and server credentials." if status in {401, 403} else ""
                 return [f"HTTP {status}.{hint}"]
-            if isinstance(error, httpx.ConnectError):
+            if isinstance(error, (httpx.ConnectError, httpx2.ConnectError)):
                 return ["Connection failed; check that the endpoint service is running."]
-            if isinstance(error, httpx.TimeoutException):
+            if isinstance(error, (httpx.TimeoutException, httpx2.TimeoutException)):
                 return ["Connection/request timed out."]
             # Exception strings can contain URLs, headers or remote response bodies.
             return [type(error).__name__]

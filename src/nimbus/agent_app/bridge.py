@@ -240,13 +240,13 @@ async def run(
     if not REQUIRED_READ_TOOLS <= selected.keys():
         raise BridgeError("Nimbus read tools are missing")
     state = await session.call_tool("get_state", {})
-    if state.isError or state.structuredContent is None:
+    if state.is_error or state.structured_content is None:
         raise BridgeError("Nimbus state check failed")
-    initial_state = filtered_result("get_state", state.structuredContent)
+    initial_state = filtered_result("get_state", state.structured_content)
     tools: list[dict[str, object]] = [{
         "type": "function", "function": {
             "name": tool.name, "description": tool.description or "",
-            "parameters": tool.inputSchema,
+            "parameters": tool.input_schema,
         },
     } for tool in selected.values()]
     messages: list[dict[str, object]] = [
@@ -281,7 +281,7 @@ async def run(
                 )
                 if not isinstance(arguments, dict):
                     raise ValueError
-                jsonschema.validate(arguments, selected[call.function.name].inputSchema)
+                jsonschema.validate(arguments, selected[call.function.name].input_schema)
             except (ValueError, jsonschema.ValidationError, jsonschema.SchemaError):
                 raise BridgeError("invalid tool arguments; no calls in this batch executed") from None
             if call.function.name in ACQUISITION_TOOLS:
@@ -300,9 +300,9 @@ async def run(
             acquisition_used |= name in ACQUISITION_TOOLS
             calls_used += 1
             result = await session.call_tool(name, arguments)
-            if result.isError or result.structuredContent is None:
+            if result.is_error or result.structured_content is None:
                 raise BridgeError("Nimbus tool failed; not retried; inspect local Nimbus logs")
-            filtered = filtered_result(name, result.structuredContent)
+            filtered = filtered_result(name, result.structured_content)
             if name in ACQUISITION_TOOLS:
                 action_id = filtered.get("action_id")
                 if not isinstance(action_id, str) or filtered.get("status") != "pending":

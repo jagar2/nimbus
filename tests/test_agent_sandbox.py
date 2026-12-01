@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("mcp")
 
 import httpx
+import httpx2
 from starlette.testclient import TestClient
 
 from nimbus.agent.bridge import MAX_REQUEST_BYTES, create_bridge, main as bridge_main
@@ -236,28 +237,28 @@ def test_real_tls_bridge_preserves_simulator_approval_boundary(tmp_path):
                     async with httpx.AsyncClient(trust_env=False) as untrusted:
                         with pytest.raises(httpx.ConnectError):
                             await untrusted.get(f"https://{authority}/mcp")
-                    async with httpx.AsyncClient(
+                    async with httpx2.AsyncClient(
                         verify=ssl.create_default_context(cafile=str(cert)), trust_env=False,
                         headers={"Authorization": f"Bearer {credential.token}"},
                     ) as client:
                         async with streamable_http_client(
                             f"https://{authority}/mcp", http_client=client,
-                        ) as (read, write, _):
+                        ) as (read, write):
                             async with ClientSession(read, write) as session:
                                 await session.initialize()
                                 state = await session.call_tool("get_state")
-                                assert state.structuredContent["hardware_enabled"] is False
+                                assert state.structured_content["hardware_enabled"] is False
                                 action = await session.call_tool("acquire_single_frame", {
                                     "parameters": {"sample_id": "fkf-au-20261008-01", "size": 64},
                                 })
-                                action_id = action.structuredContent["action_id"]
-                                assert action.structuredContent["status"] == "pending"
+                                action_id = action.structured_content["action_id"]
+                                assert action.structured_content["status"] == "pending"
                                 assert not list(coordinator.directory.rglob("acquisition.nxs"))
                                 tools = await session.list_tools()
                                 assert "approve" not in {t.name for t in tools.tools}
                                 coordinator.approve(action_id)
                                 status = await session.call_tool("get_action_status", {"action_id": action_id})
-                                assert status.structuredContent["status"] == "completed"
+                                assert status.structured_content["status"] == "completed"
 
                 asyncio.run(exercise())
 

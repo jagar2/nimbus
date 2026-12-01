@@ -10,6 +10,7 @@ pytest.importorskip("mcp")
 pytest.importorskip("jsonschema")
 
 import httpx
+import httpx2
 from mcp.types import CallToolResult, ListToolsResult, Tool
 
 from nimbus.agent_app.__main__ import main
@@ -67,7 +68,7 @@ class FakeSession:
             "approve": {},
         }
         return ListToolsResult(tools=[
-            Tool(name=name, description=name, inputSchema={
+            Tool(name=name, description=name, input_schema={
                 "type": "object", "properties": fields, "required": list(fields),
                 "additionalProperties": False,
             }) for name, fields in properties.items()
@@ -88,7 +89,7 @@ class FakeSession:
                      "artifacts": ["file:///private/run/acquisition.nxs"],
                      "parameters": {"sample_id": "private-sample"}, "principal": "private-user",
                      "error": "private diagnostic"}
-        return CallToolResult(content=[], structuredContent=value, isError=self.failed)
+        return CallToolResult(content=[], structured_content=value, is_error=self.failed)
 
 
 def test_read_only_default_and_filtered_context():
@@ -370,7 +371,7 @@ def test_tool_failure_after_request_is_not_retried():
         async def call_tool(self, name, arguments):
             result = await super().call_tool(name, arguments)
             if name == "acquire_single_frame":
-                result.isError = True
+                result.is_error = True
             return result
 
     session = FailureSession()
@@ -420,15 +421,16 @@ def test_cli_connects_provider_and_mcp_without_sharing_credentials(monkeypatch, 
     @asynccontextmanager
     async def connection(url, *, http_client):
         configured["mcp"] = (url, http_client.headers["Authorization"])
+        # The MCP SDK v2 client raises httpx2 errors (H-3).
         if failure == "auth":
-            request = httpx.Request("POST", url)
-            error = httpx.HTTPStatusError(
-                "private-token", request=request, response=httpx.Response(401, request=request),
+            request = httpx2.Request("POST", url)
+            error = httpx2.HTTPStatusError(
+                "private-token", request=request, response=httpx2.Response(401, request=request),
             )
             raise ExceptionGroup("private-group", [error])
         if failure == "connect":
-            raise ExceptionGroup("private-group", [httpx.ConnectError("private-token")])
-        yield (None, None, None)
+            raise ExceptionGroup("private-group", [httpx2.ConnectError("private-token")])
+        yield (None, None)
         if failure == "model":
             raise ExceptionGroup("private-group", [BridgeError("model HTTP 400; request not retried")])
 

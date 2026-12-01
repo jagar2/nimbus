@@ -1,13 +1,28 @@
-"""Authenticated loopback transport. No operator actions are registered tools."""
+"""Authenticated loopback transport. No operator actions are registered tools.
+
+Built on the MCP Python SDK v2 (H-3, 2026-12-01): ``FastMCP`` is now
+``MCPServer``, and the HTTP transport settings (stateless, JSON replies, DNS
+rebinding protection) moved from the server's constructor to
+``streamable_http_app``; ``_StrictMCPServer`` keeps them on the server, so
+every app it builds is the loopback-only one. v2's silent changes are pinned
+by tests: the server's name and version are set (the version is empty unless
+given, and decision records name the coordinator), and every tool handler is
+``async`` and reaches the coordinator through ``asyncio.to_thread`` -- v2 runs
+a sync handler on a worker thread, where there is no running event loop.
+
+No tool takes the request ``Context``: through it a tool could elicit input
+from the model's client (v2's multi-round-trip flow), and approval must stay
+outside the model's tool surface. A test refuses any tool that asks for it.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
 import stat
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,10 +31,10 @@ import jsonschema
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ContentBlock, Tool
+from mcp.types import Tool
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, create_model
 
 from .control import AgentError, FrameParameters, ModelDeclaration, Principal, SimulatorCoordinator
@@ -147,53 +162,86 @@ class _Verifier:
         return None
 
 
-class _StrictFastMCP(FastMCP):
-    """FastMCP's generated outer argument models otherwise ignore extra keys."""
+@contextlib.contextmanager
+def _refusals():
+    """A coordinator refusal reaches the model with its code and reason.
+
+    v1 put any exception's text in the tool result; v2 reports only "Error
+    executing tool <name>" for anything but ``ToolError`` (H-3). The model
+    must still read *why* it was refused (forbidden, not_found,
+    instrument_limit ...), so an ``AgentError`` becomes a ``ToolError``.
+    Anything else stays a crash, its text withheld from the model.
+    """
+    try:
+        yield
+    except AgentError as exc:
+        raise ToolError(str(exc)) from None
+
+
+#: The server's name in the MCP handshake (v2 changed the default).
+SERVER_NAME = "Nimbus simulator"
+
+
+class _StrictMCPServer(MCPServer):
+    """Refuses extra keys (the generated outer argument models ignore them), and
+    builds only the loopback app it was configured for."""
+
+    def __init__(self, *args: Any, http: dict[str, Any], **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._http = dict(http)
+
+    def streamable_http_app(self, **overrides: Any):  # type: ignore[override]
+        if overrides:
+            raise TypeError("the Nimbus MCP app's transport settings are fixed at create_server")
+        return super().streamable_http_app(**self._http)
 
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
         for tool in tools:
-            tool.inputSchema["additionalProperties"] = False
+            tool.input_schema["additionalProperties"] = False
         return tools
 
-    async def call_tool(
-        self, name: str, arguments: dict[str, Any],
-    ) -> Sequence[ContentBlock] | dict[str, Any]:
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None):
         tools = {tool.name: tool for tool in await self.list_tools()}
         if name not in tools:
             raise ToolError("unknown_tool: tool is not exposed")
         try:
-            jsonschema.validate(arguments, tools[name].inputSchema)
+            jsonschema.validate(arguments, tools[name].input_schema)
         except jsonschema.ValidationError as exc:
             logger.warning("Rejected invalid arguments for tool %s", name)
             raise ToolError(f"invalid_parameters: {exc.message}") from exc
-        return await super().call_tool(name, arguments)
+        return await super().call_tool(name, arguments, context)
 
 
 def create_server(
     coordinator: SimulatorCoordinator,
     credentials: tuple[Credential, ...],
     *, port: int = 8765,
-) -> FastMCP:
+) -> MCPServer:
     if not credentials or len({c.name for c in credentials}) != len(credentials):
         raise ValueError("configure unique agent credentials")
     if len({c.token for c in credentials}) != len(credentials):
         raise ValueError("agent tokens must be unique")
     principals = {c.name: c.principal() for c in credentials}
     url = AnyHttpUrl(f"http://127.0.0.1:{port}/mcp")
-    server = _StrictFastMCP(
-        "Nimbus simulator",
+    from .. import __version__
+
+    server = _StrictMCPServer(
+        SERVER_NAME,
+        version=__version__,
         instructions=coordinator.instructions(),
-        host="127.0.0.1", port=port, stateless_http=True, json_response=True,
         token_verifier=_Verifier(credentials, str(url)),
         auth=AuthSettings(
             issuer_url=url, resource_server_url=url, required_scopes=["nimbus"],
             validate_token_resource=True,
         ),
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=[f"127.0.0.1:{port}"],
-            allowed_origins=[],
+        http=dict(
+            host="127.0.0.1", stateless_http=True, json_response=True,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=[f"127.0.0.1:{port}"],
+                allowed_origins=[],
+            ),
         ),
     )
 
@@ -206,33 +254,38 @@ def create_server(
     @server.tool()
     async def get_state() -> dict[str, object]:
         """Read fresh simulated state and remaining session scan-time limits."""
-        return await asyncio.to_thread(coordinator.get_state, principal())
+        with _refusals():
+            return await asyncio.to_thread(coordinator.get_state, principal())
 
     @server.tool()
     async def acquire_single_frame(parameters: FrameInput) -> dict[str, object]:
         """Request one synthetic frame; requires separate local operator approval."""
-        return await asyncio.to_thread(coordinator.request, principal(), parameters.parameters())
+        with _refusals():
+            return await asyncio.to_thread(coordinator.request, principal(), parameters.parameters())
 
     @server.tool()
     async def list_approved_workflows() -> list[dict[str, object]]:
         """List fixed simulator workflows and their physical-effect descriptions."""
-        return await asyncio.to_thread(coordinator.list_workflows, principal())
+        with _refusals():
+            return await asyncio.to_thread(coordinator.list_workflows, principal())
 
     @server.tool()
     async def describe_experiment(experiment: str = Field(max_length=64)) -> dict[str, object]:
         """Read one experiment's parameters, bounds, effects and instrument
         ceilings, or why it is withheld from agents."""
-        return await asyncio.to_thread(coordinator.describe_experiment, principal(), experiment)
+        with _refusals():
+            return await asyncio.to_thread(coordinator.describe_experiment, principal(), experiment)
 
     @server.tool()
     async def request_workflow(
         workflow: Literal["single_frame", "preview_pair"], parameters: FrameInput,
     ) -> dict[str, object]:
         """Request a fixed synthetic workflow; requires local operator approval."""
-        return await asyncio.to_thread(
-            coordinator.request, principal(), parameters.parameters(),
-            workflow=workflow, as_workflow=True,
-        )
+        with _refusals():
+            return await asyncio.to_thread(
+                coordinator.request, principal(), parameters.parameters(),
+                workflow=workflow, as_workflow=True,
+            )
 
     # One tool per registered experiment beyond the fixed frame workflows,
     # generated rather than written, so the tool and the validator cannot
@@ -246,12 +299,14 @@ def create_server(
     @server.tool()
     async def get_action_status(action_id: str) -> dict[str, object]:
         """Read only your own action status and the archive URIs of its runs."""
-        return await asyncio.to_thread(coordinator.get_action, principal(), action_id)
+        with _refusals():
+            return await asyncio.to_thread(coordinator.get_action, principal(), action_id)
 
     @server.tool()
     async def cancel_action(action_id: str) -> dict[str, object]:
         """Cancel only your own unstarted action; never interrupts a running scan."""
-        return await asyncio.to_thread(coordinator.cancel, principal(), action_id)
+        with _refusals():
+            return await asyncio.to_thread(coordinator.cancel, principal(), action_id)
 
     return server
 
@@ -262,10 +317,11 @@ def _experiment_tool(coordinator: SimulatorCoordinator, entry: Experiment, princ
     model = experiment_input(entry)
 
     async def tool(parameters) -> dict[str, object]:
-        return await asyncio.to_thread(
-            coordinator.request_experiment, principal(), entry.id,
-            parameters.model_dump(),
-        )
+        with _refusals():
+            return await asyncio.to_thread(
+                coordinator.request_experiment, principal(), entry.id,
+                parameters.model_dump(),
+            )
 
     tool.__name__ = entry.tool
     tool.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
