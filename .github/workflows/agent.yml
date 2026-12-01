@@ -1,0 +1,63 @@
+# The agent interface's CI lane (H-1 / H-3). No secrets, no network services,
+# no hardware: the MCP server runs against the simulator coordinator only.
+#
+# It installs every extra the agent suite uses and then refuses a skipped
+# test. The agent tests skip at *module* level when `mcp` is missing, so a
+# broken install would otherwise look green: the skip is the failure here.
+#
+# Kept as its own file so it merges beside ci.yml without touching it.
+
+name: agent
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e ".[dev,mcp,agent-app,nxem]"
+      - run: python -m pip list
+      - name: The MCP SDK is v2 and the agent modules import
+        run: |
+          python - <<'EOF'
+          from importlib.metadata import version
+          major = int(version("mcp").split(".")[0])
+          assert major == 2, f"mcp {version('mcp')}: the agent interface is built for v2"
+          import nimbus.agent.mcp, nimbus.agent_app.bridge  # noqa: F401
+          print("mcp", version("mcp"))
+          EOF
+      - name: Agent suite
+        run: python -m pytest -q -rfs tests/test_agent*.py --junitxml=agent-junit.xml
+      - name: No agent test may skip
+        if: always()
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse("agent-junit.xml").getroot()
+          skipped = [f"{case.get('classname')}::{case.get('name')}: "
+                     f"{case.find('skipped').get('message')}"
+                     for case in root.iter("testcase") if case.find("skipped") is not None]
+          ran = sum(1 for _ in root.iter("testcase"))
+          print(f"{ran} agent tests, {len(skipped)} skipped")
+          for line in skipped:
+              print("SKIPPED", line)
+          sys.exit(1 if skipped or ran == 0 else 0)
+          EOF
