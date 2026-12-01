@@ -2,3 +2,4 @@
 # test_wire_schema. Bump wire_version (minor: additive; major: incompatible), then
 # add the new line here.
 1.0 978f7531561bcf91
+1.1 fa82340ad8146039

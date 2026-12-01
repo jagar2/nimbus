@@ -16,15 +16,8 @@ HASHES = Path(__file__).with_name("wire_schema.sha256")
 #: Routes served but not yet described. Shrinks as phases describe them; a NEW
 #: route must be described or added here on purpose, never slip in unchecked.
 UNDESCRIBED = {
-    "jeol": {
-        "acquire_beam_image", "acquire_ed", "acquire_eds", "acquire_eds_map",
-        "acquire_haadf", "acquire_lock", "acquire_tem_image", "discover_camera_lengths",
-        "discover_currents", "discover_vacuum", "get_beam_camera_settings",
-        "get_instrument_state", "get_optics_state", "get_stage_pos", "lock_status",
-        "move_stage_delta", "park_beam", "release_lens_flc", "release_lock", "release_mdp",
-        "select_function_mode", "set_camera_length_index", "set_deflector",
-        "set_lens_flc", "start_live_scan", "stop_live_scan",
-    },
+    # Every JEOL route described as of wire 1.1 (H-4 phase 2, 2026-12-01).
+    "jeol": set(),
     "tfs": {
         "BeamShift", "HAADF", "HAADF_beampos", "RotationCenter", "acquire_haadf_live_scan",
         "acquire_lock", "blank_beam", "change_defocus", "eds_map", "get_beam_blank",
@@ -187,7 +180,47 @@ def test_warn_mode_reports_and_carries_on():
 
 
 def test_an_undescribed_route_is_not_checked():
-    WireContract(_current(), vendor="jeol").check_reply("get_optics_state", object())
+    WireContract(_current(), vendor="tfs").check_reply("BeamShift", object())
+
+
+def test_a_route_described_for_one_vendor_is_not_checked_for_the_other():
+    WireContract(_current(), vendor="tfs").check_reply("get_optics_state", object())
+
+
+@pytest.mark.parametrize("route, reply", [
+    ("get_stage_pos", [1.0, 2.0, 3.0, 0.5, None]),
+    ("move_stage_delta", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("acquire_haadf", [np.zeros((4, 4)), 1e-9]),
+    ("acquire_eds", [np.zeros(2048), 10.0, -100.0, np.zeros((8, 8)), 1e-9, "completed"]),
+    ("acquire_eds_map", [np.zeros((2, 2, 8)), 10.0, -100.0, None, None, "completed",
+                         [0, 0, 2, 2]]),
+    ("acquire_eds_map", [np.zeros((2, 2, 8)), 10.0, -100.0, None, None, "stopped"]),
+    ("set_deflector", {"name": "CLA1", "before": [1, 2], "after": [3, 4]}),
+    ("set_camera_length_index", {"index": 3, "requested_index": 3, "value": 120.0,
+                                 "unit": "mm", "settle_s": 0.0}),
+    ("select_function_mode", {"imaging_mode": "TEM", "index": 4, "name": "DIFF",
+                              "requested": "DIFF", "requested_index": 4, "previous": {},
+                              "changed": True, "settle_s": 0.5}),
+    ("park_beam", {"row": 10, "col": 12, "survey_shape": [64, 64],
+                   "reentered_through_scan": False, "position_only": True}),
+    ("discover_vacuum", {"findings": [], "matched_on": ["vac"]}),
+    ("lock_status", {"holder": None, "info": {}, "seconds_remaining": 0.0,
+                     "previous_holder": None, "ttl_s": 600.0}),
+])
+def test_the_server_reply_shapes_fit_phase_2(route, reply):
+    """Shapes taken from the server's own return statements (wire 1.1)."""
+    validate(load_schema()["routes"][route]["reply"], reply, f"{route} reply")
+
+
+@pytest.mark.parametrize("route, reply, match", [
+    ("get_stage_pos", [1.0, 2.0, 3.0], "expected 5 items"),
+    ("acquire_eds", [np.zeros((2, 2)), 10.0, 0.0, None, None, "completed"], "1-D array"),
+    ("set_deflector", {"name": "CLA1", "after": [3.5, 4]}, r"after\[0\]: expected integer"),
+    ("select_function_mode", {"name": "DIFF", "requested": "DIFF"}, "missing required field 'changed'"),
+])
+def test_phase_2_catches_a_wrong_reply(route, reply, match):
+    with pytest.raises(WireError, match=match):
+        validate(load_schema()["routes"][route]["reply"], reply, f"{route} reply")
 
 
 # --- real shapes ---------------------------------------------------------------------------------
