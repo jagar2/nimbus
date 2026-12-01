@@ -7,7 +7,7 @@ name = "nimbus"
 version = "2.2.0"
 description = "Multi-modal acquisition and analysis for TFS and JEOL electron microscopes."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "Tara Mishra", email = "t.mishra@fkf.mpg.de" }]
 keywords = ["electron-microscopy", "stem", "nexus", "nxem", "fair-data", "eds"]

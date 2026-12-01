@@ -75,7 +75,7 @@ approval and real hardware support are deliberately deferred.
 
 ```bash
 conda activate nimbus
-pip install -e ".[dev,mcp]"
+pip install -e ".[dev,mcp]"     # the MCP Python SDK v2 (mcp>=2.3,<3), Python >= 3.11
 ```
 
 Create a private credentials file **outside the repository**. Each agent gets
@@ -298,11 +298,24 @@ proof of workflow completion. Synthetic arrays are not archived as NXem.
 ## Verification and next boundary
 
 ```bash
-python -m pytest -q tests/test_agent_control.py tests/test_agent_mcp.py \
-    tests/test_agent_cli.py tests/test_cli.py
+pip install -e ".[dev,mcp,agent-app,nxem]"
+python -m pytest -q tests/test_agent*.py
 ```
 
 Core tests need no MCP SDK; transport tests skip without the optional extra.
+**CI does not allow that skip:** `.github/workflows/agent.yml` installs every
+extra the agent tests use, checks the SDK is v2, runs the agent suite on
+Python 3.14 and fails if any agent test is skipped, so a broken install cannot
+pass as green.
+
+**Built on the MCP Python SDK v2** (2026-12-01). Its silent changes are pinned
+by `tests/test_agent_mcp_v2.py`: the handshake names the server and its
+version; every tool is `async` (v2 runs a sync handler on a worker thread);
+**no tool takes the request `Context`**, so a tool cannot elicit input from
+the model's client and approval stays outside the model's tool surface; a
+coordinator refusal reaches the model with its code (`forbidden`,
+`not_found`, `instrument_limit`) because v2 hides the text of any other
+exception; and the loopback transport settings cannot be overridden.
 The CLI integration test starts a temporary loopback service, verifies it is
 responsive, initializes a real MCP client, confirms an action through a local
 terminal and stops the service.

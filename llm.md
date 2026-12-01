@@ -7,7 +7,8 @@ docstrings in the code carry the detail and the measurements behind each
 choice.
 
 `nimbus` = **N**ext-gen **I**nfrastructure for **M**icroscopy and **B**uilt-in
-**U**nified **S**olutions for **A**nalysis. Python ≥ 3.10.
+**U**nified **S**olutions for **A**nalysis. Python ≥ 3.11 (zarr 3, and the
+MCP SDK v2's `mcp-types`, require it).
 
 ---
 
@@ -79,6 +80,8 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
+| `agent/` | **Simulator-only** agent interface: an MCP server (`mcp.py`, MCP Python SDK v2, `mcp>=2.3,<3`) in front of a coordinator (`control.py`) that validates every request against the experiment registry (`registry.py`), needs a local operator's approval to act, and writes into each archive a decision record of why it exists (`decision.py`). No operator action is a tool. See `agent/README.md` |
+| `agent_app/` | The replaceable model application: connects a local or hosted model to that MCP server (`bridge.py`), read-only unless explicitly allowed. See `agent_app/README.md` |
 | `processing/` | Image analysis used to *decide where to point the beam* — particle finding, tilt stacks. Never used to acquire |
 
 ---
@@ -284,7 +287,8 @@ module in `tools/` imported lazily.
 `acquire`, `check-archive`, `check-catalog`, `check-link`, `stage-server`,
 `login`, `logout`, `preview`, `deposit`, `package`, `materials`,
 `camera-lengths`, `ed-calibration`, `import-capture`, `verify-targeting`,
-`probe-currents`, `companion`.
+`probe-currents`, `companion`, `agent-simulator` (the agent interface's MCP
+server), `agent-chat` (the model application).
 
 **The command line is not the main interface and should not become one.** A
 tilt series with drift correction, or a particle loop that finds targets and

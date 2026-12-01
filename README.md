@@ -84,7 +84,7 @@ table at runtime, so even a new subcommand needs no reinstall.
 
 ## Agent interface: simulator milestone
 
-An optional, **simulator-only** MCP server lets multiple agents share one
+An optional, **simulator-only** MCP server (MCP Python SDK v2) lets multiple agents share one
 coordinator and one mock microscope. It cannot connect to real hardware.
 See [the agent interface guide](src/nimbus/agent/README.md) for installation,
 credentials, operator approval and the limits of this milestone.
