@@ -442,3 +442,30 @@ def test_the_cli_names_the_package_it_builds_from(tmp_path, monkeypatch, capsys)
     assert "refused:" in capsys.readouterr().out
     assert main(["--dest", str(tmp_path), "--allow-no-revision"]) == 0
     assert "at revision NONE" in capsys.readouterr().out
+
+
+# --- legacy microscope PCs (2026-12-01) ---------------------------------------------------
+
+
+@pytest.mark.parametrize("vendor", ["jeol", "tfs"])
+def test_every_staged_file_parses_as_python_3_8(tmp_path, vendor):
+    """Windows 7 runs no Python past 3.8, and the Themis PC is 3.8.9.
+
+    The grammar only, as far as CPython's ``feature_version`` checks it:
+    ``match``, ``except*``, ``type X = ...`` and the like fail here in a
+    second, on every run, instead of on a microscope PC. It does not catch
+    everything (parenthesised context managers pass, checked 2026-12-01). The
+    CI ``server-bundle`` job runs both bundles under a real 3.8 for the rest:
+    that syntax, a newer stdlib call, ``list[int]`` evaluated at runtime.
+    """
+    import ast
+
+    stage(tmp_path, vendor=vendor)
+    files = sorted((tmp_path / "nimbus" / "server").rglob("*.py"))
+    assert files
+    for path in files:
+        source = path.read_text(encoding="utf-8")
+        try:
+            ast.parse(source, filename=str(path), feature_version=(3, 8))
+        except SyntaxError as exc:
+            pytest.fail(f"{path.name} is not Python 3.8: line {exc.lineno}: {exc.msg}")

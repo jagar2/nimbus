@@ -109,6 +109,13 @@ jobs:
           - vendor: jeol
             python: "3.12"
             pins: numpy pyzmq
+          # A legacy JEOL PC: Windows 7 runs no Python past 3.8 (2026-12-01).
+          # The JEOL bundle had only ever been run under 3.12, so a 3.9-only
+          # construct could have reached the server unnoticed. Same pins as
+          # the Themis, the oldest stack nimbus supports anywhere.
+          - vendor: jeol
+            python: "3.8"
+            pins: numpy==1.24.4 pyzmq==22.0.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # Stage with a current Python and nimbus installed, as the control PC does.
