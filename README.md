@@ -42,8 +42,9 @@ the whole package:
 |---|---|
 | Deployed at | three institutions, four instruments, two manufacturers, one codebase |
 | Vendor interfaces | PyJEM + FEMTUS (JEOL), AutoScript and COM/TIA (Thermo Fisher) |
-| Hardware-validated | HAADF, point EDS, EDS mapping, selected-area diffraction, and an unattended particle loop |
-| Built, not yet run on a microscope | JEOL nanobeam (quasi-parallel STEM) alignment, and point-by-point 4D-STEM capture — tested end to end on a simulated column |
+| Hardware-validated | HAADF, point EDS, EDS mapping, selected-area diffraction, an unattended particle loop, and 4D-STEM on the JEOL MDP lookup table (F200, from 2026-11-20) |
+| Run on a microscope, under supervision | the guided JEOL nanobeam session (`nimbus nbd-session`); the alignment itself has so far been done by hand |
+| Built, not yet run on a microscope | the camera-judged nanobeam alignment steps, the watchdog's server-side stop, and the client–server wire-schema checks — tested on a simulated column |
 | Archives | validated against the reference NeXus validator |
 
 Two of the three deployments run with no electronic lab notebook at all, and
@@ -103,8 +104,11 @@ python -m nimbus.servers.jeol.server --model f200 --port 7002 --ed-camera TVCAM_
 python -m nimbus.servers.tfs.themis_server --port 7001
 ```
 
-The server imports nothing from the package beyond one module, so it runs on
-the constrained Python that ships with a microscope PC. If the declared model
+The server is a staged copy of a few files with no install, so it runs on the
+constrained Python that ships with a microscope PC — back to Python 3.8, the
+last that Windows 7 runs, which CI checks. The JEOL server also answers a
+watchdog on its own thread, on the next port up (`--watch-port`; `0` turns it
+off). If the declared model
 and the probed gun disagree it refuses to start, naming both — a mislabelled
 session would otherwise write subtly wrong metadata into every archive.
 
@@ -119,6 +123,12 @@ whether the server is the same build as this client — so a failure names one
 thing rather than "connection refused". A server staged from older code is
 reported with both revisions; the client also refuses, before sending, any
 instruction the server does not handle. Re-stage with `nimbus stage-server`.
+
+Both halves also share a versioned **wire schema** (`servers/wire_schema.json`):
+the JEOL client checks every request it sends and every reply it gets against
+it, and names the field when they disagree. Run the first session after a
+re-stage with `NIMBUS_WIRE_CHECK=warn`, which reports a mismatch instead of
+stopping on it.
 
 ### 3. Say who is at the microscope
 
@@ -206,18 +216,46 @@ result = align_and_scan(
     m, ask=input,
     camera=CameraObserver(m),          # or None: the operator judges by eye
     scan=dict(sample_id="fkf-au-20261111-01", scan_shape=(32, 32), step_m=5e-9,
-              ed_exposure=0.05, survey_dwell=3e-6, ed_binning=2, drift_every=128),
+              ed_exposure=0.05, survey_dwell=3e-6, ed_binning=2),
 )
+# On JEOL the scan is the MDP lookup-table route, which has no drift
+# correction yet: it refuses drift_every rather than ignoring it.
 ```
 
 The scan checks the full datacube size before taking its second pattern,
-stops (keeping what it has) if a pattern saturates the camera, re-surveys for
-drift, and can be resumed with `resume_from=<store>`. It moves the HAADF itself
-— in for each survey, out for the patterns, back where it was at the end —
-because the camera cannot see past it. Every alignment decision
-is written beside the archive as `alignment_decisions.jsonl`. **None of this
-has run on a microscope yet; read `SAFETY.md` first** — the optics setters and
-step caps are listed there.
+stops (keeping what it has) if a pattern saturates the camera, and can be
+resumed with `resume_from=<store>`. It moves the HAADF itself — in for the
+survey, out for the patterns, back where it was at the end — because the
+camera cannot see past it. Every alignment decision is written beside the
+archive as `alignment_decisions.jsonl`. **Read `SAFETY.md` first** — the
+optics setters and step caps are listed there.
+
+On the F200 the beam is placed by the MDP lookup table, held through each
+exposure, and the scan also runs on its own:
+
+```bash
+nimbus lut-4dstem --sample-id fkf-au-20261120-01 --scan-shape 10x10 \
+    --step-m 10e-9 --exposure 0.0172
+nimbus check-points <run directory>     # the stalled or stale points, against their neighbours
+```
+
+Before any pattern, a ladder of survey points is probed and fitted against the
+survey (offset- and gain-free), and the scan refuses if the beam does not land
+where the survey says. Ctrl-C stops after the pattern in hand and keeps the
+data.
+
+### Long runs: the watchdog
+
+```bash
+nimbus watchdog                 # the archive disk and run progress, every 10 s
+nimbus watchdog --server        # + the JEOL server's own watch port
+```
+
+A separate process that watches and takes only declared actions: a full or
+read-only archive disk writes a stop request, and every long experiment ends
+at its next step, marked incomplete with the reason archived. A run that fails
+blanks the beam, and a server that stops answering times out
+(`NIMBUS_REPLY_TIMEOUT_S`) instead of hanging the client.
 
 ### 5. Check it before relying on it
 
