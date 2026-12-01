@@ -33,6 +33,7 @@ import sys
 import zmq
 
 from ..lutscan import point_lut
+from ..watch import ALLOWED_WHILE_STOPPED, ServerWatch, start_watch_thread
 from ..runlock import RunLock, dispatch_routes, server_build
 
 
@@ -607,6 +608,7 @@ class JEOLControl:
         deadline = time.time() + timeout_s
         axes = ("x", "y", "z", "tilt-x", "tilt-y")
         while time.time() < deadline:
+            self._watch_check()
             status = list(self._stage.GetStatus())
             limited = [axes[i] for i, s in enumerate(status[:5]) if int(s) == 2]
             if limited:
@@ -1119,7 +1121,32 @@ class JEOLControl:
         useful answer than "absent", and it is exactly the distinction that
         made ``set_imaging_area`` look like a hang.
         """
-        objects = {
+        objects = self._tem3_objects()
+        findings = self._open_extra(objects, "Camera3")
+        findings += self._sweep_getters(objects, self._CURRENT_WORDS)
+        print("[INFO] discover_currents: %d candidate(s)" % len(findings))
+        return {"findings": findings, "matched_on": list(self._CURRENT_WORDS)}
+
+    #: What a vacuum or valve reading might be called (2026-12-01, the
+    #: watchdog). Matched against names that exist, never used to build a call.
+    _VACUUM_WORDS = ("vac", "valve", "pressure", "gauge", "pump", "penning")
+
+    def discover_vacuum(self):
+        """Which vacuum / valve readings this PyJEM exposes: the same read-only sweep.
+
+        For the watchdog (H-5): ``VACUUM3`` is read-only on JEOL but its getters
+        have never been listed here. Once one is confirmed on the column it is
+        declared at start-up with ``--watch-read VACUUM3.<Name>`` and sampled
+        between requests.
+        """
+        objects = self._tem3_objects()
+        findings = self._open_extra(objects, "VACUUM3")
+        findings += self._sweep_getters(objects, self._VACUUM_WORDS)
+        print("[INFO] discover_vacuum: %d candidate(s)" % len(findings))
+        return {"findings": findings, "matched_on": list(self._VACUUM_WORDS)}
+
+    def _tem3_objects(self):
+        return {
             "Stage3": self._stage,
             "EOS3": self._eos,
             "Lens3": self._lens,
@@ -1129,30 +1156,46 @@ class JEOLControl:
             "Detector3": self._det3,
             "Def3": self._def3,
         }
-        # Camera3 holds GetCurrentDensity ("converted value to film plane",
-        # pA/cm2, PyJEM docs) -- missed until 2026-11-30 because the sweep
-        # never looked here. Opened only for this sweep, so a Camera3 that
-        # will not open costs the finding, not the server's start.
-        findings = []
-        camera3 = getattr(self, "_camera3", None)
-        if camera3 is None:
-            try:
-                camera3 = self._camera3 = self._tem3.Camera3()
-            except Exception as exc:
-                findings.append({"owner": "Camera3", "name": "(object)", "value": None,
-                                 "error": "could not open Camera3: %s: %s"
-                                          % (type(exc).__name__, exc)})
-        if camera3 is not None:
-            objects["Camera3"] = camera3
 
+    def _open_extra(self, objects, name):
+        """Open TEM3.<name> on demand into ``objects``; a refusal is a finding.
+
+        Camera3 holds GetCurrentDensity ("converted value to film plane",
+        pA/cm2, PyJEM docs) -- missed until 2026-11-30 because the sweep never
+        looked there. Opened only when asked, so an object that will not open
+        costs the finding, not the server's start.
+        """
+        attr = "_extra_" + name.lower()
+        obj = getattr(self, attr, None)
+        if obj is None and name == "Camera3":
+            obj = getattr(self, "_camera3", None)
+        if obj is None:
+            try:
+                obj = getattr(self._tem3, name)()
+                setattr(self, attr, obj)
+            except Exception as exc:
+                return [{"owner": name, "name": "(object)", "value": None,
+                         "error": "could not open %s: %s: %s"
+                                  % (name, type(exc).__name__, exc)}]
+        objects[name] = obj
+        return []
+
+    @staticmethod
+    def _sweep_getters(objects, words):
+        """Call every zero-argument ``Get*`` whose name contains one of ``words``.
+
+        **Discovery, not invention**: ``dir()`` on the live objects, never a
+        name written down on a guess. Only ``Get*`` is called, so nothing named
+        ``Set`` is ever reached. A method that raises is recorded, not dropped.
+        """
+        findings = []
         for owner, obj in objects.items():
             for name in sorted(dir(obj)):
                 if not name.startswith("Get"):
                     continue
                 lowered = name.lower()
-                if not any(word in lowered for word in self._CURRENT_WORDS):
+                if not any(word in lowered for word in words):
                     continue
-
                 entry = {"owner": owner, "name": name, "value": None, "error": None}
                 try:
                     method = getattr(obj, name)
@@ -1164,16 +1207,68 @@ class JEOLControl:
                     # Almost certainly needs arguments. Recorded rather than
                     # guessed at: calling it with invented arguments is how a
                     # read-only sweep stops being read-only.
-                    entry["error"] = "needs arguments? %s: %s" % (
-                        type(exc).__name__,
-                        exc,
-                    )
+                    entry["error"] = "needs arguments? %s: %s" % (type(exc).__name__, exc)
                 except Exception as exc:
                     entry["error"] = "%s: %s" % (type(exc).__name__, exc)
                 findings.append(entry)
+        return findings
 
-        print("[INFO] discover_currents: %d candidate(s)" % len(findings))
-        return {"findings": findings, "matched_on": list(self._CURRENT_WORDS)}
+    # --- the watchdog's server half (H-5, 2026-12-01) -----------------------
+
+    def _watch_stop_reason(self):
+        watch = getattr(self, "_watch", None)
+        return None if watch is None else watch.stop_reason()
+
+    def _watch_check(self):
+        """Between PyJEM calls in a long wait: raise when the watchdog said stop."""
+        watch = getattr(self, "_watch", None)
+        if watch is not None:
+            watch.check()
+
+    def watch_sample(self):
+        """Read-only readings for the watch thread, taken on THIS (the COM) thread.
+
+        The stage status and the blanker, which nimbus already reads, plus each
+        ``Object.Method`` declared with ``--watch-read`` (a vacuum or valve
+        getter confirmed by ``discover_vacuum``). A reading that fails is
+        recorded as its error. Never writes anything.
+        """
+        sample = {}
+        try:
+            sample["stage_status"] = [int(v) for v in list(self._stage.GetStatus())[:5]]
+        except Exception as exc:
+            sample["stage_status"] = "error: %s: %s" % (type(exc).__name__, exc)
+        try:
+            sample["beam_blanked"] = self._coerce_bool(self._def3.GetBeamBlank())
+        except Exception as exc:
+            sample["beam_blanked"] = "error: %s: %s" % (type(exc).__name__, exc)
+        for spec in getattr(self, "_watch_reads", ()) or ():
+            owner, _, name = spec.partition(".")
+            try:
+                if not name.startswith("Get"):
+                    raise ValueError("only Get* readers may be declared")
+                objects = self._tem3_objects()
+                if owner not in objects:
+                    failed = self._open_extra(objects, owner)
+                    if failed:
+                        raise RuntimeError(failed[0]["error"])
+                sample[spec] = repr(getattr(objects[owner], name)())
+            except Exception as exc:
+                sample[spec] = "error: %s: %s" % (type(exc).__name__, exc)
+        return sample
+
+    def watch_safe_state(self, reason):
+        """The declared action on a watchdog stop: end the MDP hold, blank the beam."""
+        try:
+            self.mdp_hold_end(reason="watchdog stop: %s" % (reason,))
+        except Exception as exc:
+            print("[ERROR] watchdog stop: ending the MDP hold failed: %s" % (exc,))
+        try:
+            self.set_beam_blanked(True)
+            print("[WARN] watchdog stop: beam blanked (%s)" % (reason,))
+        except Exception as exc:
+            print("[ERROR] watchdog stop: could not blank the beam: %s: %s -- blank it "
+                  "at the console" % (type(exc).__name__, exc))
 
     def set_beam_blanked(self, blanked):
         """Blank or unblank, and report the state afterwards.
@@ -4499,6 +4594,11 @@ class JEOLControl:
             min_credible_s = 0.6 * float(sweeps)
 
         while time.monotonic() - started_at < hard_limit:
+            if self._watch_stop_reason():
+                # Leave by the same door as the hard limit: the acquisition
+                # is stopped below and what it collected is kept.
+                print("[WARN] EDS: %s" % (self._watch_stop_reason(),))
+                break
             status = (femtus.acquisition.get_status() or {}).get("Status", {})
             last = status or last
 
@@ -5326,6 +5426,7 @@ _READ_ONLY = frozenset(
         "get_optics_state",
         "get_beam_camera_settings",
         "discover_currents",
+        "discover_vacuum",
         "lock_status",
     }
 )
@@ -5368,6 +5469,8 @@ def _dispatch(microscope, msg, lock=None):
         return {"reply_message": "ok", "reply_data": microscope.identify()}
     elif instruction == "discover_currents":
         return {"reply_message": "ok", "reply_data": microscope.discover_currents()}
+    elif instruction == "discover_vacuum":
+        return {"reply_message": "ok", "reply_data": microscope.discover_vacuum()}
     elif instruction == "acquire_eds_map":
         data = microscope.acquire_eds_map(
             msg["scan_shape"],
@@ -5581,8 +5684,67 @@ def _dispatch(microscope, msg, lock=None):
         }
 
 
+#: Seconds between the read-only samples the watch port reports, taken on the
+#: main thread when it is idle.
+WATCH_SAMPLE_S = 5.0
+
+
+def serve_one(microscope, message, lock, watch=None):
+    """Dispatch one request, under the watchdog's stop when one is in force.
+
+    A stop (from the watch port) is acted on once -- MDP hold ended, beam
+    blanked -- and then every instruction that is not a read, the lock, the
+    hold's release or the blanker is refused, naming the stop, until the
+    watchdog's ``clear_stop``. Reads stay open so the state can be inspected.
+    """
+    instruction = message.get("type") if isinstance(message, dict) else None
+    if watch is not None:
+        reason = watch.stop_reason()
+        if reason is not None:
+            if watch.take_action():
+                microscope.watch_safe_state(reason)
+            if instruction not in _READ_ONLY and instruction not in ALLOWED_WHILE_STOPPED:
+                return {"reply_message": "error: WatchdogStop: %r refused: stopped by the "
+                                         "%s. Clear it with `nimbus watchdog --clear-server-"
+                                         "stop` once the instrument is safe." % (instruction,
+                                                                                reason),
+                        "reply_data": None}
+        watch.begin(instruction, message.get("client_id"))
+    try:
+        return _dispatch(microscope, message, lock)
+    except Exception as exc:
+        return {
+            "reply_message": "error: %s: %s" % (type(exc).__name__, exc),
+            "reply_data": None,
+        }
+    finally:
+        if watch is not None:
+            watch.end()
+
+
+def idle_tick(microscope, watch, last_sample):
+    """Between requests, on the main thread: the lease, the stop, the sample."""
+    import time as _time
+
+    microscope.expire_mdp_hold()
+    if watch is None:
+        return last_sample
+    reason = watch.stop_reason()
+    if reason is not None and watch.take_action():
+        microscope.watch_safe_state(reason)
+    now = _time.monotonic()
+    if now - last_sample >= WATCH_SAMPLE_S:
+        try:
+            watch.record_sample(microscope.watch_sample())
+        except Exception as exc:
+            watch.record_sample({"error": "%s: %s" % (type(exc).__name__, exc)})
+        return now
+    return last_sample
+
+
 def main(model, port=7002, offline=False, bind="*", ed_camera=None,
-         beam_camera=None, beam_camera_package="detector"):
+         beam_camera=None, beam_camera_package="detector", watch_port=None,
+         watch_reads=()):
     """Serve one instrument.
 
     ``bind`` is the interface to listen on. It defaults to ``*`` (every
@@ -5635,6 +5797,23 @@ def main(model, port=7002, offline=False, bind="*", ed_camera=None,
             sys.exit(1)
         raise
 
+    # The watchdog's port (H-5, 2026-12-01): a second thread in this process
+    # that answers status and takes a stop flag; it never calls PyJEM.
+    watch = None
+    if watch_port != 0:
+        watch = ServerWatch(build=server_build())
+        microscope._watch = watch
+        microscope._watch_reads = tuple(watch_reads or ())
+        watch_address = "tcp://%s:%d" % (bind, watch_port or port + 1)
+        try:
+            start_watch_thread(ctx, watch_address, watch)
+            print("[INFO] watchdog port at %s (status / stop; never touches PyJEM)"
+                  % (watch_address,))
+        except zmq.ZMQError as exc:
+            print("[WARN] watchdog port %s not opened (%s); serving without it"
+                  % (watch_address, exc))
+            watch = microscope._watch = None
+
     print("[INFO] JEOL server online at %s" % (address,))
     print("[INFO] declared model: %s%s" % (model, " (offline)" if offline else ""))
     print("[INFO] reported gun type: %r" % (info.get("gun_type"),))
@@ -5651,21 +5830,17 @@ def main(model, port=7002, offline=False, bind="*", ed_camera=None,
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
+    last_sample = float("-inf")
     while True:
         # Poll rather than block, so a held MDP whose client vanished is
         # released within a second of its lease expiring -- on this thread,
-        # between requests, never concurrently with a PyJEM call.
+        # between requests, never concurrently with a PyJEM call. The same
+        # tick acts on a watchdog stop and takes the watch port's sample.
         if not socket.poll(1000):
-            microscope.expire_mdp_hold()
+            last_sample = idle_tick(microscope, watch, last_sample)
             continue
         message = pickle.loads(socket.recv())
-        try:
-            reply = _dispatch(microscope, message, lock)
-        except Exception as exc:
-            reply = {
-                "reply_message": "error: %s: %s" % (type(exc).__name__, exc),
-                "reply_data": None,
-            }
+        reply = serve_one(microscope, message, lock, watch)
         # Protocol 4 is the newest every supported Python can read; PyJEM
         # documents 3.5-3.12, and an unpinned default would emit protocol 5
         # from a modern client that an older server cannot load.
@@ -5681,6 +5856,18 @@ if __name__ == "__main__":
         help="which instrument this server is attached to",
     )
     parser.add_argument("--port", type=int, default=7002, help="ZMQ REP port")
+    parser.add_argument(
+        "--watch-port", type=int, default=None,
+        help="the watchdog's status/stop port (default: --port + 1; 0 turns it off)",
+    )
+    parser.add_argument(
+        "--watch-read", action="append", default=[],
+        help=(
+            "a read-only getter to sample for the watchdog, as Object.GetName "
+            "(e.g. a VACUUM3 reading confirmed with `nimbus probe-currents "
+            "--vacuum`). Repeatable. Only Get* names are accepted."
+        ),
+    )
     parser.add_argument(
         "--bind",
         default="*",
@@ -5737,4 +5924,6 @@ if __name__ == "__main__":
         ed_camera=args.ed_camera,
         beam_camera=args.beam_camera,
         beam_camera_package=args.beam_camera_package,
+        watch_port=args.watch_port,
+        watch_reads=args.watch_read,
     )

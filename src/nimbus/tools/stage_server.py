@@ -106,7 +106,9 @@ VENDORS = {
         key="jeol",
         # lutscan carries beam positions for the MDP lookup-table scan. JEOL
         # only: the TFS server has no MDP and never imports it.
-        files=("servers/lutscan.py", "servers/jeol/__init__.py",
+        # watch is the watchdog's status/stop port (2026-12-01), on its own
+        # thread; vendor-neutral, so the TFS server can take it up later.
+        files=("servers/lutscan.py", "servers/watch.py", "servers/jeol/__init__.py",
                "servers/jeol/server.py"),
         module="nimbus.servers.jeol.server",
         launcher="start-jeol-server.cmd",

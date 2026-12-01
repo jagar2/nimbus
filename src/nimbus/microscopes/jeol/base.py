@@ -512,6 +512,14 @@ class JEOLMicroscopeBase:
         """
         return self._call("discover_currents") or {}
 
+    def discover_vacuum(self) -> dict[str, Any]:
+        """Which vacuum / valve readings PyJEM exposes (``VACUUM3``, ``GUN3``, ...).
+
+        For the watchdog (2026-12-01): a getter confirmed here is declared on
+        the server with ``--watch-read Object.GetName`` and sampled from then on.
+        """
+        return self._call("discover_vacuum") or {}
+
     #: Seconds the client waits for any reply before raising
     #: ``ServerReplyTimeout``; ``NIMBUS_REPLY_TIMEOUT_S`` overrides it, 0 = no
     #: bound. Ten minutes: far past the slowest single call seen on the F200

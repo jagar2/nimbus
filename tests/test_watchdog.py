@@ -145,3 +145,76 @@ def test_without_a_data_root_only_ctrl_c_stops(root):
     from nimbus.tools.lut_4dstem import OperatorStop
 
     assert OperatorStop(say=lambda s: None, watch_root=root)() is False
+
+
+# --- the server half (2026-12-01) ---------------------------------------------------------
+
+
+class _Ask:
+    """Stands in for the watch port: canned status replies, records what was sent."""
+
+    def __init__(self, statuses):
+        self.statuses = list(statuses)
+        self.sent = []
+
+    def __call__(self, host, port, message):
+        self.sent.append(message)
+        if message["type"] == "status":
+            status = self.statuses.pop(0) if self.statuses else None
+            return None if status is None else {"reply_message": "ok", "reply_data": status}
+        return {"reply_message": "ok", "reply_data": {}}
+
+
+def _status(busy=None, busy_s=None, stage=(0, 0, 0, 0, 0), **sample):
+    return {"alive": True, "busy": busy, "busy_s": busy_s,
+            "sample": {"stage_status": list(stage), **sample}}
+
+
+def test_a_server_that_does_not_answer_is_an_alert_not_a_stop(tmp_path):
+    (alert,) = wd.check_server(None, where="scope:7003")
+    assert alert.action == "alert" and "no answer" in alert.message
+
+
+def test_a_call_running_too_long_gets_one_server_stop(tmp_path):
+    ask = _Ask([_status("acquire_eds_map", 40 * 60)] * 3)
+    dog = wd.Watchdog(tmp_path, min_free_gb=0, server=("scope", 7003), ask=ask,
+                      say=lambda s: None)
+    dog.poll()
+    dog.poll()
+    stops = [m for m in ask.sent if m["type"] == "stop"]
+    assert len(stops) == 1 and "acquire_eds_map" in stops[0]["reason"]
+
+
+def test_a_busy_server_within_the_limit_is_fine(tmp_path):
+    assert wd.check_server(_status("acquire_ed_at", 30.0)) == []
+
+
+def test_a_stage_on_its_limiter_is_reported():
+    (alert,) = wd.check_server(_status(stage=(0, 0, 2, 0, 0)))
+    assert alert.check == "stage" and "limiter" in alert.message
+
+
+def test_server_readings_are_logged_when_they_change(tmp_path):
+    ask = _Ask([_status(vac="1e-5"), _status(vac="1e-5"), _status(vac="3e-4")])
+    dog = wd.Watchdog(tmp_path, min_free_gb=0, server=("scope", 7003), ask=ask,
+                      say=lambda s: None)
+    for _ in range(3):
+        dog.poll()
+    events = [json.loads(line) for line in
+              (wd.control_dir(tmp_path) / "watchdog_events.jsonl").read_text().splitlines()]
+    samples = [e["sample"]["vac"] for e in events if e["event"] == "server_sample"]
+    assert samples == ["1e-5", "3e-4"]
+
+
+def test_the_operator_can_stop_and_clear_the_server_by_hand(monkeypatch, capsys):
+    sent = []
+
+    def fake(host, port, message, timeout_s=wd.SERVER_REPLY_S):
+        sent.append((host, port, message))
+        return {"reply_message": "ok", "reply_data": {"ok": True}}
+
+    monkeypatch.setattr(wd, "watch_request", fake)
+    assert wd.main(["--server", "scope", "--stop-server", "vacuum alarm"]) == 0
+    assert wd.main(["--server", "scope", "--clear-server-stop"]) == 0
+    assert [m["type"] for _, _, m in sent] == ["stop", "clear_stop"]
+    assert sent[0][:2] == ("scope", 7003) and sent[0][2]["by"] == "operator"

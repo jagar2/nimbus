@@ -23,10 +23,21 @@ path that never queues behind a move: no socket, no server, no COM.
 
 Every event is appended to ``<data root>/.nimbus/watchdog_events.jsonl``.
 
-**Not yet, because each needs the server** (a thread beside the single-threaded
-REP loop, which must not touch PyJEM): vacuum and gun / beam-valve state, a
-heartbeat that tells "busy" from "dead", stage motion, and a stop that
-preempts a running call. Designed in automation-brief H-5 item 1.
+**The server half (2026-12-01)**, with ``--server``: the JEOL server answers
+on a second port (``servers/watch.py``, a thread that never calls PyJEM), so
+"busy" and "dead" can be told apart. Each poll asks it for its status:
+
+- no answer within ``SERVER_REPLY_S``: the server process is gone or wedged.
+  Alert (nothing on that side can act);
+- one instruction running longer than ``--max-call-min``: a **server stop**.
+  The server ends the MDP hold, blanks the beam, leaves its EDS / stage waits
+  at the next check, and refuses exposing instructions until
+  ``--clear-server-stop``;
+- a stage axis on its hardware limiter (``GetStatus`` 2): alert;
+- every other sampled reading (blanker, and vacuum / valve getters declared
+  on the server with ``--watch-read``) is logged when it changes. No vacuum
+  thresholds are applied: none is known yet (``probe-currents --vacuum``
+  lists what PyJEM exposes).
 """
 
 from __future__ import annotations
@@ -54,6 +65,61 @@ STALL_MIN = 15.0
 ACTIVE_WITHIN_H = 12.0
 
 POLL_S = 10.0
+
+#: Seconds to wait for the server's watch port. It answers from its own thread,
+#: so a busy server still answers at once; silence means the process is gone.
+SERVER_REPLY_S = 5.0
+
+#: One instruction running longer than this gets a server stop. Above the
+#: client's 10-minute reply deadline (whose caller has then already given up)
+#: and the longest single call seen on the F200.
+MAX_CALL_MIN = 30.0
+
+
+def watch_request(host: str, port: int, message: dict[str, Any],
+                  timeout_s: float = SERVER_REPLY_S) -> dict[str, Any] | None:
+    """One request to the server's watch port; None when it does not answer.
+
+    A fresh socket each time: a REQ socket that timed out owes a reply, and the
+    next poll must not inherit that.
+    """
+    import pickle
+
+    import zmq
+
+    ctx = zmq.Context.instance()
+    sock = ctx.socket(zmq.REQ)
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.setsockopt(zmq.RCVTIMEO, max(1, int(timeout_s * 1000)))
+    try:
+        sock.connect(f"tcp://{host}:{port}")
+        sock.send(pickle.dumps({"by": "watchdog", **message}, protocol=4))
+        return pickle.loads(sock.recv())
+    except zmq.error.Again:
+        return None
+    finally:
+        sock.close(0)
+
+
+def check_server(status: dict[str, Any] | None, *, max_call_min: float = MAX_CALL_MIN,
+                 where: str = "server") -> list[Alert]:
+    """Alerts from one watch-port status reply (None: no reply)."""
+    if status is None:
+        return [Alert("server", "alert", f"{where}: no answer from the watch port within "
+                                         f"{SERVER_REPLY_S:g} s. The server process has "
+                                         "stopped or is wedged: check the microscope PC.",
+                      where)]
+    alerts = []
+    busy_s = status.get("busy_s")
+    if status.get("busy") and busy_s is not None and busy_s > max_call_min * 60:
+        alerts.append(Alert("server_call", "server_stop",
+                            f"{where}: {status['busy']!r} has run {busy_s / 60:.0f} min, "
+                            f"over {max_call_min:g} min", where))
+    stage = (status.get("sample") or {}).get("stage_status")
+    if isinstance(stage, list) and any(int(v) == 2 for v in stage):
+        alerts.append(Alert("stage", "alert", f"{where}: a stage axis is on its hardware "
+                                              f"limiter (GetStatus {stage})", where))
+    return alerts
 
 
 def control_dir(root: str | Path) -> Path:
@@ -167,16 +233,36 @@ def check_progress(root: str | Path, stall_min: float = STALL_MIN, *,
 
 class Watchdog:
     def __init__(self, root: str | Path, *, min_free_gb: float = MIN_FREE_GB,
-                 stall_min: float = STALL_MIN, say=print):
+                 stall_min: float = STALL_MIN, say=print,
+                 server: tuple[str, int] | None = None, max_call_min: float = MAX_CALL_MIN,
+                 ask=watch_request):
         self.root = Path(root)
         self.min_free_gb = min_free_gb
         self.stall_min = stall_min
         self.say = say
+        self.server = server
+        self.max_call_min = max_call_min
+        self.ask = ask
         self._active: set[tuple[str, str | None]] = set()
+        self._last_sample: dict[str, Any] | None = None
 
     def check(self) -> list[Alert]:
-        return check_disk(self.root, self.min_free_gb) + check_progress(self.root,
-                                                                        self.stall_min)
+        alerts = check_disk(self.root, self.min_free_gb) + check_progress(self.root,
+                                                                          self.stall_min)
+        if self.server is not None:
+            host, port = self.server
+            reply = self.ask(host, port, {"type": "status"})
+            status = (reply or {}).get("reply_data") if reply else None
+            alerts += check_server(status, max_call_min=self.max_call_min,
+                                   where=f"{host}:{port}")
+            if status is not None:
+                self._log_sample(status.get("sample") or {})
+        return alerts
+
+    def _log_sample(self, sample: dict[str, Any]) -> None:
+        if sample and sample != self._last_sample:
+            self._log({"event": "server_sample", "sample": sample})
+            self._last_sample = dict(sample)
 
     def poll(self) -> list[Alert]:
         """One pass: act on new alerts, log them, and log the ones that cleared."""
@@ -193,6 +279,15 @@ class Watchdog:
                            "file": str(path)})
                 self.say(f"[WATCHDOG] stop requested ({path}); a running scan stops "
                          "after the pattern in hand")
+            elif alert.action == "server_stop" and self.server is not None:
+                host, port = self.server
+                reply = self.ask(host, port, {"type": "stop", "reason": alert.message})
+                ok = bool(reply) and str(reply.get("reply_message")) == "ok"
+                self._log({"event": "server_stop_requested", "reason": alert.message,
+                           "answered": ok})
+                self.say(f"[WATCHDOG] server stop {'sent' if ok else 'NOT answered'}: the "
+                         "server ends the MDP hold, blanks the beam and refuses exposures "
+                         "until `nimbus watchdog --clear-server-stop`")
         for key in self._active - keys:
             self._log({"event": "cleared", "check": key[0], "path": key[1]})
             self.say(f"[WATCHDOG] {key[0]}: cleared")
@@ -224,13 +319,42 @@ def main(argv: list[str] | None = None) -> int:
                         help="one pass; exit 1 if anything is wrong")
     parser.add_argument("--clear-stop", action="store_true",
                         help="remove a stop request and exit")
+    parser.add_argument("--server", nargs="?", const="", default=None, metavar="HOST",
+                        help="also watch the JEOL server's watch port (HOST defaults to "
+                             "NIMBUS_MICROSCOPE_HOST)")
+    parser.add_argument("--watch-port", type=int, default=7003,
+                        help="the server's watch port (its --port + 1; default 7003)")
+    parser.add_argument("--max-call-min", type=float, default=MAX_CALL_MIN,
+                        help="minutes one server instruction may run before a server stop")
+    parser.add_argument("--stop-server", metavar="REASON", default=None,
+                        help="ask the server to stop now (hold ended, beam blanked, "
+                             "exposures refused) and exit")
+    parser.add_argument("--clear-server-stop", action="store_true",
+                        help="lift a server stop and exit")
     args = parser.parse_args(argv)
+
+    server = None
+    if args.server is not None or args.stop_server or args.clear_server_stop:
+        from ..microscopes.transport import resolve_host
+
+        server = (resolve_host(args.server or None), args.watch_port)
+    if args.stop_server or args.clear_server_stop:
+        message = ({"type": "stop", "reason": args.stop_server, "by": "operator"}
+                   if args.stop_server else {"type": "clear_stop", "by": "operator"})
+        reply = watch_request(*server, message)
+        if reply is None:
+            print(f"[WATCHDOG] no answer from {server[0]}:{server[1]}")
+            return 1
+        print(f"[WATCHDOG] {message['type']}: {reply.get('reply_data')}")
+        return 0
+
     root = resolve_data_root(args.data_root)
     if args.clear_stop:
         clear_stop(root)
         print(f"cleared {stop_file(root)}")
         return 0
-    dog = Watchdog(root, min_free_gb=args.min_free_gb, stall_min=args.stall_min)
+    dog = Watchdog(root, min_free_gb=args.min_free_gb, stall_min=args.stall_min,
+                   server=server, max_call_min=args.max_call_min)
     if args.once:
         alerts = dog.poll()
         if not alerts:

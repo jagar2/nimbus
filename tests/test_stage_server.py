@@ -32,6 +32,8 @@ def test_the_bundle_has_exactly_the_files_the_server_needs(tmp_path):
         "lutscan.py",
         "runlock.py",
         "server.py",
+        # The watchdog's status/stop port, on its own thread (2026-12-01).
+        "watch.py",
     ]
     assert (bundle / LAUNCHER_NAME).exists()
     assert (bundle / "deps").is_dir()
