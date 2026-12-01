@@ -676,6 +676,9 @@ class DetectorMockMicroscope(MockMicroscope):
         #: Fault injection: the MDP lands this far (metres) off every target --
         #: a wrong survey-to-beam mapping.
         self.lut_targeting_offset_m: tuple[float, float] = (0.0, 0.0)
+        #: A HAADF offset (pedestal) on the probed signal, as on the F200
+        #: 2026-11-26 (~12 000-20 000): it defeats a bright/dark ratio.
+        self.haadf_point_pedestal = 0.0
         #: An open MDP hold (``held_mdp``), as on the server: other MDP calls end it.
         self.mdp_held = False
         #: False: behave like a server that predates the hold (no route).
@@ -727,7 +730,8 @@ class DetectorMockMicroscope(MockMicroscope):
         if not self.haadf_inserted:
             return float(self.MDP_BASELINE + self._rng.normal(0.0, 3.0))
         level = self.specimen.haadf_at(x_m, y_m) if self.specimen is not None else 1.0
-        return float(self.MDP_GAIN * level + self._rng.normal(0.0, 20.0))
+        return float(self.haadf_point_pedestal + self.MDP_GAIN * level
+                     + self._rng.normal(0.0, 20.0))
 
     def mdp_hold_begin(self, lease_s=None, *, point_settle_s=None, setup_once=False,
                        cache_reads=False, camera_live=False, discard_frames=1):

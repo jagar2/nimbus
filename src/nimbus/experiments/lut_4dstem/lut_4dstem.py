@@ -11,11 +11,14 @@ User decisions (2026-11-16, 2026-11-18):
 - **The beam holds the LUT position during a TVCAM_B exposure** (operator,
   2026-11-18). It is still confirmed, three ways, all recorded:
 
-  1. *Targeting, before the patterns*: the brightest and darkest point of the
-     scan region in the survey are probed with ``acquire_signal_at``; the run
-     refuses unless the bright point reads ``min_targeting_ratio`` times the
-     dark one (F200 2026-11-16: 12 010 vs 253).
-  2. *Targeting, after*: if the HAADF is back in at the end, the same two
+  1. *Targeting, before the patterns*: a ladder of grid points from the
+     darkest to the brightest in the survey is probed with
+     ``acquire_signal_at`` and fitted against the survey, measured = gain x
+     survey + offset; the run refuses unless the fit is positive with
+     ``r >= min_targeting_r`` (2026-12-01, 13c: offset-free, since a HAADF
+     pedestal defeated the original bright/dark ratio on 2026-11-26). The
+     ratio is still recorded, and ``targeting_test="ratio"`` restores it.
+  2. *Targeting, after*: if the HAADF is back in at the end, the same
      points are probed again -- the mapping held over the run.
   3. *Hold, over the whole scan*: the virtual dark field built from the
      patterns is correlated with the survey at the grid points. A beam that
@@ -161,32 +164,108 @@ def _sample(image: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray
 # --- the confirmations ----------------------------------------------------------
 
 
-def pick_targets(survey: HAADFFrame, rows: np.ndarray, cols: np.ndarray
-                 ) -> dict[str, Any]:
-    """The brightest and darkest grid point in the (smoothed) survey."""
-    values = _sample(_smoothed(survey.image), rows, cols)
+#: Points on the targeting ladder (2026-12-01, 13c): bright, dark and evenly
+#: spaced survey levels between them.
+TARGETING_POINTS = 6
+
+#: Pearson r the probed ladder must reach against the survey (13c).
+MIN_TARGETING_R = 0.9
+
+#: The targeting tests: ``linear`` is offset-free (13c); ``ratio`` is the
+#: original bright >= min_ratio x dark, which a HAADF pedestal defeats.
+TARGETING_TESTS = ("linear", "ratio")
+
+
+def pick_targets(survey: HAADFFrame, rows: np.ndarray, cols: np.ndarray,
+                 n_points: int = TARGETING_POINTS) -> dict[str, Any]:
+    """The brightest and darkest grid point in the (smoothed) survey, plus a ladder.
+
+    The ladder (2026-12-01, 13c) is ``n_points`` grid points at evenly spaced
+    survey levels from the darkest to the brightest, each the flattest grid
+    point near its level (least local gradient), so a probe a little off its
+    point still reads its level. The first rung is ``dark``, the last ``bright``.
+    """
+    smooth = _smoothed(survey.image)
+    values = _sample(smooth, rows, cols)
+    gy, gx = np.gradient(smooth)
+    slope = _sample(np.hypot(gy, gx), rows, cols)
     bright = np.unravel_index(int(np.argmax(values)), values.shape)
     dark = np.unravel_index(int(np.argmin(values)), values.shape)
     shape = np.asarray(survey.image).shape
     k = int(getattr(survey, "rot90_k", 0))
-    out = {}
-    for label, (i, j) in (("bright", bright), ("dark", dark)):
+
+    def point(i: int, j: int) -> dict[str, Any]:
         px = (float(rows[i]), float(cols[j]))
-        out[label] = {"grid_index": [int(i), int(j)], "survey_px": list(px),
-                      "survey_value": float(values[i, j]),
-                      "lut": list(lut_position(*px, shape, k))}
+        return {"grid_index": [int(i), int(j)], "survey_px": list(px),
+                "survey_value": float(values[i, j]), "lut": list(lut_position(*px, shape, k))}
+
+    out: dict[str, Any] = {"bright": point(*bright), "dark": point(*dark)}
+    lo, hi = float(values[dark]), float(values[bright])
+    flat = values.ravel()
+    band = max((hi - lo) / max(2 * (n_points - 1), 1), 1e-12)
+    chosen = [tuple(dark)]
+    for level in np.linspace(lo, hi, max(int(n_points), 2))[1:-1]:
+        near = np.flatnonzero(np.abs(flat - level) <= band)
+        if near.size == 0:
+            near = np.array([int(np.argmin(np.abs(flat - level)))])
+        best = near[np.argmin(slope.ravel()[near])]
+        ij = np.unravel_index(int(best), values.shape)
+        if ij not in chosen:
+            chosen.append(ij)
+    if tuple(bright) not in chosen:
+        chosen.append(tuple(bright))
+    out["ladder"] = [point(*ij) for ij in chosen]
     return out
 
 
+def _linear_fit(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """(slope, intercept, Pearson r) of y on x; r is 0 when either is flat."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    sx, sy = float(np.std(x)), float(np.std(y))
+    if x.size < 2 or sx == 0.0 or sy == 0.0:
+        return 0.0, float(np.mean(y)) if y.size else 0.0, 0.0
+    slope, intercept = np.polyfit(x, y, 1)
+    r = float(np.corrcoef(x, y)[0, 1])
+    return float(slope), float(intercept), r
+
+
 def targeting_check(microscope: Any, targets: dict[str, Any], *, min_ratio: float,
-                    dwell: float, samples: int) -> dict[str, Any]:
-    """Probe the bright and the dark point; pass if bright >= min_ratio x dark."""
-    bright, dark = microscope.acquire_signal_at(
-        [tuple(targets["bright"]["lut"]), tuple(targets["dark"]["lut"])],
-        dwell=dwell, samples_per_point=samples)
+                    dwell: float, samples: int, test: str = "linear",
+                    min_r: float = MIN_TARGETING_R) -> dict[str, Any]:
+    """Probe the targets and judge whether the beam lands where the survey says.
+
+    ``linear`` (default, 2026-12-01, 13c): every ladder point is probed and
+    the readings are fitted against the survey, ``measured = gain x survey +
+    offset``. It passes when the fit is positive and ``r >= min_r``. Neither
+    the HAADF offset nor its gain enters: on 2026-11-26 a 12 000-20 000
+    pedestal made bright/dark <= 1.03 on a field whose patterns differed
+    1.4-1.6x, and the operator lowering the offset gave 4.99. A beam landing
+    elsewhere reads levels that do not follow the survey, and a field with
+    no contrast cannot reach ``min_r`` either.
+
+    ``ratio``: the original test, bright >= ``min_ratio`` x dark. Both are
+    recorded either way; ``test`` decides ``passed``.
+    """
+    if test not in TARGETING_TESTS:
+        raise ValueError(f"targeting test must be one of {TARGETING_TESTS}, got {test!r}")
+    ladder = targets.get("ladder") or [targets["dark"], targets["bright"]]
+    positions = [tuple(targets["bright"]["lut"]), tuple(targets["dark"]["lut"])]
+    positions += [tuple(p["lut"]) for p in ladder]
+    readings = [float(v) for v in microscope.acquire_signal_at(
+        positions, dwell=dwell, samples_per_point=samples)]
+    bright, dark, measured = readings[0], readings[1], readings[2:]
     ratio = float(bright / dark) if dark > 0 else float("inf") if bright > 0 else 0.0
-    return {"signal_bright": float(bright), "signal_dark": float(dark), "ratio": ratio,
-            "min_ratio": float(min_ratio), "passed": bool(bright > dark and ratio >= min_ratio),
+    ratio_passed = bool(bright > dark and ratio >= min_ratio)
+    survey = [float(p["survey_value"]) for p in ladder]
+    slope, offset, r = _linear_fit(np.array(survey), np.array(measured))
+    linear_passed = bool(len(ladder) >= 3 and slope > 0 and r >= min_r)
+    return {"signal_bright": bright, "signal_dark": dark, "ratio": ratio,
+            "min_ratio": float(min_ratio), "ratio_passed": ratio_passed,
+            "ladder_survey": survey, "ladder_signal": measured,
+            "gain": slope, "offset": offset, "r": r, "min_r": float(min_r),
+            "linear_passed": linear_passed, "test": test,
+            "passed": linear_passed if test == "linear" else ratio_passed,
             "time_unix": time.time()}
 
 
@@ -557,6 +636,8 @@ def run_lut_4dstem(
     beam_dwell: float = 3e-5,
     beam_samples: int = 8,
     min_targeting_ratio: float = 2.0,
+    targeting_test: str = "linear",
+    min_targeting_r: float = MIN_TARGETING_R,
     allow_failed_targeting: bool = False,
     min_hold_correlation: float = 0.5,
     drift_every: int | None = None,
@@ -619,6 +700,10 @@ def run_lut_4dstem(
             "drift_every. (The seam: every drift_every frames, measure and shift.)")
     if min_targeting_ratio <= 1.0:
         raise ValueError("min_targeting_ratio must be above 1: bright has to beat dark")
+    if targeting_test not in TARGETING_TESTS:
+        raise ValueError(f"targeting_test must be one of {TARGETING_TESTS}")
+    if not 0.0 < min_targeting_r <= 1.0:
+        raise ValueError("min_targeting_r must be in (0, 1]")
 
     parameters = {
         "scan_shape": list(scan_shape), "region_px": list(region_px) if region_px else None,
@@ -628,6 +713,7 @@ def run_lut_4dstem(
         "ed_binning": ed_binning, "survey_dwell_s": survey_dwell,
         "survey_shape": list(survey_shape), "beam_dwell_s": beam_dwell,
         "beam_samples": beam_samples, "min_targeting_ratio": min_targeting_ratio,
+        "targeting_test": targeting_test, "min_targeting_r": min_targeting_r,
         "allow_failed_targeting": allow_failed_targeting,
         "min_hold_correlation": min_hold_correlation, "drift_every": None,
         "max_saturated_fraction": max_saturated_fraction, "move_haadf": move_haadf,
@@ -657,6 +743,7 @@ def run_lut_4dstem(
                     survey_dwell=survey_dwell, survey_shape=survey_shape,
                     ed_kwargs=ed_kwargs, beam_dwell=beam_dwell, beam_samples=beam_samples,
                     min_targeting_ratio=min_targeting_ratio,
+                    targeting_test=targeting_test, min_targeting_r=min_targeting_r,
                     allow_failed_targeting=allow_failed_targeting,
                     min_hold_correlation=min_hold_correlation,
                     drift_min_confidence=drift_min_confidence,
@@ -696,13 +783,11 @@ def _scan(microscope, run_files, run, haadf, locals_) -> LUT4DResult:
     _offer_preview(run_files, survey, rows_px + shift[0], cols_px + shift[1])
 
     targets = pick_targets(survey, rows_px + shift[0], cols_px + shift[1])
-    before = {**targets, **targeting_check(microscope, targets, min_ratio=a["min_targeting_ratio"],
-                                           dwell=a["beam_dwell"], samples=a["beam_samples"])}
+    before = {**targets, **_check_targets(microscope, targets, a)}
     if not before["passed"]:
-        message = (f"targeting check failed: bright {before['signal_bright']:.0f} vs dark "
-                   f"{before['signal_dark']:.0f} (ratio {before['ratio']:.2f}, need "
-                   f"{a['min_targeting_ratio']}). The MDP is not landing where the survey "
-                   "says, or the region has no contrast.")
+        message = ("targeting check failed: " + describe_targeting(before)
+                   + ". The MDP is not landing where the survey says, or the region has "
+                   "no contrast.")
         if not a["allow_failed_targeting"]:
             raise TargetingError(message + " Nothing was acquired.")
         notes.append(message + " Continued: allow_failed_targeting.")
@@ -972,13 +1057,32 @@ def _note_point_checks(cube: _Cube, points, notes: list[str]) -> None:
             "patterns of their own point (frame_repeats_previous).")
 
 
+def _check_targets(microscope, targets, a) -> dict[str, Any]:
+    return targeting_check(microscope, targets, min_ratio=a["min_targeting_ratio"],
+                           dwell=a["beam_dwell"], samples=a["beam_samples"],
+                           test=a.get("targeting_test", "linear"),
+                           min_r=a.get("min_targeting_r", MIN_TARGETING_R))
+
+
+def describe_targeting(check: dict[str, Any]) -> str:
+    """One line: the deciding test first, the other for comparison."""
+    ratio = (f"bright {check['signal_bright']:.0f} / dark {check['signal_dark']:.0f} = "
+             f"{check['ratio']:.2f} (need {check['min_ratio']:g})")
+    if "r" not in check:
+        return ratio
+    linear = (f"ladder r {check['r']:.2f} (need {check['min_r']:g}), gain "
+              f"{check['gain']:.3g}, offset {check['offset']:.0f}")
+    if check.get("test", "linear") == "linear":
+        return f"{linear}; for comparison, {ratio}"
+    return f"{ratio}; for comparison, {linear}"
+
+
 def _targeting_after(microscope, haadf, targets, a, notes) -> dict[str, Any] | None:
     """Probe the two points again if the HAADF ended inserted. Never raises."""
     try:
         if not (haadf.enabled and microscope.get_detector_inserted()):
             return None
-        return targeting_check(microscope, targets, min_ratio=a["min_targeting_ratio"],
-                               dwell=a["beam_dwell"], samples=a["beam_samples"])
+        return _check_targets(microscope, targets, a)
     except Exception as exc:  # noqa: BLE001 - runs on the failure path
         notes.append(f"targeting check after the run failed: {type(exc).__name__}: {exc}")
         return None

@@ -775,8 +775,9 @@ def r01_baseline_before(s: Session) -> dict:
 def n07_lut_hold(s: Session) -> dict:
     """The 4D-STEM route on the column: survey, targeting, a held pattern at two points.
 
-    One MDP survey with the HAADF in, the bright/dark targeting check
-    (2026-11-16: 12 010 vs 253), then the HAADF out and one TVCAM_B pattern
+    One MDP survey with the HAADF in, the targeting check (offset-free since
+    2026-12-01: a ladder of survey levels fitted against the probe, the
+    bright/dark ratio recorded beside it; 2026-11-16: 12 010 vs 253), then the HAADF out and one TVCAM_B pattern
     with the beam held by the LUT at the bright point and at the dark one.
     The two patterns must differ the way the survey says, and the LUT
     read-back must not change during either exposure.

@@ -3,6 +3,7 @@
 from .lut_4dstem import (
     LUT4DResult,
     TargetingError,
+    describe_targeting,
     grid_px,
     grid_px_from_metres,
     hold_correlation,
@@ -15,6 +16,7 @@ from .lut_4dstem import (
 __all__ = [
     "LUT4DResult",
     "TargetingError",
+    "describe_targeting",
     "grid_px",
     "grid_px_from_metres",
     "hold_correlation",

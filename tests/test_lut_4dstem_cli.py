@@ -39,7 +39,7 @@ def test_a_confirmed_scan_runs_and_reports_its_checks(tmp_path, monkeypatch, cap
     assert cli.main(ARGS, microscope=scope, ask=lambda prompt: "scan") == 0
     out = capsys.readouterr().out
     assert "16/16 patterns" in out
-    assert "targeting before" in out and "(pass)" in out
+    assert "targeting before: pass: ladder r" in out
     assert "hold correlation" in out and "time per point" in out
     # Per-call timing (2026-11-27): the summary follows the checks.
     assert "Timing over 16 point(s)" in out and "transport" in out

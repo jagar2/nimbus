@@ -53,7 +53,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--survey-shape", type=_pair, default=(256, 256))
     parser.add_argument("--binning", type=int, default=None)
     parser.add_argument("--image-size", type=int, default=None)
-    parser.add_argument("--min-targeting-ratio", type=float, default=2.0)
+    parser.add_argument("--min-targeting-ratio", type=float, default=2.0,
+                        help="bright/dark ratio the 'ratio' test needs (always recorded)")
+    parser.add_argument("--targeting-test", choices=("linear", "ratio"), default="linear",
+                        help="linear (default): a ladder of survey levels fitted against "
+                        "the probe, blind to the HAADF offset and gain; ratio: the "
+                        "original bright >= N x dark, which a HAADF pedestal defeats")
+    parser.add_argument("--min-targeting-r", type=float, default=0.9,
+                        help="Pearson r the ladder must reach for the linear test")
     parser.add_argument("--allow-failed-targeting", action="store_true")
     parser.add_argument("--max-saturated-fraction", type=float, default=1e-4)
     parser.add_argument("--resume-from", default=None, help="the store of an interrupted scan")
@@ -92,7 +99,11 @@ def plan_text(args: argparse.Namespace) -> str:
         f"LUT 4D-STEM for {args.sample_id}: {rows}x{cols} = {rows * cols} patterns, {grid}",
         f"  survey      : MDP, {args.survey_shape[0]}x{args.survey_shape[1]}, "
         f"{args.survey_dwell:g} s dwell, HAADF IN",
-        f"  targeting   : bright >= {args.min_targeting_ratio:g} x dark, else "
+        "  targeting   : "
+        + (f"ladder r >= {args.min_targeting_r:g} against the survey (offset-free)"
+           if args.targeting_test == "linear"
+           else f"bright >= {args.min_targeting_ratio:g} x dark")
+        + ", else "
         + ("continue (override)" if args.allow_failed_targeting else "STOP before any pattern"),
         f"  patterns    : TVCAM_B {args.exposure:g} s each, HAADF OUT once; stop above "
         f"{args.max_saturated_fraction:.2%} saturated",
@@ -245,7 +256,7 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
         print("nothing moved")
         return 1
 
-    from ..experiments.lut_4dstem import run_lut_4dstem
+    from ..experiments.lut_4dstem import describe_targeting, run_lut_4dstem
 
     progress: dict = {}
 
@@ -266,6 +277,7 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
                 ed_exposure=args.exposure, survey_dwell=args.survey_dwell,
                 survey_shape=tuple(args.survey_shape), ed_binning=args.binning,
                 ed_image_size=args.image_size, min_targeting_ratio=args.min_targeting_ratio,
+                targeting_test=args.targeting_test, min_targeting_r=args.min_targeting_r,
                 allow_failed_targeting=args.allow_failed_targeting,
                 max_saturated_fraction=args.max_saturated_fraction,
                 resume_from=args.resume_from, note=args.note, progress=report,
@@ -286,11 +298,11 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
     t = result.targeting_before
     seconds = result.seconds_per_point[np.isfinite(result.seconds_per_point)]
     print(f"\n{int(result.done.sum())}/{result.done.size} patterns, cube {result.cube_shape}")
-    print(f"targeting before: bright {t['signal_bright']:.0f} / dark {t['signal_dark']:.0f} "
-          f"= {t['ratio']:.1f} ({'pass' if t['passed'] else 'FAIL'})")
+    print(f"targeting before: {'pass' if t['passed'] else 'FAIL'}: {describe_targeting(t)}")
     if result.targeting_after is not None:
-        print(f"targeting after : ratio {result.targeting_after['ratio']:.1f} "
-              f"({'pass' if result.targeting_after['passed'] else 'FAIL'})")
+        ta = result.targeting_after
+        print(f"targeting after : {'pass' if ta['passed'] else 'FAIL'}: "
+              f"{describe_targeting(ta)}")
     hold = result.hold_correlation
     print(f"hold correlation: {'n/a' if hold is None else f'{hold:.2f}'}; "
           f"LUT moved during {int(result.lut_moved.sum())} exposure(s)")
