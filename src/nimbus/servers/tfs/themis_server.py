@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover — server is Windows-only
 
 import zmq
 
-from ..runlock import RunLock, dispatch_routes, server_build
+from ..runlock import RunLock, dispatch_routes, server_build, wire_info
 
 
 # --- Instrument-state field set ------------------------------------------
@@ -966,6 +966,8 @@ def _dispatch(microscope: TIAControl, msg: dict, lock=None) -> dict:
                 "vendor": "tfs",
                 "server_build": server_build(),
                 "routes": dispatch_routes(_dispatch),
+                # The message shapes this server speaks (H-4, 2026-12-01).
+                "wire": wire_info(),
             },
         }
     elif instruction == "get_stage_pos":

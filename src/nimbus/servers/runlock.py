@@ -165,6 +165,31 @@ class RunLock:
 #: Written into the bundle by ``nimbus stage-server``, beside this file.
 BUILD_FILE = "BUILD.json"
 
+#: The client-server message shapes (H-4), staged beside this file.
+WIRE_SCHEMA_FILE = "wire_schema.json"
+
+
+def wire_info():
+    """``{"version", "hash"}`` of the wire schema this server was staged with.
+
+    Reported in ``identify()`` so the client checks replies against the same
+    contract, and refuses a server a major version apart. The server does not
+    validate anything itself: the Themis PC (Python 3.8, nothing installable)
+    could not carry a validator, and the client is where a mismatch is acted on.
+    A server staged without the file reports ``{"version": None, ...}``.
+    """
+    import hashlib
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), WIRE_SCHEMA_FILE)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        version = json.loads(raw.decode("utf-8")).get("wire_version")
+        return {"version": version, "hash": hashlib.sha256(raw).hexdigest()[:16]}
+    except (OSError, ValueError) as exc:
+        return {"version": None, "hash": None,
+                "reason": "%s: %s" % (type(exc).__name__, exc)}
+
 
 def server_build():
     """Version, revision and staging time of the code this server runs.

@@ -50,6 +50,9 @@ COMMON_FILES = (
     "__init__.py",
     "servers/__init__.py",
     "servers/runlock.py",
+    # The client-server message shapes (H-4): the server reports its version
+    # and hash; the client checks replies against the same file.
+    "servers/wire_schema.json",
 )
 
 

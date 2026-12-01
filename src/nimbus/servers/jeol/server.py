@@ -34,7 +34,7 @@ import zmq
 
 from ..lutscan import point_lut
 from ..watch import ALLOWED_WHILE_STOPPED, ServerWatch, start_watch_thread
-from ..runlock import RunLock, dispatch_routes, server_build
+from ..runlock import RunLock, dispatch_routes, server_build, wire_info
 
 
 @contextlib.contextmanager
@@ -399,6 +399,8 @@ class JEOLControl:
             "server_build": server_build(),
             "routes": dispatch_routes(_dispatch),
             "capabilities": self.capabilities(),
+            # The message shapes this server speaks (H-4, 2026-12-01).
+            "wire": wire_info(),
         }
 
     #: Optional hardware whose presence the client cannot infer from its own

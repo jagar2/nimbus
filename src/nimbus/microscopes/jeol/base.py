@@ -578,6 +578,9 @@ class JEOLMicroscopeBase:
         build = getattr(self, "server_build", None)
         if build is not None:
             build.require(msg_type)
+        wire = getattr(self, "wire", None)
+        if wire is not None:
+            wire.check_request(msg_type, kwargs)
         message = {"type": msg_type, **kwargs}
         if getattr(self._transport, "supports_reply_timeout", False):
             reply = self._transport.send(
@@ -590,7 +593,10 @@ class JEOLMicroscopeBase:
                 f"{msg_type} failed on the microscope server: "
                 f"{message[len('error:'):].strip() or message}"
             )
-        return reply.get("reply_data")
+        data = reply.get("reply_data")
+        if wire is not None:
+            wire.check_reply(msg_type, data)
+        return data
 
     # --- ownership --------------------------------------------------------
 
@@ -641,6 +647,13 @@ class JEOLMicroscopeBase:
 
         self.server_build = read_server_build(info)
         warn_if_stale(self.server_build)
+        # The message shapes (H-4): checked from here on when the server
+        # declares a compatible wire version; a major mismatch refuses.
+        from ...wire import WireContract
+
+        self.wire = WireContract(info.get("wire"), vendor="jeol")
+        self.wire.check_connect()
+        self.wire.check_reply("identify", info)
         server_model = info.get("model")
         gun_type = info.get("gun_type")
         self.offline = bool(info.get("offline"))
