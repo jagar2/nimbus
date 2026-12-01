@@ -22,14 +22,14 @@ def _blanks(scope):
 def test_a_failed_run_blanks_the_beam():
     scope = MockMicroscope()
     with pytest.raises(RuntimeError):
-        with run_context("t", blank_on_failure=scope):
+        with run_context("t", microscope=scope):
             raise RuntimeError("boom")
     assert scope.get_beam_blanked() is True and _blanks(scope) == [True]
 
 
 def test_a_finished_run_leaves_the_beam_alone():
     scope = MockMicroscope()
-    with run_context("t", blank_on_failure=scope):
+    with run_context("t", microscope=scope):
         pass
     assert _blanks(scope) == []
 
@@ -37,7 +37,7 @@ def test_a_finished_run_leaves_the_beam_alone():
 def test_ctrl_c_blanks_too():
     scope = MockMicroscope()
     with pytest.raises(KeyboardInterrupt):
-        with run_context("t", blank_on_failure=scope):
+        with run_context("t", microscope=scope):
             raise KeyboardInterrupt
     assert scope.get_beam_blanked() is True
 
@@ -47,7 +47,7 @@ def test_a_blank_that_fails_warns_and_the_run_keeps_its_own_error():
     scope.inject("set_beam_blanked", faults.disconnect())
     with pytest.warns(RuntimeWarning, match="'blank the beam' failed too"):
         with pytest.raises(RuntimeError, match="boom"):
-            with run_context("t", blank_on_failure=scope):
+            with run_context("t", microscope=scope):
                 raise RuntimeError("boom")
 
 
@@ -56,7 +56,7 @@ def test_a_microscope_without_a_blanker_is_left_alone():
         pass
 
     with pytest.raises(RuntimeError):
-        with run_context("t", blank_on_failure=NoBlanker()):
+        with run_context("t", microscope=NoBlanker()):
             raise RuntimeError("boom")
 
 

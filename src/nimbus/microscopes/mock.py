@@ -227,7 +227,7 @@ class MockMicroscope:
                 # STEM, because that is what the mock's HAADF and EDS imply.
                 # A camera_length above without a mode beside it would be
                 # exactly the ambiguity these two fields exist to remove.
-                "imaging_mode": "STEM",
+                "imaging_mode": getattr(self, "imaging_mode", "STEM"),
                 "function_mode": self._function_mode,
                 "high_tension": 300_000.0,
                 "screen_current": 1.0e-9,
@@ -435,7 +435,7 @@ class MockMicroscope:
         # Read directly, not through get_instrument_state: the snapshot's
         # optics read calls this, and the snapshot must read state once.
         return {
-            "imaging_mode": "STEM",
+            "imaging_mode": getattr(self, "imaging_mode", "STEM"),
             "index": self._STEM_MODE_INDEX.get(self._fold(self._function_mode)),
             "name": self._function_mode,
         }

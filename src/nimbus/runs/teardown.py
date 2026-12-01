@@ -93,7 +93,7 @@ def run_context(
     sink: Sink | None = None,
     snapshot: dict[str, Any] | None = None,
     run_id: str | None = None,
-    blank_on_failure: Any = None,
+    microscope: Any = None,
     **fields: Any,
 ) -> Iterator[RunContext]:
     """Wrap a run: identity, logging, and cleanup that actually happens.
@@ -107,11 +107,18 @@ def run_context(
     ``KeyboardInterrupt`` also tears down. Ctrl-C during a tilt series is a
     normal way for a run to end and must not leave the scan running.
 
-    ``blank_on_failure``: the microscope, whose beam is blanked when the run
-    raises (2026-11-30). Without it a failed run left the beam parked on the
-    last point -- a particle, a scan position -- until someone came back. A
-    run that finishes, or that the operator stops between steps, is not
-    blanked. Ignored for a microscope without a blanker.
+    ``microscope`` (2026-11-30, H-5) turns on two things:
+
+    - **the beam is blanked when the run raises.** Without it a failed run left
+      the beam parked on the last point -- a particle, a scan position -- until
+      someone came back. A run that finishes, or that the operator stops
+      between steps, is not blanked. Ignored for a microscope without a
+      blanker.
+    - **the experiment's declared conditions** (``runs.conditions``): read
+      before the body runs, which raises ``PreconditionError`` naming the field
+      before anything is acquired; read again after a run that finished, which
+      raises ``PostconditionError`` once the data is closed. Both readings go
+      into the archive, on every path.
     """
     rid = run_id or new_run_id()
     log = RunLogger(rid)
@@ -122,17 +129,27 @@ def run_context(
     if sink is not None:
         sink.open(rid, snapshot or {})
         ctx.on_teardown("sink.close", sink.close)
-    if blank_on_failure is not None:
+    check = None
+    if microscope is not None:
+        from .conditions import ConditionCheck, declaration_for
         from .safe_state import register_blank_on_failure
 
-        register_blank_on_failure(ctx, blank_on_failure)
+        register_blank_on_failure(ctx, microscope)
+        declaration = declaration_for(experiment)
+        if declaration is not None:
+            check = ConditionCheck(declaration)
 
     try:
+        if check is not None:
+            check.check_before(microscope)
         yield ctx
+        if check is not None:
+            check.check_after(microscope)
     except BaseException as exc:
         log.failed(exc, step_index=ctx.steps_completed)
         # The instrument first: blank before anything is written.
         ctx._run_failure_actions()
+        _record_conditions(sink, check, log)
         # Tell the sink the run did not finish, before teardown closes it.
         # Teardown runs on both paths, so without this a crashed store is
         # marked complete and nothing will offer to resume it.
@@ -141,8 +158,26 @@ def run_context(
         ctx._run_teardown()
         raise
     else:
+        _record_conditions(sink, check, log)
         ctx._run_teardown()
         log.finished(ctx.steps_completed)
+        failed = check.postcondition_error() if check is not None else None
+        if failed is not None:
+            # The data is closed and complete; the instrument is not as
+            # declared. Safe state, then stop whoever runs next.
+            ctx._run_failure_actions()
+            raise failed
+
+
+def _record_conditions(sink: Any, check: Any, log: Any) -> None:
+    """The declared conditions and their readings, into the archive. Never raises."""
+    record = getattr(sink, "record_conditions", None)
+    if check is None or record is None:
+        return
+    try:
+        record(check.record())
+    except BaseException as exc:  # noqa: BLE001 - the run's own outcome comes first
+        log.teardown("record conditions", ok=False, error=f"{type(exc).__name__}: {exc}")
 
 
 @contextlib.contextmanager

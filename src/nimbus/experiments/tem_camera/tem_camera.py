@@ -154,7 +154,7 @@ def run_tem_camera_image(
         run_files.snapshot = metadata
         with run_context(
             "tem_camera_image",
-            blank_on_failure=microscope,
+            microscope=microscope,
             sink=run_files.sink,
             snapshot=metadata,
             run_id=run_files.run_id,

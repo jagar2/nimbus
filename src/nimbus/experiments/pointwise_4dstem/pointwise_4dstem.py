@@ -322,7 +322,7 @@ def run_pointwise_4dstem(
                       run_id=stored_run_id or run_id, data_root=data_root, sink=sink,
                       resume_from=resume_from) as run_files:
         with run_context("pointwise_4dstem", sink=run_files.sink, run_id=run_files.run_id,
-                         sample_id=sample_id, blank_on_failure=microscope) as run:
+                         sample_id=sample_id, microscope=microscope) as run:
             haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
             try:
                 return _scan(microscope, run_files, run, haadf, xs, ys, points, ed_kwargs,

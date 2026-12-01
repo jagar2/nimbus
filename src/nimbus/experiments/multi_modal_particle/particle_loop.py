@@ -399,7 +399,7 @@ def run_particle_loop(
 
         with run_context(
             "particle_loop",
-            blank_on_failure=microscope,
+            microscope=microscope,
             sink=sink,
             run_id=run_files.run_id,
             sample_id=sample_id,

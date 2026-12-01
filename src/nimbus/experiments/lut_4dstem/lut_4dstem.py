@@ -648,7 +648,7 @@ def run_lut_4dstem(
                       data_root=data_root, sink=sink, resume_from=resume_from,
                       deposit_incomplete=deposit_incomplete) as run_files:
         with run_context("lut_4dstem", sink=run_files.sink, run_id=run_files.run_id,
-                         sample_id=sample_id, blank_on_failure=microscope) as run:
+                         sample_id=sample_id, microscope=microscope) as run:
             haadf = _HaadfPath(microscope, enabled=move_haadf, settle_s=detector_settle_s)
             try:
                 return _scan(microscope, run_files, run, haadf, locals_=dict(

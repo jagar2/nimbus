@@ -142,17 +142,35 @@ class OperatorStop:
     scan to stop after the pattern in hand, the second says the cleanup is
     running, the third aborts the way Ctrl-C used to. A ZMQ wait interrupted by
     a handler that does not raise simply continues.
+
+    Also honours the watchdog's stop request (``runs.watchdog``, 2026-11-30):
+    a ``<data root>/.nimbus/STOP`` newer than this scan stops it the same way.
     """
 
     ABORT_AFTER = 3
 
-    def __init__(self, say: Callable[[str], None] = print) -> None:
+    def __init__(self, say: Callable[[str], None] = print, *,
+                 watch_root: Any = None) -> None:
+        import time as _time
+
         self.presses = 0
         self.say = say
         self._previous: Any = None
+        self.watch_root = watch_root
+        self.started = _time.time()
+        self.watchdog_reason: str | None = None
 
     def __call__(self) -> bool:
-        return self.presses > 0
+        if self.presses > 0:
+            return True
+        if self.watchdog_reason is None and self.watch_root is not None:
+            from ..runs.watchdog import stop_reason
+
+            self.watchdog_reason = stop_reason(self.watch_root, since=self.started)
+            if self.watchdog_reason:
+                self.say(f"\nStop requested by the {self.watchdog_reason}. Finishing the "
+                         "pattern in hand, then the HAADF goes back and the run is saved.")
+        return self.watchdog_reason is not None
 
     def _handle(self, signum: int, frame: Any) -> None:
         self.presses += 1
@@ -176,6 +194,16 @@ class OperatorStop:
         import signal
 
         signal.signal(signal.SIGINT, self._previous)
+
+
+def _watch_root() -> Any:
+    """The data root whose watchdog stop file this scan honours, if one is set."""
+    try:
+        from ..runs.storage import resolve_data_root
+
+        return resolve_data_root()
+    except RuntimeError:
+        return None
 
 
 def _ask_to_deposit(ask: Callable[[str], str], progress: dict) -> Callable[[Any], bool]:
@@ -231,7 +259,7 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
 
         microscope = F200Microscope.connect(host=args.host, port=args.port)
     try:
-        with OperatorStop() as stop:
+        with OperatorStop(watch_root=_watch_root()) as stop:
             result = run_lut_4dstem(
                 microscope, sample_id=args.sample_id, scan_shape=tuple(args.scan_shape),
                 step_m=args.step_m, centre_m=tuple(args.centre_m), region_px=args.region,
@@ -252,7 +280,8 @@ def main(argv: list[str] | None = None, *, microscope: Any = None,
             microscope.close()
 
     if result.stopped:
-        print(f"\nstopped by the operator: {int(result.done.sum())}/{result.done.size} "
+        who = stop.watchdog_reason or "the operator"
+        print(f"\nstopped by {who}: {int(result.done.sum())}/{result.done.size} "
               f"patterns kept; resume with --resume-from {result.directory}/store.zarr")
     t = result.targeting_before
     seconds = result.seconds_per_point[np.isfinite(result.seconds_per_point)]

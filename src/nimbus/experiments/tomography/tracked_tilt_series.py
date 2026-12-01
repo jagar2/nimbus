@@ -276,7 +276,7 @@ def run_tracked_tilt_series(
 
         with run_context(
             "tracked_tilt_series",
-            blank_on_failure=microscope,
+            microscope=microscope,
             sink=sink,
             snapshot=opening_snapshot,
             run_id=run_files.run_id or run_id,

@@ -160,6 +160,18 @@ class ZarrSink:
         for key, value in record.items():
             group.attrs[key] = list(value) if isinstance(value, list) else value
 
+    def record_conditions(self, record: dict[str, Any]) -> None:
+        """The experiment's declared pre/postconditions and what was read (H-5).
+
+        Beside the discontinuity, for the same reason: the state the run
+        started and ended in is only reconstructable from the file.
+        """
+        if self._root is None:
+            raise RuntimeError("record_conditions() before open()")
+        group = self._root.require_group("entry/nimbus_conditions")
+        for key, value in record.items():
+            group.attrs[key] = value
+
     def append(self, step_index: int, payload: dict[str, Any]) -> None:
         if self.closed:
             raise RuntimeError("append() after close() — the run is finished")

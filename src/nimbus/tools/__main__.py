@@ -63,6 +63,10 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "nimbus.tools.check_points",
         "check a 4D-STEM run's stalled or stale patterns against their neighbours",
     ),
+    "watchdog": (
+        "nimbus.runs.watchdog",
+        "watch the archive disk and running scans; ask a scan to stop when unsafe",
+    ),
     "check-link": (
         "nimbus.tools.check_link",
         "diagnose the link to a microscope, layer by layer",

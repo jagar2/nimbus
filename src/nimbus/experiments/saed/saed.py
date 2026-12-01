@@ -129,7 +129,7 @@ def run_saed(
 
         with run_context(
             "saed",
-            blank_on_failure=microscope,
+            microscope=microscope,
             sink=run_files.sink,
             snapshot=metadata,
             run_id=run_files.run_id,
