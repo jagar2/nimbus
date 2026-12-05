@@ -25,8 +25,15 @@ one :class:`~.optics_session.OpticsSession`:
 - **A failed check with an edge** goes back to the named step (the MAG ↔ ALIGN
   round trip failing goes back to the copy).
 
+- **A failed camera frame** (the camera refuses, the server errors) does not
+  end the run: the step is offered to the operator, by hand or a camera
+  retry, and the knobs it already moved are listed. Measuring nudges are
+  undone even when their frame fails. (F200, 2026-12-04: one
+  ``Select Detector is not Active!`` at CM 4000 restored the whole column,
+  twice.)
+
 On success the column is **kept** aligned (``OpticsSession.keep``). On abort,
-or any exception, the session restores the starting state. Every step,
+or any other exception, the session restores the starting state. Every step,
 answer and correction is a :class:`~.decision_records.DecisionRecord`.
 """
 
@@ -80,6 +87,50 @@ _BY_CAMERA = {
 
 class _Aborted(Exception):
     """The operator typed 'abort' while a controller was running."""
+
+
+class CameraFailed(Exception):
+    """A camera observation raised inside a controller step.
+
+    Raised by :class:`_GuardedObserver` in place of the original error (kept
+    as ``error`` and as ``__cause__``), so the engine can tell "the camera
+    could not take a frame" from a failed write, which still ends the run.
+    """
+
+    def __init__(self, error: BaseException):
+        self.error = error
+        super().__init__(f"{type(error).__name__}: {error}")
+
+
+class _GuardedObserver:
+    """The camera as a controller sees it: a failed frame is :class:`CameraFailed`."""
+
+    def __init__(self, observer: Any):
+        self._observer = observer
+        self.name = getattr(observer, "name", None)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._observer, attr)
+
+    def observe(self, quantity: str) -> Any:
+        try:
+            return self._observer.observe(quantity)
+        except Exception as exc:  # noqa: BLE001 - any failed frame goes to the operator
+            raise CameraFailed(exc) from exc
+
+
+def _moved_since(before: dict, after: dict) -> dict[str, str]:
+    """Each deflector or lens that differs between two optics states, as text."""
+    moved = {}
+    for name, (x0, y0) in (before.get("deflectors") or {}).items():
+        now = (after.get("deflectors") or {}).get(name)
+        if now is not None and (now[0], now[1]) != (x0, y0):
+            moved[name] = f"{int(now[0]) - int(x0):+#x}, {int(now[1]) - int(y0):+#x}"
+    for name, lens in (before.get("lenses") or {}).items():
+        now = (after.get("lenses") or {}).get(name)
+        if now is not None and now.get("value") != lens.get("value"):
+            moved[name] = f"{int(now['value']) - int(lens['value']):+#x}"
+    return moved
 
 
 @dataclass(frozen=True)
@@ -250,6 +301,10 @@ class AlignmentEngine:
                     break
                 self._ensure_mode(optics, spec)
                 status, message = self._execute(spec, optics)
+                if status == "retry":
+                    # The operator asked for the camera again after a failed
+                    # frame: not an attempt used, but the loop guard counts it.
+                    continue
                 if status == "ok":
                     self._engine(optics, spec.name, "step done", sop=spec.sop,
                                  **({"judged_by": self._judge} if spec.kind in JUDGED_KINDS else {}))
@@ -306,10 +361,13 @@ class AlignmentEngine:
             if spec.kind == "focus":
                 self._focus_fit = None
             return self._by_hand(optics, spec)
+        step_start = optics.state()
         try:
             result = self._controller(spec, optics)
         except _Aborted:
             return "abort", "aborted"
+        except CameraFailed as failed:
+            return self._camera_failed(optics, spec, failed, step_start)
         if result.converged:
             if spec.kind == "focus":
                 # The stigmation that follows judges the shape where this fit
@@ -317,6 +375,37 @@ class AlignmentEngine:
                 self._focus_fit = dict(result.details)
             return "ok", ""
         return "handover", result.handover or result.reason
+
+    def _camera_failed(self, optics: OpticsSession, spec: StepSpec, failed: CameraFailed,
+                       step_start: dict) -> tuple[str, str]:
+        """A frame failed mid-step: the operator takes the step, retries, or aborts.
+
+        Nothing is undone here beyond the measuring nudges (the controllers
+        undo those themselves): corrections already approved stay, and are
+        listed, so the operator starts from where the camera left the column.
+        """
+        moved = _moved_since(step_start, optics.state())
+        shown = "; ".join(f"{k} {v}" for k, v in moved.items()) or "nothing"
+        self._engine(optics, spec.name, "camera failed", error=str(failed),
+                     moved_since_step_start=moved)
+        reply = self._reply(
+            f"[SOP {spec.sop}] {spec.name}: the Screen Camera failed: {failed}\n"
+            f"  Moved by this step and kept: {shown}.\n"
+            "Type 'hand' (do this step by hand), 'retry' (the camera again), or 'abort': ",
+            ("hand", "retry", "abort"))
+        self.log.add(DecisionRecord(
+            step=spec.name, decided_by="operator",
+            decision={"hand": "taken by hand after a camera failure",
+                      "retry": "camera retried after a failure",
+                      "abort": "aborted"}[reply],
+            state_before=optics_digest(optics.state()),
+            reasoning={"error": str(failed), "moved_since_step_start": moved}))
+        if reply == "abort":
+            return "abort", "aborted"
+        if reply == "retry":
+            return "retry", str(failed)
+        self._judge = "operator"
+        return self._by_hand(optics, spec)
 
     def _by_hand(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
         text = _BY_HAND[spec.kind].format(
@@ -367,7 +456,7 @@ class AlignmentEngine:
             "stigmation": controllers.correct_stigmation,
             "aperture": controllers.check_aperture,
         }[spec.kind]
-        return run(optics, self.camera, self.log, **kwargs)
+        return run(optics, _GuardedObserver(self.camera), self.log, **kwargs)
 
     def _ensure_mode(self, optics: OpticsSession, spec: StepSpec) -> None:
         if spec.mode is None:

@@ -406,3 +406,123 @@ def test_the_whole_alignment_runs_on_a_12_bit_camera_that_clips_the_focused_prob
     assert stig.reasoning["defocus"] != 0x400        # from the focus fit, not the default
     truth = scope.beam_model.truth(scope.get_optics_state())
     assert truth["astigmatism"] < 1.0 and abs(truth["defocus"]) < 0.25
+
+
+# --- a camera frame that fails mid-step (F200, 2026-12-04) ------------------------------
+
+
+class _FlakyCamera(CameraObserver):
+    """Raises the F200's in-band refusal on the frames numbered in ``fail_on`` (1-based)."""
+
+    def __init__(self, scope, fail_on):
+        super().__init__(scope, exposure_s={"probe": 0.02, "disc": 0.2})
+        self.fail_on = set(fail_on)
+        self.frames = 0
+
+    def observe(self, quantity):
+        self.frames += 1
+        if self.frames in self.fail_on:
+            raise RuntimeError("acquire_beam_image failed on the microscope server: "
+                               "'Select Detector is not Active!'")
+        return super().observe(quantity)
+
+
+def _answers(scope, prompts, on_failure):
+    """'done' to everything; ``on_failure`` (popped in order) when the camera fails."""
+    inner = _operator(scope, prompts)
+
+    def ask(prompt):
+        if "the Screen Camera failed" in prompt:
+            prompts.append(prompt)
+            return on_failure.pop(0)
+        return inner(prompt)
+    return ask
+
+
+def test_a_camera_failure_hands_the_step_to_the_operator_and_the_run_is_kept():
+    """Before this, one refused frame at CM 4000 restored the whole column."""
+    scope = _misaligned()
+    prompts = []
+    camera = _FlakyCamera(scope, fail_on={12})
+    result = AlignmentEngine(scope, ask=_answers(scope, prompts, ["hand"]), camera=camera).run(
+        nanobeam_procedure(target_cm=0x4000))
+    assert result.completed, result.reason
+    assert result.restore_report.kept
+    failed = [p for p in prompts if "the Screen Camera failed" in p]
+    assert len(failed) == 1 and "Select Detector is not Active!" in failed[0]
+    decisions = [r.decision for r in result.log.records]
+    assert "camera failed" in decisions
+    assert "taken by hand after a camera failure" in decisions
+    by_hand = [r for r in result.log.records if r.decision == "step done"
+               and r.reasoning.get("judged_by") == "operator"
+               and r.step not in ("align_start", "spot1_ca_out")]
+    assert by_hand, "the failed step is recorded as judged by the operator"
+
+
+def test_a_measuring_nudge_is_undone_when_its_frame_fails():
+    scope = _misaligned()
+    start = scope.get_optics_state()["deflectors"]["BA1"]
+    prompts = []
+    # Frame 1 locates the probe; frame 2 is the first response nudge's.
+    camera = _FlakyCamera(scope, fail_on={2})
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_answers(scope, prompts, ["hand"]), camera=camera).run(
+        procedure)
+    assert result.completed, result.reason
+    assert "Moved by this step and kept: nothing." in prompts[0]
+    assert tuple(scope.get_optics_state()["deflectors"]["BA1"]) == tuple(start)
+
+
+def test_a_failed_step_lists_the_corrections_it_keeps():
+    scope = _misaligned()
+    prompts = []
+    # 1 locate, 2-3 response nudges, 4 after the first correction: fails.
+    camera = _FlakyCamera(scope, fail_on={4})
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    AlignmentEngine(scope, ask=_answers(scope, prompts, ["hand"]), camera=camera).run(procedure)
+    assert "Moved by this step and kept: BA1 " in prompts[0]
+
+
+def test_retry_runs_the_camera_step_again_without_using_an_attempt():
+    scope = _misaligned()
+    prompts = []
+    camera = _FlakyCamera(scope, fail_on={1, 2})
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment", max_attempts=1)]
+    result = AlignmentEngine(scope, ask=_answers(scope, prompts, ["retry", "retry"]),
+                             camera=camera).run(procedure)
+    assert result.completed, result.reason
+    assert len(prompts) == 2
+    done = [r for r in result.log.records if r.decision == "step done"]
+    assert done[0].reasoning["judged_by"] == "camera"
+
+
+def test_abort_after_a_camera_failure_restores_the_column():
+    scope = _misaligned()
+    start = scope.get_optics_state()
+    camera = _FlakyCamera(scope, fail_on={4})
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_answers(scope, [], ["abort"]), camera=camera).run(
+        procedure)
+    assert not result.completed and result.reason == "aborted by the operator"
+    assert scope.get_optics_state()["deflectors"] == start["deflectors"]
+
+
+def test_a_failed_write_still_ends_the_run_and_restores():
+    """Only a failed frame goes to the operator; a refused write is not a camera problem."""
+    scope = _misaligned()
+    start = scope.get_optics_state()
+    real = scope.set_deflector
+    calls = {"n": 0}
+
+    def failing_set(name, x, y):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("EOS3 refused the write")
+        return real(name, x, y)
+
+    scope.set_deflector = failing_set
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    with pytest.raises(RuntimeError, match="EOS3 refused"):
+        AlignmentEngine(scope, ask=lambda p: "done", camera=_camera(scope)).run(procedure)
+    scope.set_deflector = real
+    assert scope.get_optics_state()["deflectors"] == start["deflectors"]

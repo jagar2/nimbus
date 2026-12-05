@@ -164,8 +164,10 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         delta = [0, 0]
         delta[axis] = sign * nudge
         optics.nudge_deflector(knob, *delta, why=f"{step}: measure response")
-        moved = observer.observe(quantity)
-        optics.nudge_deflector(knob, *(-d for d in delta), why=f"{step}: undo response nudge")
+        try:   # undone even if the frame fails: a measuring nudge never stays
+            moved = observer.observe(quantity)
+        finally:
+            optics.nudge_deflector(knob, *(-d for d in delta), why=f"{step}: undo response nudge")
         if not moved.usable:
             return _handover(step, 0, f"lost the {quantity} while measuring how {knob} moves it",
                              moved, log, optics)
@@ -245,8 +247,10 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         delta = [0, 0]
         delta[axis] = nudge
         optics.nudge_deflector("BA2", *delta, why=f"{step}: measure response")
-        moved, _ = _rock_shift(optics, observer, rock)
-        optics.nudge_deflector("BA2", *(-d for d in delta), why=f"{step}: undo response nudge")
+        try:
+            moved, _ = _rock_shift(optics, observer, rock)
+        finally:
+            optics.nudge_deflector("BA2", *(-d for d in delta), why=f"{step}: undo response nudge")
         if moved is None:
             return _handover(step, 0, "lost the probe while measuring the BA2 response",
                              obs, log, optics)
@@ -630,8 +634,10 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
         delta = [0, 0]
         delta[axis] = nudge
         optics.nudge_deflector("CL_STIG", *delta, why=f"{step}: measure response")
-        moved, lost, _ = measure()
-        optics.nudge_deflector("CL_STIG", *(-d for d in delta), why=f"{step}: undo nudge")
+        try:
+            moved, lost, _ = measure()
+        finally:
+            optics.nudge_deflector("CL_STIG", *(-d for d in delta), why=f"{step}: undo nudge")
         if moved is None:
             return _handover(step, 0, "lost the probe's shape while measuring the stigmator",
                              lost, log, optics)
