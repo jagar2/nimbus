@@ -258,6 +258,91 @@ def test_the_screen_camera_is_stopped_even_when_the_snapshot_fails():
     assert camera.events[-1] == "livestop"
 
 
+class _RefusingCamera:
+    """Answers the first ``refusals`` snapshots with the in-band status."""
+
+    def __init__(self, camera, refusals):
+        self._camera = camera
+        self._left = refusals
+
+    def __getattr__(self, name):
+        return getattr(self._camera, name)
+
+    def livestart(self):
+        self._camera.events.append("livestart")
+        return {"status": "OK"}
+
+    def snapshot_rawdata(self):
+        self._camera.events.append("snapshot")
+        if self._left > 0:
+            self._left -= 1
+            return {"status": "Select Detector is not Active!"}
+        return self._camera.raw
+
+
+def _refusing(refusals):
+    control, camera = _beam_control(beam_camera="FLU_CAM_TBD")
+    refusing = _RefusingCamera(camera, refusals)
+    control._detectorext_mod.Detector = lambda name: refusing
+    control.BEAM_CAMERA_RETRY_WAIT_S = 0.0
+    return control, camera
+
+
+def test_a_screen_camera_refusal_is_retried_once_and_reported(capsys):
+    """F200 2026-12-04: one "not Active" lost a whole alignment."""
+    control, camera = _refusing(1)
+    control.acquire_beam_image(0.001)            # frame 1: refused, then taken
+    out = capsys.readouterr().out
+    assert "refused frame 1 (attempt 1 of 2" in out
+    assert "livestart() answered {'status': 'OK'}" in out
+    assert "frame 1 taken on attempt 2" in out
+    # Stopped before the retry started: never two livestarts in a row.
+    assert camera.events == ["livestart", "snapshot", "livestop"] * 2
+
+
+def test_the_reply_records_each_refusal_before_the_frame():
+    control, _ = _refusing(1)
+    reply = control.acquire_beam_image(0.001)
+    assert reply["image"].shape == (32, 64)
+    [refusal] = reply["camera_refusals"]
+    assert refusal["frame"] == 1 and refusal["attempt"] == 1
+    assert refusal["good_frames_before"] == 0
+    assert [c[0] for c in refusal["calls_s"]][0] == "camera.livestart"
+
+
+def test_a_good_frame_reports_no_refusals():
+    control, _ = _beam_control(beam_camera="FLU_CAM_TBD")
+    assert control.acquire_beam_image(0.001)["camera_refusals"] == []
+
+
+def test_a_second_refusal_raises_the_camera_error(capsys):
+    from nimbus.servers.jeol.server import CameraNotActive
+
+    control, camera = _refusing(2)
+    with pytest.raises(CameraNotActive, match="status instead of image data"):
+        control.acquire_beam_image(0.001)
+    assert "attempt 2 of 2" in capsys.readouterr().out
+    assert camera.events[-1] == "livestop"
+
+
+def test_refusals_are_counted_against_the_good_frames_before_them(capsys):
+    control, _ = _refusing(0)
+    for _ in range(3):
+        control.acquire_beam_image(0.001)
+    control._detectorext_mod.Detector(None)._left = 1
+    control.acquire_beam_image(0.001)
+    out = capsys.readouterr().out
+    assert "refused frame 4 (attempt 1 of 2; 3 good frames since the server started" in out
+
+
+def test_any_other_camera_failure_is_not_retried():
+    control, camera = _beam_control(beam_camera="FLU_CAM_TBD")
+    camera.snapshot_raises = True
+    with pytest.raises(RuntimeError, match="fell over"):
+        control.acquire_beam_image(0.1)
+    assert camera.events.count("snapshot") == 1
+
+
 def test_an_unknown_camera_package_is_refused_at_startup():
     from nimbus.servers.jeol.server import JEOLControl
 

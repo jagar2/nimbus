@@ -171,3 +171,23 @@ def test_every_alignment_frame_comes_from_the_screen_camera():
         CameraObserver(scope).observe(quantity)
         acquisitions = [c[0] for c in scope.calls if c[0].startswith("acquire_")]
         assert acquisitions == ["acquire_beam_image"]
+
+
+def test_a_frame_the_server_had_to_retry_says_so_on_the_observation():
+    """F200 2026-12-04: the server retries a refused screen-camera frame once."""
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.workflows.observers import CameraObserver
+
+    scope = MockMicroscope()
+    scope.select_function_mode("Alignment")
+    real = scope.acquire_beam_image
+
+    def retried(exposure_s):
+        frame = dict(real(exposure_s))
+        frame["camera_refusals"] = [{"frame": 41, "attempt": 1}]
+        return frame
+
+    scope.acquire_beam_image = retried
+    obs = CameraObserver(scope, exposure_s={"probe": 0.02}).observe("probe")
+    assert any("refused 1 time(s) before this frame (server frame 41)" in r for r in obs.reasons)
+    assert obs.record()["reasons"] == list(obs.reasons)

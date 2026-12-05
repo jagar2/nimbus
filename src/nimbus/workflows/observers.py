@@ -174,6 +174,12 @@ class CameraObserver:
             values = {"dx_px": m.x - tx, "dy_px": m.y - ty, "diameter_px": m.diameter_px}
             reasons = list(m.reasons)
 
+        # The server retries a frame the camera refused (2026-12-04); that it
+        # had to stays on the record of the observation it produced.
+        refusals = frame.get("camera_refusals") or []
+        if refusals:
+            reasons.append(f"the camera refused {len(refusals)} time(s) before this frame "
+                           f"(server frame {refusals[0].get('frame')})")
         return Observation(
             source=self.name, quantity=quantity, values=values,
             confidence=m.confidence, reasons=tuple(reasons),

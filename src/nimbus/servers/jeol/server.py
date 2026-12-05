@@ -62,6 +62,16 @@ def _timed(calls, name):
             calls.append([name, _time.perf_counter() - t])
 
 
+
+class CameraNotActive(RuntimeError):
+    """A camera answered ``snapshot_rawdata`` with a status, not a frame.
+
+    ``{'status': 'Select Detector is not Active!'}``: the camera did not
+    become active after ``livestart()``. Its own class so the screen camera
+    can retry it once (2026-12-04: the alignment lost a whole run to one such
+    refusal) while every other camera failure still raises at once.
+    """
+
 #: Seconds before a PyJEM HTTP call to TEM Center gives up.
 #:
 #: **PyJEM talks to TEM Center over HTTP and sets no socket timeout**, so a
@@ -2066,7 +2076,7 @@ class JEOLControl:
         # is a physical motion nimbus otherwise never makes (SetScreen is
         # excluded), and it must be visible rather than silent.
         before = self._screen_or_none()
-        image, settings, actual_us, _output = self._read_camera_frame(
+        image, settings, actual_us, refusals = self._beam_frame_with_retry(
             det, name, exposure_s
         )
         screen = self._screen_or_none()
@@ -2089,7 +2099,76 @@ class JEOLControl:
             "screen_position_before": before,
             "function_mode": mode,
             "binning": self._binning_of(settings),
+            # Extra field (the schema allows them); one entry per refusal
+            # before this frame, so the client can record that it happened.
+            "camera_refusals": refusals,
         }
+
+    #: Screen-camera frames tried in total when the camera refuses: one retry.
+    BEAM_CAMERA_ATTEMPTS = 2
+    #: Seconds between the camera's stop and the retry's start.
+    BEAM_CAMERA_RETRY_WAIT_S = 1.0
+
+    def _beam_frame_with_retry(self, det, name, exposure_s):
+        """One screen-camera frame, retried once if the camera says "not Active".
+
+        **Why (F200, 2026-12-04):** the camera-judged alignment failed twice
+        at the same step, the first frame at CM 4000, with ``Select Detector
+        is not Active!``, after dozens of good frames; the operator could
+        start the camera by hand straight afterwards. Only that refusal is
+        retried: nothing moves, the camera is stopped between attempts (the
+        ``_camera_live`` discipline), and the probe is on the screen anyway,
+        so a second 1 ms frame costs nothing. Any other failure raises at once.
+
+        Every refusal is printed with what is needed to find its cause: the
+        frame's number since the server started, the time since the last good
+        frame, what ``livestart()`` answered, and each camera call's duration.
+        Returns ``(image, settings, actual_us, refusals)``.
+        """
+        import time as _time
+
+        self._beam_frames = getattr(self, "_beam_frames", 0) + 1
+        frame_no = self._beam_frames
+        refusals = []
+        for attempt in range(1, self.BEAM_CAMERA_ATTEMPTS + 1):
+            calls = []
+            self._last_livestart_reply = None
+            try:
+                image, settings, actual_us, _output = self._read_camera_frame(
+                    det, name, exposure_s, calls=calls
+                )
+            except CameraNotActive as exc:
+                last_good = getattr(self, "_beam_last_good", None)
+                since = None if last_good is None else _time.monotonic() - last_good
+                refusal = {
+                    "frame": frame_no,
+                    "attempt": attempt,
+                    "good_frames_before": getattr(self, "_beam_good_frames", 0),
+                    "seconds_since_last_good": since,
+                    "livestart_reply": repr(self._last_livestart_reply),
+                    "calls_s": [[n, round(float(t), 4)] for n, t in calls],
+                    "error": str(exc),
+                }
+                refusals.append(refusal)
+                print(
+                    "[WARN] screen camera %r refused frame %d (attempt %d of %d; "
+                    "%d good frames since the server started; %s since the last "
+                    "good one; livestart() answered %s; calls %s): %s"
+                    % (name, frame_no, attempt, self.BEAM_CAMERA_ATTEMPTS,
+                       refusal["good_frames_before"],
+                       "n/a" if since is None else "%.1f s" % since,
+                       refusal["livestart_reply"], refusal["calls_s"], exc)
+                )
+                if attempt == self.BEAM_CAMERA_ATTEMPTS:
+                    raise
+                _time.sleep(self.BEAM_CAMERA_RETRY_WAIT_S)
+                continue
+            self._beam_good_frames = getattr(self, "_beam_good_frames", 0) + 1
+            self._beam_last_good = _time.monotonic()
+            if refusals:
+                print("[INFO] screen camera %r: frame %d taken on attempt %d"
+                      % (name, frame_no, attempt))
+            return image, settings, actual_us, refusals
 
     @contextlib.contextmanager
     def _camera_live(self, det, name, calls=None):
@@ -2107,7 +2186,9 @@ class JEOLControl:
         ``_mdp_session``.
         """
         with _timed(calls, "camera.livestart"):
-            det.livestart()
+            # Kept for the refusal log: what livestart() answered is the first
+            # thing to look at when the next snapshot says "not Active".
+            self._last_livestart_reply = det.livestart()
         try:
             yield det
         finally:
@@ -2143,7 +2224,7 @@ class JEOLControl:
         # sees it — a dict reaching frombuffer raises a TypeError naming
         # nothing relevant. Same trap as _decode_frame's.
         if isinstance(raw, dict):
-            raise RuntimeError(
+            raise CameraNotActive(
                 "the camera returned a status instead of image data: %r. The "
                 "most likely cause is that livestart() did not take, or the "
                 "camera is not inserted." % (raw.get("status", raw),)
