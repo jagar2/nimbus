@@ -36,7 +36,7 @@ def _operator(answers=None):
             return "done"
         if "Type 'go'" in prompt:
             return "go"
-        if "Apply?" in prompt:
+        if "Apply?" in prompt or "Keep it?" in prompt:
             return "y"
         if "Sample id" in prompt:
             return "fkf-au-20261111-01"
@@ -441,3 +441,62 @@ def test_n04_stops_when_the_spot_size_never_comes_back(tmp_path):
     entry = json.loads((tmp_path / "session.json").read_text())["n04_probe_size_follow_up"]
     assert entry["status"] == "stopped" and "index 4" in entry["why"]
     assert state["back_tries"] == 1 + N04_RETURN_TRIES
+
+
+def test_s12_asks_the_move_limits_and_records_them(tmp_path):
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    ask, asked = _operator({"Target CM": "1000", "Probe exposure": "0.02",
+                            "Disc exposure": "0.2", "Largest single BA2 move": "0x200"})
+    entry = s12_manual_alignment(Session(_scope(), ask, tmp_path))
+    assert entry["completed"], entry["reason"]
+    assert any("Largest single BA1 move" in p for p in asked)
+    assert any("Largest single PLA move" in p for p in asked)
+    assert not any("Largest single CL_STIG move" in p for p in asked)  # stigmation not chosen
+    assert entry["move_limits"]["BA2"] == 0x200 and entry["move_limits"]["BA1"] == 0x480
+
+
+def test_a_failed_alignment_still_writes_its_decisions_and_a_redo_does_not_overwrite(tmp_path):
+    """2026-12-04: the failed 45-minute attempt's log was never written."""
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    scope = _scope()
+    real = scope.acquire_beam_image
+    frames = {"n": 0}
+
+    def fails_on_the_fifth(exposure_s):
+        frames["n"] += 1
+        if frames["n"] == 5:
+            raise KeyboardInterrupt   # not handed to the operator: ends the run
+        return real(exposure_s)
+
+    scope.acquire_beam_image = fails_on_the_fifth
+    ask, _ = _operator({"Target CM": "1000", "Probe exposure": "0.02", "Disc exposure": "0.2"})
+    with pytest.raises(KeyboardInterrupt):
+        s12_manual_alignment(Session(scope, ask, tmp_path))
+    first = tmp_path / "alignment_decisions.jsonl"
+    rows = first.read_text().splitlines()
+    assert len(rows) > 3, "the failed attempt's decisions were written"
+
+    scope.acquire_beam_image = real
+    entry = s12_manual_alignment(Session(scope, ask, tmp_path))
+    assert entry["decisions"] == "alignment_decisions_2.jsonl"
+    assert first.read_text().splitlines() == rows     # untouched
+    # The second attempt's check frames sit beside its log, under its number.
+    assert any((tmp_path / "alignment_frames_2").glob("*.png"))
+
+
+def test_a_failed_s12_names_its_decision_file_in_the_session(tmp_path):
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    scope = _scope()
+
+    def broken(name, x, y):
+        raise RuntimeError("EOS3 refused the write")
+
+    scope.set_deflector = broken
+    ask, _ = _operator({"Target CM": "1000", "Probe exposure": "0.02", "Disc exposure": "0.2"})
+    with pytest.raises(RuntimeError) as err:
+        s12_manual_alignment(Session(scope, ask, tmp_path))
+    assert err.value.nbd_saved == {"decisions": "alignment_decisions.jsonl"}
+    assert (tmp_path / "alignment_decisions.jsonl").exists()

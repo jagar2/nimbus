@@ -25,6 +25,13 @@ one :class:`~.optics_session.OpticsSession`:
 - **A failed check with an edge** goes back to the named step (the MAG ↔ ALIGN
   round trip failing goes back to the copy).
 
+- **The operator sets the move limit and checks each result** (``"move"``
+  supervision, F200 2026-12-04, where a fixed BA2 limit of 0x70 was far too
+  small): a proposal can be answered ``limit <counts>`` to change that knob's
+  largest single write (up to :data:`MAX_STEP_CAPS`), and the correction is
+  re-clipped and proposed again; after each correction is written, the
+  result (before, expected, now) is shown and the operator keeps it or has it
+  put back and takes the step by hand.
 - **A failed camera frame** (the camera refuses, the server errors) does not
   end the run: the step is offered to the operator, by hand or a camera
   retry, and the knobs it already moved are listed. Measuring nudges are
@@ -41,11 +48,15 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Collection
 
+import numpy as np
+
 from . import alignment_controllers as controllers
+from .alignment_controllers import RECAP
 from .decision_records import DecisionLog, DecisionRecord, optics_digest
-from .optics_session import OpticsSession, RestoreReport
+from .optics_session import STEP_CAPS, OpticsSession, RestoreReport
 
 #: STEM function-mode indices on the F200, by the names the steps use.
 MODE_INDEX = {"Alignment": 0, "MAG": 2}
@@ -83,6 +94,20 @@ _BY_CAMERA = {
                   "CL stigmator until it is round",
     "aperture": "rock OLf and check the probe stays put (nimbus never moves the aperture)",
 }
+
+
+#: The largest move limit an operator may set per knob: ten times the
+#: first-run cap, i.e. the largest single step logged by hand on 2026-11-05
+#: (the first-run caps were one tenth of it, ``optics_session.STEP_CAPS``).
+MAX_STEP_CAPS = {knob: 10 * cap for knob, cap in STEP_CAPS.items() if knob != "OLf"}
+
+
+def _parse_counts(text: str) -> int | None:
+    """``"0x200"`` (hex) or ``"512"`` (decimal) DAC counts; None if neither."""
+    try:
+        return int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+    except ValueError:
+        return None
 
 
 class _Aborted(Exception):
@@ -243,7 +268,8 @@ class AlignmentEngine:
     def __init__(self, microscope: Any, *, ask: Callable[[str], str],
                  camera: Any = None, log: DecisionLog | None = None,
                  step_caps: dict[str, int] | None = None, loop_factor: int = 3,
-                 camera_for: Collection[str] | None = None, supervise: str = "off"):
+                 camera_for: Collection[str] | None = None, supervise: str = "off",
+                 frames_dir: str | Path | None = None):
         if supervise not in SUPERVISION:
             raise ValueError(f"supervise must be one of {SUPERVISION}, not {supervise!r}")
         self.microscope = microscope
@@ -254,6 +280,9 @@ class AlignmentEngine:
         self.loop_factor = int(loop_factor)
         self.camera_for = frozenset(CONTROLLER_KINDS if camera_for is None else camera_for)
         self.supervise = supervise
+        #: Where the frame behind each "Keep it?" is saved as a picture, or None.
+        self.frames_dir = Path(frames_dir) if frames_dir is not None else None
+        self._frames_saved = 0
 
     def _check_camera_for(self, procedure: list[StepSpec]) -> None:
         names = {spec.name for spec in procedure}
@@ -428,11 +457,42 @@ class AlignmentEngine:
             state_before=optics_digest(optics.state()), reasoning={"plan": plan}))
         return reply
 
-    def _approve(self, optics: OpticsSession, step: str, action: dict) -> bool:
-        """Supervised 'move': one correction, proposed before it is written."""
+    def _approve(self, optics: OpticsSession, step: str, action: dict) -> bool | str:
+        """Supervised 'move': one correction, proposed before it is written.
+
+        A deflector correction may be answered ``limit <counts>``: the knob's
+        move limit changes for the rest of the run, and :data:`RECAP` asks the
+        controller to clip again and re-propose.
+        """
         shown = ", ".join(f"{k} {v}" for k, v in action.items())
-        reply = self._reply(f"  {step}: propose {shown}\n  Apply? 'y', 'n' (you make it by "
-                            "hand), or 'abort': ", ("y", "n", "abort"))
+        knob = action.get("knob")
+        can_limit = "delta" in action and knob in MAX_STEP_CAPS
+        options = ("'y', 'n' (you make it by hand), "
+                   + (f"'limit <counts>' (largest {knob} move; now {optics.step_caps[knob]}, "
+                      f"at most {MAX_STEP_CAPS[knob]}), " if can_limit else "")
+                   + "or 'abort': ")
+        reply, note = None, ""
+        for _ in range(5):
+            answer = str(self.ask(f"{note}  {step}: propose {shown}\n  Apply? {options}")
+                         ).strip().lower()
+            if answer in ("y", "n", "abort"):
+                reply = answer
+                break
+            words = answer.split()
+            if can_limit and len(words) == 2 and words[0] == "limit":
+                counts = _parse_counts(words[1])
+                if counts is None or not 0 < counts <= MAX_STEP_CAPS[knob]:
+                    note = (f"  not a {knob} limit: give 1 to {MAX_STEP_CAPS[knob]} counts "
+                            "(decimal, or hex as 0x...)\n")
+                    continue
+                old = optics.step_caps[knob]
+                optics.step_caps[knob] = counts
+                self.log.add(DecisionRecord(
+                    step=step, decided_by="operator", decision=f"{knob} move limit changed",
+                    action={"knob": knob, "limit_before": old, "limit": counts},
+                    state_before=optics_digest(optics.state())))
+                return RECAP
+        reply = reply or "abort"
         self.log.add(DecisionRecord(
             step=step, decided_by="operator",
             decision={"y": "correction approved", "n": "correction declined",
@@ -442,6 +502,64 @@ class AlignmentEngine:
             raise _Aborted()
         return reply == "y"
 
+    def _confirm(self, optics: OpticsSession, step: str, report: dict,
+                 obs: Any = None) -> bool:
+        """Supervised 'move': after a correction is written, keep it or put it back.
+
+        The correction is already on the column when this is asked, so the
+        operator can judge it on the screen; the frame nimbus judged is saved
+        with its markers (``frames_dir``) to compare with.
+        """
+        shown = ", ".join(f"{k} {v}" for k, v in report.items())
+        frame = self._save_check_frame(step, report, obs)
+        where = (f"\n  The frame nimbus judged: {frame}\n  (green +: target, red o: the probe "
+                 "now, yellow o: before)" if frame else "")
+        reply = self._reply(f"  {step}: applied {shown}{where}\n  The correction is ON the "
+                            "column now. Keep it? 'y', 'n' (put it back; you take the step by "
+                            "hand), or 'abort': ", ("y", "n", "abort"))
+        self.log.add(DecisionRecord(
+            step=step, decided_by="operator",
+            decision={"y": "correction kept", "n": "correction not kept",
+                      "abort": "aborted"}[reply],
+            action=dict(report), state_before=optics_digest(optics.state()),
+            reasoning={"frame": frame.name} if frame else {}))
+        if reply == "abort":
+            raise _Aborted()
+        return reply == "y"
+
+    def _save_check_frame(self, step: str, report: dict, obs: Any) -> Path | None:
+        """The observation's frame as a marked picture, or None (no dir, no image, or failed).
+
+        A picture that cannot be written must not stop an alignment: the
+        operator still has the numbers and the screen.
+        """
+        image = getattr(obs, "image", None)
+        if self.frames_dir is None or image is None:
+            return None
+        from .check_frames import write_check_frame
+
+        rows, cols = np.asarray(image).shape[:2]
+        target = getattr(self.camera, "target", None) or ((cols - 1) / 2.0, (rows - 1) / 2.0)
+        values = getattr(obs, "values", {}) or {}
+        probe = None
+        if "dx_px" in values and "dy_px" in values:
+            probe = (target[0] + float(values["dx_px"]), target[1] + float(values["dy_px"]))
+        before = report.get("offset_px_before")
+        before_xy = (target[0] + before[0], target[1] + before[1]) if before else None
+        self._frames_saved += 1
+        name = f"{self._frames_saved:03d}_{step}.png"
+        try:
+            return write_check_frame(
+                image, self.frames_dir / name, target_xy=target, probe_xy=probe,
+                before_xy=before_xy, title=f"{step}: after {report.get('knob')} "
+                                           f"{report.get('delta')}")
+        except Exception as exc:  # noqa: BLE001 - a picture is never worth a run
+            self._engine_note(step, f"check frame not written: {type(exc).__name__}: {exc}")
+            return None
+
+    def _engine_note(self, step: str, decision: str) -> None:
+        self.log.add(DecisionRecord(step=step, decided_by="engine", decision=decision))
+
     def _controller(self, spec: StepSpec, optics: OpticsSession) -> controllers.ControllerResult:
         kwargs = dict(spec.params)
         kwargs["step"] = spec.name
@@ -449,6 +567,9 @@ class AlignmentEngine:
             kwargs.setdefault("focus_fit", self._focus_fit)
         if self.supervise == "move":
             kwargs["approve"] = lambda step, action: self._approve(optics, step, action)
+            if spec.kind in ("centre", "tilt", "stigmation"):
+                kwargs["confirm"] = (lambda step, report, obs=None:
+                                     self._confirm(optics, step, report, obs))
         run = {
             "centre": controllers.centre,
             "tilt": controllers.correct_tilt,

@@ -406,6 +406,50 @@ def s11_park_beam(s: Session) -> dict:
 #: ``centre,tilt,aperture,focus,stigmation``.
 S12_CAMERA_DEFAULT = "centre,tilt,aperture"
 
+#: The knob each camera-judged kind writes, for asking its move limit.
+_S12_LIMIT_KNOBS = {"centre": "BA1", "tilt": "BA2", "stigmation": "CL_STIG"}
+
+
+def _decisions_path(out: Path) -> Path:
+    """``alignment_decisions.jsonl``, or ``_2``, ``_3``... if a run already wrote it.
+
+    One file per attempt: on 2026-12-04 a ``--redo`` that the operator aborted
+    at once overwrote the log of the 45-minute attempt before it.
+    """
+    path = out / "alignment_decisions.jsonl"
+    n = 1
+    while path.exists():
+        n += 1
+        path = out / f"alignment_decisions_{n}.jsonl"
+    return path
+
+
+def _move_limits(s: Session, kinds: frozenset[str]) -> dict[str, int]:
+    """The largest single write per knob the camera will move, asked once per run.
+
+    A fixed first-run cap did not work on the column (BA2 0x70 needed ~12
+    moves for a 6 px tilt, 2026-12-04), so the operator states it; the
+    default is the first-run value and the ceiling ten times that.
+    ``limit <counts>`` at any proposal changes it again mid-run.
+    """
+    from ..workflows.nanobeam_procedure import MAX_STEP_CAPS, _parse_counts
+    from ..workflows.optics_session import STEP_CAPS
+
+    caps = dict(STEP_CAPS)
+    knobs = [_S12_LIMIT_KNOBS[k] for k in ("centre", "tilt", "stigmation") if k in kinds]
+    if "centre" in kinds:
+        knobs.append("PLA")   # centre_disc centres the disc with PLA, in MAG
+    for knob in knobs:
+        while True:
+            reply = s.text(f"Largest single {knob} move per correction, in counts (decimal, or "
+                           f"hex as 0x...; at most {MAX_STEP_CAPS[knob]})?", str(caps[knob]))
+            counts = _parse_counts(reply)
+            if counts is not None and 0 < counts <= MAX_STEP_CAPS[knob]:
+                caps[knob] = counts
+                break
+            s.say(f"not a {knob} limit: 1 to {MAX_STEP_CAPS[knob]} counts")
+    return caps
+
 
 def _camera_for(s: Session) -> tuple[Any, frozenset[str]]:
     """The Screen Camera observer and the step kinds it judges, or (None, {})."""
@@ -443,6 +487,7 @@ def s12_manual_alignment(s: Session) -> dict:
     if not s.yes("Run the nanobeam alignment now (nimbus writes and records; you choose "
                  "which steps the camera judges)?"):
         return {"status": "skipped by operator"}
+    from ..workflows.decision_records import DecisionLog
     from ..workflows.nanobeam_procedure import SUPERVISION, AlignmentEngine, nanobeam_procedure
 
     target = int(s.text("Target CM (hex)?", "4000"), 16)
@@ -453,10 +498,26 @@ def s12_manual_alignment(s: Session) -> dict:
         while supervise not in SUPERVISION:
             supervise = s.text("Supervise the camera: 'move' (approve each correction), "
                                "'step' (approve each step), or 'off'?", "move").lower()
-    result = AlignmentEngine(s.microscope, ask=s.ask, camera=camera,
-                             camera_for=kinds if camera is not None else None,
-                             supervise=supervise).run(nanobeam_procedure(target_cm=target))
-    path = result.log.write_jsonl(s.out / "alignment_decisions.jsonl")
+    caps = _move_limits(s, kinds) if camera is not None else None
+    log = DecisionLog()
+    path = _decisions_path(s.out)
+    try:
+        result = AlignmentEngine(s.microscope, ask=s.ask, camera=camera, log=log,
+                                 camera_for=kinds if camera is not None else None,
+                                 supervise=supervise, step_caps=caps,
+                                 # Beside the log, same attempt number:
+                                 # alignment_decisions_2.jsonl <-> alignment_frames_2/
+                                 frames_dir=path.with_name(
+                                     path.stem.replace("decisions", "frames"))
+                                 ).run(nanobeam_procedure(target_cm=target))
+    except BaseException as exc:   # Ctrl-C too
+        # The log is the record of what was done to the column; a failure is
+        # exactly when it is needed. Written, then the failure goes on.
+        log.write_jsonl(path)
+        s.say(f"[s12] the alignment failed; its decisions are in {path}")
+        exc.nbd_saved = {"decisions": path.name}
+        raise
+    log.write_jsonl(path)
     judged = {}
     for record in result.log.records:
         if record.decision == "step done" and "judged_by" in record.reasoning:
@@ -464,6 +525,8 @@ def s12_manual_alignment(s: Session) -> dict:
     return {"completed": result.completed, "reason": result.reason,
             "stopped_at": result.stopped_at, "decisions": path.name,
             "target_cm": hex(target), "camera_for": sorted(kinds), "supervise": supervise,
+            "move_limits": ({k: caps[k] for k in sorted(set(_S12_LIMIT_KNOBS.values()) | {"PLA"})}
+                            if caps else None),
             "judged_by_camera": sorted(k for k, v in judged.items() if v == "camera"),
             "judged_by_operator": sorted(k for k, v in judged.items() if v == "operator"),
             "kept": bool(result.restore_report and result.restore_report.kept)}
@@ -926,7 +989,9 @@ def run_session(microscope: Any, *, ask: Callable[[str], str], out: str | Path,
             session.say(f"stopped: {stop}")
             break
         except Exception as exc:  # noqa: BLE001 - an answer, not a crash
-            session.record(step_id, {"status": "error", "error": f"{type(exc).__name__}: {exc}"})
+            # A step may say what it saved before failing (s12: its decision log).
+            session.record(step_id, {"status": "error", "error": f"{type(exc).__name__}: {exc}",
+                                     **getattr(exc, "nbd_saved", {})})
             session.say(f"[{step_id}] failed: {type(exc).__name__}: {exc}")
             continue
         session.record(step_id, {"status": "done", **entry})

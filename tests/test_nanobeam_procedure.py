@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
+import numpy as np
 import pytest
 
 from nimbus.microscopes.mock import MockMicroscope
@@ -306,7 +307,7 @@ def test_without_a_camera_camera_for_changes_nothing():
 # --- supervision -------------------------------------------------------------------------
 
 
-def _supervisor(scope, prompts, go="go", apply="y"):
+def _supervisor(scope, prompts, go="go", apply="y", keep="y"):
     base = _operator(scope, prompts)
 
     def ask(prompt):
@@ -316,6 +317,9 @@ def _supervisor(scope, prompts, go="go", apply="y"):
         if "Apply?" in prompt:
             prompts.append(prompt)
             return apply(prompt) if callable(apply) else apply
+        if "Keep it?" in prompt:
+            prompts.append(prompt)
+            return keep(prompt) if callable(keep) else keep
         return base(prompt)
     return ask
 
@@ -526,3 +530,133 @@ def test_a_failed_write_still_ends_the_run_and_restores():
         AlignmentEngine(scope, ask=lambda p: "done", camera=_camera(scope)).run(procedure)
     scope.set_deflector = real
     assert scope.get_optics_state()["deflectors"] == start["deflectors"]
+
+
+# --- the operator sets the move limit and checks each result (F200, 2026-12-04) ---------
+
+
+def test_limit_changes_the_knobs_largest_move_and_the_correction_is_proposed_again():
+    scope = _misaligned()
+    prompts = []
+    answers = iter(["limit 100"])
+    apply = lambda p: next(answers, "y")
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts, apply=apply),
+                             camera=_camera(scope), supervise="move").run(procedure)
+    assert result.completed, result.reason
+    applies = [p for p in prompts if "Apply?" in p]
+    assert "'limit <counts>' (largest BA1 move; now 1152" in applies[0]
+    assert "limit 100" in applies[1] and "now 100," in applies[1]
+    changed = next(r for r in result.log.records if r.decision == "BA1 move limit changed")
+    assert changed.action == {"knob": "BA1", "limit_before": 1152, "limit": 100}
+    moves = [r.action["delta"] for r in result.log.records if r.decision == "correct BA1"]
+    assert moves and all(abs(d) <= 100 for move in moves for d in move)
+
+
+def test_a_limit_above_the_ceiling_is_refused_and_asked_again():
+    scope = _misaligned()
+    prompts = []
+    answers = iter(["limit 0x9999", "limit 0x200"])
+    apply = lambda p: next(answers, "y")
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts, apply=apply),
+                             camera=_camera(scope), supervise="move").run(procedure)
+    assert result.completed, result.reason
+    assert any(p.startswith("  not a BA1 limit: give 1 to 11520 counts") for p in prompts)
+    limits = [r.action["limit"] for r in result.log.records
+              if r.decision == "BA1 move limit changed"]
+    assert limits == [0x200]
+
+
+def test_each_written_correction_is_shown_and_kept_only_if_the_operator_says_so():
+    scope = _misaligned()
+    prompts = []
+    keeps = iter(["n"])
+    keep = lambda p: next(keeps, "y")
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    engine = AlignmentEngine(scope, ask=_supervisor(scope, prompts, keep=keep),
+                             camera=_camera(scope), supervise="move")
+    result = engine.run(procedure)
+    assert result.completed, result.reason
+    kept = [p for p in prompts if "Keep it?" in p]
+    assert "offset_px_before" in kept[0] and "expected_offset_px" in kept[0]
+    assert "offset_px_now" in kept[0]
+    assert any("did not keep the BA1 correction" in p for p in prompts)
+    decisions = [r.decision for r in result.log.records]
+    assert "correction not kept" in decisions and "correction kept" in decisions
+    undo = [r for r in result.log.records if r.decision.startswith("hand over: the operator "
+                                                                   "did not keep")]
+    assert undo
+
+
+def test_a_correction_not_kept_is_put_back():
+    scope = _misaligned()
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment", max_attempts=1)]
+    before = {}
+
+    def apply(prompt):
+        before["BA1"] = tuple(scope.get_optics_state()["deflectors"]["BA1"])
+        return "y"
+
+    result = AlignmentEngine(scope, ask=_supervisor(scope, [], apply=apply, keep="n"),
+                             camera=_camera(scope), supervise="move").run(procedure)
+    assert not result.completed       # one attempt, handed over: the run stops
+    # The engine restores the column at the end anyway; what matters is the
+    # put-back itself: the hand-over is logged after it, with BA1 where it was
+    # when the correction was proposed.
+    handover = next(r for r in result.log.records
+                    if r.decision.startswith("hand over: the operator did not keep"))
+    assert tuple(handover.state_before["deflectors"]["BA1"]) == before["BA1"]
+
+
+def test_step_supervision_neither_offers_a_limit_nor_asks_to_keep():
+    scope = _misaligned()
+    prompts = []
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                             supervise="step").run(nanobeam_procedure(target_cm=0x1000))
+    assert result.completed, result.reason
+    assert not any("Keep it?" in p or "limit <counts>" in p for p in prompts)
+
+
+def test_the_keep_prompt_shows_the_saved_frame_with_its_markers(tmp_path):
+    from PIL import Image
+
+    scope = _misaligned()
+    prompts = []
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                             supervise="move", frames_dir=tmp_path / "frames").run(procedure)
+    assert result.completed, result.reason
+    keep = next(p for p in prompts if "Keep it?" in p)
+    assert "The correction is ON the column now" in keep
+    first = tmp_path / "frames" / "001_centre_dot.png"
+    assert str(first) in keep
+    picture = np.asarray(Image.open(first).convert("RGB"))
+    assert min(picture.shape[:2]) >= 512
+    green = (picture[..., 1] > 200) & (picture[..., 0] < 50) & (picture[..., 2] < 50)
+    red = (picture[..., 0] > 240) & (picture[..., 1] < 60) & (picture[..., 2] < 60)
+    yellow = (picture[..., 0] > 230) & (picture[..., 1] > 190) & (picture[..., 2] < 30)
+    assert green.any() and red.any() and yellow.any()
+    kept = next(r for r in result.log.records if r.decision == "correction kept")
+    assert kept.reasoning["frame"] == "001_centre_dot.png"
+
+
+def test_without_a_frames_dir_the_keep_prompt_has_only_the_numbers():
+    scope = _misaligned()
+    prompts = []
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                    supervise="move").run(procedure)
+    keep = next(p for p in prompts if "Keep it?" in p)
+    assert "The frame nimbus judged" not in keep
+
+
+def test_a_frame_that_cannot_be_written_does_not_stop_the_alignment(tmp_path):
+    scope = _misaligned()
+    blocker = tmp_path / "frames"
+    blocker.write_text("a file where the directory should be")
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, []), camera=_camera(scope),
+                             supervise="move", frames_dir=blocker).run(procedure)
+    assert result.completed, result.reason
+    assert any(r.decision.startswith("check frame not written") for r in result.log.records)

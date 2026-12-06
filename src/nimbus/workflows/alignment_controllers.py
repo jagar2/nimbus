@@ -20,6 +20,14 @@ step with a handover, so the operator makes that correction by hand and the
 step re-measures. The small response-measuring nudges and the OLf rock are
 not proposed: they are capped, undone at once, and part of measuring.
 
+**The operator sets the move limit and checks each result** (F200,
+2026-12-04: a fixed BA2 cap of 0x70 needed ~12 moves for a 6 px tilt, and a
+BA1 move once had no visible effect). ``approve`` may answer :data:`RECAP`
+after changing ``optics.step_caps``: the correction is clipped again to the
+new limit and proposed again. ``confirm``, when given, is shown the result of
+each written correction (before, expected, now); a ``False`` puts the
+correction back and hands the step to the operator.
+
 The rules every controller follows:
 
 - **Act only on a usable observation** (confidence >= 0.5). Anything less ends
@@ -100,9 +108,39 @@ def _handover(step: str, iterations: int, message: str, obs: Observation | None,
     return ControllerResult(step, False, iterations, message, handover=message, final=obs)
 
 
-def _proposed(approve: Any, step: str, action: dict) -> bool:
-    """True if the correction may be written (always, when nobody supervises)."""
-    return True if approve is None else bool(approve(step, action))
+#: What ``approve`` answers after the operator changed the knob's move limit:
+#: clip the correction to the new limit and propose it again.
+RECAP = "recap"
+
+
+def _proposed(approve: Any, step: str, action: dict) -> bool | str:
+    """True if the correction may be written (always, when nobody supervises).
+
+    :data:`RECAP` passes through: the caller re-clips and asks again.
+    """
+    if approve is None:
+        return True
+    verdict = approve(step, action)
+    return RECAP if verdict == RECAP else bool(verdict)
+
+
+def _kept(confirm: Any, step: str, report: dict, obs: Observation | None = None) -> bool:
+    """True if the operator keeps a written correction (always, when nobody checks).
+
+    ``obs`` is the frame the result was judged on, so the operator can be
+    shown what nimbus saw.
+    """
+    return True if confirm is None else bool(confirm(step, report, obs))
+
+
+def _rejected(step: str, iteration: int, knob: str, move: np.ndarray, obs: Observation | None,
+              log: DecisionLog, optics: OpticsSession) -> ControllerResult:
+    """Put a correction the operator did not keep back, and hand the step over."""
+    optics.nudge_deflector(knob, -int(move[0]), -int(move[1]),
+                           why=f"{step}: the operator did not keep the correction; undo it")
+    return _handover(step, iteration, f"the operator did not keep the {knob} correction "
+                     f"{[int(move[0]), int(move[1])]} (put back): make it by hand, then confirm",
+                     obs, log, optics)
 
 
 def _declined(step: str, iteration: int, action: dict, obs: Observation | None,
@@ -134,7 +172,7 @@ def _solve(matrix: np.ndarray, rhs: np.ndarray) -> np.ndarray | None:
 def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
            step: str = "centre", knob: str = "BA1", quantity: str = "probe",
            tol_px: float = 1.0, nudge: int = 0x100, max_iter: int = 8,
-           approve: Any = None) -> ControllerResult:
+           approve: Any = None, confirm: Any = None) -> ControllerResult:
     """Put the probe (or disc) on the target with ``knob``.
 
     The response matrix is measured first, by nudging each axis of the knob a
@@ -186,11 +224,17 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         if correction is None:
             return _handover(step, iteration, f"{knob} hardly moves the {quantity}; check it "
                              "by hand", obs, log, optics)
-        move = _clip(correction, optics.step_caps[knob])
-        proposal = {"knob": knob, "delta": [int(move[0]), int(move[1])],
-                    "offset_px": [round(float(v), 2) for v in offset],
-                    "expected_offset_px": [round(float(v), 2) for v in offset + response @ move]}
-        if not _proposed(approve, step, proposal):
+        while True:
+            move = _clip(correction, optics.step_caps[knob])
+            expected = offset + response @ move
+            proposal = {"knob": knob, "delta": [int(move[0]), int(move[1])],
+                        "limit": int(optics.step_caps[knob]),
+                        "offset_px": [round(float(v), 2) for v in offset],
+                        "expected_offset_px": [round(float(v), 2) for v in expected]}
+            verdict = _proposed(approve, step, proposal)
+            if verdict != RECAP:
+                break
+        if not verdict:
             return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector(knob, int(move[0]), int(move[1]), why=f"{step}: centre")
@@ -201,6 +245,12 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         if not obs.usable:
             return _handover(step, iteration, f"lost the {quantity} after a {knob} correction",
                              obs, log, optics)
+        report = {"knob": knob, "delta": [int(move[0]), int(move[1])],
+                  "offset_px_before": [round(float(v), 2) for v in offset],
+                  "expected_offset_px": [round(float(v), 2) for v in expected],
+                  "offset_px_now": [round(float(v), 2) for v in _xy(obs)]}
+        if not _kept(confirm, step, report, obs):
+            return _rejected(step, iteration, knob, move, obs, log, optics)
     if np.hypot(*_xy(obs)) <= tol_px:
         return ControllerResult(step, True, max_iter, "converged", final=obs)
     return _handover(step, max_iter, f"centring with {knob} did not converge in {max_iter} "
@@ -224,7 +274,7 @@ def _rock_shift(optics: OpticsSession, observer: Any, rock: int
 def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
                  step: str = "tilt", rock: int = 0x300, tol_px: float = 1.5,
                  nudge: int | None = None, max_iter: int = 10,
-                 approve: Any = None) -> ControllerResult:
+                 approve: Any = None, confirm: Any = None) -> ControllerResult:
     """Make the probe stay put through focus (SOP 6.2), using BA2.
 
     The tilt shows as the probe moving sideways when OLf is rocked either way.
@@ -264,11 +314,17 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         if correction is None:
             return _handover(step, iteration, "BA2 hardly changes the through-focus shift; "
                              "check the tilt by hand", obs, log, optics)
-        move = _clip(correction, cap)
-        proposal = {"knob": "BA2", "delta": [int(move[0]), int(move[1])],
-                    "through_focus_shift_px": [round(float(v), 2) for v in shift],
-                    "expected_shift_px": [round(float(v), 2) for v in shift + response @ move]}
-        if not _proposed(approve, step, proposal):
+        while True:
+            move = _clip(correction, optics.step_caps["BA2"])
+            expected = shift + response @ move
+            proposal = {"knob": "BA2", "delta": [int(move[0]), int(move[1])],
+                        "limit": int(optics.step_caps["BA2"]),
+                        "through_focus_shift_px": [round(float(v), 2) for v in shift],
+                        "expected_shift_px": [round(float(v), 2) for v in expected]}
+            verdict = _proposed(approve, step, proposal)
+            if verdict != RECAP:
+                break
+        if not verdict:
             return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector("BA2", int(move[0]), int(move[1]), why=f"{step}: correct tilt")
@@ -279,6 +335,12 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         if new_shift is None:
             return _handover(step, iteration, "lost the probe after a BA2 correction",
                              obs, log, optics)
+        report = {"knob": "BA2", "delta": [int(move[0]), int(move[1])],
+                  "through_focus_shift_px_before": [round(float(v), 2) for v in shift],
+                  "expected_shift_px": [round(float(v), 2) for v in expected],
+                  "through_focus_shift_px_now": [round(float(v), 2) for v in new_shift]}
+        if not _kept(confirm, step, report, obs):
+            return _rejected(step, iteration, "BA2", move, obs, log, optics)
         shift = new_shift
         if np.hypot(*shift) <= tol_px:
             _log(log, step, "converged", iteration=iteration, obs=obs, before=optics.state(),
@@ -588,7 +650,7 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
                        step: str = "stigmation", tol: float = 0.05, defocus: int | None = None,
                        focus_fit: dict | None = None, nudge: int | None = None,
                        max_iter: int = 8, min_response: float = 0.01,
-                       approve: Any = None) -> ControllerResult:
+                       approve: Any = None, confirm: Any = None) -> ControllerResult:
     """Make the probe round with the CL stigmator (needed above CM ~6000).
 
     **Judged off focus, on both sides** (2026-11-27). At best focus an
@@ -657,10 +719,15 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
         if correction is None:
             return _handover(step, iteration, "the CL stigmator hardly changes the shape; "
                              "check by hand", obs, log, optics)
-        move = _clip(correction, cap)
-        proposal = {"knob": "CL_STIG", "delta": [int(move[0]), int(move[1])],
-                    "astigmatism": round(float(np.hypot(*v)), 3)}
-        if not _proposed(approve, step, proposal):
+        while True:
+            move = _clip(correction, optics.step_caps["CL_STIG"])
+            proposal = {"knob": "CL_STIG", "delta": [int(move[0]), int(move[1])],
+                        "limit": int(optics.step_caps["CL_STIG"]),
+                        "astigmatism": round(float(np.hypot(*v)), 3)}
+            verdict = _proposed(approve, step, proposal)
+            if verdict != RECAP:
+                break
+        if not verdict:
             return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector("CL_STIG", int(move[0]), int(move[1]), why=f"{step}: correct")
@@ -671,6 +738,11 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
         if v_new is None:
             return _handover(step, iteration, "lost the probe's shape after a stigmator "
                              "correction", obs_new, log, optics)
+        report = {"knob": "CL_STIG", "delta": [int(move[0]), int(move[1])],
+                  "astigmatism_before": round(float(np.hypot(*v)), 3),
+                  "astigmatism_now": round(float(np.hypot(*v_new)), 3)}
+        if not _kept(confirm, step, report, obs_new):
+            return _rejected(step, iteration, "CL_STIG", move, obs_new, log, optics)
         v, obs = v_new, obs_new
         if np.hypot(*v) <= tol:
             return ControllerResult(step, True, iteration, "converged", final=obs)
