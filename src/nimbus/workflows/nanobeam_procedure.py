@@ -17,8 +17,14 @@ one :class:`~.optics_session.OpticsSession`:
   ``"step"`` asks before each camera step starts, and the operator may take
   it by hand instead; ``"move"`` also proposes every correction (knob, delta,
   expected result) before it is written. Each answer is a decision record.
-- **Operator steps** (probe size, apertures, PLA neutral) are never done by
-  nimbus: the engine says what is needed, waits for "done", and records it.
+- **Operator steps** (probe size, the DF detector, PLA neutral) are never done
+  by nimbus: the engine says what is needed, waits for "done", and records it.
+- **Aperture steps** (``set_aperture``) move a motorised aperture to a hole
+  (0 = open) through the server, read back and logged (SOP 6.3: the CLA out;
+  6.6: the small CLA, when the operator named its hole). On a server that
+  cannot, with no hole named, or when the move fails, the step's instruction
+  goes to the operator instead. An aperture is **not** put back by the
+  restore on abort: the optics are, the aperture is the operator's.
 - **A handover** (a controller could not finish, or needs the aperture
   centred) asks the operator to fix it and retries the step. Each step has a
   fixed number of attempts; the whole run has a loop guard.
@@ -32,6 +38,13 @@ one :class:`~.optics_session.OpticsSession`:
   re-clipped and proposed again; after each correction is written, the
   result (before, expected, now) is shown and the operator keeps it or has it
   put back and takes the step by hand.
+- **The operator sets the OLf rock** of the tilt and aperture checks (F200
+  2026-12-04: 0x300 was too small to see the beam's shadow): ``rock
+  <counts>`` (up to :data:`~.optics_session.MAX_OLF_ROCK`) at the step's
+  "go", at a BA2 proposal, or at a result. Set mid-step, the step is measured
+  again with the new rock (corrections already kept stay). Under ``"move"``,
+  a rock that shows nothing to correct ("no tilt", "aperture centred") is
+  put to the operator too: too small a rock also shows nothing.
 - **A failed camera frame** (the camera refuses, the server errors) does not
   end the run: the step is offered to the operator, by hand or a camera
   retry, and the knobs it already moved are listed. Measuring nudges are
@@ -56,7 +69,10 @@ import numpy as np
 from . import alignment_controllers as controllers
 from .alignment_controllers import RECAP
 from .decision_records import DecisionLog, DecisionRecord, optics_digest
-from .optics_session import STEP_CAPS, OpticsSession, RestoreReport
+from .optics_session import MAX_OLF_ROCK, STEP_CAPS, OpticsSession, RestoreReport
+
+#: Step kinds that rock OLf, so take ``rock <counts>``.
+ROCK_KINDS = ("tilt", "aperture")
 
 #: STEM function-mode indices on the F200, by the names the steps use.
 MODE_INDEX = {"Alignment": 0, "MAG": 2}
@@ -69,7 +85,7 @@ CONTROLLER_KINDS = ("centre", "tilt", "focus", "stigmation", "aperture")
 #: Steps judged on the beam: by a controller, or by the operator's eye.
 #: ``condense`` has no controller: nothing yet says when "a little more" is enough.
 JUDGED_KINDS = CONTROLLER_KINDS + ("condense",)
-KINDS = JUDGED_KINDS + ("operator", "set_lens", "copy_to_mag", "round_trip")
+KINDS = JUDGED_KINDS + ("operator", "set_lens", "set_aperture", "copy_to_mag", "round_trip")
 SUPERVISION = ("off", "step", "move")
 
 #: What the operator is asked to do when a controller step runs without a camera.
@@ -87,12 +103,13 @@ _BY_HAND = {
 _BY_CAMERA = {
     "centre": "centre the {quantity} with {knob}: two small response nudges (undone), then "
               "capped corrections",
-    "tilt": "rock OLf (within 0x300) and correct Beam Align 2 until the probe stays put",
+    "tilt": "rock OLf by ±{rock:#x} and correct Beam Align 2 until the probe stays put",
     "focus": "scan CL3 around its value, fit the V-curve on the unclipped frames, and go "
              "to its vertex",
     "stigmation": "judge the probe's shape off focus on both sides of CL3 and correct the "
                   "CL stigmator until it is round",
-    "aperture": "rock OLf and check the probe stays put (nimbus never moves the aperture)",
+    "aperture": "rock OLf by ±{rock:#x} and check the probe stays put (nimbus never moves "
+                "the aperture)",
 }
 
 
@@ -112,6 +129,10 @@ def _parse_counts(text: str) -> int | None:
 
 class _Aborted(Exception):
     """The operator typed 'abort' while a controller was running."""
+
+
+class _RockChanged(Exception):
+    """The operator changed the OLf rock mid-step: measure the step again."""
 
 
 class CameraFailed(Exception):
@@ -175,8 +196,8 @@ class StepSpec:
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown step kind {self.kind!r}")
-        if self.kind == "operator" and not self.instruction:
-            raise ValueError(f"operator step {self.name!r} needs an instruction")
+        if self.kind in ("operator", "set_aperture") and not self.instruction:
+            raise ValueError(f"{self.kind} step {self.name!r} needs an instruction")
 
 
 def nanobeam_procedure(*, target_cm: int = 0x4000, cm_step: int = 0x1000,
@@ -202,8 +223,11 @@ def nanobeam_procedure(*, target_cm: int = 0x4000, cm_step: int = 0x1000,
     steps = [
         StepSpec("align_start", "6.2", "operator", "Alignment",
                  instruction="Stop the scan and press PLA neutral."),
-        StepSpec("spot1_ca_out", "6.3", "operator", "Alignment",
-                 instruction="Set probe size 1, then remove the condenser aperture."),
+        StepSpec("spot1_df_out", "6.3", "operator", "Alignment",
+                 instruction="Set probe size 1 and retract the DF detector."),
+        StepSpec("ca_out", "6.3", "set_aperture", "Alignment",
+                 params={"aperture": "CLA", "hole": 0},
+                 instruction="Remove the condenser aperture."),
         StepSpec("centre_dot", "6.2", "centre", "Alignment"),
         StepSpec("tilt", "6.2", "tilt", "Alignment"),
         StepSpec("centre_after_tilt", "6.2", "centre", "Alignment"),
@@ -231,7 +255,8 @@ def nanobeam_procedure(*, target_cm: int = 0x4000, cm_step: int = 0x1000,
                  params={"knob": "PLA", "quantity": "disc"}),
         StepSpec("round_trip", "6.5", "round_trip", None, on_fail="copy_to_mag"),
         StepSpec("check_align_centred", "6.5", "centre", "Alignment"),
-        StepSpec("insert_small_ca", "6.6", "operator", "MAG",
+        StepSpec("insert_small_ca", "6.6", "set_aperture", "MAG",
+                 params={"aperture": "CLA", "hole": "small"},
                  instruction="Insert the smallest condenser aperture (e.g. 10 µm)."),
         StepSpec("focus_small_ca", "6.6", "focus", "Alignment"),
         StepSpec("aperture_check", "6.6", "aperture", "Alignment", max_attempts=4),
@@ -269,7 +294,8 @@ class AlignmentEngine:
                  camera: Any = None, log: DecisionLog | None = None,
                  step_caps: dict[str, int] | None = None, loop_factor: int = 3,
                  camera_for: Collection[str] | None = None, supervise: str = "off",
-                 frames_dir: str | Path | None = None):
+                 frames_dir: str | Path | None = None, olf_rock: int | None = None,
+                 small_cla_hole: int | None = None):
         if supervise not in SUPERVISION:
             raise ValueError(f"supervise must be one of {SUPERVISION}, not {supervise!r}")
         self.microscope = microscope
@@ -283,6 +309,11 @@ class AlignmentEngine:
         #: Where the frame behind each "Keep it?" is saved as a picture, or None.
         self.frames_dir = Path(frames_dir) if frames_dir is not None else None
         self._frames_saved = 0
+        #: The OLf rock the run starts with (None: the session default).
+        self.olf_rock = olf_rock
+        #: The CLA hole of the smallest condenser aperture (SOP 6.6), or None:
+        #: then the operator inserts it.
+        self.small_cla_hole = small_cla_hole
 
     def _check_camera_for(self, procedure: list[StepSpec]) -> None:
         names = {spec.name for spec in procedure}
@@ -313,11 +344,12 @@ class AlignmentEngine:
         executions = 0
         limit = self.loop_factor * len(procedure)
         stopped_at, reason, completed = None, "", False
-        with OpticsSession(self.microscope, step_caps=self.step_caps) as optics:
+        with OpticsSession(self.microscope, step_caps=self.step_caps,
+                           olf_rock=self.olf_rock) as optics:
             self._engine(optics, "start", "run started",
                          camera=getattr(self.camera, "name", None),
                          camera_for=sorted(self.camera_for) if self.camera is not None else [],
-                         supervise=self.supervise,
+                         supervise=self.supervise, olf_rock=optics.olf_rock,
                          judged_by={s.name: self.judged_by(s) for s in procedure
                                     if s.kind in JUDGED_KINDS},
                          steps=[s.name for s in procedure])
@@ -332,7 +364,8 @@ class AlignmentEngine:
                 status, message = self._execute(spec, optics)
                 if status == "retry":
                     # The operator asked for the camera again after a failed
-                    # frame: not an attempt used, but the loop guard counts it.
+                    # frame, or changed the OLf rock: not an attempt used, but
+                    # the loop guard counts it.
                     continue
                 if status == "ok":
                     self._engine(optics, spec.name, "step done", sop=spec.sop,
@@ -374,6 +407,8 @@ class AlignmentEngine:
             optics.move_lens(spec.params["lens"], int(spec.params["value"]),
                              why=f"{spec.name} (SOP {spec.sop})")
             return "ok", ""
+        if spec.kind == "set_aperture":
+            return self._set_aperture(optics, spec)
         if spec.kind == "copy_to_mag":
             return self._copy_to_mag(optics, spec)
         if spec.kind == "round_trip":
@@ -395,6 +430,8 @@ class AlignmentEngine:
             result = self._controller(spec, optics)
         except _Aborted:
             return "abort", "aborted"
+        except _RockChanged:
+            return "retry", "OLf rock changed"
         except CameraFailed as failed:
             return self._camera_failed(optics, spec, failed, step_start)
         if result.converged:
@@ -444,12 +481,24 @@ class AlignmentEngine:
 
     def _go_or_hand(self, optics: OpticsSession, spec: StepSpec) -> str:
         """Supervised: may the camera step start? 'go', 'hand' or 'abort'."""
-        plan = _BY_CAMERA[spec.kind].format(
-            quantity=spec.params.get("quantity", "probe"),
-            knob=spec.params.get("knob", "BA1"))
-        reply = self._reply(f"[SOP {spec.sop}] {spec.name}: nimbus will {plan}, on the Screen "
-                            "Camera.\nType 'go', 'hand' (you do it by hand), or 'abort': ",
-                            ("go", "hand", "abort"))
+        rocks = spec.kind in ROCK_KINDS
+        reply, note = "abort", ""
+        for _ in range(5):
+            plan = _BY_CAMERA[spec.kind].format(
+                quantity=spec.params.get("quantity", "probe"),
+                knob=spec.params.get("knob", "BA1"), rock=optics.olf_rock)
+            answer = str(self.ask(
+                f"{note}[SOP {spec.sop}] {spec.name}: nimbus will {plan}, on the Screen Camera."
+                "\nType 'go', 'hand' (you do it by hand), "
+                + (f"'rock <counts>' (rock OLf wider or narrower; at most {MAX_OLF_ROCK:#x}), "
+                   if rocks else "") + "or 'abort': ")).strip().lower()
+            if answer in ("go", "hand", "abort"):
+                reply = answer
+                break
+            if rocks:
+                changed, note = self._set_rock(optics, spec.name, answer)
+                if changed:
+                    note = ""
         self.log.add(DecisionRecord(
             step=spec.name, decided_by="operator",
             decision={"go": "camera step approved", "hand": "taken by hand",
@@ -457,12 +506,14 @@ class AlignmentEngine:
             state_before=optics_digest(optics.state()), reasoning={"plan": plan}))
         return reply
 
-    def _approve(self, optics: OpticsSession, step: str, action: dict) -> bool | str:
+    def _approve(self, optics: OpticsSession, step: str, action: dict,
+                 kind: str | None = None) -> bool | str:
         """Supervised 'move': one correction, proposed before it is written.
 
         A deflector correction may be answered ``limit <counts>``: the knob's
         move limit changes for the rest of the run, and :data:`RECAP` asks the
-        controller to clip again and re-propose.
+        controller to clip again and re-propose. In a step that rocks OLf,
+        ``rock <counts>`` changes the rock and measures the step again.
         """
         shown = ", ".join(f"{k} {v}" for k, v in action.items())
         knob = action.get("knob")
@@ -470,6 +521,8 @@ class AlignmentEngine:
         options = ("'y', 'n' (you make it by hand), "
                    + (f"'limit <counts>' (largest {knob} move; now {optics.step_caps[knob]}, "
                       f"at most {MAX_STEP_CAPS[knob]}), " if can_limit else "")
+                   + (f"'rock <counts>' (OLf rock, now {optics.olf_rock:#x}; measure again), "
+                      if kind in ROCK_KINDS else "")
                    + "or 'abort': ")
         reply, note = None, ""
         for _ in range(5):
@@ -479,6 +532,11 @@ class AlignmentEngine:
                 reply = answer
                 break
             words = answer.split()
+            if kind in ROCK_KINDS and words[:1] == ["rock"]:
+                changed, note = self._set_rock(optics, step, answer)
+                if changed:
+                    raise _RockChanged()
+                continue
             if can_limit and len(words) == 2 and words[0] == "limit":
                 counts = _parse_counts(words[1])
                 if counts is None or not 0 < counts <= MAX_STEP_CAPS[knob]:
@@ -503,29 +561,74 @@ class AlignmentEngine:
         return reply == "y"
 
     def _confirm(self, optics: OpticsSession, step: str, report: dict,
-                 obs: Any = None) -> bool:
+                 obs: Any = None, kind: str | None = None) -> bool:
         """Supervised 'move': after a correction is written, keep it or put it back.
 
         The correction is already on the column when this is asked, so the
         operator can judge it on the screen; the frame nimbus judged is saved
         with its markers (``frames_dir``) to compare with.
+
+        A report with a ``verdict`` ("no tilt", "aperture centred") wrote
+        nothing: the operator accepts it, or rocks again (``rock <counts>``),
+        or takes the step by hand.
         """
-        shown = ", ".join(f"{k} {v}" for k, v in report.items())
+        verdict = report.get("verdict")
         frame = self._save_check_frame(step, report, obs)
         where = (f"\n  The frame nimbus judged: {frame}\n  (green +: target, red o: the probe "
                  "now, yellow o: before)" if frame else "")
-        reply = self._reply(f"  {step}: applied {shown}{where}\n  The correction is ON the "
-                            "column now. Keep it? 'y', 'n' (put it back; you take the step by "
-                            "hand), or 'abort': ", ("y", "n", "abort"))
+        rock = (f"'rock <counts>' (rock OLf again, now {optics.olf_rock:#x}, at most "
+                f"{MAX_OLF_ROCK:#x}), " if kind in ROCK_KINDS else "")
+        if verdict:
+            shift = report.get("through_focus_shift_px")
+            prompt = (f"  {step}: nimbus sees {verdict}: the probe moves {shift} px with OLf "
+                      f"rocked ±{report.get('rock', optics.olf_rock):#x} (tolerance "
+                      f"{report.get('tol_px')} px).{where}\n  A rock too small to show the "
+                      "beam's shadow also shows nothing. Accept? 'y', 'n' (you check it by "
+                      f"hand), {rock}or 'abort': ")
+            decisions = {"y": f"'{verdict}' accepted", "n": f"'{verdict}' not accepted",
+                         "abort": "aborted"}
+        else:
+            shown = ", ".join(f"{k} {v}" for k, v in report.items())
+            prompt = (f"  {step}: applied {shown}{where}\n  The correction is ON the column "
+                      "now. Keep it? 'y', 'n' (put it back; you take the step by hand), "
+                      + (rock.replace("rock OLf again", "keep it, rock OLf again")
+                         if rock else "") + "or 'abort': ")
+            decisions = {"y": "correction kept", "n": "correction not kept", "abort": "aborted"}
+        reply, note = "abort", ""
+        for _ in range(5):
+            answer = str(self.ask(note + prompt)).strip().lower()
+            if answer in ("y", "n", "abort"):
+                reply = answer
+                break
+            if kind in ROCK_KINDS and answer.split()[:1] == ["rock"]:
+                changed, note = self._set_rock(optics, step, answer)
+                if changed:
+                    # A correction on the column stays: the step measures
+                    # again from here.
+                    raise _RockChanged()
         self.log.add(DecisionRecord(
             step=step, decided_by="operator",
-            decision={"y": "correction kept", "n": "correction not kept",
-                      "abort": "aborted"}[reply],
+            decision=decisions[reply],
             action=dict(report), state_before=optics_digest(optics.state()),
             reasoning={"frame": frame.name} if frame else {}))
         if reply == "abort":
             raise _Aborted()
         return reply == "y"
+
+    def _set_rock(self, optics: OpticsSession, step: str, answer: str) -> tuple[bool, str]:
+        """``rock <counts>``: set the OLf rock. (True, "") if set, else (False, a note)."""
+        words = answer.split()
+        counts = _parse_counts(words[1]) if len(words) == 2 and words[0] == "rock" else None
+        if counts is None or not 0 < counts <= MAX_OLF_ROCK:
+            return False, (f"  not an OLf rock: 'rock <counts>', 1 to {MAX_OLF_ROCK:#x} "
+                           "(decimal, or hex as 0x...)\n")
+        old = optics.olf_rock
+        optics.set_olf_rock(counts)
+        self.log.add(DecisionRecord(
+            step=step, decided_by="operator", decision="OLf rock changed",
+            action={"rock_before": old, "rock": counts},
+            state_before=optics_digest(optics.state())))
+        return True, ""
 
     def _save_check_frame(self, step: str, report: dict, obs: Any) -> Path | None:
         """The observation's frame as a marked picture, or None (no dir, no image, or failed).
@@ -551,8 +654,10 @@ class AlignmentEngine:
         try:
             return write_check_frame(
                 image, self.frames_dir / name, target_xy=target, probe_xy=probe,
-                before_xy=before_xy, title=f"{step}: after {report.get('knob')} "
-                                           f"{report.get('delta')}")
+                before_xy=before_xy,
+                title=(f"{step}: {report['verdict']}, OLf rock ±{report.get('rock', 0):#x}"
+                       if report.get("verdict") else
+                       f"{step}: after {report.get('knob')} {report.get('delta')}"))
         except Exception as exc:  # noqa: BLE001 - a picture is never worth a run
             self._engine_note(step, f"check frame not written: {type(exc).__name__}: {exc}")
             return None
@@ -566,10 +671,11 @@ class AlignmentEngine:
         if spec.kind == "stigmation" and getattr(self, "_focus_fit", None):
             kwargs.setdefault("focus_fit", self._focus_fit)
         if self.supervise == "move":
-            kwargs["approve"] = lambda step, action: self._approve(optics, step, action)
-            if spec.kind in ("centre", "tilt", "stigmation"):
+            kwargs["approve"] = (lambda step, action:
+                                 self._approve(optics, step, action, kind=spec.kind))
+            if spec.kind in ("centre", "tilt", "stigmation", "aperture"):
                 kwargs["confirm"] = (lambda step, report, obs=None:
-                                     self._confirm(optics, step, report, obs))
+                                     self._confirm(optics, step, report, obs, kind=spec.kind))
         run = {
             "centre": controllers.centre,
             "tilt": controllers.correct_tilt,
@@ -587,6 +693,34 @@ class AlignmentEngine:
             optics.select_function_mode(spec.mode, why=f"{spec.name} runs in {spec.mode}")
 
     # --- deterministic steps -----------------------------------------------------------
+
+    def _set_aperture(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
+        """Move a motorised aperture to the step's hole, or hand the step to the operator."""
+        from ..microscopes.capabilities import has_capability
+
+        aperture = spec.params["aperture"]
+        hole = spec.params["hole"]
+        if hole == "small":
+            hole = self.small_cla_hole
+        mover = getattr(self.microscope, "set_aperture_hole", None)
+        why = None
+        if hole is None:
+            why = "no hole named for it"
+        elif not callable(mover) or has_capability(self.microscope, "aperture_control") is False:
+            why = "this server cannot move apertures"
+        else:
+            try:
+                reply = mover(aperture, int(hole))
+            except Exception as exc:  # noqa: BLE001 - the operator can still do it
+                why = f"the move failed: {type(exc).__name__}: {exc}"
+            else:
+                self._engine(optics, spec.name, f"{aperture} to hole {int(hole)}",
+                             sop=spec.sop, **dict(reply))
+                return "ok", ""
+        self._engine(optics, spec.name, f"{aperture} left to the operator", why=why)
+        text = spec.instruction + ("" if hole is None or "cannot" in why
+                                   else f" (nimbus could not: {why})")
+        return ("ok", "") if self._operator_does(optics, spec, text) else ("abort", "aborted")
 
     def _copy_to_mag(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
         """SOP 6.5: MAG gets the condenser reached in ALIGN.

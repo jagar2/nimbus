@@ -58,8 +58,16 @@ from typing import Any
 #: by hand. Never to focus -- in quasi-parallel mode the probe is focused with
 #: CL3, and chasing it with OLf dragged the objective off its reference on
 #: 2026-11-05. Note: the hand rock that day went dot 0x6C5E -> disc 0x7C56,
-#: about 0xFF8; if 0x300 shows no tilt on the column, widen it then.
+#: about 0xFF8. This is only the default: 0x300 was too small to see the
+#: beam's shadow on the column (2026-12-04), so the operator sets the rock
+#: per run (``OpticsSession.set_olf_rock``, up to ``MAX_OLF_ROCK``).
 OLF_ROCK_WINDOW = 0x0300
+
+#: The largest OLf rock the operator may set (``OpticsSession.set_olf_rock``).
+#: The default above was too small to see the beam's shadow on the F200
+#: (2026-12-04), so the operator chooses it per run. The ceiling is the hand
+#: rock of 2026-11-05 (dot 0x6C5E -> disc 0x7C56, ~0xFF8), rounded up.
+MAX_OLF_ROCK = 0x1000
 
 #: Wait after a function-mode switch, seconds, before the session goes on.
 #: Measured on the F200 (STEM ALIGN <-> MAG, 2026-11-16): the call returns in
@@ -163,7 +171,8 @@ class OpticsSession:
     ... # the column is back where it started; optics.restore_report says so
     """
 
-    def __init__(self, microscope: Any, step_caps: dict[str, int] | None = None):
+    def __init__(self, microscope: Any, step_caps: dict[str, int] | None = None,
+                 olf_rock: int | None = None):
         for method in ("get_optics_state", "set_deflector", "set_lens_flc", "release_lens_flc"):
             if not callable(getattr(microscope, method, None)):
                 raise TypeError(
@@ -172,6 +181,10 @@ class OpticsSession:
                 )
         self.microscope = microscope
         self.step_caps = dict(STEP_CAPS if step_caps is None else step_caps)
+        #: How far OLf is rocked either side of its reference, and so the
+        #: furthest it may move from it. Changed with :meth:`set_olf_rock`.
+        self.olf_rock = OLF_ROCK_WINDOW
+        self.set_olf_rock(OLF_ROCK_WINDOW if olf_rock is None else olf_rock)
         self.events: list[dict[str, Any]] = []
         self.restore_report: RestoreReport | None = None
         self._initial: dict | None = None
@@ -352,12 +365,25 @@ class OpticsSession:
 
     def _check_olf_window(self, value: int) -> None:
         reference = self._initial["lenses"]["OLf"]["value"]
-        if abs(int(value) - reference) > OLF_ROCK_WINDOW:
+        if abs(int(value) - reference) > self.olf_rock:
             raise OpticsStepError(
                 f"OLf {int(value):#06x} is {abs(int(value) - reference):#06x} from its "
                 f"reference {reference:#06x}; OLf may only be rocked within "
-                f"{OLF_ROCK_WINDOW:#06x}. Focus with CL3."
+                f"{self.olf_rock:#06x}. Focus with CL3."
             )
+
+    def set_olf_rock(self, counts: int) -> None:
+        """Rock OLf by ``counts`` either side of its reference from now on.
+
+        The rock is also the window OLf may move in and its largest single
+        write (a rock is a jump to the defocus and straight back). Refused
+        outside 1 .. :data:`MAX_OLF_ROCK`.
+        """
+        counts = int(counts)
+        if not 0 < counts <= MAX_OLF_ROCK:
+            raise ValueError(f"OLf rock {counts:#x} is outside 1 .. {MAX_OLF_ROCK:#x} counts")
+        self.olf_rock = counts
+        self.step_caps["OLf"] = counts
 
     @contextmanager
     def olf_rocked(self, delta: int, why: str = ""):

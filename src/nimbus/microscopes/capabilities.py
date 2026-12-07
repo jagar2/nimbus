@@ -346,6 +346,20 @@ class DetectorMechanics(Protocol):
 
 
 @runtime_checkable
+class ApertureControl(Protocol):
+    """Can read and move motorised apertures by hole (0 = open, out of the beam).
+
+    The hole only: centring an aperture is not part of it. Names are the
+    instrument's ("CLA", "OLA", "HCA", "SAA" on JEOL). Declared on the server
+    as the ``aperture_control`` capability.
+    """
+
+    def get_aperture(self, aperture: str) -> dict: ...
+
+    def set_aperture_hole(self, aperture: str, hole: int) -> dict: ...
+
+
+@runtime_checkable
 class FunctionModeControl(Protocol):
     """Can read and change the column's imaging function mode.
 

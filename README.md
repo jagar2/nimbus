@@ -199,8 +199,10 @@ accepted).
 The quasi-parallel STEM alignment of the F200 NBD SOP (6.2–6.6) runs as a
 procedure: nimbus moves the condenser lenses (through free lens control) and
 the alignment deflectors, measures the probe on the **screen camera**, and
-hands every step it cannot do — apertures, probe size, the screen — to the
-operator. Without a camera configured, the operator judges each step by eye
+hands every step it cannot do — probe size, the DF detector, the screen,
+aperture centring — to the operator. On a server with motorised apertures it
+takes the condenser aperture out itself (SOP 6.3), and puts the small one in
+at 6.6 when the operator names its hole. Without a camera configured, the operator judges each step by eye
 and nimbus still makes the CM ramp, the mode switches and the copy into MAG,
 recording everything. A completed alignment is kept; an aborted one is
 restored. The capture then parks the beam on a grid and records one

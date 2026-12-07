@@ -44,6 +44,7 @@ ROUTES_USED = frozenset({
     "get_function_mode", "select_function_mode", "get_screen_position",
     "get_beam_camera_settings", "acquire_beam_image", "get_detector_inserted",
     "insert_detector", "retract_detector", "acquire_haadf", "park_beam", "acquire_ed",
+    "get_aperture", "set_aperture_hole",
 })
 
 #: Routes the ``next`` plan uses.
@@ -54,6 +55,7 @@ ROUTES_USED_NEXT = frozenset({
     # n07: the 4D-STEM route
     "acquire_haadf_mdp", "acquire_signal_at", "acquire_ed_at",
     "get_detector_inserted", "insert_detector", "retract_detector",
+    "get_aperture", "set_aperture_hole",
 })
 
 
@@ -451,6 +453,52 @@ def _move_limits(s: Session, kinds: frozenset[str]) -> dict[str, int]:
     return caps
 
 
+def _olf_rock(s: Session, kinds: frozenset[str]) -> int | None:
+    """The OLf rock for the camera's tilt and aperture checks, asked once per run.
+
+    None when the camera judges neither. The default 0x300 was too small to
+    see the beam's shadow on the F200 (2026-12-04); ``rock <counts>`` at the
+    step changes it again mid-run.
+    """
+    from ..workflows.nanobeam_procedure import _parse_counts
+    from ..workflows.optics_session import MAX_OLF_ROCK, OLF_ROCK_WINDOW
+
+    if not kinds & {"tilt", "aperture"}:
+        return None
+    while True:
+        reply = s.text("OLf rock for the tilt and aperture checks, counts either side of focus "
+                       f"(decimal, or hex as 0x...; at most {MAX_OLF_ROCK:#x}; {OLF_ROCK_WINDOW:#x} "
+                       "was too small to see the shadow on 2026-12-04)?", hex(OLF_ROCK_WINDOW))
+        counts = _parse_counts(reply)
+        if counts is not None and 0 < counts <= MAX_OLF_ROCK:
+            return counts
+        s.say(f"not an OLf rock: 1 to {MAX_OLF_ROCK:#x} counts")
+
+
+def _small_cla_hole(s: Session) -> int | None:
+    """The CLA hole of the smallest condenser aperture, for nimbus to insert at SOP 6.6.
+
+    None (the operator inserts it) when the server cannot move apertures or
+    the operator answers 'hand'. The hole is not guessed: hole numbers and
+    sizes differ per holder.
+    """
+    from ..microscopes.capabilities import has_capability
+
+    m = s.microscope
+    if not callable(getattr(m, "set_aperture_hole", None)) \
+            or has_capability(m, "aperture_control") is False:
+        return None
+    while True:
+        reply = s.text("nimbus takes the condenser aperture out at SOP 6.3. For SOP 6.6, which "
+                       "CLA hole is the smallest aperture (1-4), or 'hand' to insert it "
+                       "yourself?", "hand").strip().lower()
+        if reply == "hand":
+            return None
+        if reply in ("1", "2", "3", "4"):
+            return int(reply)
+        s.say("a CLA hole is 1 to 4, or 'hand'")
+
+
 def _camera_for(s: Session) -> tuple[Any, frozenset[str]]:
     """The Screen Camera observer and the step kinds it judges, or (None, {})."""
     from ..microscopes.capabilities import has_capability
@@ -499,12 +547,15 @@ def s12_manual_alignment(s: Session) -> dict:
             supervise = s.text("Supervise the camera: 'move' (approve each correction), "
                                "'step' (approve each step), or 'off'?", "move").lower()
     caps = _move_limits(s, kinds) if camera is not None else None
+    rock = _olf_rock(s, kinds) if camera is not None else None
+    small_cla = _small_cla_hole(s)
     log = DecisionLog()
     path = _decisions_path(s.out)
     try:
         result = AlignmentEngine(s.microscope, ask=s.ask, camera=camera, log=log,
                                  camera_for=kinds if camera is not None else None,
-                                 supervise=supervise, step_caps=caps,
+                                 supervise=supervise, step_caps=caps, olf_rock=rock,
+                                 small_cla_hole=small_cla,
                                  # Beside the log, same attempt number:
                                  # alignment_decisions_2.jsonl <-> alignment_frames_2/
                                  frames_dir=path.with_name(
@@ -527,6 +578,8 @@ def s12_manual_alignment(s: Session) -> dict:
             "target_cm": hex(target), "camera_for": sorted(kinds), "supervise": supervise,
             "move_limits": ({k: caps[k] for k in sorted(set(_S12_LIMIT_KNOBS.values()) | {"PLA"})}
                             if caps else None),
+            "olf_rock": hex(rock) if rock is not None else None,
+            "small_cla_hole": small_cla,
             "judged_by_camera": sorted(k for k, v in judged.items() if v == "camera"),
             "judged_by_operator": sorted(k for k, v in judged.items() if v == "operator"),
             "kept": bool(result.restore_report and result.restore_report.kept)}

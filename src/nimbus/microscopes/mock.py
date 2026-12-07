@@ -668,6 +668,8 @@ class DetectorMockMicroscope(MockMicroscope):
     def __init__(self, *args, haadf_inserted: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self.haadf_inserted = bool(haadf_inserted)
+        #: Motorised aperture holes by name (0 = open): a CLA and an OLA in.
+        self.aperture_holes: dict[str, int] = {"CLA": 2, "OLA": 1, "HCA": 0, "SAA": 0}
         #: The last MDP survey's (shape, pixel size): the field LUT positions address.
         self._mdp_field: tuple[tuple[int, int], float] | None = None
         #: Fault injection: the beam drifts this far (metres, x/y) off its LUT
@@ -877,6 +879,21 @@ class DetectorMockMicroscope(MockMicroscope):
         self._record("retract_detector")
         self.haadf_inserted = False
         return self.haadf_inserted
+
+    def get_aperture(self, aperture: str) -> dict:
+        self._record("get_aperture", aperture=aperture)
+        name = str(aperture).upper()
+        hole = self.aperture_holes[name]
+        return {"aperture": name, "hole": hole, "open": hole == 0}
+
+    def set_aperture_hole(self, aperture: str, hole: int) -> dict:
+        self._record("set_aperture_hole", aperture=aperture, hole=hole)
+        name = str(aperture).upper()
+        if name not in self.aperture_holes or not 0 <= int(hole) <= 4:
+            raise ValueError(f"no aperture {aperture!r} hole {hole!r} on this mock")
+        before = self.aperture_holes[name]
+        self.aperture_holes[name] = int(hole)
+        return {**self.get_aperture(name), "hole_before": before, "seconds": 0.0}
 
     def acquire_ed(self, *args, **kwargs):
         if self.haadf_inserted:

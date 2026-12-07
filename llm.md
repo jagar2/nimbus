@@ -271,8 +271,11 @@ column; not yet run on the microscope.**
   acts below confidence 0.5. TVCAM_B is for the final capture, never the
   alignment.
 - **Controllers** (`alignment_controllers.py`): centre (BA1 / PLA), tilt (BA2 via
-  the OLf rock), focus (CL3, OLf fixed), stigmation, aperture check (hands the
-  aperture to the operator). Responses measured on the spot, writes clipped to
+  the OLf rock, its size the operator's), focus (CL3, OLf fixed), stigmation,
+  aperture check (hands the centring to the operator). Aperture holes
+  (`set_aperture_hole`, 0 = open) are a server route since 2026-12-06: the
+  procedure opens the CLA at SOP 6.3; centring (`Apt3.SetPosition`) stays
+  excluded. Responses measured on the spot, writes clipped to
   the caps, fixed tries, then a handover.
 - **The SOP as data** (`nanobeam_procedure.py`): `StepSpec`s run by
   `AlignmentEngine`, with handovers, `on_fail` edges and a loop guard. With

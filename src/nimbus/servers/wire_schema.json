@@ -1,5 +1,5 @@
 {
-  "wire_version": "1.1",
+  "wire_version": "1.2",
   "about": "H-4: the client-server message shapes, staged with the server bundle. The client checks requests and replies against it; the server only reports its version and hash. Types: number, integer, string, boolean, null, any, ndarray, array (items, length), object (properties, required; extra fields allowed unless closed). A list of types means any of them. Edit -> bump wire_version (minor: additive; major: incompatible) and update tests/wire_schema.sha256.",
   "routes": {
     "ping": {"vendors": ["jeol", "tfs"], "request": {}, "reply": {"type": "null"}},
@@ -151,6 +151,28 @@
     "get_detector_inserted": {"vendors": ["jeol"], "request": {}, "reply": {"type": "boolean"}},
     "insert_detector": {"vendors": ["jeol"], "request": {}, "reply": {"type": "boolean"}},
     "retract_detector": {"vendors": ["jeol"], "request": {}, "reply": {"type": "boolean"}},
+    "get_aperture": {
+      "vendors": ["jeol"],
+      "request": {"aperture": {"type": "string", "required": true}},
+      "reply": {
+        "type": "object",
+        "required": ["aperture", "hole", "open"],
+        "properties": {"aperture": {"type": "string"}, "hole": {"type": "integer"},
+                       "open": {"type": "boolean"}}
+      }
+    },
+    "set_aperture_hole": {
+      "vendors": ["jeol"],
+      "request": {"aperture": {"type": "string", "required": true},
+                  "hole": {"type": "integer", "required": true}},
+      "reply": {
+        "type": "object",
+        "required": ["aperture", "hole", "open", "hole_before", "seconds"],
+        "properties": {"aperture": {"type": "string"}, "hole": {"type": "integer"},
+                       "open": {"type": "boolean"}, "hole_before": {"type": "integer"},
+                       "seconds": {"type": "number"}}
+      }
+    },
     "get_beam_blanked": {"vendors": ["jeol"], "request": {}, "reply": {"type": "boolean"}},
     "set_beam_blanked": {
       "vendors": ["jeol"],

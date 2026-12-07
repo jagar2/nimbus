@@ -1524,7 +1524,7 @@ def test_setting_the_blanker_is_no_longer_excluded_but_the_rest_still_is():
         "GUN3.SetBeamSw",
         "FEG3.SetBeamValve",
         "HT3.SetHtValue",
-        "Apt3.SelectKind",
+        "Apt3.SetPosition",  # aperture holes allowed 2026-12-06, centring not
     ):
         assert still_excluded in EXCLUDED_CALLS
 

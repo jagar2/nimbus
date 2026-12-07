@@ -113,9 +113,11 @@ EXCLUDED_CALLS: Final[frozenset[str]] = frozenset(
         "FEG3.SetFEGEmissionOff",
         "FEG3.ExecAutoFlashing",
         "FEG3.ExecEmissionOn",
-        # apertures
-        "Apt3.SelectKind",
-        "Apt3.SetSize",
+        # apertures. ``Apt3.SelectKind`` and ``Apt3.SetSize`` (which aperture,
+        # which hole; 0 = open) were removed deliberately on 2026-12-06: the
+        # F200's apertures are motorised and the nanobeam alignment takes the
+        # condenser aperture out itself (SOP 6.3). Centring stays excluded,
+        # and so do the ARM-only expansion and the Cryo ARM phase plate.
         "Apt3.SetPosition",
         "Apt3.SelectExpKind",
         "Apt3.SetExpSize",

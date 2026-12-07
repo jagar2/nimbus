@@ -1623,3 +1623,15 @@ class JEOLMicroscopeBase:
     def retract_detector(self) -> bool:
         """Retract the HAADF, which the camera requires before diffraction."""
         return bool(self._call("retract_detector"))
+
+    def get_aperture(self, aperture: str) -> dict:
+        """The hole a motorised aperture is on: ``{"aperture", "hole", "open"}``, 0 = open."""
+        return dict(self._call("get_aperture", aperture=str(aperture)))
+
+    def set_aperture_hole(self, aperture: str, hole: int) -> dict:
+        """Move a motorised aperture to ``hole`` (0 = open, out of the beam).
+
+        Returns what is true afterwards, as :meth:`get_aperture`, plus
+        ``hole_before`` and ``seconds``; the server raises if it never arrives.
+        """
+        return dict(self._call("set_aperture_hole", aperture=str(aperture), hole=int(hole)))

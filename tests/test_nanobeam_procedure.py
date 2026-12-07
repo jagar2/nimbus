@@ -40,6 +40,24 @@ def _operator(scope, prompts, replies=None):
     return ask
 
 
+def _with_apertures(scope, fail=False):
+    """Motorised apertures on a mock that has none (the CLA starts on hole 2)."""
+    scope.aperture_holes = {"CLA": 2, "OLA": 0}
+    scope.aperture_moves = []
+
+    def set_aperture_hole(aperture, hole):
+        if fail:
+            raise RuntimeError("aperture CLA read hole 2 20.0 s after being set to 0")
+        before = scope.aperture_holes[aperture]
+        scope.aperture_holes[aperture] = hole
+        scope.aperture_moves.append((aperture, hole))
+        return {"aperture": aperture, "hole": hole, "open": hole == 0,
+                "hole_before": before, "seconds": 3.1}
+
+    scope.set_aperture_hole = set_aperture_hole
+    return scope
+
+
 def _camera(scope):
     return CameraObserver(scope, exposure_s={"probe": 0.02, "disc": 0.2})
 
@@ -60,7 +78,8 @@ def test_the_procedure_follows_the_sop_and_unrolls_the_cm_ramp():
 def test_probe_size_and_aperture_out_come_before_the_centring_and_tilt():
     """Operator, 2026-11-26: SOP 6.3 belongs at the start, before 6.2."""
     names = [s.name for s in nanobeam_procedure(target_cm=0x2000)]
-    assert names[:5] == ["align_start", "spot1_ca_out", "centre_dot", "tilt", "centre_after_tilt"]
+    assert names[:6] == ["align_start", "spot1_df_out", "ca_out", "centre_dot", "tilt",
+                         "centre_after_tilt"]
     assert "centre_spot1" not in names
 
 
@@ -104,7 +123,7 @@ def test_operator_steps_need_an_instruction_and_kinds_are_checked():
 
 
 def test_the_full_alignment_completes_and_is_kept():
-    scope = _misaligned()
+    scope = _with_apertures(_misaligned())
     prompts = []
     result = AlignmentEngine(scope, ask=_operator(scope, prompts), camera=_camera(scope)).run(
         nanobeam_procedure(target_cm=0x4000))
@@ -317,7 +336,7 @@ def _supervisor(scope, prompts, go="go", apply="y", keep="y"):
         if "Apply?" in prompt:
             prompts.append(prompt)
             return apply(prompt) if callable(apply) else apply
-        if "Keep it?" in prompt:
+        if "Keep it?" in prompt or "Accept?" in prompt:
             prompts.append(prompt)
             return keep(prompt) if callable(keep) else keep
         return base(prompt)
@@ -660,3 +679,195 @@ def test_a_frame_that_cannot_be_written_does_not_stop_the_alignment(tmp_path):
                              supervise="move", frames_dir=blocker).run(procedure)
     assert result.completed, result.reason
     assert any(r.decision.startswith("check frame not written") for r in result.log.records)
+
+
+# --- the OLf rock is the operator's (F200 2026-12-04: 0x300 too small to see the shadow) ---
+
+
+def _olf_offsets(scope):
+    """Record each OLf write as its distance from the first value OLf had."""
+    reference = scope.get_optics_state()["lenses"]["OLf"]["value"]
+    offsets = []
+    real = scope.set_lens_flc
+
+    def set_lens_flc(name, value):
+        if name == "OLf":
+            offsets.append(int(value) - reference)
+        return real(name, value)
+
+    scope.set_lens_flc = set_lens_flc
+    return offsets
+
+
+def _tilt_free():
+    scope = MockMicroscope()
+    scope.select_function_mode("Alignment")
+    x, y = scope.beam_model.tilt_free_ba2(scope.get_optics_state())
+    scope.set_deflector("BA2", int(round(x)), int(round(y)))
+    return scope
+
+
+def test_the_engine_rocks_olf_by_the_rock_it_is_given():
+    from nimbus.workflows.optics_session import OLF_ROCK_WINDOW
+
+    scope = _misaligned()
+    offsets = _olf_offsets(scope)
+    procedure = [StepSpec("tilt", "6.2", "tilt", "Alignment")]
+    result = AlignmentEngine(scope, ask=_operator(scope, []), camera=_camera(scope),
+                             olf_rock=0x480).run(procedure)
+    assert result.completed, result.reason
+    assert max(abs(o) for o in offsets) == 0x480 > OLF_ROCK_WINDOW
+    start = next(r for r in result.log.records if r.decision == "run started")
+    assert start.reasoning["olf_rock"] == 0x480
+
+
+def test_the_session_refuses_a_rock_past_the_ceiling_and_keeps_olf_inside_its_rock():
+    from nimbus.workflows.optics_session import (MAX_OLF_ROCK, OpticsSession,
+                                                 OpticsStepError)
+
+    scope = _misaligned()
+    with pytest.raises(ValueError):
+        OpticsSession(scope, olf_rock=MAX_OLF_ROCK + 1)
+    with OpticsSession(scope, olf_rock=0x400) as optics:
+        assert optics.step_caps["OLf"] == 0x400
+        reference = optics.state()["lenses"]["OLf"]["value"]
+        with optics.olf_rocked(+0x400):
+            pass
+        with pytest.raises(OpticsStepError):
+            optics.set_lens("OLf", reference + 0x401)
+        optics.set_olf_rock(0x800)
+        with optics.olf_rocked(-0x800):
+            pass
+
+
+def test_rock_at_the_go_prompt_sets_it_before_the_step_measures():
+    scope = _misaligned()
+    offsets = _olf_offsets(scope)
+    prompts = []
+    gos = iter(["rock 0x2000", "rock 0x400", "go"])
+    procedure = [StepSpec("tilt", "6.2", "tilt", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts, go=lambda p: next(gos)),
+                             camera=_camera(scope), supervise="step").run(procedure)
+    assert result.completed, result.reason
+    go_prompts = [p for p in prompts if "Type 'go'" in p]
+    assert "rock OLf by ±0x300" in go_prompts[0] and "rock <counts>" in go_prompts[0]
+    assert "not an OLf rock" in go_prompts[1]            # 0x2000 is past the ceiling
+    assert "rock OLf by ±0x400" in go_prompts[2]
+    assert max(abs(o) for o in offsets) == 0x400
+    changed = [r for r in result.log.records if r.decision == "OLf rock changed"]
+    assert [c.action for c in changed] == [{"rock_before": 0x300, "rock": 0x400}]
+
+
+def test_no_tilt_is_put_to_the_operator_who_can_rock_wider_and_measure_again():
+    scope = _tilt_free()
+    offsets = _olf_offsets(scope)
+    prompts = []
+    answers = iter(["rock 0x480", "y"])
+    procedure = [StepSpec("tilt", "6.2", "tilt", "Alignment", max_attempts=1)]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts, keep=lambda p: next(answers)),
+                             camera=_camera(scope), supervise="move").run(procedure)
+    assert result.completed, result.reason      # the re-measure cost no attempt
+    accepts = [p for p in prompts if "Accept?" in p]
+    assert len(accepts) == 2
+    assert "nimbus sees no tilt" in accepts[0] and "rocked ±0x300" in accepts[0]
+    assert "rocked ±0x480" in accepts[1]
+    assert max(abs(o) for o in offsets) == 0x480
+    decisions = [r.decision for r in result.log.records]
+    assert "OLf rock changed" in decisions and "'no tilt' accepted" in decisions
+
+
+def test_no_tilt_not_accepted_hands_the_step_over():
+    scope = _tilt_free()
+    procedure = [StepSpec("tilt", "6.2", "tilt", "Alignment", max_attempts=1)]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, [], keep="n"),
+                             camera=_camera(scope), supervise="move").run(procedure)
+    assert not result.completed
+    assert any(r.decision.startswith("hand over: the operator did not accept 'no tilt'")
+               for r in result.log.records)
+
+
+def test_rock_at_a_ba2_proposal_measures_the_tilt_again():
+    scope = _misaligned()
+    offsets = _olf_offsets(scope)
+    prompts = []
+    applies = iter(["rock 0x400"])
+    procedure = [StepSpec("tilt", "6.2", "tilt", "Alignment", max_attempts=1)]
+    result = AlignmentEngine(
+        scope, ask=_supervisor(scope, prompts, apply=lambda p: next(applies, "y")),
+        camera=_camera(scope), supervise="move").run(procedure)
+    assert result.completed, result.reason
+    proposals = [p for p in prompts if "Apply?" in p]
+    assert "'rock <counts>' (OLf rock, now 0x300" in proposals[0]
+    assert "OLf rock, now 0x400" in proposals[1]
+    assert max(abs(o) for o in offsets) == 0x400
+
+
+def test_the_centring_offers_no_rock():
+    scope = _misaligned()
+    prompts = []
+    procedure = [StepSpec("centre_dot", "6.2", "centre", "Alignment")]
+    AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                    supervise="move").run(procedure)
+    assert prompts and not any("rock <counts>" in p for p in prompts)
+
+
+# --- the condenser aperture moved by nimbus (motorised on the F200, 2026-12-06) ---------
+
+
+def _aperture_steps():
+    return [s for s in nanobeam_procedure(target_cm=0x1000)
+            if s.name in ("align_start", "spot1_df_out", "ca_out")]
+
+
+def test_sop_6_3_asks_the_operator_for_the_df_detector_and_nimbus_opens_the_cla():
+    scope = _with_apertures(_misaligned())
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts)).run(_aperture_steps())
+    assert result.completed, result.reason
+    assert any("retract the DF detector" in p for p in prompts)
+    assert not any("Remove the condenser aperture" in p for p in prompts)
+    assert scope.aperture_moves == [("CLA", 0)]
+    moved = next(r for r in result.log.records if r.decision == "CLA to hole 0")
+    assert moved.decided_by == "engine" and moved.reasoning["hole_before"] == 2
+
+
+def test_without_aperture_control_the_operator_removes_the_cla():
+    scope = _misaligned()                       # no set_aperture_hole
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts)).run(_aperture_steps())
+    assert result.completed, result.reason
+    assert any(p.startswith("[SOP 6.3] Remove the condenser aperture.") for p in prompts)
+    left = next(r for r in result.log.records if r.decision == "CLA left to the operator")
+    assert left.reasoning["why"] == "this server cannot move apertures"
+
+
+def test_a_declared_false_capability_is_respected():
+    scope = _with_apertures(_misaligned())
+    scope.declared_capabilities = {"aperture_control": False}
+    AlignmentEngine(scope, ask=_operator(scope, [])).run(_aperture_steps())
+    assert scope.aperture_moves == []
+
+
+def test_a_failed_aperture_move_goes_to_the_operator_with_the_reason():
+    scope = _with_apertures(_misaligned(), fail=True)
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts)).run(_aperture_steps())
+    assert result.completed, result.reason
+    asked = next(p for p in prompts if "Remove the condenser aperture" in p)
+    assert "nimbus could not: the move failed: RuntimeError" in asked
+
+
+def test_the_small_cla_goes_in_by_its_hole_when_the_operator_named_it():
+    scope = _with_apertures(_misaligned())
+    steps = [s for s in nanobeam_procedure(target_cm=0x1000) if s.name == "insert_small_ca"]
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts),
+                             small_cla_hole=4).run(steps)
+    assert result.completed, result.reason
+    assert scope.aperture_moves == [("CLA", 4)] and prompts == []
+    # Not named: the operator inserts it, as before.
+    scope = _with_apertures(_misaligned())
+    prompts = []
+    AlignmentEngine(scope, ask=_operator(scope, prompts)).run(steps)
+    assert scope.aperture_moves == []
+    assert any("Insert the smallest condenser aperture" in p for p in prompts)

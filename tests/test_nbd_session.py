@@ -36,7 +36,7 @@ def _operator(answers=None):
             return "done"
         if "Type 'go'" in prompt:
             return "go"
-        if "Apply?" in prompt or "Keep it?" in prompt:
+        if "Apply?" in prompt or "Keep it?" in prompt or "Accept?" in prompt:
             return "y"
         if "Sample id" in prompt:
             return "fkf-au-20261111-01"
@@ -454,6 +454,30 @@ def test_s12_asks_the_move_limits_and_records_them(tmp_path):
     assert any("Largest single PLA move" in p for p in asked)
     assert not any("Largest single CL_STIG move" in p for p in asked)  # stigmation not chosen
     assert entry["move_limits"]["BA2"] == 0x200 and entry["move_limits"]["BA1"] == 0x480
+
+
+def test_s12_asks_the_olf_rock_and_records_it(tmp_path):
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    ask, asked = _operator({"Target CM": "1000", "Probe exposure": "0.02",
+                            "Disc exposure": "0.2", "OLf rock for the tilt": "0x400"})
+    entry = s12_manual_alignment(Session(_scope(), ask, tmp_path))
+    assert entry["completed"], entry["reason"]
+    assert any("OLf rock for the tilt and aperture checks" in p for p in asked)
+    assert entry["olf_rock"] == "0x400"
+
+
+def test_s12_opens_the_cla_itself_and_inserts_the_small_one_by_the_hole_given(tmp_path):
+    from nimbus.tools.nbd_session import Session, s12_manual_alignment
+
+    scope = _scope()
+    ask, asked = _operator({"Target CM": "1000", "Probe exposure": "0.02",
+                            "Disc exposure": "0.2", "which CLA hole": "3"})
+    entry = s12_manual_alignment(Session(scope, ask, tmp_path))
+    assert entry["completed"], entry["reason"]
+    assert entry["small_cla_hole"] == 3
+    assert not any("Remove the condenser aperture" in p for p in asked)
+    assert scope.aperture_holes["CLA"] == 3      # out at 6.3, the small one in at 6.6
 
 
 def test_a_failed_alignment_still_writes_its_decisions_and_a_redo_does_not_overwrite(tmp_path):

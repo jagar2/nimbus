@@ -133,6 +133,12 @@ def _kept(confirm: Any, step: str, report: dict, obs: Observation | None = None)
     return True if confirm is None else bool(confirm(step, report, obs))
 
 
+def _no_change_report(verdict: str, shift: np.ndarray, rock: int, tol_px: float) -> dict:
+    """What the operator is asked to accept when a rock showed nothing to correct."""
+    return {"verdict": verdict, "through_focus_shift_px": [round(float(v), 2) for v in shift],
+            "rock": int(rock), "tol_px": tol_px}
+
+
 def _rejected(step: str, iteration: int, knob: str, move: np.ndarray, obs: Observation | None,
               log: DecisionLog, optics: OpticsSession) -> ControllerResult:
     """Put a correction the operator did not keep back, and hand the step over."""
@@ -272,16 +278,23 @@ def _rock_shift(optics: OpticsSession, observer: Any, rock: int
 
 
 def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
-                 step: str = "tilt", rock: int = 0x300, tol_px: float = 1.5,
+                 step: str = "tilt", rock: int | None = None, tol_px: float = 1.5,
                  nudge: int | None = None, max_iter: int = 10,
                  approve: Any = None, confirm: Any = None) -> ControllerResult:
     """Make the probe stay put through focus (SOP 6.2), using BA2.
 
     The tilt shows as the probe moving sideways when OLf is rocked either way.
     ``tol_px`` must sit above the centroid noise of the defocused probe (~0.6
-    px at a 0x300 rock on the simulator).
+    px at a 0x300 rock on the simulator). ``rock`` defaults to the session's
+    (``optics.olf_rock``, which the operator sets).
+
+    **"No tilt" is checked with the operator** when ``confirm`` is given: a
+    rock too small to show the beam's shadow also reads as no tilt (F200,
+    2026-12-04), so the operator may rock wider (the engine re-runs the step)
+    or take it by hand.
     """
     _require_quantitative(observer)
+    rock = optics.olf_rock if rock is None else int(rock)
     cap = optics.step_caps["BA2"]
     nudge = min(int(nudge or cap), cap)
     shift, obs = _rock_shift(optics, observer, rock)
@@ -289,7 +302,11 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         return _handover(step, 0, "the probe leaves the screen when OLf is rocked: centre it "
                          "and confirm", obs, log, optics)
     if np.hypot(*shift) <= tol_px:
-        _log(log, step, "no tilt", obs=obs, before=optics.state(), shift_px=shift, tol_px=tol_px)
+        _log(log, step, "no tilt", obs=obs, before=optics.state(), shift_px=shift, tol_px=tol_px,
+             rock=rock)
+        if not _kept(confirm, step, _no_change_report("no tilt", shift, rock, tol_px), obs):
+            return _handover(step, 0, "the operator did not accept 'no tilt': check the tilt "
+                             "by hand, then confirm", obs, log, optics)
         return ControllerResult(step, True, 0, "no tilt", final=obs)
 
     columns = []
@@ -754,8 +771,8 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
 
 
 def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
-                   step: str = "aperture", rock: int = 0x300, tol_px: float = 1.5,
-                   approve: Any = None) -> ControllerResult:
+                   step: str = "aperture", rock: int | None = None, tol_px: float = 1.5,
+                   approve: Any = None, confirm: Any = None) -> ControllerResult:
     """Does the probe move when OLf is rocked? Then the aperture is off-centre (SOP 6.6).
 
     The operator's check on the F200 (2026-11-26): "rock OLf, centre the
@@ -768,9 +785,12 @@ def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
 
     Nimbus never moves an aperture; it measures, hands over, and the procedure
     re-checks after the operator confirms. ``approve`` is accepted for a uniform
-    signature; there is no correction to propose.
+    signature; there is no correction to propose. ``confirm``, when given, asks
+    the operator to accept "aperture centred", as for "no tilt" in
+    :func:`correct_tilt`.
     """
     _require_quantitative(observer)
+    rock = optics.olf_rock if rock is None else int(rock)
     shift, obs = _rock_shift(optics, observer, rock)
     if shift is None:
         return _handover(step, 0, "the probe leaves the screen when OLf is rocked: centre it "
@@ -778,6 +798,10 @@ def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
     if np.hypot(*shift) <= tol_px:
         _log(log, step, "aperture centred", obs=obs, before=optics.state(), shift_px=shift,
              tol_px=tol_px, rock=rock)
+        if not _kept(confirm, step, _no_change_report("aperture centred", shift, rock, tol_px),
+                     obs):
+            return _handover(step, 0, "the operator did not accept 'aperture centred': check "
+                             "it by hand, then confirm", obs, log, optics)
         return ControllerResult(step, True, 0, "aperture centred", final=obs)
     _log(log, step, "aperture off-centre", obs=obs, before=optics.state(), shift_px=shift,
          tol_px=tol_px, rock=rock)

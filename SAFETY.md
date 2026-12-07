@@ -89,10 +89,19 @@ in the code.
 
 Enforced in code as `EXCLUDED_CALLS` in `microscopes/jeol/models.py`, which
 is the authoritative list. By area: high tension; gun and emission, including
-`GUN3.SetBeamSw`, which **initiates filament heating**; every `Apt3` aperture
-setter; `Detector3.SetScreen` and `SetPosition`; the `VACUUM3` monitor
+`GUN3.SetBeamSw`, which **initiates filament heating**; aperture centring
+(`Apt3.SetPosition`), the ARM-only aperture expansion and the Cryo ARM phase
+plate; `Detector3.SetScreen` and `SetPosition`; the `VACUUM3` monitor
 switches (every other `VACUUM3` method is read-only and *is* exposed); and
 `Nitrogen3` entirely.
+
+**Aperture holes are exposed** (since 2026-12-06): `Apt3.SelectKind` and
+`Apt3.SetSize` move a motorised aperture to a hole or open it (hole 0, out of
+the beam), for the condenser, objective, HC and selected-area apertures only.
+The server reads the hole back until it arrives, puts the panel's aperture
+selection back, and logs every move. The nanobeam alignment uses it to take
+the condenser aperture out (SOP 6.3). Never on an instrument whose apertures
+are not motorised.
 
 Two have no Thermo Fisher analogue, so they would be missed by anyone porting
 the TFS list across:

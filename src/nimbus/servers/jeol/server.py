@@ -456,6 +456,7 @@ class JEOLControl:
         # an acquisition mid-flight.
         probe("eds_inserted", self._probe_eds_inserted)
         probe("detector_mechanics", self._probe_detector_mechanics)
+        probe("aperture_control", self._probe_aperture_control)
         # A diffraction camera. **This one can only ever answer True or None**,
         # never False — see _probe_ed_camera. ``probe`` records a raising
         # callable as None with its reason, which is exactly the behaviour
@@ -1372,6 +1373,89 @@ class JEOLControl:
         print("[INFO] retracting detector %s" % (name,))
         det.retract()
         return self.get_detector_inserted()
+
+    # --- apertures -------------------------------------------------------
+    #
+    # Apt3.SelectKind / SetSize were on the DO NOT TOUCH list until 2026-12-06.
+    # The F200's apertures are motorised (operator, 2026-12-06) and the
+    # nanobeam alignment needs the condenser aperture out (SOP 6.3), which the
+    # operator had to do by hand at the right moment. Only the HOLE is set
+    # (0 = open, 1-4 = a hole, PyJEM 1.4 ``Apt3``): Apt3.SetPosition (centring)
+    # stays excluded. Every move is logged and read back.
+
+    #: Apt3 aperture kinds nimbus may open or close (``SelectKind`` indices,
+    #: PyJEM 1.4). Index 6 ("EDS") is not one of them.
+    APERTURE_KINDS = {"CLA": 1, "OLA": 2, "HCA": 3, "SAA": 4}
+    #: Longest wait for a motorised aperture to reach its hole, seconds.
+    APERTURE_MOVE_TIMEOUT_S = 20.0
+
+    def _apt(self):
+        if getattr(self, "_apt3", None) is None:
+            self._apt3 = self._tem3.Apt3()
+        return self._apt3
+
+    def _aperture_kind(self, name):
+        kind = self.APERTURE_KINDS.get(str(name).upper())
+        if kind is None:
+            raise ValueError("unknown aperture %r: nimbus opens and closes only %s"
+                             % (name, ", ".join(sorted(self.APERTURE_KINDS))))
+        return kind
+
+    def get_aperture(self, name):
+        """The hole an aperture is on: ``{"aperture", "hole", "open"}`` (hole 0 = open)."""
+        kind = self._aperture_kind(name)
+        hole = int(self._apt().GetSize(kind))
+        return {"aperture": str(name).upper(), "hole": hole, "open": hole == 0}
+
+    def set_aperture_hole(self, name, hole):
+        """Move an aperture to ``hole`` (0 = open, out of the beam) and wait for it.
+
+        The panel's selected aperture is put back afterwards, so the operator's
+        aperture knobs still act on what they acted on. Returns what is true
+        afterwards (as ``get_aperture``) plus the hole before and the time it
+        took; raises if the read-back never reaches ``hole``.
+        """
+        import time as _time
+
+        kind = self._aperture_kind(name)
+        hole = int(hole)
+        if not 0 <= hole <= 4:
+            raise ValueError("aperture hole %r is outside 0 (open) .. 4" % (hole,))
+        apt = self._apt()
+        before = int(apt.GetSize(kind))
+        if before == hole:
+            print("[INFO] aperture %s already on hole %d" % (name, hole))
+            reply = self.get_aperture(name)
+            reply.update({"hole_before": before, "seconds": 0.0})
+            return reply
+        selected = int(apt.GetKind())
+        print("[INFO] aperture %s: hole %d -> %d" % (name, before, hole))
+        start = _time.monotonic()
+        try:
+            apt.SelectKind(kind)
+            apt.SetSize(hole)
+            now = int(apt.GetSize(kind))
+            while now != hole and _time.monotonic() - start < self.APERTURE_MOVE_TIMEOUT_S:
+                _time.sleep(0.25)
+                now = int(apt.GetSize(kind))
+        finally:
+            if selected not in (0, kind):
+                try:
+                    apt.SelectKind(selected)
+                except Exception as exc:
+                    print("[WARN] could not reselect aperture kind %d: %r" % (selected, exc))
+        seconds = _time.monotonic() - start
+        if now != hole:
+            raise RuntimeError("aperture %s read hole %d %.1f s after being set to %d"
+                               % (name, now, seconds, hole))
+        print("[INFO] aperture %s on hole %d after %.1f s" % (name, now, seconds))
+        reply = self.get_aperture(name)
+        reply.update({"hole_before": before, "seconds": round(seconds, 2)})
+        return reply
+
+    def _probe_aperture_control(self):
+        self._apt().GetSize(self.APERTURE_KINDS["CLA"])
+        return True
 
     # --- imaging --------------------------------------------------------
     #
@@ -5508,6 +5592,7 @@ _READ_ONLY = frozenset(
         "get_function_mode",
         "get_optics_state",
         "get_beam_camera_settings",
+        "get_aperture",
         "discover_currents",
         "discover_vacuum",
         "lock_status",
@@ -5649,6 +5734,12 @@ def _dispatch(microscope, msg, lock=None):
             "reply_message": "ok",
             "reply_data": microscope.retract_detector(),
         }
+    elif instruction == "get_aperture":
+        return {"reply_message": "ok",
+                "reply_data": microscope.get_aperture(msg["aperture"])}
+    elif instruction == "set_aperture_hole":
+        return {"reply_message": "ok",
+                "reply_data": microscope.set_aperture_hole(msg["aperture"], msg["hole"])}
     elif instruction == "acquire_haadf":
         data = microscope.acquire_haadf(
             msg["dwell_us"],
