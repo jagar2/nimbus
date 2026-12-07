@@ -19,6 +19,9 @@ one :class:`~.optics_session.OpticsSession`:
   expected result) before it is written. Each answer is a decision record.
 - **Operator steps** (probe size, the DF detector, PLA neutral) are never done
   by nimbus: the engine says what is needed, waits for "done", and records it.
+- **The HAADF is retracted by nimbus** at SOP 6.3 (``retract_detector``, read
+  back), or by the operator where the server cannot; the operator still
+  checks the DF detector, which may be another one.
 - **Aperture steps** (``set_aperture``) move a motorised aperture to a hole
   (0 = open) through the server, read back and logged (SOP 6.3: the CLA out;
   6.6: the small CLA, when the operator named its hole). On a server that
@@ -52,8 +55,11 @@ one :class:`~.optics_session.OpticsSession`:
   ``Select Detector is not Active!`` at CM 4000 restored the whole column,
   twice.)
 
-On success the column is **kept** aligned (``OpticsSession.keep``). On abort,
-or any other exception, the session restores the starting state. Every step,
+On success the column is **kept** aligned (``OpticsSession.keep``). A run that
+stops (aborted, a step out of attempts, the loop guard) asks the operator:
+``restore`` the starting state or ``keep`` the column as it is (F200
+2026-12-07: an abort threw away a BA2 aligned by hand); anything but ``keep``
+restores. A failed write, or any other exception, always restores. Every step,
 answer and correction is a :class:`~.decision_records.DecisionRecord`.
 """
 
@@ -85,16 +91,18 @@ CONTROLLER_KINDS = ("centre", "tilt", "focus", "stigmation", "aperture")
 #: Steps judged on the beam: by a controller, or by the operator's eye.
 #: ``condense`` has no controller: nothing yet says when "a little more" is enough.
 JUDGED_KINDS = CONTROLLER_KINDS + ("condense",)
-KINDS = JUDGED_KINDS + ("operator", "set_lens", "set_aperture", "copy_to_mag", "round_trip")
+KINDS = JUDGED_KINDS + ("operator", "set_lens", "set_aperture", "retract_detector",
+                        "copy_to_mag", "round_trip")
 SUPERVISION = ("off", "step", "move")
 
 #: What the operator is asked to do when a controller step runs without a camera.
 _BY_HAND = {
     "centre": "Centre the {quantity} on the screen with {knob}.",
-    "tilt": "Rock OLf through focus and correct with Beam Align 2 until the probe stays in place.",
+    "tilt": ("Rock OLf; on the side where the faint halo shows around the bright spot, "
+             "correct with Beam Align 2 until the spot is in the middle of the halo."),
     "focus": "Focus the probe with CL3 (not OLf).",
     "stigmation": "Make the probe round with the CL stigmator.",
-    "aperture": ("Rock OLf: if the probe moves sideways, centre the condenser aperture with "
+    "aperture": ("Rock OLf: if the bright spot moves sideways, centre the condenser aperture with "
                  "its knobs (not Beam Align 2)."),
     "condense": "Condense a little more with CL3, as judged on the screen.",
 }
@@ -103,13 +111,15 @@ _BY_HAND = {
 _BY_CAMERA = {
     "centre": "centre the {quantity} with {knob}: two small response nudges (undone), then "
               "capped corrections",
-    "tilt": "rock OLf by ±{rock:#x} and correct Beam Align 2 until the probe stays put",
+    "tilt": "look at OLf 0 and ±{rock:#x}, and on the side with the largest halo correct "
+            "Beam Align 2 until the bright spot is in the middle of the halo (within a tenth "
+            "of its width)",
     "focus": "scan CL3 around its value, fit the V-curve on the unclipped frames, and go "
              "to its vertex",
     "stigmation": "judge the probe's shape off focus on both sides of CL3 and correct the "
                   "CL stigmator until it is round",
-    "aperture": "rock OLf by ±{rock:#x} and check the probe stays put (nimbus never moves "
-                "the aperture)",
+    "aperture": "rock OLf by ±{rock:#x} and check the bright spot stays put (nimbus never "
+                "moves the aperture)",
 }
 
 
@@ -196,7 +206,8 @@ class StepSpec:
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown step kind {self.kind!r}")
-        if self.kind in ("operator", "set_aperture") and not self.instruction:
+        needs_text = ("operator", "set_aperture", "retract_detector")
+        if self.kind in needs_text and not self.instruction:
             raise ValueError(f"{self.kind} step {self.name!r} needs an instruction")
 
 
@@ -223,8 +234,11 @@ def nanobeam_procedure(*, target_cm: int = 0x4000, cm_step: int = 0x1000,
     steps = [
         StepSpec("align_start", "6.2", "operator", "Alignment",
                  instruction="Stop the scan and press PLA neutral."),
+        StepSpec("haadf_out", "6.3", "retract_detector", None,
+                 instruction="Retract the HAADF detector."),
         StepSpec("spot1_df_out", "6.3", "operator", "Alignment",
-                 instruction="Set probe size 1 and retract the DF detector."),
+                 instruction="Set probe size 1, and check that the DF detector is retracted "
+                             "(nimbus has retracted the HAADF)."),
         StepSpec("ca_out", "6.3", "set_aperture", "Alignment",
                  params={"aperture": "CLA", "hole": 0},
                  instruction="Remove the condenser aperture."),
@@ -353,6 +367,7 @@ class AlignmentEngine:
                          judged_by={s.name: self.judged_by(s) for s in procedure
                                     if s.kind in JUDGED_KINDS},
                          steps=[s.name for s in procedure])
+            run_start = optics.state()
             i = 0
             while i < len(procedure):
                 spec = procedure[i]
@@ -391,6 +406,8 @@ class AlignmentEngine:
             else:
                 completed, reason = True, "procedure complete"
                 optics.keep()
+            if not completed and self._keep_after_stop(optics, stopped_at, reason, run_start):
+                optics.keep()
             self._engine(optics, stopped_at or "end", reason, completed=completed)
             baselines = optics.baselines
         return EngineResult(completed, stopped_at, reason, self.log,
@@ -409,6 +426,8 @@ class AlignmentEngine:
             return "ok", ""
         if spec.kind == "set_aperture":
             return self._set_aperture(optics, spec)
+        if spec.kind == "retract_detector":
+            return self._retract_detector(optics, spec)
         if spec.kind == "copy_to_mag":
             return self._copy_to_mag(optics, spec)
         if spec.kind == "round_trip":
@@ -574,11 +593,22 @@ class AlignmentEngine:
         """
         verdict = report.get("verdict")
         frame = self._save_check_frame(step, report, obs)
-        where = (f"\n  The frame nimbus judged: {frame}\n  (green +: target, red o: the probe "
-                 "now, yellow o: before)" if frame else "")
+        halo = "halo_x" in (getattr(obs, "values", None) or {})
+        where = ((f"\n  The frame nimbus judged: {frame}\n  (green +: the halo centre, red o: "
+                  "the bright spot)" if halo else
+                  f"\n  The frame nimbus judged: {frame}\n  (green +: target, red o: the probe "
+                  "now, yellow o: before)") if frame else "")
         rock = (f"'rock <counts>' (rock OLf again, now {optics.olf_rock:#x}, at most "
                 f"{MAX_OLF_ROCK:#x}), " if kind in ROCK_KINDS else "")
-        if verdict:
+        if verdict and "core_offset_px" in report:
+            prompt = (f"  {step}: nimbus sees {verdict}: the bright spot is "
+                      f"{report['core_offset_px']} px from the halo centre, with OLf at "
+                      f"{report.get('olf_side', '+0x0')} (halo {report.get('halo_width_px')} px "
+                      f"wide, tolerance {report.get('tol_px')} px).{where}\n  Accept? 'y', "
+                      f"'n' (you check it by hand), {rock}or 'abort': ")
+            decisions = {"y": f"'{verdict}' accepted", "n": f"'{verdict}' not accepted",
+                         "abort": "aborted"}
+        elif verdict:
             shift = report.get("through_focus_shift_px")
             prompt = (f"  {step}: nimbus sees {verdict}: the probe moves {shift} px with OLf "
                       f"rocked ±{report.get('rock', optics.olf_rock):#x} (tolerance "
@@ -588,9 +618,10 @@ class AlignmentEngine:
             decisions = {"y": f"'{verdict}' accepted", "n": f"'{verdict}' not accepted",
                          "abort": "aborted"}
         else:
-            shown = ", ".join(f"{k} {v}" for k, v in report.items())
-            prompt = (f"  {step}: applied {shown}{where}\n  The correction is ON the column "
-                      "now. Keep it? 'y', 'n' (put it back; you take the step by hand), "
+            shown = ", ".join(f"{k} {v}" for k, v in report.items() if k != "warning")
+            warning = f"\n  WARNING: {report['warning']}." if report.get("warning") else ""
+            prompt = (f"  {step}: applied {shown}{warning}{where}\n  The correction is ON the "
+                      "column now. Keep it? 'y', 'n' (put it back; you take the step by hand), "
                       + (rock.replace("rock OLf again", "keep it, rock OLf again")
                          if rock else "") + "or 'abort': ")
             decisions = {"y": "correction kept", "n": "correction not kept", "abort": "aborted"}
@@ -645,19 +676,32 @@ class AlignmentEngine:
         target = getattr(self.camera, "target", None) or ((cols - 1) / 2.0, (rows - 1) / 2.0)
         values = getattr(obs, "values", {}) or {}
         probe = None
-        if "dx_px" in values and "dy_px" in values:
+        legend = None
+        if "halo_x" in values and "core_x" in values:
+            # The tilt is judged spot against halo, not against the frame centre.
+            target = (float(values["halo_x"]), float(values["halo_y"]))
+            probe = (float(values["core_x"]), float(values["core_y"]))
+            legend = "green +: halo centre   red o: bright spot"
+        elif "dx_px" in values and "dy_px" in values:
             probe = (target[0] + float(values["dx_px"]), target[1] + float(values["dy_px"]))
         before = report.get("offset_px_before")
         before_xy = (target[0] + before[0], target[1] + before[1]) if before else None
         self._frames_saved += 1
         name = f"{self._frames_saved:03d}_{step}.png"
+        side = report.get("olf_side")
+        at = f", OLf {side}" if side is not None else ""
         try:
+            # The raw frame beside the picture: the picture is stretched for
+            # the eye, the numbers need the counts (F200, 2026-12-07).
+            self.frames_dir.mkdir(parents=True, exist_ok=True)
+            np.save(self.frames_dir / name.replace(".png", ".npy"), np.asarray(image))
             return write_check_frame(
                 image, self.frames_dir / name, target_xy=target, probe_xy=probe,
-                before_xy=before_xy,
-                title=(f"{step}: {report['verdict']}, OLf rock ±{report.get('rock', 0):#x}"
+                before_xy=before_xy, legend=legend,
+                title=(f"{step}: {report['verdict']}, OLf rock ±{report.get('rock', 0):#x}{at}"
                        if report.get("verdict") else
-                       f"{step}: after {report.get('knob')} {report.get('delta')}"))
+                       f"{step}: {report['label']}" if report.get("label") else
+                       f"{step}: after {report.get('knob')} {report.get('delta')}{at}"))
         except Exception as exc:  # noqa: BLE001 - a picture is never worth a run
             self._engine_note(step, f"check frame not written: {type(exc).__name__}: {exc}")
             return None
@@ -676,6 +720,9 @@ class AlignmentEngine:
             if spec.kind in ("centre", "tilt", "stigmation", "aperture"):
                 kwargs["confirm"] = (lambda step, report, obs=None:
                                      self._confirm(optics, step, report, obs, kind=spec.kind))
+        if spec.kind == "tilt" and self.frames_dir is not None:
+            kwargs["show"] = lambda step, label, obs: self._save_check_frame(
+                step, {"label": label}, obs)
         run = {
             "centre": controllers.centre,
             "tilt": controllers.correct_tilt,
@@ -720,7 +767,63 @@ class AlignmentEngine:
         self._engine(optics, spec.name, f"{aperture} left to the operator", why=why)
         text = spec.instruction + ("" if hole is None or "cannot" in why
                                    else f" (nimbus could not: {why})")
+        if not self._operator_does(optics, spec, text):
+            return "abort", "aborted"
+        self._read_aperture(optics, spec, aperture, hole)
+        return "ok", ""
+
+    def _retract_detector(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
+        """SOP 6.3: the HAADF out of the beam, by the server where it can, else the operator.
+
+        The server reports the state *after* the call, so "retracted" is read,
+        not assumed. Whether the operator's "DF detector" is this HAADF is not
+        yet known (2026-12-07), so the operator step after this one still asks
+        them to check it.
+        """
+        from ..microscopes.capabilities import has_capability
+
+        retract = getattr(self.microscope, "retract_detector", None)
+        why = None
+        if not callable(retract) or has_capability(self.microscope, "detector_mechanics") is False:
+            why = "this server cannot move the detector"
+        else:
+            try:
+                inserted = retract()
+            except Exception as exc:  # noqa: BLE001 - the operator can still do it
+                why = f"the retract failed: {type(exc).__name__}: {exc}"
+            else:
+                if not inserted:
+                    self._engine(optics, spec.name, "HAADF retracted", sop=spec.sop,
+                                 inserted_after=bool(inserted))
+                    return "ok", ""
+                why = "the HAADF still reads inserted after the retract"
+        self._engine(optics, spec.name, "HAADF left to the operator", why=why)
+        text = spec.instruction + ("" if "cannot" in why else f" (nimbus could not: {why})")
         return ("ok", "") if self._operator_does(optics, spec, text) else ("abort", "aborted")
+
+    def _read_aperture(self, optics: OpticsSession, spec: StepSpec, aperture: str,
+                       wanted: Any) -> None:
+        """Record which hole the operator left the aperture on, where the server can read it.
+
+        2026-12-07: a hole put in by hand was recorded only as "done". A read
+        that fails is noted and never stops the run.
+        """
+        from ..microscopes.capabilities import has_capability
+
+        reader = getattr(self.microscope, "get_aperture", None)
+        if not callable(reader) or has_capability(self.microscope, "aperture_control") is False:
+            return
+        try:
+            reply = dict(reader(aperture))
+        except Exception as exc:  # noqa: BLE001 - a record, not a gate
+            self._engine(optics, spec.name, f"{aperture} could not be read",
+                         error=f"{type(exc).__name__}: {exc}")
+            return
+        read = reply.get("hole")
+        self._engine(optics, spec.name, f"{aperture} read as hole {read} after the operator",
+                     sop=spec.sop, **reply,
+                     **({"expected_hole": int(wanted), "matches": read == int(wanted)}
+                        if wanted is not None else {}))
 
     def _copy_to_mag(self, optics: OpticsSession, spec: StepSpec) -> tuple[str, str]:
         """SOP 6.5: MAG gets the condenser reached in ALIGN.
@@ -774,6 +877,33 @@ class AlignmentEngine:
             else ("ok", "")
 
     # --- the operator ---------------------------------------------------------------------
+
+    def _keep_after_stop(self, optics: OpticsSession, stopped_at: str | None, reason: str,
+                         run_start: dict) -> bool:
+        """A run that stopped: put the column back, or leave it as the operator has it?
+
+        On 2026-12-07 the operator aligned BA2 by hand, aborted at the next
+        step, and the abort put BA2 back to where the run started. Now the
+        operator chooses. Anything but 'keep' restores: the safe default. A
+        failed write or another exception never gets here and always restores.
+        """
+        moved = _moved_since(run_start, optics.state())
+        shown = "; ".join(f"{k} {v}" for k, v in moved.items()) or "nothing"
+        prompt = (f"The run stopped at {stopped_at}: {reason}.\n  Changed since the run "
+                  f"started: {shown}.\nType 'restore' (put the column back as the run found "
+                  "it) or 'keep' (leave it as it is now): ")
+        reply = "restore"
+        for _ in range(3):
+            answer = str(self.ask(prompt)).strip().lower()
+            if answer in ("restore", "keep"):
+                reply = answer
+                break
+        self.log.add(DecisionRecord(
+            step=stopped_at or "end", decided_by="operator",
+            decision="column kept as it is" if reply == "keep" else "column restored",
+            state_before=optics_digest(optics.state()),
+            reasoning={"changed_since_start": moved}))
+        return reply == "keep"
 
     def _reply(self, prompt: str, accepted: tuple[str, ...]) -> str:
         for _ in range(5):

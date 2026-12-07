@@ -73,7 +73,7 @@ def test_align_then_scan_records_the_alignment_with_the_capture(tmp_path):
 
 def test_no_scan_when_the_alignment_is_aborted(tmp_path):
     scope = _scope()
-    replies = iter(["abort"])
+    replies = iter(["abort", "restore"])     # then the restore-or-keep question
     result = align_and_scan(scope, ask=lambda p: next(replies), camera=_camera(scope),
                             procedure=nanobeam_procedure(target_cm=0x1000), scan=_scan(tmp_path))
     assert not result.alignment.completed

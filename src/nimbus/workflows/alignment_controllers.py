@@ -7,7 +7,7 @@ camera, or HAADF for 6.7) through an :class:`OpticsSession`:
 controller                  knob                    SOP
 ==========================  ======================  ============================
 :func:`centre`              BA1 (probe) / PLA       6.2, 6.4 re-centre; 6.5 PLA
-:func:`correct_tilt`        BA2, via the OLf rock   6.2 tilt
+:func:`correct_tilt`        BA2, spot in its halo   6.2 tilt
 :func:`focus`               CL3 (V-curve)           6.4 focus the dot; 6.7 MAG
 :func:`correct_stigmation`  CL stigmator            6.4 above CM ~6000
 :func:`check_aperture`      none -- the operator    6.6 off-centre aperture
@@ -157,6 +157,40 @@ def _declined(step: str, iteration: int, action: dict, obs: Observation | None,
                      obs, log, optics)
 
 
+#: A correction expected to move the beam by more than this, px, that moved it
+#: by less than :data:`_NO_EFFECT_FRACTION` of that, "showed no effect".
+_NO_EFFECT_FLOOR_PX = 2.0
+_NO_EFFECT_FRACTION = 0.25
+
+
+def _no_effect(before: np.ndarray, expected: np.ndarray, now: np.ndarray) -> bool:
+    wanted = float(np.hypot(*(expected - before)))
+    return wanted > _NO_EFFECT_FLOOR_PX and float(np.hypot(*(now - before))) < (
+        _NO_EFFECT_FRACTION * wanted)
+
+
+def _checked_frame(observe: Any, step: str, knob: str, before: np.ndarray,
+                   expected: np.ndarray, obs: Observation, log: DecisionLog,
+                   optics: OpticsSession) -> tuple[Observation, str | None]:
+    """The frame after a correction, taken once more if it shows no effect.
+
+    F200 2026-12-04: a BA1 move had no visible effect and the identical move
+    was proposed again; the second converged. The write itself is read back by
+    the server, so a frame that shows nothing is a stale frame or a column
+    that did not respond. One more frame tells them apart; if it still shows
+    nothing, the operator is told when asked to keep the correction.
+    """
+    if not obs.usable or not _no_effect(before, expected, _xy(obs)):
+        return obs, None
+    _log(log, step, "frame taken again: the correction showed no effect", obs=obs,
+         before=optics.state(), offset_px=before, expected_px=expected)
+    again = observe()
+    if again.usable and not _no_effect(before, expected, _xy(again)):
+        return again, None
+    return again, (f"two frames show no effect of this {knob} move: the frame may be stale "
+                   "or the column did not respond; check the screen")
+
+
 def _xy(obs: Observation) -> np.ndarray:
     return np.array([obs.values["dx_px"], obs.values["dy_px"]], dtype=float)
 
@@ -244,7 +278,9 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
             return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector(knob, int(move[0]), int(move[1]), why=f"{step}: centre")
-        obs = observer.observe(quantity)
+        obs, no_effect = _checked_frame(lambda: observer.observe(quantity), step, knob,
+                                        offset, expected, observer.observe(quantity), log,
+                                        optics)
         _log(log, step, f"correct {knob}", iteration=iteration, obs=obs,
              action={"knob": knob, "delta": move.tolist()}, before=before,
              after=optics.state(), offset_px=offset, wanted=correction)
@@ -255,6 +291,8 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
                   "offset_px_before": [round(float(v), 2) for v in offset],
                   "expected_offset_px": [round(float(v), 2) for v in expected],
                   "offset_px_now": [round(float(v), 2) for v in _xy(obs)]}
+        if no_effect:
+            report["warning"] = no_effect
         if not _kept(confirm, step, report, obs):
             return _rejected(step, iteration, knob, move, obs, log, optics)
     if np.hypot(*_xy(obs)) <= tol_px:
@@ -263,48 +301,88 @@ def centre(optics: OpticsSession, observer: Any, log: DecisionLog, *,
                      "tries", obs, log, optics)
 
 
-# --- tilt: BA2, judged by rocking OLf ------------------------------------------------
+# --- tilt: BA2, the bright spot centred in its halo -----------------------------------
 
 
-def _rock_shift(optics: OpticsSession, observer: Any, rock: int
-                ) -> tuple[np.ndarray | None, Observation]:
-    with optics.olf_rocked(+rock, why="tilt check: rock OLf +"):
-        a = observer.observe("probe")
-    with optics.olf_rocked(-rock, why="tilt check: rock OLf -"):
-        b = observer.observe("probe")
-    if not (a.usable and b.usable):
-        return None, a if not a.usable else b
-    return _xy(a) - _xy(b), a
+def _halo_at(optics: OpticsSession, observer: Any, olf: int) -> Observation:
+    """The spot-in-halo observation with OLf at its reference (0) or rocked by ``olf``."""
+    if olf == 0:
+        return observer.observe("halo")
+    with optics.olf_rocked(olf, why=f"tilt check: OLf {olf:+#x}"):
+        return observer.observe("halo")
+
+
+def _halo_summary(obs: Observation) -> dict:
+    v = obs.values
+    return {"usable": obs.usable, "confidence": round(float(obs.confidence), 2),
+            "core_offset_px": [round(float(v.get("dx_px", float("nan"))), 2),
+                               round(float(v.get("dy_px", float("nan"))), 2)],
+            "halo_width_px": round(float(v.get("halo_width_px", 0.0)), 1),
+            "halo_area_px": int(v.get("halo_area_px", 0)),
+            "core_area_px": int(v.get("core_area_px", 0))}
+
+
+def _halo_tolerance(obs: Observation, tol_fraction: float) -> float:
+    return tol_fraction * float(obs.values["halo_width_px"])
 
 
 def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
-                 step: str = "tilt", rock: int | None = None, tol_px: float = 1.5,
+                 step: str = "tilt", rock: int | None = None, tol_fraction: float = 0.1,
                  nudge: int | None = None, max_iter: int = 10,
-                 approve: Any = None, confirm: Any = None) -> ControllerResult:
-    """Make the probe stay put through focus (SOP 6.2), using BA2.
+                 approve: Any = None, confirm: Any = None,
+                 show: Any = None) -> ControllerResult:
+    """Centre the bright spot in its faint halo with BA2 (SOP 6.2, 6.4).
 
-    The tilt shows as the probe moving sideways when OLf is rocked either way.
-    ``tol_px`` must sit above the centroid noise of the defocused probe (~0.6
-    px at a 0x300 rock on the simulator). ``rock`` defaults to the session's
+    **The operator's criterion** (F200, 2026-12-07): with OLf rocked, the
+    probe is a bright, often saturated spot inside a faint, larger halo that
+    is lopsided while the tilt is wrong. Beam Align 2 moves the halo (and the
+    whole beam with it); the tilt is right when the spot is in the middle of
+    the halo, the halo equally wide on every side. It usually shows on one
+    side of the rock only, so OLf is looked at on both sides and at its
+    reference, and the step works on whichever shows the largest halo.
+
+    **Done when** the spot is off the halo centre by less than
+    ``tol_fraction`` of the halo's width (one tenth, the operator's rule): the
+    tolerance follows the halo as it grows or shrinks with CM.
+
+    This replaced "rock OLf until the probe stays put" (the brightness-weighted
+    centre through focus), which reported convergence on 2026-12-07 with the
+    spot still ~30 px off the halo centre. ``rock`` defaults to the session's
     (``optics.olf_rock``, which the operator sets).
-
-    **"No tilt" is checked with the operator** when ``confirm`` is given: a
-    rock too small to show the beam's shadow also reads as no tilt (F200,
-    2026-12-04), so the operator may rock wider (the engine re-runs the step)
-    or take it by hand.
     """
     _require_quantitative(observer)
     rock = optics.olf_rock if rock is None else int(rock)
     cap = optics.step_caps["BA2"]
     nudge = min(int(nudge or cap), cap)
-    shift, obs = _rock_shift(optics, observer, rock)
-    if shift is None:
-        return _handover(step, 0, "the probe leaves the screen when OLf is rocked: centre it "
-                         "and confirm", obs, log, optics)
-    if np.hypot(*shift) <= tol_px:
-        _log(log, step, "no tilt", obs=obs, before=optics.state(), shift_px=shift, tol_px=tol_px,
-             rock=rock)
-        if not _kept(confirm, step, _no_change_report("no tilt", shift, rock, tol_px), obs):
+
+    seen = {olf: _halo_at(optics, observer, olf) for olf in (0, +rock, -rock)}
+    if show is not None:
+        # Every side, for the operator and the record: the halo usually
+        # shows on one side only, and which one is part of the judgement.
+        for olf, o in seen.items():
+            show(step, f"OLf {olf:+#x}", o)
+    usable = [olf for olf, o in seen.items() if o.usable]
+    sides = {f"{olf:+#x}": _halo_summary(o) for olf, o in seen.items()}
+    if not usable:
+        best = max(seen.values(), key=lambda o: o.confidence)
+        return _handover(step, 0, f"no halo around the bright spot at OLf 0 or "
+                         f"±{rock:#x}: rock wider, or correct BA2 by hand, then confirm",
+                         best, log, optics)
+    side = max(usable, key=lambda olf: (seen[olf].values["halo_area_px"]
+                                        - seen[olf].values["core_area_px"]))
+    obs = seen[side]
+    _log(log, step, f"halo judged at OLf {side:+#x}", obs=obs, before=optics.state(),
+         sides=sides, rock=rock)
+
+    offset = _xy(obs)
+    tol = _halo_tolerance(obs, tol_fraction)
+    if np.hypot(*offset) <= tol:
+        _log(log, step, "no tilt", obs=obs, before=optics.state(), core_offset_px=offset,
+             tol_px=tol, rock=rock, olf_side=side)
+        report = {"verdict": "no tilt", "core_offset_px": [round(float(v), 2) for v in offset],
+                  "halo_width_px": round(float(obs.values["halo_width_px"]), 1),
+                  "tol_px": round(tol, 2), "rock": int(rock), "olf_side": f"{side:+#x}"}
+        if not _kept(confirm, step, report, obs):
             return _handover(step, 0, "the operator did not accept 'no tilt': check the tilt "
                              "by hand, then confirm", obs, log, optics)
         return ControllerResult(step, True, 0, "no tilt", final=obs)
@@ -315,29 +393,31 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         delta[axis] = nudge
         optics.nudge_deflector("BA2", *delta, why=f"{step}: measure response")
         try:
-            moved, _ = _rock_shift(optics, observer, rock)
+            moved = _halo_at(optics, observer, side)
         finally:
             optics.nudge_deflector("BA2", *(-d for d in delta), why=f"{step}: undo response nudge")
-        if moved is None:
-            return _handover(step, 0, "lost the probe while measuring the BA2 response",
-                             obs, log, optics)
-        columns.append((moved - shift) / nudge)
+        if not moved.usable:
+            return _handover(step, 0, "lost the halo while measuring the BA2 response",
+                             moved, log, optics)
+        columns.append((_xy(moved) - offset) / nudge)
     response = np.column_stack(columns)
     _log(log, step, "measured the BA2 response", obs=obs, before=optics.state(),
-         response_px_per_count=response, shift_px=shift, rock=rock)
+         response_px_per_count=response, core_offset_px=offset, rock=rock, olf_side=side,
+         nudge=nudge)
 
     for iteration in range(1, max_iter + 1):
-        correction = _solve(response, -shift)
+        correction = _solve(response, -offset)
         if correction is None:
-            return _handover(step, iteration, "BA2 hardly changes the through-focus shift; "
-                             "check the tilt by hand", obs, log, optics)
+            return _handover(step, iteration, "BA2 hardly moves the halo; check the tilt "
+                             "by hand", obs, log, optics)
         while True:
             move = _clip(correction, optics.step_caps["BA2"])
-            expected = shift + response @ move
+            expected = offset + response @ move
             proposal = {"knob": "BA2", "delta": [int(move[0]), int(move[1])],
                         "limit": int(optics.step_caps["BA2"]),
-                        "through_focus_shift_px": [round(float(v), 2) for v in shift],
-                        "expected_shift_px": [round(float(v), 2) for v in expected]}
+                        "spot_from_halo_centre_px": [round(float(v), 2) for v in offset],
+                        "expected_px": [round(float(v), 2) for v in expected],
+                        "tol_px": round(tol, 2)}
             verdict = _proposed(approve, step, proposal)
             if verdict != RECAP:
                 break
@@ -345,23 +425,30 @@ def correct_tilt(optics: OpticsSession, observer: Any, log: DecisionLog, *,
             return _declined(step, iteration, proposal, obs, log, optics)
         before = optics.state()
         optics.nudge_deflector("BA2", int(move[0]), int(move[1]), why=f"{step}: correct tilt")
-        new_shift, obs = _rock_shift(optics, observer, rock)
+        obs, no_effect = _checked_frame(lambda: _halo_at(optics, observer, side), step, "BA2",
+                                        offset, expected, _halo_at(optics, observer, side),
+                                        log, optics)
         _log(log, step, "correct BA2", iteration=iteration, obs=obs,
              action={"knob": "BA2", "delta": move.tolist()}, before=before,
-             after=optics.state(), shift_px=shift, wanted=correction)
-        if new_shift is None:
-            return _handover(step, iteration, "lost the probe after a BA2 correction",
+             after=optics.state(), core_offset_px=offset, wanted=correction, olf_side=side)
+        if not obs.usable:
+            return _handover(step, iteration, "lost the halo after a BA2 correction",
                              obs, log, optics)
+        now = _xy(obs)
+        tol = _halo_tolerance(obs, tol_fraction)
         report = {"knob": "BA2", "delta": [int(move[0]), int(move[1])],
-                  "through_focus_shift_px_before": [round(float(v), 2) for v in shift],
-                  "expected_shift_px": [round(float(v), 2) for v in expected],
-                  "through_focus_shift_px_now": [round(float(v), 2) for v in new_shift]}
+                  "spot_from_halo_centre_px_before": [round(float(v), 2) for v in offset],
+                  "expected_px": [round(float(v), 2) for v in expected],
+                  "spot_from_halo_centre_px_now": [round(float(v), 2) for v in now],
+                  "tol_px": round(tol, 2), "olf_side": f"{side:+#x}"}
+        if no_effect:
+            report["warning"] = no_effect
         if not _kept(confirm, step, report, obs):
             return _rejected(step, iteration, "BA2", move, obs, log, optics)
-        shift = new_shift
-        if np.hypot(*shift) <= tol_px:
+        offset = now
+        if np.hypot(*offset) <= tol:
             _log(log, step, "converged", iteration=iteration, obs=obs, before=optics.state(),
-                 shift_px=shift, tol_px=tol_px)
+                 core_offset_px=offset, tol_px=tol, olf_side=side)
             return ControllerResult(step, True, iteration, "converged", final=obs)
     return _handover(step, max_iter, f"the tilt did not converge in {max_iter} tries",
                      obs, log, optics)
@@ -770,6 +857,26 @@ def correct_stigmation(optics: OpticsSession, observer: Any, log: DecisionLog, *
 # --- the condenser aperture: detected here, fixed by the operator ---------------------------
 
 
+def _rock_spot_shift(optics: OpticsSession, observer: Any, rock: int
+                     ) -> tuple[np.ndarray | None, Observation]:
+    """How far the bright spot moves between OLf -rock and +rock.
+
+    The spot alone, not the beam's brightness-weighted centre: on the F200 the
+    faint halo shows on one side of the rock only (2026-12-07), and a halo a
+    little off-centre would drag a weighted centre and read as an aperture
+    error.
+    """
+    with optics.olf_rocked(+rock, why="aperture check: rock OLf +"):
+        a = observer.observe("halo")
+    with optics.olf_rocked(-rock, why="aperture check: rock OLf -"):
+        b = observer.observe("halo")
+    for o in (a, b):
+        if float(o.values.get("core_confidence", 0.0)) < 0.5:
+            return None, o
+    spot = lambda o: np.array([o.values["core_x"], o.values["core_y"]], dtype=float)
+    return spot(a) - spot(b), a
+
+
 def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
                    step: str = "aperture", rock: int | None = None, tol_px: float = 1.5,
                    approve: Any = None, confirm: Any = None) -> ControllerResult:
@@ -791,7 +898,7 @@ def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
     """
     _require_quantitative(observer)
     rock = optics.olf_rock if rock is None else int(rock)
-    shift, obs = _rock_shift(optics, observer, rock)
+    shift, obs = _rock_spot_shift(optics, observer, rock)
     if shift is None:
         return _handover(step, 0, "the probe leaves the screen when OLf is rocked: centre it "
                          "and confirm", obs, log, optics)
@@ -805,6 +912,6 @@ def check_aperture(optics: OpticsSession, observer: Any, log: DecisionLog, *,
         return ControllerResult(step, True, 0, "aperture centred", final=obs)
     _log(log, step, "aperture off-centre", obs=obs, before=optics.state(), shift_px=shift,
          tol_px=tol_px, rock=rock)
-    return _handover(step, 0, f"the probe moves {np.hypot(*shift):.1f} px when OLf is "
+    return _handover(step, 0, f"the bright spot moves {np.hypot(*shift):.1f} px when OLf is "
                      "rocked with the small aperture in: centre the condenser aperture with "
                      "its knobs (not BA2), then confirm", obs, log, optics)

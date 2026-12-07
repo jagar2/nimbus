@@ -12,6 +12,9 @@ the frame nimbus judged is saved with what it measured drawn on it:
   only; for a tilt or stigmation step the frame is an off-focus one and
   "before" is not a position).
 
+For the tilt (2026-12-07) the cross is the centre of the faint halo and the
+ring the bright spot: the tilt is right when the spot sits on the cross.
+
 The picture is for the operator's eye, not a record of the measurement: the
 numbers are in the decision log.
 """
@@ -33,7 +36,7 @@ MIN_SIDE_PX = 512
 def write_check_frame(image: Any, path: str | Path, *, target_xy: tuple[float, float],
                       probe_xy: tuple[float, float] | None,
                       before_xy: tuple[float, float] | None = None,
-                      title: str = "") -> Path:
+                      title: str = "", legend: str | None = None) -> Path:
     """Write ``image`` as a PNG with the target, the probe and (optionally) where it was.
 
     Positions are ``(x, y)`` = ``(column, row)`` in pixels of ``image``.
@@ -71,8 +74,9 @@ def write_check_frame(image: Any, path: str | Path, *, target_xy: tuple[float, f
         px, py = at(probe_xy)
         draw.ellipse([px - ring, py - ring, px + ring, py + ring], outline=(255, 40, 40),
                      width=width)
-    legend = "green +: target   red o: probe now" + (
-        "   yellow o: before" if before_xy is not None else "")
+    if legend is None:
+        legend = "green +: target   red o: probe now" + (
+            "   yellow o: before" if before_xy is not None else "")
     for xy, text in (((6, 4), title), ((6, canvas.height - 18), legend)):
         box = draw.textbbox(xy, text)
         draw.rectangle([box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2], fill=(0, 0, 0))

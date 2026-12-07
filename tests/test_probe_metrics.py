@@ -17,6 +17,7 @@ from nimbus.processing.probe_metrics import (
     convergence_semi_angle,
     electron_wavelength_m,
     locate_spot,
+    measure_core_in_halo,
     measure_disc,
     noise_sigma,
     sharpness,
@@ -263,3 +264,46 @@ def test_an_unclipped_16_bit_frame_keeps_its_dtype_scale():
     image[0, 0] = 4000                    # below 12-bit full scale: judged at 4095
     assert infer_full_scale(image) == 4095
     assert infer_full_scale(image.astype(float)) is None
+
+
+# --- the bright spot in its halo (the F200 operator's tilt criterion, 2026-12-07) ---
+
+
+def _spot_in_halo(offset=(0.0, 0.0), *, shape=(512, 512), halo_r=60.0, halo=400.0,
+                  spot_r=10.0, full=4095, background=100.0):
+    """A saturated spot inside a faint uniform halo, the spot ``offset`` from the halo centre."""
+    rows, cols = shape
+    yy, xx = np.mgrid[0:rows, 0:cols].astype(float)
+    hx, hy = cols / 2.0, rows / 2.0
+    sx, sy = hx + offset[0], hy + offset[1]
+    img = background + halo * (np.hypot(xx - hx, yy - hy) <= halo_r)
+    img = img + 10 * full * (np.hypot(xx - sx, yy - sy) <= spot_r)
+    return np.minimum(RNG.poisson(img), full).astype(np.uint16)
+
+
+def test_a_spot_centred_in_its_halo_reads_no_offset():
+    m = measure_core_in_halo(_spot_in_halo())
+    assert m.confidence >= 0.5 and m.core_saturated
+    assert math.hypot(*m.offset) < 1.0
+    assert abs(m.halo_width_px - 120) < 6
+
+
+def test_a_spot_off_its_halo_centre_reads_the_offset():
+    m = measure_core_in_halo(_spot_in_halo((25.0, -10.0)))
+    assert m.confidence >= 0.5
+    # The halo centre is its outline's, not pulled by the spot: the measured
+    # offset is the true one, within a pixel or two.
+    assert abs(m.offset[0] - 25.0) < 2.0 and abs(m.offset[1] + 10.0) < 2.0
+    assert math.hypot(*m.offset) > 0.1 * m.halo_width_px
+
+
+def test_a_plain_spot_with_no_halo_is_not_judged():
+    m = measure_core_in_halo(_counts(_gaussian(sx=6.0, sy=6.0)))
+    assert m.confidence < 0.5
+    assert m.core_confidence >= 0.5            # the spot itself is still found
+    assert any("no halo" in r for r in m.reasons)
+
+
+def test_noise_has_no_spot_and_no_halo():
+    m = measure_core_in_halo(RNG.poisson(100.0, size=(256, 256)).astype(np.uint16))
+    assert m.confidence < 0.5 and m.core_confidence < 0.5

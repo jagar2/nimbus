@@ -136,8 +136,29 @@ class ProbeOpticsModel:
 
     # --- tilt: Beam Align 2 -----------------------------------------------
     ideal_ba2: tuple[int, int] = (0x6A90, 0x854C)
-    #: Sideways pixels per BA2 count per unit of OLf defocus.
-    tilt_px_per_count_per_defocus: float = 1.0 / 64.0
+    #: Sideways pixels per BA2 count per unit of OLf defocus. **0 since
+    #: 2026-12-07**: on the F200 the through-focus probe shift and the
+    #: operator's halo criterion disagreed (the shift was nulled at BA2
+    #: 0x681D,0x8828; the operator centred the halo at 0x65BD,0x8A68), and
+    #: the halo is what the operator aligns by. The tilt shows as the halo.
+    tilt_px_per_count_per_defocus: float = 0.0
+    #: **The halo** (operator, 2026-12-07): with OLf rocked to one side the
+    #: probe is a bright spot in a faint, larger halo; BA2 away from tilt-free
+    #: puts the halo off-centre around the spot. Shape guessed: a uniform disc
+    #: ``halo_radius_sigmas`` probe sigmas wide at ``halo_level`` of the
+    #: spot's peak, moved ``halo_px_per_count`` per BA2 count (rotated like
+    #: BA1), visible on the ``halo_side`` of OLf from ``halo_onset`` units of
+    #: defocus. 0 for ``halo_level`` turns it off.
+    halo_level: float = 0.3
+    #: Halo radius per unit of OLf defocus (0x300 -> ~45 px, 0x1000 -> the frame).
+    halo_px_per_defocus: float = 15.0
+    #: How much of the OLf defocus blurs the spot itself. On the F200 the spot
+    #: stays a compact, saturated core while OLf is rocked (2026-12-07): the
+    #: rock spreads the halo, not the spot.
+    olf_spot_blur: float = 0.25
+    halo_px_per_count: float = 1.0 / 32.0
+    halo_side: int = +1
+    halo_onset: float = 1.0
 
     # --- focus -------------------------------------------------------------
     #: Best-focus CL3 against CM, as logged (OLf at its reference).
@@ -237,7 +258,7 @@ class ProbeOpticsModel:
 
         defocus_cl3 = (cl3 - self.cl3_focus(cm)) / self.defocus_counts
         defocus_olf = self.olf_weight * (olf - self.olf_ref) / self.defocus_counts
-        defocus = defocus_cl3 + defocus_olf
+        defocus = defocus_cl3 + self.olf_spot_blur * defocus_olf
 
         convergence = self.convergence0 / (1.0 + cm / self.convergence_halving_cm)
 
@@ -281,8 +302,17 @@ class ProbeOpticsModel:
             along, across = across, along
             angle += math.pi / 2
 
+        hx_err = (defl["BA2"][0] - ba2[0]) * self.halo_px_per_count
+        hy_err = (defl["BA2"][1] - ba2[1]) * self.halo_px_per_count
+        halo_shift = (math.cos(rot) * hx_err - math.sin(rot) * hy_err,
+                      math.sin(rot) * hx_err + math.cos(rot) * hy_err)
+        halo_on = min(1.0, max(0.0, self.halo_side * defocus_olf / self.halo_onset))
+
         return {
             "kind": "probe",
+            "halo": halo_on * self.halo_level,
+            "halo_dx": -halo_shift[0],
+            "halo_dy": -halo_shift[1],
             "x": centre + sx + tx + ax,
             "y": centre + sy + ty + ay,
             "sigma_major": along,
@@ -310,6 +340,13 @@ class ProbeOpticsModel:
             u, v = c * dx + s * dy, -s * dx + c * dy
             shape = np.exp(-0.5 * ((u / t["sigma_major"]) ** 2 + (v / t["sigma_minor"]) ** 2))
         norm = shape.sum()
+        if t.get("halo", 0.0) > 0 and norm > 0:
+            # The halo, as a fraction of the spot's peak: it has to stay below
+            # the spot per pixel, as on the F200, or it is the spot.
+            radius = max(2.0 * t["sigma_major"],
+                         self.halo_px_per_defocus * abs(t["defocus_olf"]))
+            r = np.hypot(xx - t["x"] - t["halo_dx"], yy - t["y"] - t["halo_dy"])
+            shape = shape + t["halo"] / (1.0 + np.exp((r - radius) / 1.5))
         # A beam entirely off the camera leaves a frame of background, not
         # nothing: that is what the real camera shows, and what a controller
         # has to recognise as "no probe".

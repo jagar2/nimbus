@@ -55,6 +55,25 @@ def _with_apertures(scope, fail=False):
                 "hole_before": before, "seconds": 3.1}
 
     scope.set_aperture_hole = set_aperture_hole
+    scope.get_aperture = lambda aperture: {"aperture": aperture,
+                                           "hole": scope.aperture_holes[aperture],
+                                           "open": scope.aperture_holes[aperture] == 0}
+    return scope
+
+
+def _with_haadf(scope, inserted=True, fail=False):
+    """A HAADF the server can retract (the mock has none); its moves are recorded."""
+    scope.haadf = {"inserted": inserted, "retracts": 0}
+
+    def retract_detector():
+        if fail:
+            raise RuntimeError("Select Detector is not Active!")
+        scope.haadf["retracts"] += 1
+        scope.haadf["inserted"] = False
+        return False
+
+    scope.retract_detector = retract_detector
+    scope.get_detector_inserted = lambda: scope.haadf["inserted"]
     return scope
 
 
@@ -78,8 +97,8 @@ def test_the_procedure_follows_the_sop_and_unrolls_the_cm_ramp():
 def test_probe_size_and_aperture_out_come_before_the_centring_and_tilt():
     """Operator, 2026-11-26: SOP 6.3 belongs at the start, before 6.2."""
     names = [s.name for s in nanobeam_procedure(target_cm=0x2000)]
-    assert names[:6] == ["align_start", "spot1_df_out", "ca_out", "centre_dot", "tilt",
-                         "centre_after_tilt"]
+    assert names[:7] == ["align_start", "haadf_out", "spot1_df_out", "ca_out", "centre_dot",
+                         "tilt", "centre_after_tilt"]
     assert "centre_spot1" not in names
 
 
@@ -123,7 +142,7 @@ def test_operator_steps_need_an_instruction_and_kinds_are_checked():
 
 
 def test_the_full_alignment_completes_and_is_kept():
-    scope = _with_apertures(_misaligned())
+    scope = _with_haadf(_with_apertures(_misaligned()))
     prompts = []
     result = AlignmentEngine(scope, ask=_operator(scope, prompts), camera=_camera(scope)).run(
         nanobeam_procedure(target_cm=0x4000))
@@ -245,7 +264,49 @@ def test_abort_on_an_operator_step_stops_at_once_and_is_not_re_asked():
     result = AlignmentEngine(scope, ask=_operator(scope, prompts, ["abort"]),
                              camera=_camera(scope)).run(nanobeam_procedure(target_cm=0x1000))
     assert not result.completed and result.stopped_at == "align_start"
-    assert len(prompts) == 1
+    sop = [p for p in prompts if p.startswith("[SOP")]
+    assert len(sop) == 1
+    # Then only the restore-or-keep question; an unclear answer restores.
+    assert all("'restore'" in p for p in prompts if not p.startswith("[SOP"))
+    assert any(r.decision == "column restored" for r in result.log.records)
+
+
+def test_after_an_abort_the_operator_can_keep_the_column_as_it_is():
+    """F200 2026-12-07: BA2 aligned by hand, then an abort put it back."""
+    scope = _misaligned()
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        if prompt.startswith("[SOP 6.2] Stop the scan"):
+            scope.set_deflector("BA2", 0x6A90 + 0x40, 0x854C)   # the operator's hand
+            return "done"
+        if "'restore'" in prompt:
+            return "keep"
+        return "abort"
+
+    result = AlignmentEngine(scope, ask=ask, camera=_camera(scope)).run(
+        nanobeam_procedure(target_cm=0x1000))
+    assert not result.completed
+    stop = next(p for p in prompts if "'restore'" in p)
+    assert "BA2" in stop                     # what changed is shown
+    assert scope.get_optics_state()["deflectors"]["BA2"] == [0x6A90 + 0x40, 0x854C]
+    assert any(r.decision == "column kept as it is" for r in result.log.records)
+
+
+def test_after_an_abort_restore_puts_the_column_back():
+    scope = _misaligned()
+
+    def ask(prompt):
+        if prompt.startswith("[SOP 6.2] Stop the scan"):
+            scope.set_deflector("BA1", 0x7800, 0x7EE0)
+            return "done"
+        return "restore" if "'restore'" in prompt else "abort"
+
+    result = AlignmentEngine(scope, ask=ask, camera=_camera(scope)).run(
+        nanobeam_procedure(target_cm=0x1000))
+    assert not result.completed and result.restore_report is not None
+    assert any(r.decision == "column restored" for r in result.log.records)
 
 
 def test_copy_to_mag_pins_in_align_and_writes_nothing_in_mag():
@@ -658,6 +719,28 @@ def test_the_keep_prompt_shows_the_saved_frame_with_its_markers(tmp_path):
     assert green.any() and red.any() and yellow.any()
     kept = next(r for r in result.log.records if r.decision == "correction kept")
     assert kept.reasoning["frame"] == "001_centre_dot.png"
+    # The raw counts beside the picture (F200, 2026-12-07: the PNG is stretched).
+    raw = np.load(tmp_path / "frames" / "001_centre_dot.npy")
+    assert raw.dtype == np.uint16 and raw.shape == (256, 256)
+
+
+def test_the_tilt_frame_marks_the_halo_centre_and_the_spot(tmp_path):
+    scope = _misaligned()
+    scope.set_deflector("BA2", 0x6A90 + 0x400, 0x854C)
+    prompts = []
+    procedure = [StepSpec("tilt", "6.2", "tilt", "Alignment")]
+    result = AlignmentEngine(scope, ask=_supervisor(scope, prompts), camera=_camera(scope),
+                             supervise="move", frames_dir=tmp_path / "frames").run(procedure)
+    assert result.completed, result.reason
+    keep = next(p for p in prompts if "Keep it?" in p)
+    assert "green +: the halo centre, red o: the bright spot" in keep
+    assert "spot_from_halo_centre_px_now" in keep and "olf_side +0x300" in keep
+    judged = next(r for r in result.log.records if r.decision.startswith("halo judged at OLf"))
+    assert set(judged.reasoning["sides"]) == {"+0x0", "+0x300", "-0x300"}
+    # All three sides are saved, picture and raw counts, before the first proposal.
+    names = sorted(f.name for f in (tmp_path / "frames").iterdir())
+    assert names[:6] == ["001_tilt.npy", "001_tilt.png", "002_tilt.npy", "002_tilt.png",
+                         "003_tilt.npy", "003_tilt.png"]
 
 
 def test_without_a_frames_dir_the_keep_prompt_has_only_the_numbers():
@@ -750,9 +833,9 @@ def test_rock_at_the_go_prompt_sets_it_before_the_step_measures():
                              camera=_camera(scope), supervise="step").run(procedure)
     assert result.completed, result.reason
     go_prompts = [p for p in prompts if "Type 'go'" in p]
-    assert "rock OLf by ±0x300" in go_prompts[0] and "rock <counts>" in go_prompts[0]
+    assert "OLf 0 and ±0x300" in go_prompts[0] and "rock <counts>" in go_prompts[0]
     assert "not an OLf rock" in go_prompts[1]            # 0x2000 is past the ceiling
-    assert "rock OLf by ±0x400" in go_prompts[2]
+    assert "OLf 0 and ±0x400" in go_prompts[2]
     assert max(abs(o) for o in offsets) == 0x400
     changed = [r for r in result.log.records if r.decision == "OLf rock changed"]
     assert [c.action for c in changed] == [{"rock_before": 0x300, "rock": 0x400}]
@@ -769,8 +852,8 @@ def test_no_tilt_is_put_to_the_operator_who_can_rock_wider_and_measure_again():
     assert result.completed, result.reason      # the re-measure cost no attempt
     accepts = [p for p in prompts if "Accept?" in p]
     assert len(accepts) == 2
-    assert "nimbus sees no tilt" in accepts[0] and "rocked ±0x300" in accepts[0]
-    assert "rocked ±0x480" in accepts[1]
+    assert "nimbus sees no tilt" in accepts[0] and "with OLf at +0x300" in accepts[0]
+    assert "with OLf at +0x480" in accepts[1]
     assert max(abs(o) for o in offsets) == 0x480
     decisions = [r.decision for r in result.log.records]
     assert "OLf rock changed" in decisions and "'no tilt' accepted" in decisions
@@ -788,6 +871,9 @@ def test_no_tilt_not_accepted_hands_the_step_over():
 
 def test_rock_at_a_ba2_proposal_measures_the_tilt_again():
     scope = _misaligned()
+    # Far enough off that a wider rock (a wider halo, a wider tolerance) still
+    # leaves something to correct.
+    scope.set_deflector("BA2", 0x6A90 + 0x400, 0x854C)
     offsets = _olf_offsets(scope)
     prompts = []
     applies = iter(["rock 0x400"])
@@ -816,7 +902,7 @@ def test_the_centring_offers_no_rock():
 
 def _aperture_steps():
     return [s for s in nanobeam_procedure(target_cm=0x1000)
-            if s.name in ("align_start", "spot1_df_out", "ca_out")]
+            if s.name in ("align_start", "haadf_out", "spot1_df_out", "ca_out")]
 
 
 def test_sop_6_3_asks_the_operator_for_the_df_detector_and_nimbus_opens_the_cla():
@@ -824,7 +910,7 @@ def test_sop_6_3_asks_the_operator_for_the_df_detector_and_nimbus_opens_the_cla(
     prompts = []
     result = AlignmentEngine(scope, ask=_operator(scope, prompts)).run(_aperture_steps())
     assert result.completed, result.reason
-    assert any("retract the DF detector" in p for p in prompts)
+    assert any("check that the DF detector is retracted" in p for p in prompts)
     assert not any("Remove the condenser aperture" in p for p in prompts)
     assert scope.aperture_moves == [("CLA", 0)]
     moved = next(r for r in result.log.records if r.decision == "CLA to hole 0")
@@ -855,6 +941,11 @@ def test_a_failed_aperture_move_goes_to_the_operator_with_the_reason():
     assert result.completed, result.reason
     asked = next(p for p in prompts if "Remove the condenser aperture" in p)
     assert "nimbus could not: the move failed: RuntimeError" in asked
+    # What the operator left is read back and recorded (2026-12-07): here the
+    # mock operator did nothing, so the CLA still reads hole 2.
+    read = next(r for r in result.log.records if r.decision.startswith("CLA read as hole"))
+    assert read.decision == "CLA read as hole 2 after the operator"
+    assert read.reasoning["expected_hole"] == 0 and read.reasoning["matches"] is False
 
 
 def test_the_small_cla_goes_in_by_its_hole_when_the_operator_named_it():
@@ -871,3 +962,27 @@ def test_the_small_cla_goes_in_by_its_hole_when_the_operator_named_it():
     AlignmentEngine(scope, ask=_operator(scope, prompts)).run(steps)
     assert scope.aperture_moves == []
     assert any("Insert the smallest condenser aperture" in p for p in prompts)
+
+
+def test_nimbus_retracts_the_haadf_at_sop_6_3_and_the_operator_still_checks_the_df():
+    scope = _with_haadf(_with_apertures(_misaligned()))
+    prompts = []
+    result = AlignmentEngine(scope, ask=_operator(scope, prompts)).run(_aperture_steps())
+    assert result.completed, result.reason
+    assert scope.haadf == {"inserted": False, "retracts": 1}
+    assert not any("Retract the HAADF" in p for p in prompts)
+    assert any("nimbus has retracted the HAADF" in p for p in prompts)
+    assert any(r.decision == "HAADF retracted" and r.decided_by == "engine"
+               for r in result.log.records)
+
+
+def test_a_haadf_nimbus_cannot_retract_goes_to_the_operator():
+    for scope, why in ((_misaligned(), "this server cannot move the detector"),
+                       (_with_haadf(_misaligned(), fail=True), "the retract failed")):
+        prompts = []
+        result = AlignmentEngine(scope, ask=_operator(scope, prompts)).run(_aperture_steps())
+        assert result.completed, result.reason
+        asked = next(p for p in prompts if "Retract the HAADF detector" in p)
+        left = next(r for r in result.log.records if r.decision == "HAADF left to the operator")
+        assert left.reasoning["why"].startswith(why)
+        assert ("nimbus could not" in asked) == ("failed" in why)

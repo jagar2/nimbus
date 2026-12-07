@@ -83,13 +83,16 @@ MODE_SETTLE_S = 2.5
 #: BA1 0x2D30 (Y 6C20 -> 3EF0), BA2 0x04E0 (X 67F3 -> 6313), PLA 0x0360.
 #: CL2 and the CL stigmator were never stepped by hand through FLC, so they get
 #: a conservative 0x0100. Decide the real values after the first runs.
+#: **BA2 raised to 0x200 on 2026-12-07**: on the F200 BA2 moves the halo only
+#: ~0.005 px per count, so 0x70 took eight capped moves to close ~10 % of a
+#: 30 px error, and the operator then moved it ~0x260 further by hand.
 STEP_CAPS: dict[str, int] = {
     "CM": 0x0190,
     "CL1": 0x0260,
     "CL2": 0x0100,
     "CL3": 0x01D0,
     "BA1": 0x0480,
-    "BA2": 0x0070,
+    "BA2": 0x0200,
     "CL_STIG": 0x0100,
     "PLA": 0x0050,
     # One write may cover the whole rock window: rocking is a jump to a

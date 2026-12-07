@@ -202,10 +202,14 @@ the alignment deflectors, measures the probe on the **screen camera**, and
 hands every step it cannot do — probe size, the DF detector, the screen,
 aperture centring — to the operator. On a server with motorised apertures it
 takes the condenser aperture out itself (SOP 6.3), and puts the small one in
-at 6.6 when the operator names its hole. Without a camera configured, the operator judges each step by eye
+at 6.6 when the operator names its hole; it retracts the HAADF at 6.3, and the
+operator checks the DF detector. The beam tilt (Beam Align 2) is judged the way
+the operator judges it: the bright spot centred in the faint halo around it,
+within a tenth of the halo's width. Without a camera configured, the operator judges each step by eye
 and nimbus still makes the CM ramp, the mode switches and the copy into MAG,
-recording everything. A completed alignment is kept; an aborted one is
-restored. The capture then parks the beam on a grid and records one
+recording everything. A completed alignment is kept; when a run stops, the
+operator chooses to restore the column or keep it as it is.
+The capture then parks the beam on a grid and records one
 diffraction pattern per point on the bottom camera (TVCAM_B):
 
 ```python

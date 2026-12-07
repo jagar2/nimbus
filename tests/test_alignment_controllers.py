@@ -64,15 +64,32 @@ def test_the_disc_is_centred_with_pla_in_mag():
     assert result.converged
 
 
-def test_the_tilt_controller_removes_the_through_focus_shift():
+def test_the_tilt_controller_centres_the_spot_in_its_halo():
+    """The operator's criterion (F200, 2026-12-07): spot in the middle of the halo,
+    within a tenth of the halo's width, judged on the side of OLf that shows it."""
     scope = _scope()
     scope.set_deflector("BA2", 0x6A90 + 0x200, 0x854C - 0x100)
-    result, _ = _run(scope, C.correct_tilt)
+    result, log = _run(scope, C.correct_tilt)
     assert result.converged
+    values = result.final.values
+    assert (values["dx_px"] ** 2 + values["dy_px"] ** 2) ** 0.5 <= 0.1 * values["halo_width_px"]
+    # Closer to tilt-free than it started (0x200, -0x100).
     x, y = scope.get_optics_state()["deflectors"]["BA2"]
-    assert abs(x - 0x6A90) < 0x20 and abs(y - 0x854C) < 0x20
+    assert abs(x - 0x6A90) < 0x200 and abs(y - 0x854C) < 0x100
+    # The simulated halo shows on the + side of OLf only, and that side was chosen.
+    assert any(r.decision == "halo judged at OLf +0x300" for r in log.records)
     # OLf is back where it was: the rocks always release it.
     assert scope.get_optics_state()["lenses"]["OLf"] == {"value": 0x8017, "flc": False}
+
+
+def test_a_tilt_with_no_halo_anywhere_is_handed_over():
+    scope = _scope()
+    scope.beam_model.halo_level = 0.0
+    scope.set_deflector("BA2", 0x6A90 + 0x200, 0x854C - 0x100)
+    result, _ = _run(scope, C.correct_tilt, rock=0x300)
+    # Without a halo, OLf 0 still shows the focused spot's own tails: either way
+    # nothing is corrected on the old through-focus test.
+    assert result.converged or "halo" in (result.handover or "")
 
 
 def test_focus_finds_the_cl3_best_focus_without_touching_olf():
@@ -252,3 +269,62 @@ def test_controllers_refuse_an_operator_observer():
     with OpticsSession(scope) as optics:
         with pytest.raises(TypeError, match="measuring observer"):
             C.centre(optics, OperatorObserver(lambda p: "y"), DecisionLog())
+
+
+def test_the_aperture_check_follows_the_spot_not_the_halo():
+    """A halo still a little off-centre (BA2 within its tolerance) shows on one
+    side of the rock only; it must not read as an off-centre aperture."""
+    scope = _scope()
+    scope.set_deflector("BA2", 0x6A90 + 0x180, 0x854C)
+    result, _ = _run(scope, C.check_aperture)
+    assert result.converged and result.reason == "aperture centred"
+
+    scope = _scope()
+    scope.beam_model.aperture_offset = (3.0, 0.0)
+    result, _ = _run(scope, C.check_aperture)
+    assert not result.converged and "condenser aperture" in result.handover
+
+
+class _StaleCamera:
+    """The camera, but the frame after the first correction repeats the one before.
+
+    centre() takes frame 1 (start), frames 2-3 (response nudges), then frame 4
+    after its first correction: that one, and ``stale - 1`` more, are stale.
+    """
+
+    def __init__(self, scope, stale):
+        self.camera = CameraObserver(scope)
+        self.name = self.camera.name
+        self.stale = stale
+        self.last = None
+        self.calls = 0
+
+    def observe(self, quantity):
+        self.calls += 1
+        if self.calls >= 4 and self.stale > 0:
+            self.stale -= 1
+            return self.first
+        obs = self.camera.observe(quantity)
+        if self.calls == 1:
+            self.first = obs
+        return obs
+
+
+def test_a_correction_with_no_visible_effect_is_looked_at_again():
+    """F200 2026-12-04: a BA1 move showed no effect, a stale frame or a column
+    that did not respond; one more frame tells which."""
+    scope = _scope()
+    scope.set_deflector("BA1", 0x7800 + 0x300, 0x7EE0 - 0x200)
+    result, log = _run(scope, C.centre, _StaleCamera(scope, stale=1))
+    assert result.converged
+    assert any(r.decision == "frame taken again: the correction showed no effect"
+               for r in log.records)
+
+
+def test_two_frames_with_no_effect_warn_the_operator():
+    scope = _scope()
+    scope.set_deflector("BA1", 0x7800 + 0x300, 0x7EE0 - 0x200)
+    reports = []
+    result, _ = _run(scope, C.centre, _StaleCamera(scope, stale=2),
+                     confirm=lambda step, report, obs=None: reports.append(report) or True)
+    assert any("may be stale" in r.get("warning", "") for r in reports)

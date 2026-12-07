@@ -270,17 +270,25 @@ column; not yet run on the microscope.**
   `HaadfObserver` (sharpness, SOP 6.7 only), `OperatorObserver` (y/n). Nothing
   acts below confidence 0.5. TVCAM_B is for the final capture, never the
   alignment.
-- **Controllers** (`alignment_controllers.py`): centre (BA1 / PLA), tilt (BA2 via
-  the OLf rock, its size the operator's), focus (CL3, OLf fixed), stigmation,
-  aperture check (hands the centring to the operator). Aperture holes
+- **Controllers** (`alignment_controllers.py`): centre (BA1 / PLA), tilt (BA2:
+  the bright spot centred in its faint halo, within a tenth of the halo's width,
+  on whichever of OLf 0 / ±rock shows the halo; the operator's criterion of
+  2026-12-07, which replaced "the probe stays put through focus"), focus (CL3,
+  OLf fixed), stigmation, aperture check (follows the bright spot through the
+  rock; hands the centring to the operator). Aperture holes
   (`set_aperture_hole`, 0 = open) are a server route since 2026-12-06: the
   procedure opens the CLA at SOP 6.3; centring (`Apt3.SetPosition`) stays
   excluded. Responses measured on the spot, writes clipped to
-  the caps, fixed tries, then a handover.
+  the caps (BA2 0x200 since 2026-12-07), fixed tries, then a handover. A
+  correction whose frame shows no effect is looked at once more, then flagged
+  to the operator as a possibly stale frame.
 - **The SOP as data** (`nanobeam_procedure.py`): `StepSpec`s run by
   `AlignmentEngine`, with handovers, `on_fail` edges and a loop guard. With
   `camera=None` the operator does the judged steps and nimbus the
-  deterministic writes.
+  deterministic writes. nimbus retracts the HAADF at SOP 6.3 (the operator
+  still checks the DF detector); a hand-set aperture is read back; a run that
+  stops asks `restore` or `keep`; every judged tilt side and check frame is
+  saved as PNG plus raw `.npy`.
 - **Decision records** (`decision_records.py`): one per decision — controller,
   operator or engine — with the optics before and after; JSON lines.
 - **Capture**: `experiments/pointwise_4dstem` (survey → `park_beam` + pattern

@@ -363,6 +363,146 @@ def through_focus_shift(
     )
 
 
+# --- the bright spot in its halo (the BA2 tilt, as the operator judges it) ------
+
+
+@dataclass(frozen=True)
+class HaloMeasurement:
+    """Where the bright spot sits inside the faint halo around it.
+
+    The F200 operator's tilt criterion (2026-12-07): with OLf rocked, the
+    probe is a bright (often saturated) spot inside a faint, larger,
+    asymmetric halo; Beam Align 2 moves the halo. The tilt is right when the
+    spot is in the middle of the halo -- the halo equally wide on every side.
+    """
+
+    core_x: float
+    core_y: float
+    #: Centre of the halo's outline (unweighted: the bright spot must not
+    #: drag it towards itself).
+    halo_x: float
+    halo_y: float
+    #: Diameter of a circle with the halo's area, px.
+    halo_width_px: float
+    halo_area_px: int
+    core_area_px: int
+    #: Whether the spot was found as saturated pixels (True) or as the top
+    #: half of the peak (False).
+    core_saturated: bool
+    confidence: float
+    reasons: tuple[str, ...] = field(default_factory=tuple)
+    #: How far the spot alone can be trusted, halo or not: the aperture check
+    #: follows the spot through the rock and does not need a halo.
+    core_confidence: float = 0.0
+
+    @property
+    def offset(self) -> tuple[float, float]:
+        """Spot minus halo centre, px: (0, 0) when the spot is centred."""
+        return (self.core_x - self.halo_x, self.core_y - self.halo_y)
+
+
+#: The halo is every pixel at least this fraction of the peak above the
+#: background (and above the noise). The F200 halo was ~10-20 % of the
+#: saturated spot on 2026-12-07.
+HALO_FRACTION = 0.04
+
+#: A halo no larger than this many times the spot is not a halo. For a
+#: saturated spot (the F200 frames of 2026-12-07: 3.7-5.2) the spot is the
+#: flat top; for an unsaturated one it is the top half of the peak, and a
+#: plain Gaussian spot with no halo at all already reaches ~4.6 (above 4 %
+#: against above 50 %), so it needs more.
+_MIN_HALO_TO_CORE = {True: 3.0, False: 6.0}
+
+#: Noise after two 3x3 box filters (a 5x5 kernel of weights (1,2,3,2,1)/9
+#: per axis), as a fraction of the per-pixel noise.
+_DOUBLE_BOX_NOISE = 19.0 / 81.0
+
+
+def _connected(mask: np.ndarray, seed: np.ndarray) -> np.ndarray:
+    """The pixels of ``mask`` 4-connected to ``seed`` (numpy only)."""
+    grown = seed & mask
+    if not grown.any():
+        return grown
+    while True:
+        nxt = grown.copy()
+        nxt[1:, :] |= grown[:-1, :]
+        nxt[:-1, :] |= grown[1:, :]
+        nxt[:, 1:] |= grown[:, :-1]
+        nxt[:, :-1] |= grown[:, 1:]
+        nxt &= mask
+        if np.array_equal(nxt, grown):
+            return grown
+        grown = nxt
+
+
+def measure_core_in_halo(image: np.ndarray, *, saturation: float | None = None,
+                         halo_fraction: float = HALO_FRACTION) -> HaloMeasurement:
+    """Centre of the bright spot and of the faint halo around it, from one frame.
+
+    The spot is the saturated pixels when there are some (the F200 probe
+    saturates at the exposures the operator uses), otherwise the pixels above
+    half the peak. The halo is the region above ``halo_fraction`` of the peak
+    that is connected to the spot; its centre is the unweighted centroid of
+    that region. Confidence drops when no halo stands out from the spot, when
+    the halo is cut by the frame edge, or when the peak is close to noise.
+    """
+    raw = np.asarray(image)
+    if raw.ndim != 2 or min(raw.shape) < 5:
+        raise ValueError(f"need a 2-D image at least 5x5, got shape {raw.shape}")
+    if saturation is None:
+        saturation = infer_full_scale(raw)
+    img = raw.astype(float)
+    rows, cols = img.shape
+    reasons: list[str] = []
+
+    background = float(np.median(img))
+    noise = noise_sigma(img)
+    smoothed = _box3(_box3(img)) - background
+    smoothed_noise = noise * _DOUBLE_BOX_NOISE if noise > 0 else 1e-12
+    peak = float(smoothed.max())
+    confidence, why = _significance_confidence(peak / smoothed_noise, img.size)
+    if why:
+        reasons.append(why)
+
+    saturated = raw >= saturation if saturation is not None else np.zeros(raw.shape, bool)
+    core_saturated = int(saturated.sum()) >= _MIN_SPOT_PIXELS
+    if core_saturated:
+        core = saturated
+    else:
+        core = smoothed >= 0.5 * peak
+    halo_level = max(4.0 * smoothed_noise, halo_fraction * peak)
+    halo = _connected(smoothed >= halo_level, core) | core
+    core = core & _connected(halo, core)
+
+    def _nothing(reason: str) -> HaloMeasurement:
+        return HaloMeasurement(
+            core_x=float("nan"), core_y=float("nan"), halo_x=float("nan"),
+            halo_y=float("nan"), halo_width_px=0.0, halo_area_px=int(halo.sum()),
+            core_area_px=int(core.sum()), core_saturated=core_saturated, confidence=0.0,
+            reasons=tuple(reasons + [reason]))
+
+    if confidence <= 0.0 or core.sum() < _MIN_SPOT_PIXELS:
+        return _nothing("no bright spot stands out of the noise")
+    ys, xs = np.nonzero(core)
+    hy, hx = np.nonzero(halo)
+    core_area, halo_area = int(xs.size), int(hx.size)
+    result = dict(core_x=float(xs.mean()), core_y=float(ys.mean()),
+                  halo_x=float(hx.mean()), halo_y=float(hy.mean()),
+                  halo_width_px=2.0 * math.sqrt(halo_area / math.pi),
+                  halo_area_px=halo_area, core_area_px=core_area,
+                  core_saturated=core_saturated)
+
+    result["core_confidence"] = float(confidence)
+    if halo_area < _MIN_HALO_TO_CORE[core_saturated] * core_area:
+        confidence = min(confidence, 0.2)
+        reasons.append(f"no halo stands out around the spot (halo {halo_area} px, spot "
+                       f"{core_area} px): try the other side of the OLf rock, or rock wider")
+    if hx.min() == 0 or hy.min() == 0 or hx.max() == cols - 1 or hy.max() == rows - 1:
+        confidence = min(confidence, 0.3)
+        reasons.append("the halo reaches the frame edge: its centre is cut off")
+    return HaloMeasurement(**result, confidence=float(confidence), reasons=tuple(reasons))
+
+
 # --- the transmitted disc -------------------------------------------------------
 
 
