@@ -14,13 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from .dataerai_server import DataeraiServer
+from .dataerai_server import DataeraiServer, SilentServer
 from .outside import (
     PROXY_VARS,
     TOKEN,
+    CertificateSet,
     ConnectionGuard,
     RunOnDisk,
     copy_run,
+    make_pki,
     make_run,
     set_catalog_env,
 )
@@ -68,6 +70,32 @@ def home(tmp_path: Path) -> Path:
     path = tmp_path / "home"
     path.mkdir()
     return path
+
+
+@pytest.fixture(scope="session")
+def pki(tmp_path_factory: pytest.TempPathFactory) -> CertificateSet:
+    """A CA made for the tests, another CA, and server certificates, made once."""
+    return make_pki(tmp_path_factory.mktemp("acceptance-pki"))
+
+
+@pytest.fixture
+def silent() -> Iterator[SilentServer]:
+    """A server on a free loopback port that accepts connections and never answers."""
+    server = SilentServer().start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+@pytest.fixture
+def second_server() -> Iterator[DataeraiServer]:
+    """Another server like ``dataerai``, on its own free port, to see what reaches it."""
+    server = DataeraiServer(TOKEN).start()
+    try:
+        yield server
+    finally:
+        server.stop()
 
 
 @pytest.fixture(scope="session")

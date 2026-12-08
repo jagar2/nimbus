@@ -259,5 +259,83 @@ def run_blocked(blocked: list[str], mode: str, args: list[str],
     )
 
 
+# --- certificates ---------------------------------------------------------------
+
+
+@dataclass
+class CertificateSet:
+    """Certificates made for a test by ``make_pki``, as PEM files."""
+
+
+    #: The CA that signs both server certificates.
+    ca: Path
+    #: A CA that signs nothing here.
+    other_ca: Path
+    #: A server certificate for ``127.0.0.1`` and ``localhost``, and its key.
+    server_cert: Path
+    server_key: Path
+    #: A server certificate for another name only, signed by ``ca``, and its key.
+    wrong_name_cert: Path
+    wrong_name_key: Path
+
+
+def _openssl(args: list[str], cwd: Path) -> None:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise RuntimeError("these acceptance tests make their certificates with openssl, "
+                           "which is not on PATH")
+    subprocess.run([openssl, *args], cwd=str(cwd), check=True, capture_output=True,
+                   env={"PATH": os.environ.get("PATH", ""), "HOME": str(cwd)})
+
+
+def _make_ca(directory: Path, name: str) -> tuple[Path, Path]:
+    cert, key = directory / f"{name}.pem", directory / f"{name}.key"
+    _openssl(["req", "-x509", "-new", "-newkey", "ec", "-pkeyopt",
+              "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key.name,
+              "-out", cert.name, "-days", "2", "-subj", f"/CN=nimbus acceptance {name}",
+              "-addext", "basicConstraints=critical,CA:TRUE",
+              "-addext", "keyUsage=critical,keyCertSign,cRLSign"], directory)
+    return cert, key
+
+
+def _make_leaf(directory: Path, name: str, ca: tuple[Path, Path], alt_names: str,
+               serial: int) -> tuple[Path, Path]:
+    cert, key, csr = (directory / f"{name}.pem", directory / f"{name}.key",
+                      directory / f"{name}.csr")
+    ext = directory / f"{name}.ext"
+    ext.write_text(
+        f"subjectAltName={alt_names}\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid:always\n", encoding="utf-8")
+    _openssl(["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+              "-nodes", "-keyout", key.name, "-out", csr.name,
+              "-subj", f"/CN={name}"], directory)
+    _openssl(["x509", "-req", "-in", csr.name, "-CA", ca[0].name, "-CAkey", ca[1].name,
+              "-set_serial", str(serial), "-days", "2", "-out", cert.name,
+              "-extfile", ext.name], directory)
+    return cert, key
+
+
+def make_pki(directory: Path) -> CertificateSet:
+    """Two CAs and two server certificates, in ``directory``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    ca = _make_ca(directory, "ca")
+    other_ca = _make_ca(directory, "other-ca")
+    server = _make_leaf(directory, "server", ca, "IP:127.0.0.1,DNS:localhost", 1001)
+    wrong = _make_leaf(directory, "wrong-name", ca, "DNS:dataerai.example.org", 1002)
+    return CertificateSet(ca[0], other_ca[0], server[0], server[1], wrong[0], wrong[1])
+
+
+def server_tls_context(cert: Path, key: Path) -> Any:
+    import ssl
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+    return context
+
+
 def interpreter_is_repo_venv() -> bool:
     return Path(sys.executable).resolve() == Path(PYTHON).resolve()

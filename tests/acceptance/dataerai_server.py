@@ -29,14 +29,35 @@ What it models, and where each behaviour comes from:
 
 ``answer(method, path, status, body)`` makes the server give a canned answer to
 one path, for the criteria that need the instance to refuse or misbehave.
+``respond(fn)`` goes further: ``fn`` sees each request first and may answer it,
+for answers that change from one request to the next (a retry that succeeds)
+or that depend on what was sent (an error that repeats a header). A canned
+answer may be a body that never ends (``Canned.endless``), and the server may
+speak TLS (``start(ssl_context=...)``).
+
+Where the answers to hostile or broken behaviour come from:
+
+* 429, 502, 503 and 504 with ``Retry-After``: Dataerai's API reference page on
+  errors in long runs tells a client to bound its retries and respect
+  ``Retry-After``; the OpenAPI description documents 429 on many paths.
+* A 400 whose ``detail`` echoes what was sent, a 3xx, an HTML page, a JSON
+  array, a body that is not JSON and one that never ends are not Dataerai's
+  documented behaviour: they stand for a hostile or broken instance, or a
+  proxy in front of one, which is what S-0001-2's criteria test against.
+
+``SilentServer`` accepts connections and never answers.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import socket
+import ssl
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -69,6 +90,9 @@ class Received:
     #: Every header line, in order, repeats kept.
     headers: list[tuple[str, str]]
     body: bytes
+    #: When it arrived: ``time.monotonic()`` and ``time.time()``.
+    at: float = 0.0
+    wall: float = 0.0
 
     def header_values(self, name: str) -> list[str]:
         return [v for k, v in self.headers if k.lower() == name.lower()]
@@ -79,6 +103,29 @@ class Canned:
     status: int
     body: Any = None
     headers: dict[str, str] = field(default_factory=dict)
+    #: If set, the body is this, then filler for ever (up to ``ENDLESS_CAP``
+    #: bytes), with no ``Content-Length``; ``body`` is ignored.
+    endless: bytes | None = None
+
+
+#: Where an endless body stops, so a client that reads it all cannot hold the
+#: test for ever. A client that reads this far has failed its criterion.
+ENDLESS_CAP = 512 * 1024 * 1024
+
+#: ``respond``'s function: an answer to a request, or ``None`` to route it.
+Responder = Callable[[Received], "Canned | None"]
+
+
+def sequence(*answers: Canned | None) -> Callable[[], Canned | None]:
+    """The answers in turn, the last repeated once they run out. ``None`` routes as usual."""
+    remaining = list(answers)
+    lock = threading.Lock()
+
+    def _next() -> Canned | None:
+        with lock:
+            return remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+    return _next
 
 
 def _cursor(offset: int) -> str:
@@ -109,10 +156,17 @@ class DataeraiServer:
         self.collections: dict[str, dict[str, Any]] = {}
         self.received: list[Received] = []
         self.connections = 0
+        #: Connections whose TLS handshake failed, so no handler saw them.
+        self.handshake_failures = 0
+        #: Bytes of endless bodies the server got into the socket.
+        self.endless_bytes_sent = 0
         self._canned: dict[tuple[str, str], Canned] = {}
+        self._responder: Responder | None = None
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._tls = False
 
     # --- what the instance holds -------------------------------------------
 
@@ -153,6 +207,15 @@ class DataeraiServer:
         """Answer every ``method path`` with this, whatever the instance holds."""
         self._canned[(method.upper(), path)] = Canned(status, body, headers or {})
 
+    def respond(self, responder: Responder | None) -> None:
+        """Let ``responder`` see every request first; ``None`` routes it as usual."""
+        self._responder = responder
+
+    def answer_in_turn(self, method: str, path: str, *answers: Canned | None) -> None:
+        """Answer ``method path`` with each of ``answers`` in turn, the last repeated."""
+        following = sequence(*answers)
+        self.respond(lambda r: following() if (r.method, r.path) == (method, path) else None)
+
     # --- running ------------------------------------------------------------
 
     @property
@@ -162,21 +225,42 @@ class DataeraiServer:
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+        return f"{'https' if self._tls else 'http'}://127.0.0.1:{self.port}"
 
-    def start(self) -> "DataeraiServer":
+    def start(self, ssl_context: ssl.SSLContext | None = None) -> "DataeraiServer":
+        """Bind a free loopback port and serve; over TLS with ``ssl_context``."""
         server = self
 
         class Handler(_Handler):
             owner = server
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._httpd.daemon_threads = True
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        class Httpd(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def finish_request(self, request: Any, client_address: Any) -> None:
+                if ssl_context is not None:
+                    request.settimeout(10)
+                    try:
+                        request = ssl_context.wrap_socket(request, server_side=True)
+                    except (ssl.SSLError, OSError):
+                        with server._lock:
+                            server.handshake_failures += 1
+                        return
+                super().finish_request(request, client_address)
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                pass  # a client that goes away mid-answer is not the test's failure
+
+        self._tls = ssl_context is not None
+        self._httpd = Httpd(("127.0.0.1", 0), Handler)
+        # A short poll, so stopping takes a twentieth of a second and not half of one.
+        self._thread = threading.Thread(target=self._httpd.serve_forever,
+                                        kwargs={"poll_interval": 0.05}, daemon=True)
         self._thread.start()
         return self
 
     def stop(self) -> None:
+        self._stopping.set()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()
@@ -196,7 +280,14 @@ class DataeraiServer:
 
     # --- answering ---------------------------------------------------------
 
+    def requests_to(self, method: str, path: str) -> list[Received]:
+        return [r for r in self.requests() if r.method == method and r.path == path]
+
     def _route(self, req: Received) -> Canned:
+        if self._responder is not None:
+            given = self._responder(req)
+            if given is not None:
+                return given
         canned = self._canned.get((req.method, req.path))
         if canned is not None:
             return canned
@@ -295,10 +386,15 @@ class _Handler(BaseHTTPRequestHandler):
             query=parse_qs(split.query, keep_blank_values=True),
             headers=list(self.headers.items()),
             body=self._read_body(),
+            at=time.monotonic(),
+            wall=time.time(),
         )
         with self.owner._lock:
             self.owner.received.append(req)
         canned = self.owner._route(req)
+        if canned.endless is not None:
+            self._send_endless(canned)
+            return
         payload = b"" if canned.body is None else (
             canned.body if isinstance(canned.body, bytes)
             else json.dumps(canned.body).encode("utf-8"))
@@ -312,7 +408,77 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
+    def _send_endless(self, canned: Canned) -> None:
+        """A body with no length that does not end, until the client gives up."""
+        self.close_connection = True
+        self.send_response(canned.status)
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        headers.update(canned.headers)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.flush()
+        self.connection.settimeout(30)
+        chunk = b"a" * 65536
+        sent = 0
+        try:
+            self.connection.sendall(canned.endless or b"")
+            while sent < ENDLESS_CAP and not self.owner._stopping.is_set():
+                self.connection.sendall(chunk)
+                sent += len(chunk)
+                with self.owner._lock:
+                    self.owner.endless_bytes_sent += len(chunk)
+        except OSError:
+            pass
+
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_HEAD = _handle
+
+
+class SilentServer:
+    """Accepts every connection on a free loopback port and never answers."""
+
+    def __init__(self) -> None:
+        self.connections = 0
+        self._held: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+
+    @property
+    def port(self) -> int:
+        assert self._sock is not None
+        return self._sock.getsockname()[1]
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> "SilentServer":
+        self._sock = socket.create_server(("127.0.0.1", 0), backlog=16)
+        threading.Thread(target=self._accept, args=(self._sock,), daemon=True).start()
+        return self
+
+    def _accept(self, sock: socket.socket) -> None:
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            with self._lock:
+                self.connections += 1
+                self._held.append(conn)
+
+    def stop(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)  # wakes the blocked accept
+            except OSError:
+                pass
+            self._sock.close()
+            self._sock = None
+        with self._lock:
+            for conn in self._held:
+                conn.close()
+            self._held.clear()
 
 
 def shape_problems(req: Received, token: str) -> list[str]:

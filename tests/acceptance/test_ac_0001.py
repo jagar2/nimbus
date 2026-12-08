@@ -13,17 +13,27 @@ each of its open questions, Q1 to Q12.
 
 from __future__ import annotations
 
+import email.utils
 import json
+import logging
+import math
 import re
 import subprocess
 import time
 import tomllib
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from .dataerai_server import DataeraiServer, is_dataerai_path, shape_problems
+from .dataerai_server import (
+    Canned,
+    DataeraiServer,
+    Received,
+    is_dataerai_path,
+    shape_problems,
+)
 from .outside import (
     COLLECTION_C,
     PROJECT_P,
@@ -34,6 +44,7 @@ from .outside import (
     nimbus_main,
     run_blocked,
     run_nimbus,
+    server_tls_context,
     subprocess_env,
 )
 
@@ -464,3 +475,327 @@ def test_ac_0001_10_the_test_suite_cannot_reach_a_configured_instance(
 
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-2000:]
     assert dataerai.requests() == []
+
+
+# === S-0001-2 — the connection to the instance is safe ===========================
+
+CA_BUNDLE_VAR = "NIMBUS_CATALOG_CA_BUNDLE"
+ME = "/api/me/"
+
+
+def _check_seeing_everything(capsys, caplog, args=("check-catalog",)):
+    """``nimbus check-catalog`` through ``main``: its exit, output, warnings and logs.
+
+    Every warning is recorded and every log record kept, at every level; an
+    exception that escapes ``main`` is kept with the text of its causes.
+    """
+    caplog.set_level(logging.DEBUG)
+    escaped = ""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            code, out, err = nimbus_main(list(args), capsys)
+        except Exception as exc:  # noqa: BLE001 - its text is what is judged
+            texts, seen = [], exc
+            while seen is not None:
+                texts.append(f"{type(seen).__name__}: {seen!s} {seen!r}")
+                seen = seen.__cause__ or seen.__context__
+            escaped = " | ".join(texts)
+            code, captured = None, capsys.readouterr()
+            out, err = captured.out, captured.err
+    return {
+        "code": code,
+        "out": out,
+        "err": err,
+        "warnings": [str(w.message) for w in caught],
+        "logs": [r.getMessage() for r in caplog.records]
+                + [str(r.exc_info[1]) for r in caplog.records if r.exc_info],
+        "escaped": escaped,
+    }
+
+
+def _text_of(seen: dict) -> str:
+    return seen["out"] + seen["err"]
+
+
+# --- AC-0001-11 ---------------------------------------------------------------
+
+#: The 5000 characters that follow the echoed header; a pattern nimbus's own
+#: words never make, so what reaches the output can be counted.
+FILLER = "Zq" * 2500
+CONTROLS_EARLY = "\x1b[31m\x07\r\x08"
+CONTROLS_LATE = "\x00\x1b]0;owned\x07\x9b"
+
+
+def _echoing_400(req: Received) -> Canned:
+    """400 with a ``detail`` that repeats the ``Authorization`` value it received."""
+    sent = ", ".join(req.header_values("Authorization"))
+    return Canned(400, {"detail": f"{sent} {CONTROLS_EARLY}{FILLER}{CONTROLS_LATE}"})
+
+
+def test_ac_0001_11_the_token_appears_nowhere_but_the_header(
+        dataerai, catalog_env, capsys, caplog):
+    """An instance that echoes the token back gets it printed nowhere.
+
+    The echo, the 5000 characters and the control characters stand for a
+    hostile instance; Dataerai's documented error answers carry a ``detail``.
+    """
+    _microscopy_server(dataerai)
+    dataerai.respond(_echoing_400)
+    catalog_env(dataerai_env(dataerai.url))
+
+    from nimbus.catalog import CatalogConfig
+
+    config_repr = repr(CatalogConfig.from_env())
+    seen = _check_seeing_everything(capsys, caplog)
+
+    assert [r for r in dataerai.requests() if is_dataerai_path(r.path)], (
+        "no request reached Dataerai's paths", dataerai.paths())
+    places = {"output": seen["out"], "error output": seen["err"],
+              "warnings": "\n".join(seen["warnings"]), "logs": "\n".join(seen["logs"]),
+              "an escaped exception": seen["escaped"], "the repr": config_repr}
+    assert not [where for where, text in places.items() if TOKEN in text], places
+    printed = sum(len(run) for run in re.findall(r"[Zq]{4,}", _text_of(seen)))
+    assert printed <= 300, f"{printed} characters of the server's text were printed"
+    assert not CONTROL.search(seen["out"]), repr(seen["out"][:500])
+    assert not CONTROL.search(seen["err"]), repr(seen["err"][:500])
+
+
+# --- AC-0001-12 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["a-no-bundle", "b-the-ca", "c-another-ca", "d-another-name"])
+def test_ac_0001_12_tls_is_verified_and_the_ca_bundle_widens_trust(
+        case, pki, catalog_env, capsys):
+    """Only the CA bundle that signs the instance's certificate for its name is trusted."""
+    if case == "d-another-name":
+        context = server_tls_context(pki.wrong_name_cert, pki.wrong_name_key)
+    else:
+        context = server_tls_context(pki.server_cert, pki.server_key)
+    server = DataeraiServer(TOKEN).start(ssl_context=context)
+    try:
+        _microscopy_server(server)
+        assert server.url.startswith("https://127.0.0.1:")
+        bundle = {"a-no-bundle": None, "b-the-ca": pki.ca, "c-another-ca": pki.other_ca,
+                  "d-another-name": pki.ca}[case]
+        catalog_env(dataerai_env(server.url, **{
+            CA_BUNDLE_VAR: None if bundle is None else str(bundle)}))
+
+        code, out, err = nimbus_main(["check-catalog"], capsys)
+        text = out + err
+
+        if case == "b-the-ca":
+            assert code == 0, text
+            assert ME in server.paths(), server.paths()
+            return
+        assert code == 1, text
+        assert re.search(r"certificate", text, re.I) and re.search(r"verif", text, re.I), text
+        assert CA_BUNDLE_VAR in text, text
+        assert server.handshake_failures >= 1, "nimbus never tried the instance"
+        assert server.requests() == [], server.paths()
+    finally:
+        server.stop()
+
+
+# --- AC-0001-13 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_ac_0001_13_a_redirect_is_not_followed(
+        status, dataerai, second_server, catalog_env, capsys):
+    """A redirect from ``/api/me/`` is reported, and its target is never asked."""
+    _microscopy_server(dataerai)
+    _microscopy_server(second_server)
+    dataerai.answer("GET", ME, status, None, {"Location": f"{second_server.url}{ME}"})
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    assert dataerai.requests_to("GET", ME), dataerai.paths()
+    assert second_server.requests() == [], second_server.paths()
+    assert code == 1, out + err
+    assert re.search(r"redirect", out + err, re.I), out + err
+
+
+# --- AC-0001-14 ---------------------------------------------------------------
+
+
+def _unavailable(status: int = 503, retry_after: str | None = None) -> Canned:
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return Canned(status, {"detail": "Service temporarily unavailable, try again later."},
+                  headers)
+
+
+def _gaps(requests: list[Received]) -> list[float]:
+    return [b.at - a.at for a, b in zip(requests, requests[1:])]
+
+
+@pytest.mark.parametrize("status", [503, 429], ids=["a-503", "d-429"])
+def test_ac_0001_14_retries_honour_a_retry_after_in_seconds(
+        status, dataerai, catalog_env, capsys):
+    """(a) and (d): two answers asking a wait of 1 s, then 200; the check goes on."""
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, _unavailable(status, "1"), _unavailable(status, "1"),
+                            None)
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    asked = dataerai.requests_to("GET", ME)
+    assert len(asked) == 3, [(r.method, r.path) for r in dataerai.requests()]
+    assert all(gap >= 1.0 for gap in _gaps(asked)), _gaps(asked)
+    assert code == 0, out + err
+    assert f"/api/projects/{PROJECT_P}/" in dataerai.paths(), dataerai.paths()
+
+
+def test_ac_0001_14_retries_back_off_and_stop_at_four(dataerai, catalog_env, capsys):
+    """(b): 503 with no ``Retry-After``, always: four tries, backing off, then the 503 named."""
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, _unavailable(503))
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    asked = dataerai.requests_to("GET", ME)
+    assert len(asked) == 4, [(r.method, r.path) for r in dataerai.requests()]
+    gaps = _gaps(asked)
+    for gap, least, most in zip(gaps, (0.5, 1.0, 2.0), (2.0, 3.0, 5.0)):
+        assert least <= gap <= most, gaps
+    assert code == 1, out + err
+    assert "503" in out + err, out + err
+
+
+def test_ac_0001_14_a_wait_over_60_s_fails_at_once(dataerai, catalog_env, capsys):
+    """(c): ``Retry-After: 3600`` is not waited for; the wait asked for is named."""
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, _unavailable(503, "3600"))
+    catalog_env(dataerai_env(dataerai.url))
+    import nimbus.tools.__main__  # noqa: F401 - imported before the clock starts
+
+    started = time.monotonic()
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+    took = time.monotonic() - started
+
+    assert len(dataerai.requests_to("GET", ME)) == 1, dataerai.paths()
+    assert code == 1, out + err
+    assert took <= 2.0, f"the check took {took:.1f} s"
+    assert re.search(r"3600|\b1 ?h(ou)?r?\b|\b60 ?min", out + err, re.I), out + err
+
+
+def test_ac_0001_14_a_retry_after_date_is_waited_for(dataerai, catalog_env, capsys):
+    """(e): a ``Retry-After`` given as an HTTP date about 2 s ahead, then 200."""
+    _microscopy_server(dataerai)
+    asked_until: list[float] = []
+
+    def _answer(req: Received) -> Canned | None:
+        if (req.method, req.path) != ("GET", ME) or asked_until:
+            return None
+        # An HTTP date has whole seconds: the first whole second 2 s or more ahead.
+        asked_until.append(float(math.ceil(time.time() + 2)))
+        date = email.utils.format_datetime(
+            datetime.fromtimestamp(asked_until[0], timezone.utc), usegmt=True)
+        return _unavailable(503, date)
+
+    dataerai.respond(_answer)
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    asked = dataerai.requests_to("GET", ME)
+    assert len(asked) >= 2, (code, out + err, dataerai.paths())
+    assert asked[1].wall >= asked_until[0], (
+        f"the second request came {asked_until[0] - asked[1].wall:.2f} s before the date")
+
+
+@pytest.mark.parametrize("status", [400, 409, 422, 500])
+def test_ac_0001_14_other_failures_are_not_retried(status, dataerai, catalog_env, capsys):
+    """(f): 400, 409, 422 and 500 are answered once and not asked again."""
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, Canned(status, {"detail": f"Refused with {status}."}))
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    assert len(dataerai.requests_to("GET", ME)) == 1, (code, out + err, dataerai.paths())
+
+
+# --- AC-0001-15 ---------------------------------------------------------------
+
+
+def test_ac_0001_15_every_wait_is_bounded(silent, home):
+    """An instance that takes the connection and never answers is given up on in time."""
+    variables = dataerai_env(silent.url, **{TIMEOUT_VAR: "1"})
+
+    started = time.monotonic()
+    try:
+        result = run_nimbus(["check-catalog"], variables, home, timeout=25)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the check had not ended after 25 s, over {silent.connections} connections")
+    took = time.monotonic() - started
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert took <= 15.0, f"the check took {took:.1f} s"
+    assert re.search(r"did not answer in time|timed? ?out", out, re.I), out
+    assert 1 <= silent.connections <= 4, f"{silent.connections} connections"
+
+
+# --- AC-0001-16 ---------------------------------------------------------------
+
+#: A ``Me`` object, sent where the API documents one but wrapped wrongly.
+ME_OBJECT = {"id": "6a1d0c43-8c55-4c1b-9d4e-0f2a7b9e1c01", "email": "operator@example.org",
+             "name": "Acceptance Operator"}
+
+WRONG_ANSWERS = {
+    "a-html": Canned(200, b"<!doctype html><html><head><title>Sign in</title></head>"
+                          b"<body><form action='/login'></form></body></html>",
+                     {"Content-Type": "text/html; charset=utf-8"}),
+    "b-json-array": Canned(200, [ME_OBJECT]),
+    "c-not-json": Canned(200, b"OK operator@example.org signed in",
+                         {"Content-Type": "application/json"}),
+}
+
+
+@pytest.mark.parametrize("case", list(WRONG_ANSWERS))
+def test_ac_0001_16_an_answer_is_checked_before_it_is_believed(
+        case, dataerai, catalog_env, capsys):
+    """(a) to (c): a 200 that is not the documented ``Me`` object is a failure."""
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, WRONG_ANSWERS[case])
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    assert dataerai.requests_to("GET", ME), dataerai.paths()
+    assert code == 1, out + err
+    assert re.search(r"document", out + err, re.I), out + err
+
+
+#: What the kernel's socket buffers on the loopback may hold of an endless body
+#: that nimbus never read: the server counts what it got into the socket, not
+#: what nimbus read.
+SOCKET_BUFFER_SLACK = 16 * 1024 * 1024
+READ_LIMIT = 33554432
+
+
+def test_ac_0001_16_a_body_that_never_ends_is_cut_off(dataerai, home):
+    """(d): a 200 whose body never ends is given up on within 30 s, at 32 MiB or sooner."""
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, Canned(
+        200, endless=b'{"id": "6a1d0c43-8c55-4c1b-9d4e-0f2a7b9e1c01", "email": "'))
+
+    started = time.monotonic()
+    try:
+        result = run_nimbus(["check-catalog"], dataerai_env(dataerai.url), home, timeout=45)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the check had not ended after 45 s, "
+                    f"{dataerai.endless_bytes_sent} bytes sent")
+    took = time.monotonic() - started
+
+    out = result.stdout + result.stderr
+    assert dataerai.requests_to("GET", ME), dataerai.paths()
+    assert result.returncode == 1, out[-2000:]
+    assert took <= 30.0, f"the check took {took:.1f} s"
+    assert re.search(r"document", out, re.I), out[-2000:]
+    assert dataerai.endless_bytes_sent <= READ_LIMIT + SOCKET_BUFFER_SLACK, (
+        f"{dataerai.endless_bytes_sent} bytes of the endless body went into the socket")
