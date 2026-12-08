@@ -1,0 +1,263 @@
+"""Helpers that use nimbus from its outside, shared by the acceptance tests.
+
+The command, its ``main``, the environment, a run directory on disk, and a
+guard that sees every connection the test process opens. Nothing here reads
+how nimbus does what it does.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+#: The repository's top, where ``.venv`` and ``pyproject.toml`` are.
+REPO = Path(__file__).resolve().parents[2]
+PYTHON = str(REPO / ".venv" / "bin" / "python")
+
+#: The token the tests give. Distinctive, so finding it anywhere is not chance.
+TOKEN = "nimbus-acceptance-token-7f3a9c41e2"
+
+#: The project ``P`` and the collection ``C`` of "configured for Dataerai".
+PROJECT_P = "3f0c8a52-6d1e-4b7a-9c20-5e8f1a2b3c4d"
+COLLECTION_C = "9b7e6d5c-4a3b-4c2d-8e1f-0a9b8c7d6e5f"
+
+#: The namespace of the identifier convention, as the requirement states it.
+IDENTIFIER_NAMESPACE = uuid.UUID("e1ba6560-7374-5c41-b40d-782614d98bfa")
+
+#: Proxy variables a shell may carry; a test talks to the loopback directly.
+PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
+def asset_id(identifier: str) -> uuid.UUID:
+    """``U`` of an identifier ``I``, by the requirement's convention."""
+    return uuid.uuid5(IDENTIFIER_NAMESPACE, identifier)
+
+
+def dataerai_env(host: str, **changes: str | None) -> dict[str, str]:
+    """The variables of "configured for Dataerai", with ``changes`` applied.
+
+    A change of ``None`` unsets that variable. Keys are the variables' full
+    names.
+    """
+    env: dict[str, str | None] = {
+        "NIMBUS_CATALOG_BACKEND": "dataerai",
+        "NIMBUS_CATALOG_HOST": host,
+        "NIMBUS_CATALOG_PAT": TOKEN,
+        "NIMBUS_CATALOG_DATAERAI_PROJECT": PROJECT_P,
+        "NIMBUS_CATALOG_DATAERAI_COLLECTION": COLLECTION_C,
+    }
+    env.update(changes)
+    return {k: v for k, v in env.items() if v is not None}
+
+
+def set_catalog_env(monkeypatch: Any, variables: dict[str, str]) -> None:
+    """Make ``variables`` the only ``NIMBUS_CATALOG_*`` variables of this process."""
+    for name in list(os.environ):
+        if name.startswith("NIMBUS_CATALOG_"):
+            monkeypatch.delenv(name, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+
+def subprocess_env(variables: dict[str, str], home: Path) -> dict[str, str]:
+    """An environment for a child: this one, no catalogue but ``variables``."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("NIMBUS_CATALOG_") and k not in PROXY_VARS}
+    env.update(variables)
+    env["HOME"] = str(home)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def run_nimbus(args: list[str], variables: dict[str, str], home: Path,
+               timeout: float = 120) -> subprocess.CompletedProcess[str]:
+    """``nimbus <args>`` as a person runs it, in a child process."""
+    home.mkdir(parents=True, exist_ok=True)
+    return subprocess.run(
+        [PYTHON, "-m", "nimbus.tools", *args],
+        env=subprocess_env(variables, home),
+        cwd=str(home),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def nimbus_main(args: list[str], capsys: Any) -> tuple[int, str, str]:
+    """``nimbus <args>`` through its ``main``, in this process.
+
+    An argument the command does not know makes argparse exit; that is
+    returned as the exit code, not raised, so a test fails on its assertion.
+    """
+    from nimbus.tools.__main__ import main
+
+    capsys.readouterr()
+    try:
+        code = main(list(args))
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+# --- a run on disk ------------------------------------------------------------
+
+
+@dataclass
+class RunOnDisk:
+    directory: Path
+    sample_id: str
+    run_id: str
+    manifest: dict[str, Any] = field(default_factory=dict)
+
+
+def make_run(root: Path, sample_id: str = "fkf-tio2-20260808-01") -> RunOnDisk:
+    """A completed run made by ``run_single_frame`` with ``MockMicroscope``.
+
+    Call with no catalogue in the environment: a run deposits itself when it
+    finishes.
+    """
+    import numpy as np
+
+    from nimbus.experiments.single_frame import run_single_frame
+    from nimbus.microscopes.mock import MockMicroscope
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    result = run_single_frame(
+        MockMicroscope(rng=np.random.default_rng(0)), sample_id=sample_id,
+        shape=(16, 16), dwell=1e-5, data_root=root,
+    )
+    directory = Path(result.directory)
+    manifest = json.loads((directory / MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest.get("complete") is True, manifest
+    return RunOnDisk(directory, manifest["sample_id"], manifest["run_id"], manifest)
+
+
+def copy_run(template: RunOnDisk, root: Path) -> RunOnDisk:
+    """A fresh copy of a run on disk, so a test may change it."""
+    target = root / template.sample_id / template.directory.name
+    shutil.copytree(template.directory, target)
+    return RunOnDisk(target, template.sample_id, template.run_id, dict(template.manifest))
+
+
+# --- connections ----------------------------------------------------------------
+
+
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def is_loopback(host: str) -> bool:
+    return host in LOOPBACK_HOSTS or host.startswith("127.") or host == "::ffff:127.0.0.1"
+
+
+class ConnectionGuard:
+    """Sees every TCP connection this process opens; refuses all but the loopback."""
+
+    def __init__(self) -> None:
+        self.attempts: list[tuple[str, int]] = []
+
+    def install(self, monkeypatch: Any) -> None:
+        original_connect = socket.socket.connect
+        original_connect_ex = socket.socket.connect_ex
+        guard = self
+
+        def _check(address: Any) -> None:
+            if isinstance(address, tuple) and len(address) >= 2:
+                host, port = str(address[0]), int(address[1])
+                guard.attempts.append((host, port))
+                if not is_loopback(host):
+                    raise OSError(101, f"acceptance tests reach only the loopback, not {host}")
+
+        def connect(sock: socket.socket, address: Any) -> Any:
+            _check(address)
+            return original_connect(sock, address)
+
+        def connect_ex(sock: socket.socket, address: Any) -> Any:
+            _check(address)
+            return original_connect_ex(sock, address)
+
+        monkeypatch.setattr(socket.socket, "connect", connect)
+        monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+
+
+#: Run in a child by ``python -c``: make modules unimportable, then do one thing.
+BLOCKED_CHILD = r'''
+import importlib.abc, json, socket, sys
+
+BLOCKED = set(sys.argv[1].split(","))
+
+
+class _Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.split(".")[0] in BLOCKED:
+            raise ImportError(f"{name} is made unimportable by the acceptance test")
+        return None
+
+
+sys.meta_path.insert(0, _Block())
+attempts = []
+_connect = socket.socket.connect
+
+
+def _recording_connect(sock, address):
+    if isinstance(address, tuple):
+        attempts.append(list(address[:2]))
+    return _connect(sock, address)
+
+
+socket.socket.connect = _recording_connect
+
+if sys.argv[2] == "nimbus":
+    from nimbus.tools.__main__ import main
+    sys.exit(main(sys.argv[3:]))
+
+# "construct": import the catalogue, build the backend, try one operation.
+result = {"import_attempts": None, "construct_attempts": None, "error": None,
+          "operation_error": None}
+try:
+    import nimbus.catalog as catalog
+    result["import_attempts"] = list(attempts)
+    backend = catalog.DataeraiCatalog(catalog.CatalogConfig.from_env())
+    result["construct_attempts"] = list(attempts)
+except BaseException as exc:
+    result["error"] = f"{type(exc).__name__}: {exc}"
+else:
+    try:
+        backend.get(sys.argv[3])
+    except BaseException as exc:
+        texts, seen = [], exc
+        while seen is not None:
+            texts.append(f"{type(seen).__name__}: {seen}")
+            seen = seen.__cause__ or seen.__context__
+        result["operation_error"] = " | ".join(texts)
+    result["operation_attempts"] = list(attempts)
+print(json.dumps(result))
+'''
+
+
+def run_blocked(blocked: list[str], mode: str, args: list[str],
+                variables: dict[str, str], home: Path,
+                timeout: float = 120) -> subprocess.CompletedProcess[str]:
+    """Run ``BLOCKED_CHILD`` with ``blocked`` modules made unimportable."""
+    home.mkdir(parents=True, exist_ok=True)
+    return subprocess.run(
+        [PYTHON, "-I", "-c", BLOCKED_CHILD, ",".join(blocked), mode, *args],
+        env=subprocess_env(variables, home),
+        cwd=str(home),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def interpreter_is_repo_venv() -> bool:
+    return Path(sys.executable).resolve() == Path(PYTHON).resolve()
