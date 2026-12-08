@@ -18,7 +18,10 @@
   in is cut at four timeouts, status line and headers included, whether it
   keeps the connection or closes it; one that is
   malformed, nested past the parser or holds an unreadable `Retry-After` is a
-  failure that says so; and the token is never printed, even where the
+  failure that says so; so is one shorter than the length it announced, a
+  page of a listing with more items than were asked for or that does not say
+  whether more follow, and a collection listed for a project that does not
+  own it; and the token is never printed, even where the
   instance repeats it in a name. A host that holds a user or password is
   refused without being repeated, whatever else is wrong with it. An IPv6
   host connects to the address written, on the scheme's port when it names

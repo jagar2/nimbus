@@ -527,4 +527,10 @@ class DataeraiHttp:
             if time.monotonic() > deadline or (expired is not None and expired.is_set()):
                 raise self._too_slow()
             chunks.append(chunk)
+        if not response.chunked and response.length:
+            # read1 ends quietly when the connection closes before the length
+            # announced, as it does at the body's end. What came is not the
+            # answer that was announced, even when it parses: a connection
+            # cut, retried and reported as one.
+            raise http.client.IncompleteRead(b"".join(chunks), response.length)
         return b"".join(chunks)

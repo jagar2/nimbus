@@ -328,6 +328,26 @@ def test_an_announced_length_that_is_no_number_or_too_long_is_no_exception(token
             pass
 
 
+def test_an_answer_shorter_than_the_length_it_announced_is_not_believed(token):
+    """Whole JSON that is not the whole answer: a cut connection, retried and reported."""
+    with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 4000\r\n\r\n"
+                    b'{"id": "u", "name": "Op"}') as server:
+        waits = []
+        with pytest.raises(DataeraiError, match="IncompleteRead") as excinfo:
+            _http(server.url, waits).get("/api/me/")
+    assert server.connections == dataerai_http.MAX_ATTEMPTS
+    assert len(waits) == dataerai_http.MAX_ATTEMPTS - 1
+    assert TOKEN not in str(excinfo.value)
+
+
+def test_an_answer_of_the_length_it_announced_is_read(token):
+    body = b'{"id": "u", "name": "Op"}'
+    with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body) as server:
+        assert _http(server.url).get("/api/me/").body == {"id": "u", "name": "Op"}
+
+
 @pytest.mark.parametrize("status", [200, 400, 503])
 def test_an_answer_nested_past_the_parser_is_not_believed(fake, token, status):
     """200,000 ``[`` raise RecursionError in json, which is not a ValueError."""
@@ -575,6 +595,67 @@ def test_a_listing_that_never_ends_is_cut_at_max_pages(fake, token, monkeypatch)
     with pytest.raises(DataeraiError, match="more than 3 pages"):
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 3
+
+
+def test_a_page_of_more_items_than_were_asked_for_is_not_believed(fake, token):
+    """The instance would otherwise choose how much memory the control PC spends."""
+    from nimbus.catalog.backends.dataerai import PAGE_LIMIT
+
+    wide = [{"id": f"00000000-0000-4000-8000-{n:012d}", "name": "p"} for n in range(PAGE_LIMIT + 1)]
+    fake.script("GET", "/api/projects/", Scripted(
+        200, wide, {"X-Has-More": "true", "X-Next-Cursor": "c1"}))
+    with pytest.raises(DataeraiError, match=f"a page of {PAGE_LIMIT + 1} items"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 1
+
+
+def test_a_page_of_exactly_the_items_asked_for_is_read(fake, token):
+    from nimbus.catalog.backends.dataerai import PAGE_LIMIT
+
+    full = [{"id": f"00000000-0000-4000-8000-{n:012d}", "name": "p"} for n in range(PAGE_LIMIT)]
+    fake.script("GET", "/api/projects/", Scripted(200, full, {"X-Has-More": "false"}))
+    assert len(DataeraiInstance(_config(fake.url)).projects()) == PAGE_LIMIT
+
+
+@pytest.mark.parametrize("headers", [
+    {"X-Next-Cursor": "c1"},
+    {"X-Has-More": "1", "X-Next-Cursor": "c1"},
+    {"X-Has-More": "", "X-Next-Cursor": "c1"},
+    {"X-Has-More": "yes", "X-Next-Cursor": "c1"},
+], ids=["absent", "one", "empty", "yes"])
+def test_a_page_that_does_not_say_whether_more_follow_is_not_a_short_list(fake, token, headers):
+    fake.script("GET", "/api/projects/", Scripted(200, [{"id": PROJECT, "name": "M"}], headers))
+    with pytest.raises(DataeraiError, match="X-Has-More"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 1
+
+
+def test_a_cut_array_given_for_a_page_is_not_a_short_list(fake, token):
+    fake.script("GET", "/api/projects/", Scripted(
+        200, [{"id": PROJECT, "name": "M"}],
+        {"X-List-Truncated": "true", "X-Has-More": "true", "X-Next-Cursor": "c1"}))
+    with pytest.raises(DataeraiError, match="a cut array"):
+        DataeraiInstance(_config(fake.url)).projects()
+
+
+@pytest.mark.parametrize("owner", ["22222222-2222-4222-8222-222222222222", None],
+                         ids=["another-project", "none"])
+def test_a_collection_the_project_does_not_own_is_not_listed_as_its(fake, token, owner):
+    """An instance that ignores the owner asked for has not answered what was asked."""
+    fake.script("GET", "/api/collections/", Scripted(200, [
+        {"id": COLLECTION, "title": "TEM runs", "owner_project_id": PROJECT},
+        {"id": "11111111-1111-4111-8111-111111111111", "title": "Elsewhere",
+         "owner_project_id": owner},
+    ], {"X-Has-More": "false"}))
+    with pytest.raises(DataeraiError, match="another project, or none, owns"):
+        DataeraiInstance(_config(fake.url)).collections_of(PROJECT)
+
+
+def test_an_owner_in_capitals_is_the_same_project(fake, token):
+    fake.script("GET", "/api/collections/", Scripted(200, [
+        {"id": COLLECTION, "title": "TEM runs", "owner_project_id": PROJECT.upper()},
+    ], {"X-Has-More": "false"}))
+    assert [p.id for p in DataeraiInstance(_config(fake.url)).collections_of(PROJECT)] == [COLLECTION]
 
 
 def test_the_collections_of_a_project_are_asked_for_by_owner(fake, token):

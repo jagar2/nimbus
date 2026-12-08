@@ -101,10 +101,23 @@ class DataeraiInstance:
                 for item in self._listing("/api/projects/", {"access_scope": "home"})]
 
     def collections_of(self, project_id: str) -> list[Place]:
-        """Every collection the project owns, over every page."""
+        """Every collection the project owns, over every page.
+
+        Each item must name this project as its owner. The listing is asked
+        for by owner, and an instance that answers with another project's
+        collection, or a user's own, has not done what was asked; listing it
+        as this project's would offer a person a place nobody configured.
+        """
+        what = "GET /api/collections/"
         query = {"owner_type": "project", "owner_id": project_id}
-        return [self._place(item, "title", "GET /api/collections/")
-                for item in self._listing("/api/collections/", query)]
+        places = []
+        for item in self._listing("/api/collections/", query):
+            place = self._place(item, "title", what)
+            if (place.owner_project or "").lower() != project_id.lower():
+                raise _not_documented(
+                    self.host, what, "a collection another project, or none, owns")
+            places.append(place)
+        return places
 
     # --- reading answers ----------------------------------------------------
 
@@ -140,6 +153,15 @@ class DataeraiInstance:
         rather than answer one array that a deployment may cut. A page that
         says there is more and gives no cursor, a cursor that repeats, and more
         than ``MAX_PAGES`` pages are each a failure, never a short list.
+
+        **A page is held to what was asked.** ``PAGE_LIMIT`` items at most,
+        so a whole listing is ``MAX_PAGES`` times that and no more: believed
+        at any length, a page of a few bytes an item would let the instance
+        choose how much memory the control PC spends. ``X-Has-More`` is
+        required and is ``true`` or ``false``; a page without it, with
+        anything else, or marked ``X-List-Truncated`` (the cut array a paged
+        request is never given) is a failure, so that a header the instance
+        bent cannot end a listing short in silence.
         """
         cursor: str | None = None
         seen: set[str] = set()
@@ -153,8 +175,20 @@ class DataeraiInstance:
                 raise _not_documented(self.host, what, "404 for a listing")
             if not isinstance(answer.body, list):
                 raise _not_documented(self.host, what, "not a list")
+            if len(answer.body) > PAGE_LIMIT:
+                raise _not_documented(
+                    self.host, what,
+                    f"a page of {len(answer.body)} items, where at most "
+                    f"{PAGE_LIMIT} were asked for")
+            if (answer.header("X-List-Truncated") or "").strip().lower() == "true":
+                raise _not_documented(self.host, what, "a cut array, where a page was asked for")
+            more = (answer.header("X-Has-More") or "").strip().lower()
+            if more not in ("true", "false"):
+                raise _not_documented(
+                    self.host, what, "a page that does not say, as X-Has-More "
+                    "true or false, whether more follow")
             yield from answer.body
-            if (answer.header("X-Has-More") or "").strip().lower() != "true":
+            if more == "false":
                 return
             cursor = answer.header("X-Next-Cursor")
             if not cursor:

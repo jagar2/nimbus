@@ -99,7 +99,10 @@ token can see (and, once the project is set, its collections), and set the two
 UUIDs. `nimbus check-catalog` then signs in, reads the project and the
 collection, and prints their names: where deposits will land. It sends only
 reads. Each fault is named by the variable that fixes it, before anything is
-sent. In this version depositing into Dataerai is not built yet: a run with
+sent. A listing is read in pages of at most 100 items, 100 pages at most; an
+instance whose page holds more than was asked, does not say whether more
+follow, or lists a collection the project does not own, is reported as not
+answering what its API documents, rather than believed. In this version depositing into Dataerai is not built yet: a run with
 `dataerai` chosen is archived as always, and its deposit is recorded as
 refused, never sent to Kadi instead.
 
