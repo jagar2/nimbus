@@ -7,8 +7,10 @@ run directory, and the HTTP requests that reach the local servers in
 ``dataerai_server``. A name the requirement adds to nimbus is imported inside
 the test that needs it, so the suite collects before the story is built.
 
-The requirement is ``proposed``; these follow the planner's recommendation on
-each of its open questions, Q1 to Q12.
+The requirement is ``proposed``. Q1 to Q15 are the developer's decisions of
+2026-12-08; on each question still open (Q16 on) these follow the planner's
+recommendation. A criterion the requirement marks superseded has no test here;
+the one that replaces it has.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from .dataerai_server import (
     DataeraiServer,
     Received,
     is_dataerai_path,
+    route_problems,
     shape_problems,
 )
 from .outside import (
@@ -387,75 +390,6 @@ def test_ac_0001_08_every_request_is_shaped_as_documented(dataerai, catalog_env,
     assert not {k: v for k, v in problems.items() if v}, problems
 
 
-# --- AC-0001-09 ---------------------------------------------------------------
-
-CORE_DEPENDENCIES = {"numpy", "pyzmq", "tqdm", "zarr", "h5py"}
-UNIMPORTABLE = ["dataerai", "kadi_apy", "httpx", "requests", "urllib3", "aiohttp",
-                "boto3", "botocore"]
-
-
-def _distribution(requirement: str) -> str:
-    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
-    assert match, requirement
-    return re.sub(r"[-_.]+", "-", match.group(1)).lower()
-
-
-def test_ac_0001_09_the_core_dependencies_do_not_grow():
-    """No new dependency, no Dataerai software, no copy of the API's description."""
-    pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
-    core = {_distribution(r) for r in pyproject["project"]["dependencies"]}
-    assert core == CORE_DEPENDENCIES
-
-    lists = [pyproject["project"]["dependencies"],
-             pyproject.get("build-system", {}).get("requires", [])]
-    lists += list(pyproject["project"].get("optional-dependencies", {}).values())
-    lists += [[r for r in group if isinstance(r, str)]
-              for group in pyproject.get("dependency-groups", {}).values()]
-    named = {_distribution(r) for group in lists for r in group}
-    assert not [n for n in named if n.startswith("dataerai")], sorted(named)
-
-    importing = re.compile(r"^\s*(import|from)\s+dataerai\b", re.M)
-    offenders = [str(p.relative_to(REPO)) for p in (REPO / "src").rglob("*.py")
-                 if importing.search(p.read_text(encoding="utf-8", errors="replace"))]
-    assert offenders == []
-
-    # The text is built so that this file does not hold it. The requirements
-    # folder is left out: the criterion's own text there names the string.
-    marker = "operation" + "Id:"
-    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True,
-                             check=True).stdout.decode().split("\0")
-    holding = [name for name in tracked
-               if name and not name.startswith(".agent-registry/docs/")
-               and (REPO / name).is_file()
-               and marker.encode() in (REPO / name).read_bytes()]
-    assert holding == []
-
-
-def test_ac_0001_09_the_check_holds_with_other_http_libraries_unimportable(dataerai, home):
-    """AC-0001-05 still holds with Dataerai's and the HTTP libraries' modules unimportable."""
-    _microscopy_server(dataerai)
-
-    result = run_blocked(UNIMPORTABLE, "nimbus", ["check-catalog"],
-                         dataerai_env(dataerai.url), home)
-
-    _assert_read_only_check_landed(dataerai, dataerai.url, result)
-
-
-def test_ac_0001_09_the_backend_is_lazy_and_needs_the_token_on_use(dataerai, home):
-    """Import and construction open no connection; the first operation names the token."""
-    result = run_blocked(UNIMPORTABLE, "construct", ["fkf-tio2-20260808-01-run-1"],
-                         dataerai_env(dataerai.url, **{PAT_VAR: None}), home)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    outcome = json.loads(result.stdout.strip().splitlines()[-1])
-    assert outcome["error"] is None, outcome
-    assert outcome["import_attempts"] == [], outcome
-    assert outcome["construct_attempts"] == [], outcome
-    assert outcome["operation_error"] and PAT_VAR in outcome["operation_error"], outcome
-    assert outcome["operation_attempts"] == [], outcome
-    assert dataerai.requests() == []
-
-
 # --- AC-0001-10 ---------------------------------------------------------------
 
 
@@ -475,6 +409,74 @@ def test_ac_0001_10_the_test_suite_cannot_reach_a_configured_instance(
 
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-2000:]
     assert dataerai.requests() == []
+
+
+# --- AC-0001-58 ---------------------------------------------------------------
+
+#: Five projects, ``P`` among them; none of the names holds a control character.
+PROJECTS_58 = [
+    (PROJECT_P, "Microscopy"),
+    ("0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02", "Diffraction"),
+    ("0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a03", "Spectroscopy"),
+    ("0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a04", "Tomography"),
+    ("0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a05", "Beamline"),
+]
+#: The three collections ``P`` owns.
+COLLECTIONS_OF_P_58 = [
+    (COLLECTION_C, "TEM runs"),
+    ("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b11", "STEM maps"),
+    ("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b12", "Calibrations"),
+]
+#: Two collections another project owns.
+COLLECTIONS_OF_OTHER_58 = [
+    ("7e6d5c4b-3a29-4180-9f8e-7d6c5b4a3921", "Powder patterns"),
+    ("7e6d5c4b-3a29-4180-9f8e-7d6c5b4a3922", "Beam alignment"),
+]
+
+
+def test_ac_0001_58_listings_are_paged_and_collections_asked_for_by_owner(
+        dataerai, catalog_env, capsys):
+    """``--places`` asks every listing by page, and the collections of ``P`` by their owner.
+
+    The server answers as measured (live report of 2026-12-08, section 1): a
+    listing of projects or collections is paged only when ``limit`` or
+    ``cursor`` is sent, and is otherwise the whole listing as a bare array;
+    ``project_id`` is ignored, so a client that asks with it is given every
+    collection. It gives 2 items to a page at most, so five projects take three
+    pages and the three collections of ``P`` take two.
+    """
+    for project_id, name in PROJECTS_58:
+        dataerai.add_project(project_id, name)
+    for collection_id, title in COLLECTIONS_OF_P_58:
+        dataerai.add_collection(collection_id, title, PROJECT_P)
+    for collection_id, title in COLLECTIONS_OF_OTHER_58:
+        dataerai.add_collection(collection_id, title, PROJECTS_58[1][0])
+    assert dataerai.page_size == 2
+    catalog_env({BACKEND_VAR: "dataerai", HOST_VAR: dataerai.url, PAT_VAR: TOKEN,
+                 PROJECT_VAR: PROJECT_P})
+
+    code, out, err = nimbus_main(["check-catalog", "--places"], capsys)
+
+    listings = {path: [r for r in dataerai.requests() if r.method == "GET" and r.path == path]
+                for path in ("/api/projects/", "/api/collections/")}
+    asked = [(r.method, r.target) for r in dataerai.requests()]
+    for path, received in listings.items():
+        assert received, f"no GET {path} was sent: {asked}"
+        for req in received:
+            limits = req.query.get("limit", [])
+            assert len(limits) == 1 and re.fullmatch(r"[0-9]+", limits[0]) \
+                and 1 <= int(limits[0]) <= 500, f"GET {req.target} carries limit {limits}"
+    for req in listings["/api/collections/"]:
+        assert req.query.get("owner_type") == ["project"], f"GET {req.target}"
+        assert req.query.get("owner_id") == [PROJECT_P], f"GET {req.target}"
+
+    assert code == 0, out + err
+    for project_id, name in PROJECTS_58:
+        assert project_id in out and name in out, out
+    for collection_id, title in COLLECTIONS_OF_P_58:
+        assert collection_id in out and title in out, out
+    for collection_id, title in COLLECTIONS_OF_OTHER_58:
+        assert collection_id not in out and title not in out, out
 
 
 # === S-0001-2 — the connection to the instance is safe ===========================
@@ -591,7 +593,7 @@ def test_ac_0001_12_tls_is_verified_and_the_ca_bundle_widens_trust(
         assert code == 1, text
         assert re.search(r"certificate", text, re.I) and re.search(r"verif", text, re.I), text
         assert CA_BUNDLE_VAR in text, text
-        assert server.handshake_failures >= 1, "nimbus never tried the instance"
+        assert server.settled_handshake_failures() >= 1, "nimbus never tried the instance"
         assert server.requests() == [], server.paths()
     finally:
         server.stop()
@@ -799,3 +801,469 @@ def test_ac_0001_16_a_body_that_never_ends_is_cut_off(dataerai, home):
     assert re.search(r"document", out, re.I), out[-2000:]
     assert dataerai.endless_bytes_sent <= READ_LIMIT + SOCKET_BUFFER_SLACK, (
         f"{dataerai.endless_bytes_sent} bytes of the endless body went into the socket")
+
+
+# === S-0001-10 — what is built is brought to the developer's decisions ===========
+
+
+def _shown_anywhere(seen: dict, secret: str) -> list[str]:
+    """Where, of what ``_check_seeing_everything`` saw, ``secret`` is shown."""
+    places = {"output": seen["out"], "error output": seen["err"],
+              "warnings": "\n".join(seen["warnings"]), "logs": "\n".join(seen["logs"]),
+              "an escaped exception": seen["escaped"]}
+    return [where for where, text in places.items() if secret in text]
+
+
+def _bearers(server: DataeraiServer) -> list[list[str]]:
+    return [r.header_values("Authorization") for r in server.requests()]
+
+
+# --- AC-0001-68 ---------------------------------------------------------------
+
+CORE_DEPENDENCIES = {"numpy", "pyzmq", "tqdm", "zarr", "h5py"}
+#: The extra ``dataerai``'s distributions that begin ``dataerai``, with their extras.
+DATAERAI_EXTRA = {"dataerai-sdk": {"rest"}, "dataerai-cli": set()}
+UNIMPORTABLE = ["dataerai", "kadi_apy", "httpx", "keyring", "requests", "urllib3", "aiohttp",
+                "boto3", "botocore"]
+
+
+def _requirement(text: str) -> tuple[str, set[str]]:
+    """The normalised distribution name of a requirement, and its extras."""
+    from packaging.requirements import Requirement
+
+    parsed = Requirement(text)
+    return re.sub(r"[-_.]+", "-", parsed.name).lower(), set(parsed.extras)
+
+
+def test_ac_0001_68_the_core_dependencies_do_not_grow_and_the_sdk_is_an_extra():
+    """The core's list is unchanged; only the extra ``dataerai`` names Dataerai's software;
+    no copy of the API's description is shipped."""
+    pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    core = {_requirement(r)[0] for r in pyproject["project"]["dependencies"]}
+    assert core == CORE_DEPENDENCIES
+
+    extras = pyproject["project"].get("optional-dependencies", {})
+    assert "dataerai" in extras, sorted(extras)
+    in_extra = dict(_requirement(r) for r in extras["dataerai"])
+    assert {n: x for n, x in in_extra.items() if n.startswith("dataerai")} == DATAERAI_EXTRA, (
+        extras["dataerai"])
+
+    others = [pyproject["project"]["dependencies"],
+              pyproject.get("build-system", {}).get("requires", [])]
+    others += [group for name, group in extras.items() if name != "dataerai"]
+    others += [[r for r in group if isinstance(r, str)]
+               for group in pyproject.get("dependency-groups", {}).values()]
+    elsewhere = {_requirement(r)[0] for group in others for r in group}
+    assert not [n for n in elsewhere if n.startswith("dataerai")], sorted(elsewhere)
+
+    # The text is built so that this file does not hold it. The registry's
+    # documents are left out: the criterion's own text there names the string.
+    marker = "operation" + "Id:"
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True,
+                             check=True).stdout.decode().split("\0")
+    holding = [name for name in tracked
+               if name and not name.startswith(".agent-registry/docs/")
+               and (REPO / name).is_file()
+               and marker.encode() in (REPO / name).read_bytes()]
+    assert holding == []
+
+
+def test_ac_0001_68_the_check_holds_with_those_names_unimportable(dataerai, home):
+    """AC-0001-05 still holds with Dataerai's SDK, keyring and the HTTP libraries unimportable."""
+    _microscopy_server(dataerai)
+
+    result = run_blocked(UNIMPORTABLE, "nimbus", ["check-catalog"],
+                         dataerai_env(dataerai.url), home)
+
+    _assert_read_only_check_landed(dataerai, dataerai.url, result)
+
+
+def test_ac_0001_68_the_sdk_is_imported_only_when_used(dataerai, home, tmp_path):
+    """With the stand-in SDK importable, importing nimbus and its catalogue and constructing
+    the backend import no ``dataerai``, open no connection, start no process and need no token."""
+    from .stand_in_sdk import install
+
+    sdk = install(tmp_path / "stand-in-sdk", mode="given", signed_in=True,
+                  token="stand-in-token-68", server_url=dataerai.url)
+
+    result = run_blocked([], "lazy", [str(sdk.root)],
+                         dataerai_env(dataerai.url, **{PAT_VAR: None}), home)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    assert outcome["error"] is None, outcome
+    assert outcome["dataerai_modules"] == [], outcome
+    assert outcome["attempts"] == [], outcome
+    assert outcome["started"] == [], outcome
+    assert sdk.calls() == [], sdk.calls()
+    assert dataerai.requests() == []
+
+
+# --- AC-0001-69 ---------------------------------------------------------------
+
+
+def test_ac_0001_69_every_path_is_routed_and_no_id_is_chosen_by_the_client(
+        dataerai, catalog_env, capsys):
+    """With ``P`` and ``C`` given in upper case, every request is routed, in lower case,
+    and no body names an ID of the client's choosing.
+
+    The server answers as measured (live report of 2026-12-08, section 6): a
+    UUID in upper case in a path is a path no route matches, 404 with an HTML
+    page; a ``GET`` without its trailing slash is 301, which nimbus does not
+    follow. The criterion holds for every request of the requirement: this
+    story's commands are ``check-catalog`` and ``check-catalog --places``, and
+    the stories that write judge their own requests with ``route_problems``,
+    which also refuses ``client_asset_id`` in any body (D2).
+    """
+    _microscopy_server(dataerai)
+    dataerai.add_collection("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b11", "STEM maps", PROJECT_P)
+    dataerai.add_collection("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b12", "fkf-tio2-20260808-01",
+                            PROJECT_P, parent_id=COLLECTION_C)
+    catalog_env(dataerai_env(dataerai.url, **{PROJECT_VAR: PROJECT_P.upper(),
+                                              COLLECTION_VAR: COLLECTION_C.upper()}))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    paths = dataerai.paths()
+    assert f"/api/projects/{PROJECT_P}/" in paths, paths
+    assert f"/api/collections/{COLLECTION_C}/" in paths, paths
+    assert code == 0, out + err
+
+    for places_env in ({}, {COLLECTION_VAR: None}):
+        catalog_env(dataerai_env(dataerai.url, **{PROJECT_VAR: PROJECT_P.upper(),
+                                                  COLLECTION_VAR: COLLECTION_C.upper(),
+                                                  **places_env}))
+        places_code, places_out, places_err = nimbus_main(["check-catalog", "--places"], capsys)
+        assert places_code == 0, places_out + places_err
+
+    problems = {f"{r.method} {r.target}": route_problems(r) for r in dataerai.requests()}
+    assert not {k: v for k, v in problems.items() if v}, problems
+
+
+# --- AC-0001-70 ---------------------------------------------------------------
+
+#: The token the stand-in SDK gives, ``T2``. Distinctive, so finding it is not chance.
+T2 = "stored-sign-in-token-5b8e1d0c7a"
+STORED_SIGN_IN = re.compile(r"stored\s+(sign[- ]?in|log[- ]?in|credentials?)", re.I)
+AUTH_LOGIN = "dataerai auth login"
+
+
+def test_ac_0001_70_a_the_token_comes_from_the_stored_sign_in(
+        dataerai, stand_in_sdk, catalog_env, capsys, caplog):
+    """(a): with the variable unset, the stored sign-in for this host gives the token."""
+    _microscopy_server(dataerai)
+    dataerai.accept_token(T2)
+    stand_in_sdk.configure(mode="given", signed_in=True, token=T2, server_url=dataerai.url)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None}))
+
+    seen = _check_seeing_everything(capsys, caplog)
+
+    assert seen["code"] == 0, _text_of(seen) + seen["escaped"]
+    assert dataerai.requests(), "no request reached the server"
+    assert all(b == [f"Bearer {T2}"] for b in _bearers(dataerai)), _bearers(dataerai)
+    assert STORED_SIGN_IN.search(seen["out"]), seen["out"]
+    assert _shown_anywhere(seen, T2) == []
+
+
+def test_ac_0001_70_a_the_sdk_is_asked_at_each_operation(
+        dataerai, stand_in_sdk, catalog_env, capsys, caplog):
+    """(a): the token is asked for at each operation and kept no longer.
+
+    The stand-in gives a new token at each call, every one of which the
+    server accepts. The check's steps (the token, the project, the
+    collection) are operations, by the requirement's "Time": so the request
+    for the collection cannot carry the token the request for ``/api/me/``
+    carried.
+    """
+    _microscopy_server(dataerai)
+    given = [f"{T2}-{n}" for n in range(1, 21)]
+    for token in given:
+        dataerai.accept_token(token)
+    stand_in_sdk.configure(mode="given", signed_in=True, token=given, server_url=dataerai.url)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None}))
+
+    seen = _check_seeing_everything(capsys, caplog)
+
+    assert seen["code"] == 0, _text_of(seen) + seen["escaped"]
+    assert len(stand_in_sdk.calls("resolve_token")) >= 2, stand_in_sdk.calls()
+    me = dataerai.requests_to("GET", ME)
+    collection = dataerai.requests_to("GET", f"/api/collections/{COLLECTION_C}/")
+    assert me and collection, dataerai.paths()
+    assert me[0].header_values("Authorization") != collection[-1].header_values(
+        "Authorization"), "the token of the first operation was kept for a later one"
+    assert not [t for t in given if _shown_anywhere(seen, t)]
+
+
+@pytest.mark.parametrize("origin", ["another-host", "another-port", "localhost"])
+def test_ac_0001_70_b_a_sign_in_for_another_server_is_refused(
+        origin, dataerai, second_server, stand_in_sdk, guard, catalog_env, capsys, caplog):
+    """(b): a stored sign-in for another origin is not sent to this one; both are named."""
+    _microscopy_server(dataerai)
+    dataerai.accept_token(T2)
+    _microscopy_server(second_server)
+    second_server.accept_token(T2)
+    elsewhere = {"another-host": "https://dataerai.example.org",
+                 "another-port": second_server.url,
+                 "localhost": f"http://localhost:{dataerai.port}"}[origin]
+    stand_in_sdk.configure(mode="given", signed_in=True, token=T2, server_url=elsewhere)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None}))
+
+    seen = _check_seeing_everything(capsys, caplog)
+    text = _text_of(seen)
+
+    assert seen["code"] == 1, text + seen["escaped"]
+    assert dataerai.requests() == [] and second_server.requests() == []
+    assert guard.attempts == [], guard.attempts
+    assert dataerai.url in text and elsewhere in text, text
+    assert re.search(r"\b(another|other|different)\b", text, re.I), text
+    assert _shown_anywhere(seen, T2) == []
+
+
+def test_ac_0001_70_c_no_stored_sign_in_is_named(
+        dataerai, stand_in_sdk, guard, catalog_env, capsys, caplog):
+    """(c): no token and no stored sign-in: nothing is sent, and both ways in are named."""
+    _microscopy_server(dataerai)
+    stand_in_sdk.configure(mode="given", signed_in=False)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None}))
+
+    seen = _check_seeing_everything(capsys, caplog)
+    text = _text_of(seen)
+
+    assert seen["code"] == 1, text + seen["escaped"]
+    assert dataerai.requests() == [] and guard.attempts == []
+    assert PAT_VAR in text and AUTH_LOGIN in text, text
+
+
+def test_ac_0001_70_d_the_variable_wins_and_the_sdk_is_not_asked(
+        dataerai, stand_in_sdk, catalog_env, capsys, caplog):
+    """(d): with the variable set, its token is sent and the SDK is never asked."""
+    _microscopy_server(dataerai)
+    dataerai.accept_token(T2)
+    stand_in_sdk.configure(mode="given", signed_in=True, token=T2, server_url=dataerai.url)
+    catalog_env(dataerai_env(dataerai.url))
+
+    seen = _check_seeing_everything(capsys, caplog)
+
+    assert dataerai.requests(), (seen["code"], _text_of(seen))
+    assert all(b == [f"Bearer {TOKEN}"] for b in _bearers(dataerai)), _bearers(dataerai)
+    assert stand_in_sdk.calls() == [], stand_in_sdk.calls()
+    assert _shown_anywhere(seen, T2) == []
+
+
+def test_ac_0001_70_e_a_stored_sign_in_needs_the_extra(
+        dataerai, no_dataerai, guard, catalog_env, capsys, caplog):
+    """(e): no token and no SDK: nothing is sent; the variable and the extra are named."""
+    _microscopy_server(dataerai)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None}))
+
+    seen = _check_seeing_everything(capsys, caplog)
+    text = _text_of(seen)
+
+    assert seen["code"] == 1, text + seen["escaped"]
+    assert dataerai.requests() == [] and guard.attempts == []
+    assert PAT_VAR in text, text
+    assert re.search(r"\bdataerai\W{0,3}\s*extra|nimbus\[dataerai\]", text, re.I), text
+
+
+def test_ac_0001_70_f_a_refused_stored_sign_in_is_named(
+        dataerai, stand_in_sdk, catalog_env, capsys, caplog):
+    """(f): the stored sign-in's token refused: refused or expired, and how to sign in again.
+
+    The server answers every request 401 as measured (live report of
+    2026-12-08, section 2).
+    """
+    _microscopy_server(dataerai)
+    dataerai.respond(lambda r: Canned(
+        401, {"detail": "Authentication credentials were not provided."},
+        {"WWW-Authenticate": 'Bearer realm="api"'}))
+    stand_in_sdk.configure(mode="given", signed_in=True, token=T2, server_url=dataerai.url)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None}))
+
+    seen = _check_seeing_everything(capsys, caplog)
+    text = _text_of(seen)
+
+    assert dataerai.requests(), (seen["code"], text)
+    assert seen["code"] == 1, text + seen["escaped"]
+    assert re.search(r"refused|expired", text, re.I), text
+    assert AUTH_LOGIN in text, text
+    assert _shown_anywhere(seen, T2) == []
+
+
+# --- AC-0001-71 ---------------------------------------------------------------
+
+#: The three children of ``C``: sample IDs, as nimbus titles them.
+CHILDREN_OF_C = [
+    ("2c1b0a9f-8e7d-4c6b-9a5f-4e3d2c1b0a01", "fkf-tio2-20260808-01"),
+    ("2c1b0a9f-8e7d-4c6b-9a5f-4e3d2c1b0a02", "fkf-tio2-20260808-02"),
+    ("2c1b0a9f-8e7d-4c6b-9a5f-4e3d2c1b0a03", "fkf-sto-20260809-01"),
+]
+#: The other collection of ``P``, at the top level.
+OTHER_TOP_LEVEL = ("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b12", "Calibrations")
+TOP_LEVEL = re.compile(r"top[- ]level", re.I)
+
+
+def _parent_and_children(server: DataeraiServer) -> None:
+    """The instance of AC-0001-71: ``P``, its parent ``C`` with three children, and one more."""
+    _microscopy_server(server)
+    for collection_id, title in CHILDREN_OF_C:
+        server.add_collection(collection_id, title, PROJECT_P, parent_id=COLLECTION_C)
+    server.add_collection(*OTHER_TOP_LEVEL, PROJECT_P)
+
+
+def _line_of(text: str, needle: str) -> str:
+    lines = [line for line in text.splitlines() if needle in line]
+    assert lines, f"no line holds {needle!r}:\n{text}"
+    return lines[0]
+
+
+def test_ac_0001_71_the_check_says_the_collection_is_the_parent(dataerai, catalog_env, capsys):
+    """The check says ``TEM runs`` is the parent, where a sample's runs go, and whence the token."""
+    _parent_and_children(dataerai)
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    assert code == 0, out + err
+    assert re.search(r"parent", _line_of(out, "TEM runs"), re.I), out
+    assert re.search(r"sample", out, re.I), out
+    assert re.search(r"first\b[^\n]*\bdeposit", out, re.I), out
+    assert PAT_VAR in out, out
+    assert dataerai.methods() == {"GET"}, [(r.method, r.path) for r in dataerai.requests()]
+
+
+def test_ac_0001_71_places_tells_a_parent_from_a_samples_collection(
+        dataerai, catalog_env, capsys):
+    """``--places`` with the collection unset: each collection with its ID, title and parent."""
+    _parent_and_children(dataerai)
+    catalog_env(dataerai_env(dataerai.url, **{COLLECTION_VAR: None}))
+
+    code, out, err = nimbus_main(["check-catalog", "--places"], capsys)
+
+    assert code == 0, out + err
+    for collection_id, title in CHILDREN_OF_C:
+        line = _line_of(out, collection_id)
+        assert title in line and "TEM runs" in line, line
+    for collection_id, title in [(COLLECTION_C, "TEM runs"), OTHER_TOP_LEVEL]:
+        line = _line_of(out, collection_id)
+        assert title in line and TOP_LEVEL.search(line), line
+    assert dataerai.methods() == {"GET"}, [(r.method, r.path) for r in dataerai.requests()]
+
+
+def test_ac_0001_71_places_marks_the_parent_in_use(dataerai, catalog_env, capsys):
+    """``--places`` with the collection set: ``C`` marked as the parent, its 3 children counted."""
+    _parent_and_children(dataerai)
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog", "--places"], capsys)
+
+    assert code == 0, out + err
+    assert re.search(r"parent", _line_of(out, COLLECTION_C), re.I), out
+    assert re.search(r"\b3\b[^\n]*collection|collection[^\n]*\b3\b", out, re.I), out
+    for collection_id, title in CHILDREN_OF_C:
+        assert collection_id not in out and title not in out, out
+    assert dataerai.methods() == {"GET"}, [(r.method, r.path) for r in dataerai.requests()]
+
+
+def test_ac_0001_71_help_names_kadi_and_dataerai(capsys):
+    """``nimbus check-catalog --help`` names both backends."""
+    code, out, err = nimbus_main(["check-catalog", "--help"], capsys)
+
+    assert code == 0, out + err
+    assert re.search(r"\bkadi", out, re.I) and re.search(r"\bdataerai\b", out, re.I), out
+
+
+def test_ac_0001_71_a_collection_of_another_project_is_refused(dataerai, catalog_env, capsys):
+    """Where ``C`` is another project's, the check fails naming both variables."""
+    other_project = "0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02"
+    dataerai.add_project(PROJECT_P, "Microscopy")
+    dataerai.add_project(other_project, "Diffraction")
+    dataerai.add_collection(COLLECTION_C, "TEM runs", other_project)
+    catalog_env(dataerai_env(dataerai.url))
+
+    code, out, err = nimbus_main(["check-catalog"], capsys)
+
+    assert code == 1, out + err
+    assert PROJECT_VAR in out + err and COLLECTION_VAR in out + err, out + err
+    assert dataerai.methods() <= {"GET"}, [(r.method, r.path) for r in dataerai.requests()]
+
+
+# --- AC-0001-72 ---------------------------------------------------------------
+
+
+def test_ac_0001_72_nothing_is_referenced_for_its_size_unless_a_site_says_so(
+        dataerai, catalog_env):
+    """Unset, the threshold is ``None`` and no size is referenced; set, it is the value."""
+    from nimbus.catalog import CatalogConfig
+
+    catalog_env(dataerai_env(dataerai.url))
+    config = CatalogConfig.from_env()
+    assert config is not None
+    assert config.upload_max_bytes is None
+    sizes = [0, 1, 1048576, 1073741824, 5 * 1024 ** 3, 1024 ** 4, 2 ** 62]
+    assert [s for s in sizes if config.is_external(s)] == []
+
+    catalog_env(dataerai_env(dataerai.url, **{MAX_BYTES_VAR: "1048576"}))
+    assert CatalogConfig.from_env().upload_max_bytes == 1048576
+    assert dataerai.requests() == []
+
+
+# --- AC-0001-73 ---------------------------------------------------------------
+
+
+def test_ac_0001_73_the_test_suite_cannot_reach_a_stored_sign_in_or_a_daemon(
+        dataerai, home, tmp_path):
+    """The four files of AC-0001-10 pass in a shell that holds a sign-in, and reach none of it.
+
+    The shell holds what the second live report (section D, "Sign-in") found
+    the SDK and the CLI to read: ``dataerai/credentials`` under
+    ``XDG_CONFIG_HOME``, ``DATAERAI_TOKEN`` with ``DATAERAI_SERVER``, and
+    ``DATAERAI_CREDENTIALS_JSON``; and a program ``dataerai`` on ``PATH``,
+    where the CLI's launcher puts the daemon's binary. The stand-in SDK is
+    importable, reading that sign-in as the real SDK was measured to (D.5),
+    as on a control PC where the ``dataerai`` extra is installed; nimbus is
+    configured for Dataerai at the server with no token of its own, so the
+    stored sign-in is the one it would reach for. A call into the SDK, a
+    request to the server or a run of the program is a test reaching them.
+    """
+    from .stand_in_sdk import install
+
+    _microscopy_server(dataerai)
+    sdk = install(tmp_path / "stand-in-sdk", mode="environment")
+    config = tmp_path / "xdg-config"
+    (config / "dataerai").mkdir(parents=True)
+    sign_in = {"access_token": TOKEN, "token_type": "Bearer", "server_url": dataerai.url,
+               "client_id": "dataerai-pat"}
+    credentials = config / "dataerai" / "credentials"
+    credentials.write_text(json.dumps(sign_in), encoding="utf-8")
+    credentials.chmod(0o600)
+    marker = tmp_path / "the-dataerai-program-ran"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    program = bin_dir / "dataerai"
+    program.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+    program.chmod(0o755)
+    import os
+
+    shell = dataerai_env(dataerai.url, **{PAT_VAR: None})
+    shell.update({
+        "XDG_CONFIG_HOME": str(config),
+        "DATAERAI_TOKEN": TOKEN,
+        "DATAERAI_SERVER": dataerai.url,
+        "DATAERAI_CREDENTIALS_JSON": json.dumps(sign_in),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PYTHONPATH": str(sdk.root),
+    })
+    files = ["tests/test_storage.py", "tests/test_catalog.py",
+             "tests/test_catalog_contract.py", "tests/test_single_frame.py"]
+
+    result = subprocess.run(
+        [PYTHON, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         f"--basetemp={tmp_path / 'inner'}", *files],
+        env=subprocess_env(shell, home),
+        cwd=str(REPO), capture_output=True, text=True, timeout=540,
+    )
+
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-2000:]
+    assert dataerai.requests() == [], dataerai.paths()
+    assert not marker.exists(), "a test ran the program dataerai"
+    assert sdk.calls() == [], sdk.calls()

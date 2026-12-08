@@ -69,9 +69,15 @@ def set_catalog_env(monkeypatch: Any, variables: dict[str, str]) -> None:
 
 
 def subprocess_env(variables: dict[str, str], home: Path) -> dict[str, str]:
-    """An environment for a child: this one, no catalogue but ``variables``."""
+    """An environment for a child: this one, no catalogue or Dataerai sign-in but ``variables``.
+
+    ``HOME`` is ``home`` and ``XDG_CONFIG_HOME`` is under it, unless
+    ``variables`` say otherwise, so no stored sign-in of the user's is read.
+    """
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith("NIMBUS_CATALOG_") and k not in PROXY_VARS}
+           if not k.startswith(("NIMBUS_CATALOG_", "DATAERAI_")) and k not in PROXY_VARS
+           and k not in ("XDG_CONFIG_HOME", "PYTHONPATH")}
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
     env.update(variables)
     env["HOME"] = str(home)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -220,6 +226,46 @@ if sys.argv[2] == "nimbus":
     from nimbus.tools.__main__ import main
     sys.exit(main(sys.argv[3:]))
 
+if sys.argv[2] == "lazy":
+    # Put the stand-in SDK first on the path, see every process started, then
+    # import nimbus and its catalogue and construct the backend; say what was
+    # imported, connected and started.
+    import os, subprocess
+    sys.path.insert(0, sys.argv[3])
+    started = []
+    _execute_child = subprocess.Popen._execute_child
+
+    def _seen_child(self, args, *rest, **kw):
+        started.append(repr(args)[:200])
+        return _execute_child(self, args, *rest, **kw)
+
+    subprocess.Popen._execute_child = _seen_child
+    for _name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "system", "execv",
+                  "execve", "spawnv", "spawnve"):
+        if hasattr(os, _name):
+            _original = getattr(os, _name)
+
+            def _seen(*a, _n=_name, _o=_original, **k):
+                started.append(_n)
+                return _o(*a, **k)
+
+            setattr(os, _name, _seen)
+    result = {"error": None}
+    try:
+        import nimbus  # noqa: F401
+        import nimbus.catalog as catalog
+        result["dataerai_after_import"] = sorted(
+            m for m in sys.modules if m == "dataerai" or m.startswith("dataerai."))
+        backend = catalog.DataeraiCatalog(catalog.CatalogConfig.from_env())
+    except BaseException as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    result["dataerai_modules"] = sorted(
+        m for m in sys.modules if m == "dataerai" or m.startswith("dataerai."))
+    result["attempts"] = list(attempts)
+    result["started"] = started
+    print(json.dumps(result))
+    sys.exit(0)
+
 # "construct": import the catalogue, build the backend, try one operation.
 result = {"import_attempts": None, "construct_attempts": None, "error": None,
           "operation_error": None}
@@ -247,7 +293,12 @@ print(json.dumps(result))
 def run_blocked(blocked: list[str], mode: str, args: list[str],
                 variables: dict[str, str], home: Path,
                 timeout: float = 120) -> subprocess.CompletedProcess[str]:
-    """Run ``BLOCKED_CHILD`` with ``blocked`` modules made unimportable."""
+    """Run ``BLOCKED_CHILD`` with ``blocked`` modules made unimportable.
+
+    ``mode`` is ``nimbus`` (``args`` are the command's), ``construct`` (``args``
+    is an identifier to ``get``), or ``lazy`` (``args`` is a folder to put first
+    on the import path, the stand-in SDK's).
+    """
     home.mkdir(parents=True, exist_ok=True)
     return subprocess.run(
         [PYTHON, "-I", "-c", BLOCKED_CHILD, ",".join(blocked), mode, *args],

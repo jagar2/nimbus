@@ -9,20 +9,44 @@ What it models, and where each behaviour comes from:
 
 * ``GET /api/me/`` answers the signed-in user (schema ``Me``). Documented.
 * ``GET /api/projects/`` and ``GET /api/collections/`` answer a JSON array.
-  Documented: with ``limit`` or ``cursor`` the listing is paged, each page
-  carrying ``X-Has-More`` and ``X-Next-Cursor``; with neither, a deployment may
-  cap the array, and a cut one carries ``X-List-Truncated: true``,
-  ``X-Has-More: true`` and an ``X-Next-Cursor`` the same query continues from.
-  This server pages every listing at ``page_size`` either way, so a client that
-  reads only the first page is caught.
+  Measured (live report of 2026-12-08, section 1, "X-Has-More / X-Next-Cursor /
+  X-Page-Limit" and "DIFFERS: on /api/projects/ and /api/collections/ the paging
+  headers appear ONLY when limit or cursor is sent"): with ``limit`` or
+  ``cursor`` the listing is paged, each page carrying ``X-Page-Limit``,
+  ``X-Has-More`` and, only while there is more, ``X-Next-Cursor``; ``limit``
+  is clamped to 1 to 500 (``limit=0`` gives 1, ``limit=5000`` gives 500); an
+  unknown cursor is answered 400 ``{"detail": "Invalid cursor."}``; with
+  neither, the whole listing comes back as a bare array with no paging header.
+  This server gives at most ``page_size`` items to a page besides, so a
+  client that pages is seen to walk every page. (The OpenAPI description
+  says an unpaged listing may be cut and flagged; the measurement found it
+  whole and unflagged, and the measurement holds.)
 * ``GET /api/collections/`` filters by ``owner_type`` and ``owner_id``.
-  Documented as query parameters.
+  Documented as query parameters; measured in the same section ("collections
+  of a project are ?owner_type=project&owner_id=P"). It filters by
+  ``parent_id`` too, to the direct children of that collection: documented,
+  and measured (second live report, section B, "List parameters: parent_id
+  and q (substring) work"; transcript item B.2b), and ``parent_id`` that is
+  not a UUID is answered 500 (same item). Filters given together all hold.
+  Any other query parameter, ``project_id`` among them, is ignored: measured
+  ("?project_id=P is silently ignored and returns every visible collection").
+* A collection has ``parent_id`` and ``parent_ids`` (``None`` and ``[]`` at
+  the top level), as measured (second live report, transcript item B.1); a
+  child collection is owned by its parent's project.
 * ``GET /api/projects/{id}/`` and ``GET /api/collections/{id}/`` answer the
-  item (schemas ``ProjectDetail`` and ``CollectionDetail``), or 404.
-* A request without ``Authorization: Bearer <the token>`` is answered 401 with
-  a ``detail``. The bearer token is how Dataerai's pages on authenticating from
-  code say a client signs in; the ``{"detail": ...}`` body is the shape its
-  error answers take.
+  item (schemas ``ProjectDetail`` and ``CollectionDetail``), or 404 with
+  ``{"detail": "Not found."}``.
+* A path no route matches is answered 404 with an HTML page, before the token
+  is looked at; a UUID in upper case in a path is such a path. Measured (live
+  report, section 6: "the UUID in UPPER CASE ... → 404 with an HTML body (no
+  route matches)"). A path without its trailing slash whose slashed form is
+  routed is answered, for ``GET`` and ``HEAD``, 301 to the slashed form, and
+  for any other method 500 with a plain-text body. Measured (section 6, "GET
+  without trailing slash → 301", and section 10, "POST without trailing slash
+  → 500").
+* A request without ``Authorization: Bearer <a token it knows>`` is answered 401 with
+  ``{"detail": "Authentication credentials were not provided."}`` and
+  ``WWW-Authenticate: Bearer realm="api"``. Measured (live report, section 2).
 * Anything under ``/api/v1/`` (Kadi4Mat's API, which nimbus's Kadi backend
   speaks) is answered 404, so a Kadi deployment pointed at this server makes
   requests that can be seen, and none of them succeeds.
@@ -52,6 +76,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import socket
 import ssl
 import threading
@@ -61,7 +86,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 #: The paths the requirement calls "Dataerai's paths".
 DATAERAI_PATH_PREFIXES = (
@@ -128,15 +153,62 @@ def sequence(*answers: Canned | None) -> Callable[[], Canned | None]:
     return _next
 
 
+#: Dataerai's largest page, measured: ``limit=5000`` gives ``X-Page-Limit: 500``.
+MAX_PAGE_LIMIT = 500
+
+#: A UUID in its text form, in either case.
+UUID_TEXT = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+#: The paths this server routes, each a pattern of the whole path. A UUID in a
+#: path is routed in lower case only.
+_LOWER_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ROUTED_PATHS = [re.compile(p.replace("{uuid}", _LOWER_UUID)) for p in (
+    r"/api/me/",
+    r"/api/projects/",
+    r"/api/projects/{uuid}/",
+    r"/api/collections/",
+    r"/api/collections/{uuid}/",
+    r"/api/assets/",
+    r"/api/assets/{uuid}/",
+    r"/api/assets/{uuid}/[a-z_-]+/",
+    r"/api/assets/{uuid}/[a-z_-]+/{uuid}/",
+    r"/api/transfers/",
+    r"/api/transfers/{uuid}/",
+    r"/api/transfers/{uuid}/[a-z_-]+/",
+    r"/api/trash/",
+    r"/api/trash/{uuid}/",
+    r"/api/trash/{uuid}/[a-z_-]+/",
+)]
+
+
+def is_routed(path: str) -> bool:
+    return any(p.fullmatch(path) for p in ROUTED_PATHS)
+
+
+#: The page Dataerai gives for a path no route matches (measured: HTML).
+NOT_ROUTED_PAGE = (b"<!DOCTYPE html><html><head><title>Page not found</title></head>"
+                   b"<body><h1>Not Found</h1><p>The requested resource was not found "
+                   b"on this server.</p></body></html>")
+
+#: Body fields that carry a UUID, which AC-0001-69 holds to lower case.
+UUID_BODY_FIELDS = ("owner_id", "collection_id", "base_content_id", "content_id", "to_asset_id")
+#: A body field no request may hold: Dataerai chooses every ID (AC-0001-69, D2).
+CLIENT_CHOSEN_ID = "client_asset_id"
+
+
 def _cursor(offset: int) -> str:
-    return base64.urlsafe_b64encode(f"offset:{offset}".encode()).decode()
+    return "ct1:" + base64.urlsafe_b64encode(f"offset:{offset}".encode()).decode()
 
 
-def _offset(cursor: str) -> int:
+def _offset(cursor: str) -> int | None:
+    """The offset a cursor of this server's stands for; ``None`` for any other text."""
+    if not cursor.startswith("ct1:"):
+        return None
     try:
-        return int(base64.urlsafe_b64decode(cursor.encode()).decode().split(":")[1])
-    except Exception:  # noqa: BLE001 - an unknown cursor starts over
-        return 0
+        return int(base64.urlsafe_b64decode(cursor[4:].encode()).decode().split(":")[1])
+    except Exception:  # noqa: BLE001 - not a cursor of this server's
+        return None
 
 
 class DataeraiServer:
@@ -144,6 +216,8 @@ class DataeraiServer:
 
     def __init__(self, token: str, *, page_size: int = 2):
         self.token = token
+        #: Every token the server accepts; ``accept_token`` adds one.
+        self.tokens: set[str] = {token}
         self.page_size = page_size
         self.user = {
             "id": "6a1d0c43-8c55-4c1b-9d4e-0f2a7b9e1c01",
@@ -185,14 +259,22 @@ class DataeraiServer:
             "access_scope": "direct",
         }
 
-    def add_collection(self, collection_id: str, title: str, project_id: str) -> None:
+    def accept_token(self, token: str) -> None:
+        """Accept ``token`` as well, as an instance accepts every live token of its users."""
+        self.tokens.add(token)
+
+    def add_collection(self, collection_id: str, title: str, project_id: str,
+                       parent_id: str | None = None) -> None:
+        """A collection ``project_id`` owns, at the top level or under ``parent_id``."""
+        parent = self.collections.get(parent_id) if parent_id else None
         self.collections[collection_id] = {
             "id": collection_id,
             "title": title,
             "description": "",
             "alias": "",
             "tags": [],
-            "parent_id": None,
+            "parent_id": parent_id,
+            "parent_ids": [parent_id] if parent_id else [],
             "owner_user_id": None,
             "owner_project_id": project_id,
             "owner_organization_id": None,
@@ -201,6 +283,8 @@ class DataeraiServer:
             "created_at": "2026-12-01T09:00:00Z",
             "updated_at": "2026-12-01T09:00:00Z",
         }
+        if parent is not None:
+            assert parent["owner_project_id"] == project_id, "a child is its parent's project's"
 
     def answer(self, method: str, path: str, status: int, body: Any = None,
                headers: dict[str, str] | None = None) -> None:
@@ -272,6 +356,17 @@ class DataeraiServer:
         with self._lock:
             return list(self.received)
 
+    def settled_handshake_failures(self, at_least: int = 1, within: float = 2.0) -> int:
+        """``handshake_failures``, once it reaches ``at_least`` or ``within`` seconds pass.
+
+        The server's thread counts a refused handshake when the client's alert
+        reaches it, which may be after the client has already returned.
+        """
+        deadline = time.monotonic() + within
+        while self.handshake_failures < at_least and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return self.handshake_failures
+
     def methods(self) -> set[str]:
         return {r.method for r in self.requests()}
 
@@ -293,8 +388,20 @@ class DataeraiServer:
             return canned
         if req.path.startswith("/api/v1/"):
             return Canned(404, {"code": 404, "description": "The requested URL was not found."})
-        if req.header_values("Authorization") != [f"Bearer {self.token}"]:
-            return Canned(401, {"detail": "Authentication credentials were not provided."})
+        if not is_routed(req.path):
+            if not req.path.endswith("/") and is_routed(req.path + "/"):
+                if req.method in ("GET", "HEAD"):
+                    location = req.path + "/" + (req.target[len(req.path):] or "")
+                    return Canned(301, b"", {"Location": location,
+                                             "Content-Type": "text/html; charset=utf-8"})
+                return Canned(500, b"RuntimeError: You called this URL via "
+                                   + req.method.encode("ascii", "replace")
+                                   + b", but the URL doesn't end in a slash.",
+                              {"Content-Type": "text/plain; charset=utf-8"})
+            return Canned(404, NOT_ROUTED_PAGE, {"Content-Type": "text/html; charset=utf-8"})
+        if req.header_values("Authorization") not in ([f"Bearer {t}"] for t in self.tokens):
+            return Canned(401, {"detail": "Authentication credentials were not provided."},
+                          {"WWW-Authenticate": 'Bearer realm="api"'})
         parts = [p for p in req.path.split("/") if p]
         if req.method != "GET":
             return Canned(405, {"detail": f'Method "{req.method}" not allowed.'})
@@ -317,6 +424,12 @@ class DataeraiServer:
                 fields = [field_name] if field_name else [
                     "owner_project_id", "owner_user_id", "owner_organization_id"]
                 items = [c for c in items if any(c.get(f) == owner_id for f in fields)]
+            parent_id = (req.query.get("parent_id") or [None])[0]
+            if parent_id is not None:
+                if not UUID_TEXT.fullmatch(parent_id):
+                    return Canned(500, b"<h1>Server Error (500)</h1>",
+                                  {"Content-Type": "text/html; charset=utf-8"})
+                items = [c for c in items if c.get("parent_id") == parent_id]
             return self._page(items, req)
         if len(parts) == 3 and parts[:2] == ["api", "collections"]:
             return self._item(self.collections, parts[2])
@@ -331,23 +444,27 @@ class DataeraiServer:
     def _page(self, items: list[dict[str, Any]], req: Received) -> Canned:
         cursor = (req.query.get("cursor") or [None])[0]
         limit_text = (req.query.get("limit") or [None])[0]
-        paged = cursor is not None or limit_text is not None
-        start = _offset(cursor) if cursor else 0
-        size = self.page_size
+        if cursor is None and limit_text is None:
+            # Measured: unpaged, the whole listing as a bare array, no paging header.
+            return Canned(200, items)
+        start = 0
+        if cursor is not None:
+            offset = _offset(cursor)
+            if offset is None:
+                return Canned(400, {"detail": "Invalid cursor."})
+            start = offset
+        limit = MAX_PAGE_LIMIT
         if limit_text is not None:
             try:
-                size = max(1, min(int(limit_text), self.page_size))
+                limit = max(1, min(int(limit_text), MAX_PAGE_LIMIT))
             except ValueError:
                 return Canned(400, {"detail": "limit must be an integer from 1 to 500."})
+        size = min(limit, self.page_size)
         page = items[start:start + size]
         more = start + size < len(items)
-        headers: dict[str, str] = {}
-        if paged or more:
-            headers["X-Has-More"] = "true" if more else "false"
-            if more:
-                headers["X-Next-Cursor"] = _cursor(start + size)
-        if not paged and more:
-            headers["X-List-Truncated"] = "true"
+        headers = {"X-Page-Limit": str(size), "X-Has-More": "true" if more else "false"}
+        if more:
+            headers["X-Next-Cursor"] = _cursor(start + size)
         return Canned(200, page, headers)
 
 
@@ -512,4 +629,49 @@ def shape_problems(req: Received, token: str) -> list[str]:
             json.loads(text, parse_constant=_refuse)
         except ValueError as exc:
             problems.append(f"the body is not strict JSON in UTF-8: {exc}")
+    return problems
+
+
+def _uuid_fields(value: Any, found: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
+    """Every ``UUID_BODY_FIELDS`` or ``CLIENT_CHOSEN_ID`` key in a JSON document, with its value."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in UUID_BODY_FIELDS or key == CLIENT_CHOSEN_ID:
+                found.append((key, item))
+            _uuid_fields(item, found)
+    elif isinstance(value, list):
+        for item in value:
+            _uuid_fields(item, found)
+    return found
+
+
+def route_problems(req: Received) -> list[str]:
+    """What is wrong with one request, by AC-0001-69. Empty when nothing is.
+
+    Its path ends in ``/``; every UUID in its path or its query is in lower
+    case; every ``owner_id``, ``collection_id``, ``base_content_id``,
+    ``content_id`` and ``to_asset_id`` in a JSON body, at any depth, is in
+    lower case; and no body holds ``client_asset_id``. The stories that write
+    call this on every request they make, as this story's test does on its own.
+    """
+    problems = []
+    if not req.path.endswith("/"):
+        problems.append(f"the path {req.path!r} does not end in /")
+    upper = [u for u in UUID_TEXT.findall(req.path) if u != u.lower()]
+    if upper:
+        problems.append(f"the path holds UUIDs not in lower case: {upper}")
+    query = urlsplit(req.target).query
+    upper = [u for u in UUID_TEXT.findall(unquote(query)) if u != u.lower()]
+    if upper:
+        problems.append(f"the query holds UUIDs not in lower case: {upper}")
+    if req.body:
+        try:
+            document = json.loads(req.body.decode("utf-8"))
+        except ValueError:
+            document = None
+        for key, value in _uuid_fields(document, []):
+            if key == CLIENT_CHOSEN_ID:
+                problems.append(f"the body holds {CLIENT_CHOSEN_ID}: the client chose an ID")
+            elif isinstance(value, str) and value != value.lower():
+                problems.append(f"{key} in the body is not in lower case: {value!r}")
     return problems

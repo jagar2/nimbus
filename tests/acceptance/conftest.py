@@ -1,20 +1,24 @@
 """Fixtures shared by the acceptance tests of every story.
 
-Every test here starts with no ``NIMBUS_CATALOG_*`` variable and no proxy
-variable of the shell it runs in, so none reads a real instance's settings and
-none talks to anything but its own local servers. A test sets what its
+Every test here starts with no ``NIMBUS_CATALOG_*`` or ``DATAERAI_*`` variable
+and no proxy variable of the shell it runs in, so none reads a real instance's
+settings or a real Dataerai sign-in, and none talks to anything but its own
+local servers. A test sets what its
 criterion says, through ``catalog_env``.
 """
 
 from __future__ import annotations
 
+import importlib.abc
 import os
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from .dataerai_server import DataeraiServer, SilentServer
+from .stand_in_sdk import StandInSdk, forget_dataerai_modules, install
 from .outside import (
     PROXY_VARS,
     TOKEN,
@@ -32,7 +36,7 @@ from .outside import (
 def _no_shell_catalogue(monkeypatch: pytest.MonkeyPatch) -> None:
     """No catalogue and no proxy from the shell reaches a test."""
     for name in list(os.environ):
-        if name.startswith("NIMBUS_CATALOG_") or name in PROXY_VARS:
+        if name.startswith(("NIMBUS_CATALOG_", "DATAERAI_")) or name in PROXY_VARS:
             monkeypatch.delenv(name, raising=False)
 
 
@@ -115,3 +119,37 @@ def run_on_disk(_run_template_root: dict[str, object], tmp_path: Path) -> RunOnD
     template = _run_template_root["run"]
     assert isinstance(template, RunOnDisk)
     return copy_run(template, tmp_path / "runs")
+
+
+@pytest.fixture
+def stand_in_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[StandInSdk]:
+    """The stand-in SDK on this process's import path, signed in to nothing until configured.
+
+    ``stand_in_sdk.root`` may also be put on a child's ``PYTHONPATH``.
+    """
+    root = tmp_path / "stand-in-sdk"
+    sdk = install(root, mode="given", signed_in=False)
+    forget_dataerai_modules()
+    monkeypatch.syspath_prepend(str(root))
+    try:
+        yield sdk
+    finally:
+        forget_dataerai_modules()
+
+
+class _BlockDataerai(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):  # noqa: ANN001, ANN201
+        if name.split(".")[0] == "dataerai":
+            raise ImportError(f"{name} is made unimportable by the acceptance test")
+        return None
+
+
+@pytest.fixture
+def no_dataerai(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """``import dataerai`` fails in this process, whatever is installed."""
+    forget_dataerai_modules()
+    monkeypatch.setattr(sys, "meta_path", [_BlockDataerai(), *sys.meta_path])
+    try:
+        yield
+    finally:
+        forget_dataerai_modules()
