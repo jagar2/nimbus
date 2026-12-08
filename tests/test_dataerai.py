@@ -292,6 +292,126 @@ def test_the_retry_after_reader():
     assert read(email.utils.formatdate(100, usegmt=True), 103) == 0.0
 
 
+@pytest.mark.parametrize("value", ["²", "³", "¹", "٣", "7²", "x, 99 Jan 2020 99:99:99 GMT",
+                                   "Fri, 31 Dec 99999 23:59:59 GMT"])
+def test_a_retry_after_that_cannot_be_read_is_none_not_an_exception(value):
+    """``str.isdigit`` is true for ``²``, and ``float`` refuses it."""
+    assert dataerai_http._retry_after(value, 0) is None
+
+
+def test_a_retry_after_of_endless_digits_fails_at_once(fake, token):
+    fake.script("GET", "/api/me/", Scripted(503, {"detail": "busy"}, {"Retry-After": "9" * 5000}))
+    waits = []
+    with pytest.raises(DataeraiError, match="longer than nimbus waits"):
+        _http(fake.url, waits).get("/api/me/")
+    assert len(fake.seen) == 1 and waits == []
+
+
+def test_a_busy_answer_with_an_unreadable_retry_after_is_retried_on_the_backoff(fake, token):
+    fake.script("GET", "/api/me/",
+                Scripted(503, {"detail": "busy"}, {"Retry-After": "²"}),
+                Scripted(200, {"id": "u"}))
+    waits = []
+    assert _http(fake.url, waits).get("/api/me/").body == {"id": "u"}
+    assert len(waits) == 1 and 0.5 <= waits[0] <= 0.625
+
+
+@pytest.mark.parametrize("length", ["²", "9" * 5000])
+def test_an_announced_length_that_is_no_number_or_too_long_is_no_exception(token, length):
+    """A Content-Length is the instance's to write; only DataeraiError leaves the request."""
+    with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: " + length.encode("latin-1") + b"\r\n"
+                    b"Connection: close\r\n\r\n{}") as server:
+        try:
+            _http(server.url).get("/api/me/")
+        except DataeraiError:
+            pass
+
+
+@pytest.mark.parametrize("status", [200, 400, 503])
+def test_an_answer_nested_past_the_parser_is_not_believed(fake, token, status):
+    """200,000 ``[`` raise RecursionError in json, which is not a ValueError."""
+    fake.script("GET", "/api/me/", Scripted(status, b"[" * 200_000))
+    with pytest.raises(DataeraiError) as excinfo:
+        _http(fake.url).get("/api/me/")
+    if status == 200:
+        assert "not what the API documents" in str(excinfo.value)
+    else:
+        assert excinfo.value.status == status
+
+
+def test_a_server_name_the_resolver_cannot_encode_is_a_failure_not_a_traceback(token):
+    """``config.from_env`` refuses such a name; a configuration built by hand still fails cleanly."""
+    with pytest.raises(DataeraiError, match="NIMBUS_CATALOG_HOST"):
+        _http("http://dataerai..example.org").get("/api/me/")
+
+
+class _OneAnswer:
+    """A loopback server that answers every connection with the bytes given, then
+    ``drip`` bytes one at a time every ``every`` seconds until told to stop."""
+
+    def __init__(self, head: bytes, drip: bytes = b"", every: float = 0.05):
+        self._head, self._drip, self._every = head, drip, every
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._stop = threading.Event()
+        self.connections = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._listener.getsockname()[1]}"
+
+    def _serve(self, conn):
+        with conn:
+            try:
+                conn.recv(65536)
+                conn.sendall(self._head)
+                while self._drip and not self._stop.is_set():
+                    conn.sendall(self._drip)
+                    self._stop.wait(self._every)
+            except OSError:
+                pass
+
+    def _accept(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def __enter__(self):
+        threading.Thread(target=self._accept, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._listener.close()
+
+
+@pytest.mark.parametrize("head, drip", [
+    (b"HTTP/1.1 200 OK\r\n", b"X"),  # a header line that never ends
+    (b"", b"H"),  # a status line that never ends
+    (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", b" "),  # the body
+])
+def test_an_answer_that_trickles_in_is_cut_at_four_timeouts(token, head, drip):
+    """A byte inside every socket timeout never trips it; the answer's deadline does.
+
+    Not retried: an instance that answers that slowly will again, and four
+    tries would hold a run's teardown four times as long.
+    """
+    import time
+
+    with _OneAnswer(head, drip) as server:
+        waits = []
+        started = time.monotonic()
+        with pytest.raises(DataeraiError, match="took longer than 0.8 s"):
+            _http(server.url, waits, timeout_s=0.2).get("/api/me/")
+        took = time.monotonic() - started
+        assert took < 3.0, f"cut after {took:.1f} s, not at 0.8 s"
+        assert server.connections == 1 and waits == []
+
+
 # --- TLS ------------------------------------------------------------------------------
 
 
@@ -556,3 +676,57 @@ def test_a_misconfiguration_is_reported_with_exit_two(monkeypatch, capsys):
     _env(monkeypatch, "http://192.0.2.1")
     code, out = _check(capsys)
     assert code == 2 and "NIMBUS_CATALOG_HOST" in out
+
+
+def test_the_token_is_not_shown_when_the_instance_repeats_it_in_a_name(fake, monkeypatch, capsys):
+    """A 2xx answer is no more trusted than an error's detail, split or whole."""
+    fake.user["name"] = f"Bearer {TOKEN}"
+    fake.add_project(PROJECT, f"Bearer {TOKEN[:5]}\x1b[0m{TOKEN[5:]}")
+    fake.add_collection(COLLECTION, f"{TOKEN[:3]}​{TOKEN[3:]}", PROJECT)
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 0, out
+    assert TOKEN not in out
+    assert "<the token>" in out
+
+    code, out = _check(capsys, "--places")
+    assert code == 0, out
+    assert TOKEN not in out
+
+
+@pytest.mark.parametrize("args", [(), ("--places",)])
+def test_a_name_holding_a_lone_surrogate_is_printed_without_it(fake, monkeypatch, capsys, args):
+    """JSON's ``"\\ud800"`` decodes to a character no UTF-8 stream can write."""
+    fake.add_project(PROJECT, "Micro\ud800scopy")
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys, *args)
+    assert code == 0, out
+    assert "Microscopy" in out
+
+
+def test_a_refusal_whose_reason_holds_a_lone_surrogate_is_printed(fake, monkeypatch, capsys):
+    fake.script("GET", f"/api/projects/{PROJECT}/", Scripted(403, {"detail": "no\ud800pe"}))
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 1
+    assert "nope" in out
+
+
+@pytest.mark.parametrize("args", [(), ("--places",)])
+def test_a_name_the_output_cannot_encode_is_escaped_not_a_traceback(fake, monkeypatch, args):
+    """cp1252 is what Python writes to a redirected stream on a Windows control PC."""
+    import io
+    import sys
+
+    from nimbus.tools import check_catalog
+
+    fake.add_project(PROJECT, "TiO₂ α-phase")
+    _env(monkeypatch, fake.url)
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+    monkeypatch.setattr(sys, "stdout", stream)
+    code = check_catalog.main(list(args))
+    stream.flush()
+    out = raw.getvalue().decode("cp1252")
+    assert code == 0, out
+    assert "TiO\\u2082 \\u03b1-phase" in out

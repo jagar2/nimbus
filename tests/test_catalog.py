@@ -488,13 +488,103 @@ def test_a_dataerai_host_of_another_shape_is_refused(monkeypatch, host):
     assert HOST_ENV_VAR in str(excinfo.value)
 
 
-def test_a_password_in_the_host_is_not_repeated_in_the_refusal(monkeypatch):
+@pytest.mark.parametrize("host", [
+    "https://me:s3cret-pw@dataerai.example.org",
+    "ftp://me:s3cret-pw@dataerai.example.org",
+    "me:s3cret-pw@dataerai.example.org",
+    "https://me:s3cret-pw@dataerai.example.org:port",
+    "https://me:s3cret-pw@dataerai.example.org ",
+    "https://me:s3cret-pw@dataerai.example.org/path?q=1",
+    "http://me:s3cret-pw@192.0.2.1",
+    "https://dataerai.example.org/@s3cret-pw",
+])
+def test_a_password_in_the_host_is_not_repeated_in_the_refusal(monkeypatch, host):
+    """Not with a second fault in the same value either: the refusal reaches run.json."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import HOST_ENV_VAR
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == HOST_ENV_VAR
+    assert "s3cret-pw" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("host", [
+    "https://dataerai.example.org/s3cret-pw",
+    "https://dataerai.example.org/?key=s3cret-pw",
+    "https://dataerai.example.org/#s3cret-pw",
+    "https://dataerai.example.org/s3cret-pw ",
+])
+def test_a_refused_host_is_quoted_only_as_far_as_its_server(monkeypatch, host):
+    """A path, a query or a fragment can carry a secret as readily as a password can."""
     from nimbus.catalog import CatalogConfigError
 
-    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST="https://me:s3cret-pw@dataerai.example.org")
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
     with pytest.raises(CatalogConfigError) as excinfo:
         CatalogConfig.from_env()
     assert "s3cret-pw" not in str(excinfo.value)
+    assert "dataerai.example.org" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("host", [
+    "https://dataerai..example.org",
+    "https://.dataerai.example.org",
+    "https://" + "a" * 64 + ".example.org",
+    "https://" + ".".join(["a" * 60] * 5),
+    "https://h;x=1",
+    "https://h%2eexample.org",
+    "https://data​erai.example.org",
+    "https://dаtaerai.example.org",  # a Cyrillic а
+    "https://-dataerai.example.org",
+    "https://dataerai-.example.org",
+    "https://2130706433",
+    "https://127.1",
+    "https://0x7f.1",
+])
+def test_a_server_name_no_resolver_takes_as_written_is_refused(monkeypatch, host):
+    """Refused naming the variable, not left for the IDNA codec to raise in the connection."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import HOST_ENV_VAR
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == HOST_ENV_VAR
+
+
+@pytest.mark.parametrize("host", [
+    "https://xn--dtaerai-2fg.example.org",
+    "https://dataerai.example.org.",
+    "https://data_erai.internal",
+    "https://10.0.0.5:8443",
+    "https://[2001:db8::1]",
+    "https://dataerai",
+])
+def test_a_server_name_of_letters_digits_and_hyphens_or_an_address_is_accepted(monkeypatch, host):
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    assert CatalogConfig.from_env().host == host
+
+
+def test_a_token_pasted_into_another_variable_is_not_repeated(monkeypatch):
+    """A refusal quotes the value it refuses, and must not carry the token with it."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import DATAERAI_PROJECT_ENV_VAR, PAT_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{PAT_ENV_VAR: "pasted-token-9f8e7d",
+                                  DATAERAI_PROJECT_ENV_VAR: "pasted-token-9f8e7d"})
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == DATAERAI_PROJECT_ENV_VAR
+    assert "pasted-token-9f8e7d" not in str(excinfo.value)
+
+
+def test_printable_drops_lone_surrogates_which_no_stream_can_write():
+    from nimbus.catalog.config import printable
+
+    text = printable("Micro\ud800scopy TiO₂")
+    assert text == "Microscopy TiO₂"
+    text.encode("utf-8")
 
 
 @pytest.mark.parametrize("value", ["1", "true", "yes"])
@@ -542,7 +632,8 @@ def test_an_unset_place_is_read_as_none_and_required_on_use(monkeypatch, variabl
     assert excinfo.value.variable == variable
 
 
-@pytest.mark.parametrize("value", ["0", "-5", "1.5", "lots", "1e9", " 10"])
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "lots", "1e9", " 10", "²", "9" * 20,
+                                   "9" * 4301])
 def test_an_upload_threshold_that_is_not_a_whole_number_above_zero_is_refused(monkeypatch, value):
     from nimbus.catalog import CatalogConfigError
     from nimbus.catalog.config import UPLOAD_MAX_BYTES_ENV_VAR
@@ -559,6 +650,18 @@ def test_an_upload_threshold_is_read_for_kadi_only_when_set(monkeypatch):
     monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
     monkeypatch.setenv(UPLOAD_MAX_BYTES_ENV_VAR, "1000")
     assert CatalogConfig.from_env().upload_max_bytes == 1000
+
+
+def test_an_upload_threshold_past_int_s_digit_limit_is_a_config_error_for_kadi(monkeypatch):
+    """Every caller of from_env catches CatalogConfigError; int()'s own ValueError none."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import HOST_ENV_VAR, UPLOAD_MAX_BYTES_ENV_VAR
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(UPLOAD_MAX_BYTES_ENV_VAR, "9" * 4301)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == UPLOAD_MAX_BYTES_ENV_VAR
 
 
 @pytest.mark.parametrize("value, expected", [("1", 1.0), ("300", 300.0), ("2.5", 2.5)])

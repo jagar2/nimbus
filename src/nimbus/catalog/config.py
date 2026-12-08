@@ -140,13 +140,18 @@ def printable(text: object, limit: int = 300) -> str:
     that follows, and bidirectional overrides that make text read other than
     it is. Escape sequences are dropped whole; every other control or format
     character is dropped; what is left is cut to ``limit`` characters.
+
+    Lone surrogates are dropped too. JSON's ``"\\ud800"`` decodes to one, it
+    is no character at all, and no UTF-8 stream can write it, so a name
+    holding one would end whatever prints it in a ``UnicodeEncodeError``.
     """
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(text))
     text = re.sub(r"\x1b[@-_]", "", text)
     kept = "".join(
         " " if ch in "\t\r\n" else ch
         for ch in text
-        if ch in "\t\r\n" or unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+        if ch in "\t\r\n"
+        or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
     )
     if len(kept) > limit:
         kept = kept[: max(0, limit - 1)] + "…"
@@ -154,8 +159,37 @@ def printable(text: object, limit: int = 300) -> str:
 
 
 def _shown(value: str) -> str:
-    """A value a person set, quoted for a message."""
-    return repr(printable(value, 120))
+    """A value a person set, quoted for a message, never with the token in it.
+
+    A refusal is printed by ``nimbus check-catalog`` and written into a run's
+    manifest by ``deposit_run``, so a token pasted into the wrong variable
+    must not follow the value there.
+    """
+    shown = printable(value, 10_000)
+    token = os.environ.get(PAT_ENV_VAR)
+    if token:
+        shown = shown.replace(token, "<the token>")
+    return repr(printable(shown, 120))
+
+
+#: One label of a server's name, as DNS and every resolver take it: letters,
+#: digits, hyphens (not at either end) and, for the internal names some sites
+#: have, underscores; 1 to 63 characters, ASCII only.
+_LABEL_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
+
+
+def _server_of(host: str) -> str:
+    """``host`` cut to its scheme and server, for a message about it.
+
+    A path, a query or a fragment can carry a secret as readily as a password
+    can, and a refusal is written into a run's manifest, so what a message
+    quotes of the host stops where the server does. Called only once a user
+    and password are ruled out.
+    """
+    scheme, sep, rest = host.partition("://")
+    if not sep:
+        scheme, rest = "", host
+    return scheme + sep + re.split(r"[/?#\\]", rest, maxsplit=1)[0]
 
 
 def _is_loopback(hostname: str) -> bool:
@@ -168,6 +202,32 @@ def _is_loopback(hostname: str) -> bool:
         return False
 
 
+def _is_server_name(hostname: str) -> bool:
+    """Whether ``hostname`` is an IP address, or a name a resolver takes as written.
+
+    Checked here because what fails later fails worse: an empty label
+    (``dataerai..example.org``) or one over 63 characters makes the IDNA codec
+    raise inside the connection, and a ``%``, a ``;`` or an invisible character
+    is a name no server has. A name of other scripts is given in its ``xn--``
+    form, so what a person reads in the variable is what is looked up, and
+    a look-alike letter cannot send the token elsewhere. A name whose last
+    label is all digits (``2130706433``, ``127.1``) is refused: resolvers read
+    it as an address in a form nobody writes on purpose.
+    """
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    name = hostname[:-1] if hostname.endswith(".") else hostname
+    if not name or len(name) > 253 or not name.isascii():
+        return False
+    labels = name.split(".")
+    if not all(_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    return not labels[-1].isdigit()
+
+
 def _check_dataerai_host(host: str) -> None:
     """Refuse a Dataerai host that is not ``https://<server>`` or loopback HTTP.
 
@@ -178,46 +238,66 @@ def _check_dataerai_host(host: str) -> None:
     and some request would go where it was not meant to. Plain ``http://``
     would send the token in clear, which is tolerable only when it never
     leaves this machine.
+
+    **A user or password is looked for first, before anything quotes the
+    value**, and is refused without repeating it: with a second fault in the
+    same value (a wrong scheme, no scheme, a bad port, a trailing space) the
+    refusal for that fault would otherwise carry the password into a run's
+    manifest. No host nimbus accepts holds an ``@`` anywhere, so any ``@`` is
+    taken as one. Every later message quotes the scheme and server only.
     """
-    if any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in host):
+    if "@" in host:
         raise CatalogConfigError(
-            HOST_ENV_VAR, f"{_shown(host)} holds a space or a control character."
+            HOST_ENV_VAR,
+            f"the URL holds a user or password (an '@'), so it is not repeated "
+            f"here. Give https://<server> only; the token goes in "
+            f"{PAT_ENV_VAR}, and nothing else is a credential.",
+        )
+    shown = _shown(_server_of(host))
+    if any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") for ch in host):
+        raise CatalogConfigError(
+            HOST_ENV_VAR,
+            f"{shown} holds a space, a control character or an invisible one.",
         )
     try:
         parts = urlsplit(host)
         port = parts.port
-    except ValueError as exc:
+    except ValueError:
         raise CatalogConfigError(
-            HOST_ENV_VAR, f"{_shown(host)} is not a URL: {printable(exc)}."
+            HOST_ENV_VAR, f"{shown} is not a URL: its port is not a number from 1 "
+            "to 65535, or its server is not written as a URL's is."
         ) from None
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise CatalogConfigError(
             HOST_ENV_VAR,
-            f"{_shown(host)} must be https://<server> (or http:// to this "
-            "machine), with the scheme written.",
-        )
-    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        raise CatalogConfigError(
-            HOST_ENV_VAR,
-            f"the URL holds a user or password. The token goes in "
-            f"{PAT_ENV_VAR}, and nothing else is a credential.",
+            f"{shown} must be https://<server> (or http:// to this machine), "
+            "with the scheme written.",
         )
     if parts.query or parts.fragment or "?" in host or "#" in host:
         raise CatalogConfigError(
-            HOST_ENV_VAR, f"{_shown(host)} has a query or a fragment; give the server only."
+            HOST_ENV_VAR, f"{shown} is followed by a query or a fragment; give "
+            "the server only."
         )
     if parts.path not in ("", "/"):
         raise CatalogConfigError(
             HOST_ENV_VAR,
-            f"{_shown(host)} has the path {_shown(parts.path)}. Dataerai's API "
-            "is at the server's root; give https://<server> only.",
+            f"{shown} is followed by a path. Dataerai's API is at the server's "
+            "root; give https://<server> only.",
         )
     if not parts.hostname or (port is not None and port == 0):
-        raise CatalogConfigError(HOST_ENV_VAR, f"{_shown(host)} names no server.")
+        raise CatalogConfigError(HOST_ENV_VAR, f"{shown} names no server.")
+    if not _is_server_name(parts.hostname):
+        raise CatalogConfigError(
+            HOST_ENV_VAR,
+            f"{shown} is neither a server's name nor an IP address as a "
+            "resolver takes it: each part of a name is 1 to 63 ASCII "
+            "letters, digits, hyphens and underscores, with no empty part, "
+            "and a name in another script is written in its xn-- form.",
+        )
     if parts.scheme == "http" and not _is_loopback(parts.hostname):
         raise CatalogConfigError(
             HOST_ENV_VAR,
-            f"{_shown(host)} is plain HTTP to another machine, which would "
+            f"{shown} is plain HTTP to another machine, which would "
             "send the token in clear. Use https://, or http:// only to "
             "localhost.",
         )
@@ -241,10 +321,14 @@ def _upload_max_bytes(default: int | None) -> int | None:
     value = os.environ.get(UPLOAD_MAX_BYTES_ENV_VAR, "")
     if not value:
         return default
-    if not re.fullmatch(r"[0-9]+", value) or int(value) <= 0:
+    # At most 19 digits, checked before int() is asked: past 4300 digits
+    # int() raises a plain ValueError, which no caller of from_env catches,
+    # and no file is larger than 19 digits of bytes.
+    if not re.fullmatch(r"[0-9]{1,19}", value) or int(value) <= 0:
         raise CatalogConfigError(
             UPLOAD_MAX_BYTES_ENV_VAR,
-            f"{_shown(value)} is not a whole number of bytes above 0.",
+            f"{_shown(value)} is not a whole number of bytes above 0 "
+            "(at most 19 digits).",
         )
     return int(value)
 

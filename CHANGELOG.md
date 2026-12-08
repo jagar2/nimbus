@@ -14,7 +14,14 @@
   `nimbus check-catalog --places` lists the projects and collections a token
   can see. nimbus speaks to Dataerai over its documented REST API with
   Python's standard library: no new dependency, nothing of Dataerai's
-  installed. Depositing into Dataerai is not built yet; a run with `dataerai`
+  installed. What the instance answers is untrusted: an answer that trickles
+  in is cut at four timeouts, status line and headers included; one that is
+  malformed, nested past the parser or holds an unreadable `Retry-After` is a
+  failure that says so; and the token is never printed, even where the
+  instance repeats it in a name. A host that holds a user or password is
+  refused without being repeated, whatever else is wrong with it. The check
+  writes a character its output cannot encode as an escape, rather than
+  stopping. Depositing into Dataerai is not built yet; a run with `dataerai`
   chosen is archived, and its deposit recorded as refused, never sent to Kadi.
 
 ### Fixed

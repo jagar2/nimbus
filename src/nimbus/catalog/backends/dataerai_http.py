@@ -9,7 +9,8 @@ library would do by default is decided here instead, on purpose:
 * **The token goes in ``Authorization: Bearer`` to the configured host, and
   nowhere else.** It is read from the environment for each request, never
   kept on an object, and never put in a URL, a body, a log line or an error.
-  Anything the instance echoes back is scrubbed of it before it is shown.
+  Anything the instance says is scrubbed of it before it is shown, an
+  error's detail and a name in a 2xx answer alike (``shown``).
 * **TLS is verified.** ``NIMBUS_CATALOG_CA_BUNDLE`` replaces the system trust
   store with one named file; nothing switches verification off. Plain HTTP is
   allowed only to this machine, and ``config.from_env`` has refused anything
@@ -22,7 +23,8 @@ library would do by default is decided here instead, on purpose:
 * **No proxy, no cookie, no connection reuse.** Each attempt is one fresh
   connection, so a half-read answer cannot poison the next request.
 * **Every wait is bounded** by ``NIMBUS_CATALOG_DATAERAI_TIMEOUT_S``, and the
-  whole of one answer by four times that.
+  whole of one answer, from its status line to its last byte, by four times
+  that, however slowly it trickles in.
 * **Retries are few and polite.** At most ``MAX_ATTEMPTS`` tries, on a
   connection that failed or timed out and on 429, 502, 503 and 504. A
   ``Retry-After`` of up to ``MAX_RETRY_AFTER_S`` is honoured; a longer one
@@ -42,6 +44,7 @@ import random
 import re
 import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -114,18 +117,38 @@ class Answer:
         return self.headers.get(name.lower())
 
 
-def _scrub(text: str, token: str | None) -> str:
-    """``text`` without the token, then made printable and cut short."""
+def shown(text: object, token: str | None, limit: int = MAX_SHOWN_CHARS) -> str:
+    """Text from the instance as it is safe to show: no token, no control, cut short.
+
+    Everything the instance says is shown through this, an error's ``detail``
+    and a 2xx answer's names alike: the instance holds the token and may
+    repeat it anywhere, and what is shown reaches a terminal, a log of it and
+    a report it is pasted into. Made printable first and scrubbed second, so
+    a token split by an escape sequence or an invisible character is whole
+    again when it is looked for; cut last, so no part of it survives a cut.
+    """
+    text = printable(text, 100_000)
     if token:
         text = text.replace(token, "<the token>")
-    return printable(text, MAX_SHOWN_CHARS)
+    return printable(text, limit)
+
+
+def _scrub(text: str, token: str | None) -> str:
+    """``text`` without the token, then made printable and cut short."""
+    return shown(text, token)
+
+
+#: What parsing an untrusted body may raise, besides a ``ValueError`` for text
+#: that is not JSON: ``RecursionError`` for arrays nested past what the parser
+#: takes, which 200,000 ``[`` are.
+_NOT_JSON = (UnicodeDecodeError, ValueError, RecursionError)
 
 
 def _detail_of(raw: bytes, token: str | None) -> str | None:
     """The ``detail`` (or ``message``) of an error answer, made safe to show."""
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except _NOT_JSON:
         return None
     if isinstance(parsed, dict):
         for key in ("detail", "message", "error"):
@@ -138,19 +161,22 @@ def _retry_after(value: str | None, now: float) -> float | None:
     """Seconds a ``Retry-After`` asks for, or ``None`` if absent or unreadable.
 
     Both of its documented forms: a number of seconds, and an HTTP date.
+    Seconds are ASCII digits only: ``str.isdigit`` is true for ``²`` and
+    other digits ``float`` refuses, and a header is the instance's to write.
+    Anything else that cannot be read is ``None``, never an exception.
     """
     if not value:
         return None
     value = value.strip()
-    if value.isdigit():
-        return float(value)
+    if re.fullmatch(r"[0-9]+", value):
+        return float(value)  # far past any limit is inf, which fails at once
     try:
         when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+        if when is None:
+            return None
+        return max(0.0, when.timestamp() - now)
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
         return None
-    if when is None:
-        return None
-    return max(0.0, when.timestamp() - now)
 
 
 class DataeraiHttp:
@@ -239,6 +265,15 @@ class DataeraiHttp:
                     f"({_scrub(str(exc), token)}). Check {HOST_ENV_VAR} and "
                     f"{CA_BUNDLE_ENV_VAR}."
                 ) from None
+            except UnicodeError:
+                # The IDNA codec refusing the server's name. config.from_env
+                # refuses such a name first; this keeps one that reaches here
+                # a failure that says so rather than a traceback.
+                raise DataeraiError(
+                    f"the server's name in {HOST_ENV_VAR} cannot be looked up "
+                    f"as written. Give https://<server> with a name of letters, "
+                    f"digits, hyphens and dots."
+                ) from None
             except (socket.timeout, TimeoutError):
                 if last:
                     raise DataeraiError(
@@ -314,7 +349,7 @@ class DataeraiHttp:
         if content_type != "application/json":
             raise DataeraiError(
                 f"the answer of {self.host} to {what} is not what the API "
-                f"documents: {printable(content_type or 'no content type', 80)}, "
+                f"documents: {shown(content_type or 'no content type', token, 80)}, "
                 f"not JSON. Is {HOST_ENV_VAR} the Dataerai instance itself?",
                 status=status,
             )
@@ -324,7 +359,7 @@ class DataeraiHttp:
 
         try:
             body = json.loads(raw.decode("utf-8"), parse_constant=_refuse)
-        except (UnicodeDecodeError, ValueError):
+        except _NOT_JSON:
             raise DataeraiError(
                 f"the answer of {self.host} to {what} is not what the API "
                 f"documents: it is not valid JSON.",
@@ -354,27 +389,82 @@ class DataeraiHttp:
 
     def _exchange(self, method: str, target: str, headers: dict[str, str],
                   payload: bytes | None) -> tuple[int, dict[str, str], bytes]:
-        """One connection, one request, one answer read within its bounds."""
+        """One connection, one request, one answer read within its bounds.
+
+        **The whole answer, its status line and headers included, is bounded
+        by four timeouts.** The socket's timeout bounds each wait, and a
+        server that sends a byte just inside it, forever, never trips it; a
+        check of the clock between reads of the body cannot reach the status
+        line and headers, which ``getresponse`` reads in one call. So a
+        watchdog shuts the socket down at the deadline, whatever is being
+        read, and the read that was waiting ends at once. It shuts the socket
+        itself down, below TLS, so that no TLS state is changed by a thread
+        other than the one reading. A failure past the deadline is reported
+        as the slow answer it is, whichever exception the cut read raised.
+        """
         connection = self._connection()
         try:
             connection.request(method, target, body=payload, headers=headers)
-            response = connection.getresponse()
-            answer_headers = {k.lower(): v for k, v in response.getheaders()}
-            raw = self._read(response)
+            expired = threading.Event()
+
+            def cut() -> None:
+                expired.set()
+                sock = connection.sock
+                if sock is not None:
+                    try:
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            watchdog = threading.Timer(self._answer_deadline_s, cut)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                response = connection.getresponse()
+                answer_headers = {k.lower(): v for k, v in response.getheaders()}
+                raw = self._read(response, expired)
+            except Exception:
+                if expired.is_set():
+                    raise self._too_slow() from None
+                raise
+            finally:
+                watchdog.cancel()
+            if expired.is_set():
+                # A cut read may end quietly, as the end of the body would,
+                # and what was read before it is not the whole answer.
+                raise self._too_slow()
             return response.status, answer_headers, raw
         finally:
             connection.close()
 
-    def _read(self, response: http.client.HTTPResponse) -> bytes:
-        """The body, refused past ``MAX_ANSWER_BYTES`` or four timeouts' time."""
-        declared = response.getheader("Content-Length")
-        if declared and declared.strip().isdigit() and int(declared) > MAX_ANSWER_BYTES:
+    @property
+    def _answer_deadline_s(self) -> float:
+        """The longest one answer may take, from its request sent to its last byte."""
+        return 4 * self._timeout
+
+    def _too_slow(self) -> DataeraiError:
+        return DataeraiError(
+            f"{self.host} took longer than {self._answer_deadline_s:g} s to "
+            f"send one answer; nimbus stopped reading."
+        )
+
+    def _read(self, response: http.client.HTTPResponse,
+              expired: threading.Event | None = None) -> bytes:
+        """The body, refused past ``MAX_ANSWER_BYTES`` or the answer's deadline.
+
+        An announced length is read as ASCII digits only, as ``_retry_after``
+        reads its header, and a length longer than any limit is refused by its
+        digits before ``int`` is asked, which past 4300 digits raises.
+        """
+        declared = (response.getheader("Content-Length") or "").strip()
+        if re.fullmatch(r"[0-9]+", declared) and (
+                len(declared) > 18 or int(declared) > MAX_ANSWER_BYTES):
             raise DataeraiError(
-                f"{self.host} announced an answer of {int(declared)} bytes, over "
-                f"the {MAX_ANSWER_BYTES} nimbus reads. It is not what the API "
-                f"documents."
+                f"{self.host} announced an answer of {printable(declared, 40)} "
+                f"bytes, over the {MAX_ANSWER_BYTES} nimbus reads. It is not "
+                f"what the API documents."
             )
-        deadline = time.monotonic() + 4 * self._timeout
+        deadline = time.monotonic() + self._answer_deadline_s
         chunks: list[bytes] = []
         size = 0
         while True:
@@ -387,10 +477,7 @@ class DataeraiHttp:
                     f"{self.host} sent an answer over {MAX_ANSWER_BYTES} bytes; "
                     f"nimbus stopped reading. It is not what the API documents."
                 )
-            if time.monotonic() > deadline:
-                raise DataeraiError(
-                    f"{self.host} took longer than {4 * self._timeout:g} s to "
-                    f"send one answer; nimbus stopped reading."
-                )
+            if time.monotonic() > deadline or (expired is not None and expired.is_set()):
+                raise self._too_slow()
             chunks.append(chunk)
         return b"".join(chunks)

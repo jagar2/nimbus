@@ -61,12 +61,34 @@ from typing import Any
 PROBE_PREFIX = "nimbus-selfcheck"
 
 
+def _say(text: str = "") -> None:
+    """Print one line of the check, whatever the output can encode.
+
+    Names come from the catalogue, and the output is a terminal or a file
+    whose encoding is not nimbus's to choose: Python writes cp1252 to a
+    redirected stream on a Windows control PC, where an honest ``TiO₂`` has
+    no character. A character the stream cannot take is written as its
+    escape (``\\u2082``) rather than ending the check in a traceback, so the
+    check's verdict always arrives and nothing is silently dropped. Text the
+    stream can encode is printed exactly as before.
+    """
+    stream = sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        text = text.encode(encoding, "backslashreplace").decode(encoding)
+    except LookupError:
+        text = text.encode("ascii", "backslashreplace").decode("ascii")
+    print(text, file=stream)
+
+
 def _report(number: str, question: str, verdict: str) -> None:
-    print(f"\n[{number}] {question}\n    {verdict}")
+    _say(f"\n[{number}] {question}\n    {verdict}")
 
 
 def _detail(line: str) -> None:
-    print(f"      {line}")
+    _say(f"      {line}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -98,10 +120,10 @@ def main(argv: list[str] | None = None) -> int:
     except CatalogConfigError as exc:
         # Before anything is sent, and an exit of 2 like every other
         # configuration fault here: the environment is wrong, not the instance.
-        print(f"The catalogue is misconfigured, and nothing was sent.\n  {exc}")
+        _say(f"The catalogue is misconfigured, and nothing was sent.\n  {exc}")
         return 2
     if config is None:
-        print(
+        _say(
             "No catalog configured. Set NIMBUS_CATALOG_HOST to the instance "
             "and NIMBUS_CATALOG_PAT to a personal access token."
         )
@@ -110,27 +132,27 @@ def main(argv: list[str] | None = None) -> int:
     if config.backend == "dataerai":
         return _check_dataerai(config, args)
     if args.places:
-        print(
+        _say(
             "--places lists a Dataerai instance's projects and collections; "
             "NIMBUS_CATALOG_BACKEND is kadi."
         )
         return 2
 
-    print(f"catalog: {config.host}")
+    _say(f"catalog: {config.host}")
     try:
         config.token
     except RuntimeError as exc:
-        print(f"  {exc}")
+        _say(f"  {exc}")
         return 2
 
     catalog = KadiCatalog(config)
     try:
         manager = catalog.manager
     except ImportError as exc:
-        print(f"  {exc}")
+        _say(f"  {exc}")
         return 2
     except Exception as exc:  # noqa: BLE001 - report, do not traceback
-        print(f"  could not reach the instance: {type(exc).__name__}: {exc}")
+        _say(f"  could not reach the instance: {type(exc).__name__}: {exc}")
         return 1
 
     _report("0", "can a manager be built and the instance reached?",
@@ -138,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     _detail("This does not prove the token has permission to write.")
 
     if not args.write:
-        print(
+        _say(
             "\nThe four probes that matter need to create a record. Re-run "
             "with --write when you are ready; it creates one record named "
             f"{PROBE_PREFIX}-<timestamp> and nothing else."
@@ -287,28 +309,28 @@ def main(argv: list[str] | None = None) -> int:
                 f"FAILED — {type(exc).__name__}: {exc}")
 
     # --- cleanup ----------------------------------------------------------
-    print()
+    _say()
     if args.keep:
-        print(f"left behind: {identifier} and {other}")
+        _say(f"left behind: {identifier} and {other}")
     else:
         for name in (identifier, other):
             try:
                 record = manager.record(identifier=name, create=False)
                 if record is not None and hasattr(record, "delete"):
                     record.delete()
-                    print(f"deleted {name}")
+                    _say(f"deleted {name}")
                 else:
-                    print(f"could not delete {name} — remove it by hand")
+                    _say(f"could not delete {name} — remove it by hand")
             except Exception as exc:  # noqa: BLE001
-                print(f"could not delete {name}: {exc} — remove it by hand")
+                _say(f"could not delete {name}: {exc} — remove it by hand")
 
-    print("\n" + "=" * 62)
+    _say("\n" + "=" * 62)
     if failures:
-        print(f"{failures} assumption(s) did NOT hold. Send this output back "
-              "before depositing anything real — a deposit built on a wrong "
-              "assumption looks correct and is not.")
+        _say(f"{failures} assumption(s) did NOT hold. Send this output back "
+             "before depositing anything real — a deposit built on a wrong "
+             "assumption looks correct and is not.")
         return 1
-    print("Every assumption held. KadiCatalog's double matches this instance.")
+    _say("Every assumption held. KadiCatalog's double matches this instance.")
     return 0
 
 
@@ -318,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
 def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     """The read-only Dataerai check, or ``--places``. 0 good, 1 found a fault, 2 misconfigured."""
     from ..catalog.backends.dataerai import DataeraiInstance
-    from ..catalog.backends.dataerai_http import DataeraiError
+    from ..catalog.backends.dataerai_http import DataeraiError, shown
     from ..catalog.config import (
         DATAERAI_COLLECTION_ENV_VAR,
         DATAERAI_PROJECT_ENV_VAR,
@@ -328,7 +350,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     )
 
     if args.write or args.keep:
-        print(
+        _say(
             "The probes that write (--write) are not built for Dataerai in this "
             "version of nimbus, and nothing was sent. Run nimbus check-catalog "
             "without --write to check the instance and see where deposits will "
@@ -336,17 +358,23 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         )
         return 2
 
-    print(f"catalog: {printable(config.host)} (Dataerai)")
+    _say(f"catalog: {printable(config.host)} (Dataerai)")
     try:
-        config.token
+        token = config.token
     except RuntimeError as exc:
-        print(f"  {exc}")
+        _say(f"  {exc}")
         return 2
+
+    def show(text: object, limit: int) -> str:
+        # Every word the instance says goes through this, a name in a 2xx
+        # answer as much as an error's detail: the instance holds the token
+        # and may repeat it anywhere, and this output is pasted into reports.
+        return shown(text, token, limit)
     if not args.places:
         try:
             project_id, collection_id = config.require_dataerai_place()
         except CatalogConfigError as exc:
-            print(f"  {exc}")
+            _say(f"  {exc}")
             return 2
 
     instance = DataeraiInstance(config)
@@ -366,7 +394,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         return str(exc)
 
     if args.places:
-        return _dataerai_places(config, instance, refused, printable)
+        return _dataerai_places(config, instance, refused, show)
 
     # 0. the token
     try:
@@ -374,7 +402,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     except DataeraiError as exc:
         _report("0", "is the token accepted?", f"FAILED — {refused(exc, 'the token')}")
         return 1
-    who = printable(me.get("name") or me.get("email") or me["id"], 120)
+    who = show(me.get("name") or me.get("email") or me["id"], 120)
     _report("0", "is the token accepted?", f"OK — the token was accepted; signed in as {who}.")
     _detail("This does not prove the token may write: a token without the write")
     _detail("scope is refused at the first deposit.")
@@ -398,7 +426,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             _detail("nimbus check-catalog --places lists the projects it can see.")
         else:
             _report("1", question,
-                    f"OK — {project.id}: {printable(project.name, 120)}")
+                    f"OK — {show(project.id, 40)}: {show(project.name, 120)}")
 
     # 2. the collection, and that the project owns it
     collection = None
@@ -420,64 +448,64 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             # collection of another project is a deposit landing somewhere
             # nobody configured, so it is a fault and not a detail.
             failures += 1
-            owner = printable(collection.owner_project or "no project", 60)
+            owner = show(collection.owner_project or "no project", 60)
             _report("2", question,
-                    f"FAILED — {printable(collection.name, 120)} belongs to "
+                    f"FAILED — {show(collection.name, 120)} belongs to "
                     f"{owner}, not to {DATAERAI_PROJECT_ENV_VAR} {project_id}.")
         else:
             _report("2", question,
-                    f"OK — {collection.id}: {printable(collection.name, 120)}, "
+                    f"OK — {show(collection.id, 40)}: {show(collection.name, 120)}, "
                     "owned by that project.")
 
-    print("\n" + "=" * 62)
+    _say("\n" + "=" * 62)
     if failures:
-        print(f"{failures} check(s) did NOT hold. Nothing was written; fix the "
-              "variable named above and run nimbus check-catalog again.")
+        _say(f"{failures} check(s) did NOT hold. Nothing was written; fix the "
+             "variable named above and run nimbus check-catalog again.")
         return 1
-    print(
+    _say(
         f"Deposits will land at {printable(config.host)}, in project "
-        f"{printable(project.name, 120)} ({project.id}), collection "
-        f"{printable(collection.name, 120)} ({collection.id})."
+        f"{show(project.name, 120)} ({show(project.id, 40)}), collection "
+        f"{show(collection.name, 120)} ({show(collection.id, 40)})."
     )
-    print(
+    _say(
         "Only reads were sent. The probes that write were not run: "
         "nimbus check-catalog --write is not built for Dataerai in this version."
     )
     return 0
 
 
-def _dataerai_places(config: Any, instance: Any, refused: Any, printable: Any) -> int:
+def _dataerai_places(config: Any, instance: Any, refused: Any, show: Any) -> int:
     """``--places``: every project the token sees, and the configured project's collections."""
     from ..catalog.backends.dataerai_http import DataeraiError
 
     try:
         projects = instance.projects()
     except DataeraiError as exc:
-        print(f"  could not list the projects: {refused(exc, 'the listing')}")
+        _say(f"  could not list the projects: {refused(exc, 'the listing')}")
         return 1
-    print(f"\nProjects this token can see ({len(projects)}), for "
-          "NIMBUS_CATALOG_DATAERAI_PROJECT:")
+    _say(f"\nProjects this token can see ({len(projects)}), for "
+         "NIMBUS_CATALOG_DATAERAI_PROJECT:")
     for place in projects:
-        access = f"  [{printable(place.access, 20)}]" if place.access else ""
-        print(f"  {printable(place.id, 40)}  {printable(place.name, 120)}{access}")
+        access = f"  [{show(place.access, 20)}]" if place.access else ""
+        _say(f"  {show(place.id, 40)}  {show(place.name, 120)}{access}")
     if not projects:
-        print("  (none)")
+        _say("  (none)")
 
     if not config.dataerai_project:
-        print("\nSet NIMBUS_CATALOG_DATAERAI_PROJECT to one of these, and run "
-              "--places again to list its collections.")
+        _say("\nSet NIMBUS_CATALOG_DATAERAI_PROJECT to one of these, and run "
+             "--places again to list its collections.")
         return 0
     try:
         collections = instance.collections_of(config.dataerai_project)
     except DataeraiError as exc:
-        print(f"  could not list the collections: {refused(exc, 'the listing')}")
+        _say(f"  could not list the collections: {refused(exc, 'the listing')}")
         return 1
-    print(f"\nCollections of project {config.dataerai_project} ({len(collections)}), "
-          "for NIMBUS_CATALOG_DATAERAI_COLLECTION:")
+    _say(f"\nCollections of project {config.dataerai_project} ({len(collections)}), "
+         "for NIMBUS_CATALOG_DATAERAI_COLLECTION:")
     for place in collections:
-        print(f"  {printable(place.id, 40)}  {printable(place.name, 120)}")
+        _say(f"  {show(place.id, 40)}  {show(place.name, 120)}")
     if not collections:
-        print("  (none)")
+        _say("  (none)")
     return 0
 
 
