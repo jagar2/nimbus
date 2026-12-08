@@ -408,6 +408,7 @@ def deposit_run(
     """
     if backend is None:
         from ..catalog import CatalogConfig, CatalogConfigError, backend_for
+        from ..catalog.config import shown
 
         try:
             config = CatalogConfig.from_env()
@@ -424,7 +425,7 @@ def deposit_run(
                 raise NotImplementedError(
                     "depositing a run into Dataerai is not built in this "
                     "version of nimbus; nothing was sent to "
-                    f"{config.host}. nimbus check-catalog checks the instance "
+                    f"{shown(config.host, 200)}. nimbus check-catalog checks the instance "
                     "and says where deposits will land."
                 )
         except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run

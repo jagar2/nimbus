@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import sys
 from typing import Any
 
@@ -74,12 +75,21 @@ def _say(text: str = "") -> None:
     """
     stream = sys.stdout
     encoding = getattr(stream, "encoding", None) or "utf-8"
+    escaped = False
     try:
         text.encode(encoding)
     except UnicodeEncodeError:
-        text = text.encode(encoding, "backslashreplace").decode(encoding)
+        text, escaped = text.encode(encoding, "backslashreplace").decode(encoding), True
     except LookupError:
-        text = text.encode("ascii", "backslashreplace").decode("ascii")
+        text, escaped = text.encode("ascii", "backslashreplace").decode("ascii"), True
+    if escaped:
+        # Escaping changed the text after it was searched for the token, and
+        # an escape is itself text a token could be made of.
+        from ..catalog.config import PAT_ENV_VAR, SECRET_SHOWN_AS
+
+        token = os.environ.get(PAT_ENV_VAR)
+        if token:
+            text = text.replace(token, SECRET_SHOWN_AS)
     print(text, file=stream)
 
 
@@ -93,7 +103,11 @@ def _detail(line: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check a Kadi instance behaves the way KadiCatalog assumes."
+        description="Check the configured catalogue before trusting it. For "
+        "Kadi4Mat (NIMBUS_CATALOG_BACKEND unset or kadi): that the instance "
+        "behaves the way KadiCatalog assumes. For Dataerai "
+        "(NIMBUS_CATALOG_BACKEND=dataerai): that the token is accepted and "
+        "where deposits will land; reads only."
     )
     parser.add_argument(
         "--write",
@@ -340,13 +354,13 @@ def main(argv: list[str] | None = None) -> int:
 def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     """The read-only Dataerai check, or ``--places``. 0 good, 1 found a fault, 2 misconfigured."""
     from ..catalog.backends.dataerai import DataeraiInstance
-    from ..catalog.backends.dataerai_http import DataeraiError, shown
+    from ..catalog.backends.dataerai_http import DataeraiError
     from ..catalog.config import (
         DATAERAI_COLLECTION_ENV_VAR,
         DATAERAI_PROJECT_ENV_VAR,
         PAT_ENV_VAR,
         CatalogConfigError,
-        printable,
+        shown,
     )
 
     if args.write or args.keep:
@@ -358,7 +372,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         )
         return 2
 
-    _say(f"catalog: {printable(config.host)} (Dataerai)")
+    _say(f"catalog: {shown(config.host, 200)} (Dataerai)")
     try:
         token = config.token
     except RuntimeError as exc:
@@ -366,10 +380,11 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         return 2
 
     def show(text: object, limit: int) -> str:
-        # Every word the instance says goes through this, a name in a 2xx
-        # answer as much as an error's detail: the instance holds the token
-        # and may repeat it anywhere, and this output is pasted into reports.
-        return shown(text, token, limit)
+        # Every word the instance says, and every value a person set, goes
+        # through this: a name in a 2xx answer as much as an error's detail.
+        # The instance holds the token and may repeat it anywhere, and this
+        # output is pasted into reports.
+        return shown(text, limit, token=token)
     if not args.places:
         try:
             project_id, collection_id = config.require_dataerai_place()
@@ -402,7 +417,10 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     except DataeraiError as exc:
         _report("0", "is the token accepted?", f"FAILED — {refused(exc, 'the token')}")
         return 1
-    who = show(me.get("name") or me.get("email") or me["id"], 120)
+    # Text only: str() of a list or an object would quote the strings in it,
+    # changing them before they are searched for the token.
+    who = next((show(me[key], 120) for key in ("name", "email", "id")
+                if isinstance(me.get(key), str) and me[key]), "")
     _report("0", "is the token accepted?", f"OK — the token was accepted; signed in as {who}.")
     _detail("This does not prove the token may write: a token without the write")
     _detail("scope is refused at the first deposit.")
@@ -421,7 +439,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         if project is None:
             failures += 1
             _report("1", question,
-                    f"FAILED — {DATAERAI_PROJECT_ENV_VAR} {project_id} was not "
+                    f"FAILED — {DATAERAI_PROJECT_ENV_VAR} {show(project_id, 40)} was not "
                     "found, or is not visible to this token (404).")
             _detail("nimbus check-catalog --places lists the projects it can see.")
         else:
@@ -440,7 +458,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         if collection is None:
             failures += 1
             _report("2", question,
-                    f"FAILED — {DATAERAI_COLLECTION_ENV_VAR} {collection_id} was "
+                    f"FAILED — {DATAERAI_COLLECTION_ENV_VAR} {show(collection_id, 40)} was "
                     "not found, or is not visible to this token (404).")
             _detail("nimbus check-catalog --places lists the project's collections.")
         elif (collection.owner_project or "").lower() != project_id:
@@ -451,7 +469,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             owner = show(collection.owner_project or "no project", 60)
             _report("2", question,
                     f"FAILED — {show(collection.name, 120)} belongs to "
-                    f"{owner}, not to {DATAERAI_PROJECT_ENV_VAR} {project_id}.")
+                    f"{owner}, not to {DATAERAI_PROJECT_ENV_VAR} {show(project_id, 40)}.")
         else:
             _report("2", question,
                     f"OK — {show(collection.id, 40)}: {show(collection.name, 120)}, "
@@ -463,7 +481,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
              "variable named above and run nimbus check-catalog again.")
         return 1
     _say(
-        f"Deposits will land at {printable(config.host)}, in project "
+        f"Deposits will land at {show(config.host, 200)}, in project "
         f"{show(project.name, 120)} ({show(project.id, 40)}), collection "
         f"{show(collection.name, 120)} ({show(collection.id, 40)})."
     )
@@ -500,7 +518,7 @@ def _dataerai_places(config: Any, instance: Any, refused: Any, show: Any) -> int
     except DataeraiError as exc:
         _say(f"  could not list the collections: {refused(exc, 'the listing')}")
         return 1
-    _say(f"\nCollections of project {config.dataerai_project} ({len(collections)}), "
+    _say(f"\nCollections of project {show(config.dataerai_project, 40)} ({len(collections)}), "
          "for NIMBUS_CATALOG_DATAERAI_COLLECTION:")
     for place in collections:
         _say(f"  {show(place.id, 40)}  {show(place.name, 120)}")

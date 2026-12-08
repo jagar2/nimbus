@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import email.utils
 import http.server
+import json
 import socket
 import threading
 
@@ -571,8 +572,9 @@ def test_a_listing_that_says_more_and_gives_no_cursor_fails(fake, token):
 
 
 def test_a_listing_whose_cursor_repeats_fails_rather_than_looping(fake, token):
+    # Pages of no item, so the cursor is what repeats and not a project.
     fake.script("GET", "/api/projects/", Scripted(
-        200, [{"id": PROJECT, "name": "M"}], {"X-Has-More": "true", "X-Next-Cursor": "same"}))
+        200, [], {"X-Has-More": "true", "X-Next-Cursor": "same"}))
     with pytest.raises(DataeraiError, match="repeats"):
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 2
@@ -872,3 +874,309 @@ def test_a_name_the_output_cannot_encode_is_escaped_not_a_traceback(fake, monkey
     out = raw.getvalue().decode("cp1252")
     assert code == 0, out
     assert "TiO\\u2082 \\u03b1-phase" in out
+
+
+# --- the token, looked for before the text is changed ------------------------------------
+#
+# What the fourth review of S-0001-1 found (its F1), and the class it belongs
+# to: text the instance or a person wrote is searched for the token before
+# nimbus lowers, cuts, decodes, escapes or makes it printable, and reaches a
+# message only through config.shown.
+
+#: A token with capitals, a ';' and a backslash: each is a change nimbus could
+#: make to text before looking in it (lowering, cutting at ';', repr).
+ODD_TOKEN = "REVIEW-4f6c\\1d2e9a;Tok"
+
+
+@pytest.fixture
+def odd_token(monkeypatch):
+    monkeypatch.setenv(PAT, ODD_TOKEN)
+    return ODD_TOKEN
+
+
+def _forms(token):
+    """The token and what lowering, cutting at ';' and ``repr`` would make of it."""
+    return [token, token.lower(), token.split(";")[0], token.lower().split(";")[0],
+            repr(token)[1:-1]]
+
+
+def test_a_media_type_that_repeats_the_token_is_not_shown_lowered_or_cut(fake, odd_token):
+    """The review's ``repro.py type``: lowered before it was searched, the token was printed."""
+    fake.token = odd_token
+    fake.script("GET", "/api/me/", Scripted(200, b"{}", {"Content-Type": f"text/{odd_token}"}))
+    with pytest.raises(DataeraiError, match="not what the API documents") as excinfo:
+        _http(fake.url).get("/api/me/")
+    text = str(excinfo.value)
+    assert "<the token>" in text
+    assert not [form for form in _forms(odd_token) if form in text], text
+
+
+def test_the_check_shows_no_form_of_a_token_the_instance_gives_back_as_its_media_type(
+        fake, monkeypatch, capsys):
+    _env(monkeypatch, fake.url, **{PAT: ODD_TOKEN})
+    fake.token = ODD_TOKEN
+    fake.script("GET", "/api/me/", Scripted(200, b"{}", {"Content-Type": f"Text/{ODD_TOKEN}"}))
+    code, out = _check(capsys)
+    assert code == 1
+    assert not [form for form in _forms(ODD_TOKEN) if form in out], out
+
+
+def test_a_status_line_that_repeats_the_token_leaves_it_in_no_exception_or_context(odd_token):
+    """A cause raised over is kept as ``__context__``, which a traceback or a tool may show."""
+    line = f"HTTP/1.1 abc Bearer {odd_token}\r\n\r\n".encode()
+    with _OneAnswer(line) as server:
+        with pytest.raises(DataeraiError) as excinfo:
+            _http(server.url).get("/api/me/")
+    error = excinfo.value
+    assert error.__context__ is None and error.__cause__ is None
+    assert not [form for form in _forms(odd_token) if form in str(error)], str(error)
+
+
+def test_a_slow_answer_is_raised_with_no_context(token):
+    with _OneAnswer(b"HTTP/1.1 200 OK\r\n", b"X") as server:
+        with pytest.raises(DataeraiError, match="took longer") as excinfo:
+            _http(server.url, timeout_s=0.2).get("/api/me/")
+    assert excinfo.value.__context__ is None
+
+
+def test_a_name_that_is_not_text_is_not_quoted_by_repr(fake, monkeypatch, capsys):
+    """``str`` of a list would quote the token's backslash before it was searched."""
+    fake.user["name"] = [ODD_TOKEN]
+    fake.user["email"] = f"op-{ODD_TOKEN}@example.org"
+    fake.token = ODD_TOKEN
+    _env(monkeypatch, fake.url, **{PAT: ODD_TOKEN})
+    code, out = _check(capsys)
+    assert code == 0, out
+    assert not [form for form in _forms(ODD_TOKEN) if form in out], out
+    assert "signed in as op-<the token>@example.org" in out
+
+
+def test_a_host_holding_the_token_is_not_shown(fake, monkeypatch, capsys):
+    """A person may paste the token into the wrong variable; the output is pasted into reports."""
+    token = "dtr_review_9f8e7d"
+    monkeypatch.setenv(PAT, token)
+    config = _config(f"https://{token}.example.org")
+    assert token not in repr(config)
+    with pytest.raises(NotImplementedError) as excinfo:
+        DataeraiCatalog(config).get("fkf-tio2-20260808-01-run-1")
+    assert token not in str(excinfo.value)
+    assert token not in DataeraiHttp(config).host
+
+
+def test_escaping_for_the_output_cannot_make_the_token(monkeypatch):
+    """A character the stream cannot write becomes its escape, which is text a token may be."""
+    import io
+    import sys
+
+    from nimbus.tools import check_catalog
+
+    monkeypatch.setenv(PAT, "a\\u2082b")
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+    monkeypatch.setattr(sys, "stdout", stream)
+    check_catalog._say("named a₂b")
+    stream.flush()
+    assert raw.getvalue().decode("cp1252") == "named <the token>\n"
+
+
+# --- what the instance can make nimbus hold ---------------------------------------------
+#
+# The fourth review's F2: bounded as a whole, and not only a page at a time.
+
+
+def _page(items, more=False, cursor=None):
+    headers = {"X-Has-More": "true" if more else "false"}
+    if cursor:
+        headers["X-Next-Cursor"] = cursor
+    return Scripted(200, items, headers)
+
+
+def _uuid(n):
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+def test_a_page_of_the_items_asked_for_with_names_past_the_bound_is_refused(fake, token):
+    """The review's ``repro.py fat``: 100 items as asked, 31 MiB, 3 GiB over 100 pages."""
+    from nimbus.catalog.backends.dataerai import MAX_NAME_CHARS
+
+    fat = [{"id": _uuid(n), "name": "A" * 310_000} for n in range(100)]
+    fake.script("GET", "/api/projects/", _page(fat, True, "c1"))
+    with pytest.raises(DataeraiError, match=f"longer than the {MAX_NAME_CHARS} characters"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 1
+
+
+def test_a_name_at_the_bound_is_kept(fake, token):
+    from nimbus.catalog.backends.dataerai import MAX_NAME_CHARS
+
+    fake.script("GET", "/api/projects/", _page([{"id": PROJECT, "name": "n" * MAX_NAME_CHARS}]))
+    (project,) = DataeraiInstance(_config(fake.url)).projects()
+    assert len(project.name) == MAX_NAME_CHARS
+
+
+def test_a_listing_is_bounded_by_its_bytes_over_all_its_pages(fake, token, monkeypatch):
+    """Pages each within every other bound still end the listing at its whole size."""
+    from nimbus.catalog.backends import dataerai
+
+    monkeypatch.setattr(dataerai, "MAX_LISTING_BYTES", 5000)
+    count = iter(range(10_000))
+    original = fake._answer
+
+    def pages(req):
+        if req.path == "/api/projects/":
+            n = next(count)
+            return _page([{"id": _uuid(n * 10 + i), "name": "p" * 200} for i in range(10)],
+                         True, f"c{n}")
+        return original(req)
+
+    fake._answer = pages
+    with pytest.raises(DataeraiError, match="more than 5000 bytes .* the most nimbus reads"):
+        DataeraiInstance(_config(fake.url)).projects()
+    # A page is some 2,600 bytes: the first is within the bound, the second not.
+    assert len(fake.seen) == 2
+
+
+@pytest.mark.parametrize("item, why", [
+    ({"id": "1", "name": "p"}, "ID is not a UUID"),
+    ({"id": PROJECT + "x" * 1000, "name": "p"}, "ID is not a UUID"),
+    ({"id": PROJECT, "name": "p", "owner_project_id": "o" * 5000}, "owner is not a UUID"),
+    ({"id": PROJECT, "name": "p", "access_scope": "d" * 65}, "access_scope is longer"),
+])
+def test_an_item_is_held_to_what_is_documented_before_any_of_it_is_kept(fake, token, item, why):
+    fake.script("GET", "/api/projects/", _page([item]))
+    with pytest.raises(DataeraiError, match=why):
+        DataeraiInstance(_config(fake.url)).projects()
+
+
+def test_an_answer_of_more_values_than_nimbus_reads_is_not_parsed(fake, token, monkeypatch):
+    """32 MiB of ``{},`` is ten million dictionaries; counted, it is never parsed."""
+    monkeypatch.setattr(dataerai_http, "MAX_ANSWER_VALUES", 50)
+    parsed = []
+    monkeypatch.setattr(dataerai_http.json, "loads", lambda *a, **k: parsed.append(a))
+    fake.script("GET", "/api/me/", Scripted(200, b"[" + b"{}," * 60 + b"{}]"))
+    with pytest.raises(DataeraiError, match="more than 50 JSON values"):
+        _http(fake.url).get("/api/me/")
+    assert parsed == []
+
+
+def test_running_out_of_memory_is_a_refusal_not_a_memory_error(fake, token, monkeypatch):
+    def exhausted(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(dataerai_http.json, "loads", exhausted)
+    with pytest.raises(DataeraiError, match="ran out of memory") as excinfo:
+        _http(fake.url).get("/api/me/")
+    assert excinfo.value.__context__ is None
+
+
+def test_the_check_ends_a_fat_listing_with_a_refusal_naming_its_bound(fake, monkeypatch, capsys):
+    fat = [{"id": _uuid(n), "name": "A" * 310_000} for n in range(100)]
+    fake.script("GET", "/api/projects/", _page(fat, True, "c1"))
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys, "--places")
+    assert code == 1
+    assert "longer than the 1024 characters nimbus keeps" in out
+
+
+# --- the smaller findings of the four reviews ---------------------------------------------
+
+
+def test_a_paging_header_given_twice_is_not_read_as_its_last(token):
+    """The fourth review's F4: ``true`` then ``false`` ended a listing short, in silence."""
+    page = json.dumps([{"id": PROJECT, "name": "M"}]).encode()
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"X-Has-More: true\r\nX-Next-Cursor: c1\r\nX-Has-More: false\r\n"
+            b"Content-Length: " + str(len(page)).encode() + b"\r\nConnection: close\r\n\r\n" + page)
+    with _OneAnswer(head) as server:
+        with pytest.raises(DataeraiError, match="X-Has-More"):
+            DataeraiInstance(_config(server.url)).projects()
+        assert server.connections == 1
+
+
+def test_a_listing_that_repeats_an_item_is_not_read_as_many(fake, token):
+    """The fourth review's F5: one project under a hundred cursors was a hundred projects."""
+    count = iter(range(1000))
+    original = fake._answer
+
+    def again(req):
+        if req.path == "/api/projects/":
+            return _page([{"id": PROJECT, "name": "Microscopy"}], True, f"c{next(count)}")
+        return original(req)
+
+    fake._answer = again
+    with pytest.raises(DataeraiError, match="listed twice"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 2
+
+
+@pytest.mark.parametrize("asked", ["0", "Thu, 01 Jan 1970 00:00:00 GMT"])
+def test_a_retry_after_of_no_wait_still_waits_the_floor(fake, token, asked):
+    """The third review's F6: four requests in a tenth of a second to an instance that is busy."""
+    fake.script("GET", "/api/me/",
+                Scripted(503, {"detail": "busy"}, {"Retry-After": asked}),
+                Scripted(503, {"detail": "busy"}, {"Retry-After": asked}),
+                Scripted(200, {"id": "u"}))
+    waits = []
+    _http(fake.url, waits).get("/api/me/")
+    assert waits == [0.5, 1.0]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), None, "5", True, 301])
+def test_a_configuration_built_by_hand_is_held_to_a_wait_a_socket_takes(timeout):
+    """The third review's F7: 0 makes every socket non-blocking; None was a TypeError."""
+    from nimbus.catalog import CatalogConfigError
+
+    with pytest.raises(CatalogConfigError, match="NIMBUS_CATALOG_DATAERAI_TIMEOUT_S"):
+        _http("http://127.0.0.1:9", timeout_s=timeout)
+
+
+@pytest.mark.parametrize("field, variable", [
+    ("dataerai_project", "NIMBUS_CATALOG_DATAERAI_PROJECT"),
+    ("dataerai_collection", "NIMBUS_CATALOG_DATAERAI_COLLECTION"),
+])
+def test_a_place_built_by_hand_is_held_to_a_uuid(field, variable):
+    """The third review's F7: ``../../admin`` would have been a path, with the token."""
+    from nimbus.catalog import CatalogConfigError
+
+    with pytest.raises(CatalogConfigError, match=variable):
+        DataeraiCatalog(_config("http://127.0.0.1:9", **{field: "../../admin"}))
+
+
+@pytest.mark.parametrize("path", ["/api/projects/../../admin/", "/api/./me/",
+                                  "/api//me/", "/api/me\\x/"])
+def test_a_path_with_a_dot_or_empty_part_is_not_sent(fake, token, path):
+    with pytest.raises(ValueError, match="not an API path"):
+        _http(fake.url).get(path)
+    assert fake.seen == []
+
+
+def test_the_system_trust_store_is_not_widened_by_the_environment(monkeypatch, tmp_path):
+    """The first review's F10: ``SSL_CERT_FILE`` was a second way to widen trust.
+
+    And ``SSLKEYLOGFILE``, which ``ssl.create_default_context`` honours, would
+    write every session's keys, and so the token, to a file.
+    """
+    import ssl
+
+    empty = tmp_path / "none.pem"
+    empty.write_text("")
+    keys = tmp_path / "keys.log"
+    before = dataerai_http.system_trust().cert_store_stats()
+    monkeypatch.setenv("SSL_CERT_FILE", str(empty))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keys))
+    context = dataerai_http.system_trust()
+    assert context.cert_store_stats() == before
+    assert ssl.create_default_context().cert_store_stats() != before, (
+        "the environment no longer moves the default context; this test shows nothing")
+    assert context.keylog_filename is None
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_the_check_s_help_names_both_catalogues(capsys):
+    from nimbus.tools import check_catalog
+
+    with pytest.raises(SystemExit):
+        check_catalog.main(["--help"])
+    out = capsys.readouterr().out
+    assert "Kadi4Mat" in out and "Dataerai" in out

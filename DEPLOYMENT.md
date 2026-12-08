@@ -61,13 +61,13 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 | `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Unset or empty means `kadi`; any other value is refused |
 | `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more, the server an IP address or a name of ASCII letters, digits, hyphens, underscores and dots (an international name in its `xn--` form), or an IPv6 address in brackets without a zone, as `https://[2001:db8::1]:8443`; plain `http://` only to this machine |
 | `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored |
-| `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store. Default: the system trust store |
+| `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store. Default: the system trust store. For Dataerai it is the one way to widen trust: `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read, and `SSLKEYLOGFILE` is ignored |
 | `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. The Dataerai backend refuses it |
 | `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog |
 | `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
 | `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the collection the records go in. Required |
 | `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded. Default: 4294967296 for Dataerai, none for Kadi |
-| `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds. Default: 30 |
+| `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
 
 ```bash
@@ -99,10 +99,26 @@ token can see (and, once the project is set, its collections), and set the two
 UUIDs. `nimbus check-catalog` then signs in, reads the project and the
 collection, and prints their names: where deposits will land. It sends only
 reads. Each fault is named by the variable that fixes it, before anything is
-sent. A listing is read in pages of at most 100 items, 100 pages at most; an
-instance whose page holds more than was asked, does not say whether more
-follow, or lists a collection the project does not own, is reported as not
-answering what its API documents, rather than believed. In this version depositing into Dataerai is not built yet: a run with
+sent. A listing is read in pages of at most 100 items, 100 pages and 64 MiB
+at most; an instance whose page holds more than was asked, does not say
+whether more follow, lists one item twice, gives an ID that is not a UUID or a
+name over 1024 characters, or lists a collection the project does not own, is
+reported as not answering what its API documents, rather than believed.
+
+**How nimbus treats a Dataerai instance.** The token goes only in the
+`Authorization` header, to the host configured; it is never printed, written
+or put in a URL, in whatever form an instance hands it back. TLS is verified
+against the system trust store or `NIMBUS_CATALOG_CA_BUNDLE` alone, and a
+redirect is reported, never followed. A request is tried at most four times,
+on a failed or timed-out connection and on 429, 502, 503 and 504, waiting at
+least 0.5 s, 1 s and 2 s, or longer where `Retry-After` asks; one that asks
+more than 60 s fails at once. Every wait is bounded by
+`NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`, and a whole answer by four times it. An
+answer must be JSON of at most 32 MiB and a million values; anything else is
+reported as not what the API documents, and at most 300 characters of what
+the instance said are shown, with no control character.
+
+In this version depositing into Dataerai is not built yet: a run with
 `dataerai` chosen is archived as always, and its deposit is recorded as
 refused, never sent to Kadi instead.
 

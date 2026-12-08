@@ -252,7 +252,8 @@ PIDs — do not describe them as persistent.
 | `NIMBUS_MATERIALS_FILE`, `NIMBUS_USERS_FILE` | site vocabularies. **A materials file replaces the built-in list rather than extending it** |
 | `NIMBUS_CATALOG_HOST`, `NIMBUS_CATALOG_PAT` | catalogue. **Absence of the host is what turns deposition off** — not a flag |
 | `NIMBUS_CATALOG_BACKEND` | `kadi` (unset) or `dataerai`; anything else is refused, never guessed |
-| `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S`, `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | Dataerai's place (UUIDs), its wait bound, the size threshold, and the one way to widen TLS trust. Validated whole in `catalog/config.py` before anything is sent |
+| `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S` | Dataerai's place (UUIDs) and its wait bound. Validated whole in `catalog/config.py` before anything is sent |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too. Dataerai's default threshold is 4 GiB, Kadi's none |
 | `NIMBUS_CAMERA_LENGTHS_FILE`, `NIMBUS_ED_CALIBRATION_FILE` | operator-supplied calibrations |
 
 **Operator identity comes from the environment, never the OS login.** On a

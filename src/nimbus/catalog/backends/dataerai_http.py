@@ -10,19 +10,26 @@ library would do by default is decided here instead, on purpose:
   nowhere else.** It is read from the environment for each request, never
   kept on an object, and never put in a URL, a body, a log line or an error;
   a request whose URL would hold it, because the instance handed it back as
-  a cursor or an ID, is not sent. Anything the instance says is scrubbed of
-  it before it is shown, an error's detail and a name in a 2xx answer alike
-  (``shown``).
+  a cursor or an ID, is not sent. Anything the instance says, and anything a
+  person set, is shown only through ``config.shown``, which looks for the
+  token before the text is changed in any way: an error's detail, a name in
+  a 2xx answer, a media type and a status line alike. No exception nimbus
+  raises keeps the one it replaced as its context, since that may quote the
+  instance verbatim.
 * **The host is held to its rules here, not only in ``from_env``.**
   ``config.dataerai_server`` is asked again when a ``DataeraiHttp`` is made,
   so a configuration built by hand cannot send the token in clear or to a
   server other than the one written, and the port is always passed to
   ``http.client``, which would otherwise read the last group of an IPv6
   address as one.
-* **TLS is verified.** ``NIMBUS_CATALOG_CA_BUNDLE`` replaces the system trust
-  store with one named file; nothing switches verification off, and a
-  configuration that asks for it is refused. Plain HTTP is allowed only to
-  this machine.
+* **TLS is verified, and trusted as configured and no other way.**
+  ``NIMBUS_CATALOG_CA_BUNDLE`` replaces the system trust store with one named
+  file; nothing switches verification off, and a configuration that asks for
+  it is refused. The context is built here rather than by
+  ``ssl.create_default_context``, which also reads ``SSL_CERT_FILE`` and
+  ``SSL_CERT_DIR`` (a second way to widen trust) and ``SSLKEYLOGFILE`` (which
+  writes the keys of every session, and so the token, to a file). Plain HTTP
+  is allowed only to this machine.
 * **A redirect is never followed.** A ``Location`` the instance names is a host
   nobody configured, and following it would hand that host the token.
   ``http.client`` follows nothing, which is one reason it is used rather than
@@ -36,11 +43,15 @@ library would do by default is decided here instead, on purpose:
 * **Retries are few and polite.** At most ``MAX_ATTEMPTS`` tries, on a
   connection that failed or timed out and on 429, 502, 503 and 504. A
   ``Retry-After`` of up to ``MAX_RETRY_AFTER_S`` is honoured; a longer one
-  fails at once rather than holding a run's teardown for an hour. With no
-  ``Retry-After`` the waits are at least 0.5 s, 1 s and 2 s.
-* **An answer is untrusted.** It must be JSON, at most ``MAX_ANSWER_BYTES``,
-  strict (no ``NaN``), and the caller then checks its shape. Only a 404 means
-  absent; any other status is a failure that says which.
+  fails at once rather than holding a run's teardown for an hour. The waits
+  are at least 0.5 s, 1 s and 2 s whatever ``Retry-After`` says, so an
+  instance that asks for no wait is not asked again at once.
+* **An answer is untrusted.** It must be JSON, at most ``MAX_ANSWER_BYTES``
+  and ``MAX_ANSWER_VALUES``, strict (no ``NaN``), and the caller then checks
+  its shape. A header given twice is read as both values, as HTTP combines
+  them, so the second cannot quietly override the first. Only a 404 means
+  absent; any other status is a failure that says which. Running out of a
+  bound is a refusal naming it, never a ``MemoryError``.
 """
 
 from __future__ import annotations
@@ -48,10 +59,13 @@ from __future__ import annotations
 import email.utils
 import http.client
 import json
+import math
+import os
 import random
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -61,13 +75,15 @@ from urllib.parse import quote, unquote_plus, urlencode
 from ... import __version__
 from ..config import (
     CA_BUNDLE_ENV_VAR,
+    DATAERAI_TIMEOUT_ENV_VAR,
+    DATAERAI_TIMEOUT_RANGE_S,
     HOST_ENV_VAR,
     INSECURE_ENV_VAR,
     PAT_ENV_VAR,
     CatalogConfig,
     CatalogConfigError,
     dataerai_server,
-    printable,
+    shown,
 )
 
 #: Tries of one request, the first included.
@@ -90,8 +106,18 @@ BACKOFF_S = (0.5, 1.0, 2.0)
 #: the instance choose how much memory the control PC spends.
 MAX_ANSWER_BYTES = 32 * 1024 * 1024
 
+#: The most JSON values one answer may hold, counted before it is parsed (as
+#: its commas, ``[`` and ``{``, which is never fewer). A parsed value costs
+#: far more than its bytes: 32 MiB of ``{},`` is ten million dictionaries and
+#: most of a gigabyte. Nothing nimbus asks for holds a hundredth of this.
+MAX_ANSWER_VALUES = 1_000_000
+
 #: How much of what an instance says is shown in an error.
 MAX_SHOWN_CHARS = 300
+
+#: How much of one of nimbus's own messages is kept. Each part that came from
+#: elsewhere has been through ``shown`` already; the whole is too.
+MAX_MESSAGE_CHARS = 2000
 
 #: Sent as ``User-Agent``, so an instance's administrator can tell nimbus's
 #: requests from a person's.
@@ -111,42 +137,36 @@ class DataeraiError(RuntimeError):
 
     def __init__(self, message: str, *, status: int | None = None,
                  detail: str | None = None):
-        super().__init__(message)
+        # The whole message through shown as well as each part of it: a
+        # message is composed in many places, and this is the one every
+        # DataeraiError passes.
+        super().__init__(shown(message, MAX_MESSAGE_CHARS))
         self.status = status
         self.detail = detail
 
 
 @dataclass(frozen=True)
 class Answer:
-    """What the instance answered: status, headers, and the parsed JSON body."""
+    """What the instance answered: status, headers, the parsed JSON body, its size.
+
+    ``headers`` are keyed by lower-cased name; a header given more than once
+    holds every value, joined by ``", "`` as HTTP joins them. ``size`` is the
+    bytes of the body as read, so a caller that reads many answers can bound
+    them as a whole.
+    """
 
     status: int
     headers: dict[str, str]
     body: Any
+    size: int = 0
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
 
 
-def shown(text: object, token: str | None, limit: int = MAX_SHOWN_CHARS) -> str:
-    """Text from the instance as it is safe to show: no token, no control, cut short.
-
-    Everything the instance says is shown through this, an error's ``detail``
-    and a 2xx answer's names alike: the instance holds the token and may
-    repeat it anywhere, and what is shown reaches a terminal, a log of it and
-    a report it is pasted into. Made printable first and scrubbed second, so
-    a token split by an escape sequence or an invisible character is whole
-    again when it is looked for; cut last, so no part of it survives a cut.
-    """
-    text = printable(text, 100_000)
-    if token:
-        text = text.replace(token, "<the token>")
-    return printable(text, limit)
-
-
-def _scrub(text: str, token: str | None) -> str:
-    """``text`` without the token, then made printable and cut short."""
-    return shown(text, token)
+def _scrub(text: object, token: str | None) -> str:
+    """What the instance said, through ``shown``, for a message about one request."""
+    return shown(text, MAX_SHOWN_CHARS, token=token)
 
 
 #: What parsing an untrusted body may raise, besides a ``ValueError`` for text
@@ -156,16 +176,85 @@ _NOT_JSON = (UnicodeDecodeError, ValueError, RecursionError)
 
 
 def _detail_of(raw: bytes, token: str | None) -> str | None:
-    """The ``detail`` (or ``message``) of an error answer, made safe to show."""
+    """The ``detail`` (or ``message``) of an error answer, made safe to show.
+
+    Held to the bounds of a 2xx answer before it is parsed: an error is no
+    more trusted than a success.
+    """
+    if _values_in(raw) > MAX_ANSWER_VALUES:
+        return None
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except _NOT_JSON:
+    except (*_NOT_JSON, MemoryError):
         return None
     if isinstance(parsed, dict):
         for key in ("detail", "message", "error"):
             if isinstance(parsed.get(key), str):
                 return _scrub(parsed[key], token)
     return None
+
+
+def _values_in(raw: bytes) -> int:
+    """At least the number of JSON values in ``raw``, counted without parsing it."""
+    return raw.count(b",") + raw.count(b"[") + raw.count(b"{")
+
+
+def _api_path_refused(path: str) -> bool:
+    """Whether ``path`` is not one nimbus sends: under ``/api/``, without a dot part.
+
+    A ``.`` or ``..`` part, or an empty one, would let an ID from a
+    configuration built by hand, or from an answer, name a path the code
+    did not mean (``/api/projects/../../admin/``), with the token.
+    """
+    if not path.startswith("/api/") or "?" in path or "#" in path or "\\" in path:
+        return True
+    parts = path.split("/")[1:]
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    return any(part in ("", ".", "..") for part in parts)
+
+
+def system_trust() -> ssl.SSLContext:
+    """A client context that trusts the system's store and nothing the environment adds.
+
+    What ``ssl.create_default_context`` would load, without the variables it
+    also reads: the CAs OpenSSL was built to trust, at the paths it was built
+    with, and on Windows the system's CA and ROOT stores, as Python itself
+    loads them.
+    """
+    context = _client_context()
+    paths = ssl.get_default_verify_paths()
+    cafile = paths.openssl_cafile if paths.openssl_cafile and os.path.isfile(paths.openssl_cafile) else None
+    capath = paths.openssl_capath if paths.openssl_capath and os.path.isdir(paths.openssl_capath) else None
+    if cafile or capath:
+        context.load_verify_locations(cafile=cafile, capath=capath)
+    if sys.platform == "win32":  # pragma: no cover - the tests run on Linux
+        for store in ("CA", "ROOT"):
+            certs = bytearray()
+            try:
+                for cert, encoding, trust in ssl.enum_certificates(store):
+                    if encoding == "x509_asn" and (
+                            trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
+                        certs.extend(cert)
+            except PermissionError:
+                continue
+            if certs:
+                context.load_verify_locations(cadata=bytes(certs))
+    return context
+
+
+def _client_context() -> ssl.SSLContext:
+    """A TLS client context that verifies the certificate and its name, trusting nothing yet.
+
+    ``PROTOCOL_TLS_CLIENT`` requires a certificate and checks the host's
+    name. At least TLS 1.2, and the strict X.509 checks Python 3.13 makes its
+    default. No key log is kept, whatever ``SSLKEYLOGFILE`` says.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.verify_flags |= getattr(ssl, "VERIFY_X509_STRICT", 0)
+    context.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    return context
 
 
 def _retry_after(value: str | None, now: float) -> float | None:
@@ -214,19 +303,30 @@ class DataeraiHttp:
                 f"the CA that signs the instance's certificate in {CA_BUNDLE_ENV_VAR}.",
             )
         server = dataerai_server(config.host)
+        # And the wait: 0 makes every socket non-blocking, so every request
+        # fails at once; NaN or infinity no socket takes. Above the range
+        # from_env allows is refused too; below it is a test's to choose.
+        timeout = config.timeout_s
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or not 0 < timeout <= DATAERAI_TIMEOUT_RANGE_S[1]):
+            raise CatalogConfigError(
+                DATAERAI_TIMEOUT_ENV_VAR,
+                f"{shown(repr(timeout), 40)} is not a number of seconds above 0 "
+                f"and at most {DATAERAI_TIMEOUT_RANGE_S[1]:g}.",
+            )
         self._config = config
         self._scheme = server.scheme
         self._hostname = server.hostname
         self._port = server.port
-        self._timeout = float(config.timeout_s)
+        self._timeout = float(timeout)
         self._sleep = sleep
         self._clock = clock
         self._tls: ssl.SSLContext | None = None
 
     @property
     def host(self) -> str:
-        """The instance, as the person configured it."""
-        return self._config.host
+        """The instance, as the person configured it, as it may be shown."""
+        return shown(self._config.host, 200)
 
     # --- one request --------------------------------------------------------
 
@@ -241,13 +341,20 @@ class DataeraiHttp:
 
         Returns any 2xx and the 404 a caller may read as absent. Raises
         ``DataeraiError`` for every other status, for a redirect, for an answer
-        that is not strict JSON within ``MAX_ANSWER_BYTES``, and for a
-        connection that could not be made or verified. Raises the config's
-        ``RuntimeError`` naming ``NIMBUS_CATALOG_PAT`` before anything is sent
-        when the token is unset.
+        that is not strict JSON within ``MAX_ANSWER_BYTES`` and
+        ``MAX_ANSWER_VALUES``, and for a connection that could not be made or
+        verified. Raises the config's ``RuntimeError`` naming
+        ``NIMBUS_CATALOG_PAT`` before anything is sent when the token is
+        unset.
+
+        **Every failure is raised outside the handler that caught its
+        cause**, so it carries no ``__context__``: the cause is often
+        ``http.client``'s, quoting a status line or a header the instance
+        wrote, and a traceback or a tool that records contexts would show it
+        whole.
         """
-        if not path.startswith("/api/") or "?" in path or "#" in path:
-            raise ValueError(f"not an API path: {path!r}")
+        if _api_path_refused(path):
+            raise ValueError(f"not an API path nimbus sends: {shown(path, 120)}")
         token = self._config.token  # first: no token, no connection
         if not _HEADER_SAFE.fullmatch(token):
             # Checked here because http.client's own refusal quotes the
@@ -265,9 +372,9 @@ class DataeraiHttp:
             # proxy's, which record URLs and not headers.
             raise DataeraiError(
                 f"{self.host} handed back the token as part of the next "
-                f"address to ask ({method} {path}); nimbus does not put the "
-                "token in a URL, and sent nothing. It is not what the API "
-                "documents."
+                f"address to ask ({method} {shown(path, 120, token=token)}); "
+                "nimbus does not put the token in a URL, and sent nothing. It "
+                "is not what the API documents."
             )
         payload = None
         headers = {
@@ -279,48 +386,55 @@ class DataeraiHttp:
             payload = json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
-        what = f"{method} {path}"
+        what = f"{method} {shown(path, 120, token=token)}"
         for attempt in range(1, MAX_ATTEMPTS + 1):
             last = attempt == MAX_ATTEMPTS
+            failure: DataeraiError | None = None
+            again = False
             try:
                 status, answer_headers, raw = self._exchange(method, target, headers, payload)
             except ssl.SSLCertVerificationError as exc:
-                raise DataeraiError(
+                failure = DataeraiError(
                     f"the certificate of {self.host} could not be verified "
-                    f"({_scrub(str(exc.verify_message or exc), token)}). If the "
+                    f"({_scrub(exc.verify_message or exc, token)}). If the "
                     f"instance's certificate is signed by your institute's CA, "
                     f"give that CA's file in {CA_BUNDLE_ENV_VAR}."
-                ) from None
+                )
             except ssl.SSLError as exc:
-                raise DataeraiError(
+                failure = DataeraiError(
                     f"a TLS connection to {self.host} could not be made "
-                    f"({_scrub(str(exc), token)}). Check {HOST_ENV_VAR} and "
+                    f"({_scrub(exc, token)}). Check {HOST_ENV_VAR} and "
                     f"{CA_BUNDLE_ENV_VAR}."
-                ) from None
+                )
             except UnicodeError:
                 # The IDNA codec refusing the server's name. config.from_env
                 # refuses such a name first; this keeps one that reaches here
                 # a failure that says so rather than a traceback.
-                raise DataeraiError(
+                failure = DataeraiError(
                     f"the server's name in {HOST_ENV_VAR} cannot be looked up "
                     f"as written. Give https://<server> with a name of letters, "
                     f"digits, hyphens and dots."
-                ) from None
+                )
             except (socket.timeout, TimeoutError):
                 if last:
-                    raise DataeraiError(
+                    failure = DataeraiError(
                         f"{self.host} did not answer in time ({self._timeout:g} s "
                         f"per wait, {MAX_ATTEMPTS} tries) for {what}."
-                    ) from None
-                self._sleep(self._backoff(attempt))
-                continue
+                    )
+                again = True
             except (OSError, http.client.HTTPException) as exc:
                 if last:
-                    raise DataeraiError(
+                    failure = DataeraiError(
                         f"could not reach {self.host} for {what} after "
                         f"{MAX_ATTEMPTS} tries: {type(exc).__name__}: "
-                        f"{_scrub(str(exc), token)}"
-                    ) from None
+                        f"{_scrub(exc, token)}"
+                    )
+                again = True
+            except MemoryError:
+                failure = _out_of_memory(self.host, what)
+            if failure is not None:
+                raise failure
+            if again:
                 self._sleep(self._backoff(attempt))
                 continue
 
@@ -340,7 +454,8 @@ class DataeraiHttp:
                         f"times." + (f" It said: {detail}" if detail else ""),
                         status=status, detail=detail,
                     )
-                self._sleep(asked if asked is not None else self._backoff(attempt))
+                floor = BACKOFF_S[min(attempt, len(BACKOFF_S)) - 1]
+                self._sleep(self._backoff(attempt) if asked is None else max(asked, floor))
                 continue
 
             return self._believe(status, answer_headers, raw, what, token)
@@ -350,7 +465,8 @@ class DataeraiHttp:
         """The wait after try ``attempt``: its floor, plus up to a quarter more.
 
         The spread keeps many clients that failed together from returning
-        together.
+        together. The floor holds when ``Retry-After`` asks for less, so an
+        instance that says it is busy is never asked again at once.
         """
         base = BACKOFF_S[min(attempt, len(BACKOFF_S)) - 1]
         return base * (1.0 + 0.25 * random.random())
@@ -367,7 +483,7 @@ class DataeraiHttp:
                 status=status,
             )
         if status == 404:
-            return Answer(status, headers, None)
+            return Answer(status, headers, None, len(raw))
         if not 200 <= status < 300:
             detail = _detail_of(raw, token)
             raise DataeraiError(
@@ -376,48 +492,73 @@ class DataeraiHttp:
                 status=status, detail=detail,
             )
         if not raw and status == 204:
-            return Answer(status, headers, None)
-        content_type = headers.get("content-type", "").split(";")[0].strip().lower()
-        if content_type != "application/json":
+            return Answer(status, headers, None, 0)
+        # Compared lowered and cut at its parameters, and shown as it came:
+        # the header is the instance's text, and lowering it before it is
+        # searched would hide a token with a capital in it.
+        given = headers.get("content-type", "")
+        if given.split(";")[0].strip().lower() != "application/json":
+            kind = shown(given, 80, token=token) if given else "no content type"
             raise DataeraiError(
                 f"the answer of {self.host} to {what} is not what the API "
-                f"documents: {shown(content_type or 'no content type', token, 80)}, "
-                f"not JSON. Is {HOST_ENV_VAR} the Dataerai instance itself?",
+                f"documents: {kind}, not JSON. Is {HOST_ENV_VAR} the Dataerai "
+                "instance itself?",
+                status=status,
+            )
+        if _values_in(raw) > MAX_ANSWER_VALUES:
+            raise DataeraiError(
+                f"the answer of {self.host} to {what} holds more than "
+                f"{MAX_ANSWER_VALUES} JSON values, the most nimbus reads in one "
+                "answer. It is not what the API documents.",
                 status=status,
             )
 
         def _refuse(constant: str) -> Any:
             raise ValueError(f"{constant} is not JSON")
 
+        failure: DataeraiError | None = None
         try:
             body = json.loads(raw.decode("utf-8"), parse_constant=_refuse)
         except _NOT_JSON:
-            raise DataeraiError(
+            failure = DataeraiError(
                 f"the answer of {self.host} to {what} is not what the API "
                 f"documents: it is not valid JSON.",
                 status=status,
-            ) from None
-        return Answer(status, headers, body)
+            )
+        except MemoryError:
+            failure = _out_of_memory(self.host, what)
+        if failure is not None:
+            raise failure
+        return Answer(status, headers, body, len(raw))
 
     # --- the wire -----------------------------------------------------------
 
     def _connection(self) -> http.client.HTTPConnection:
         if self._scheme == "https":
             if self._tls is None:
-                try:
-                    self._tls = ssl.create_default_context(
-                        cafile=self._config.ca_bundle or None
-                    )
-                except (OSError, ssl.SSLError) as exc:
-                    raise DataeraiError(
-                        f"{CA_BUNDLE_ENV_VAR} could not be read as a CA file: "
-                        f"{printable(exc, 120)}"
-                    ) from None
-                self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                self._tls = self._trust()
             return http.client.HTTPSConnection(
                 self._hostname, self._port, timeout=self._timeout, context=self._tls
             )
         return http.client.HTTPConnection(self._hostname, self._port, timeout=self._timeout)
+
+    def _trust(self) -> ssl.SSLContext:
+        """The CA bundle when one is named, else the system's store; nothing else."""
+        bundle = self._config.ca_bundle
+        failure: DataeraiError | None = None
+        try:
+            if not bundle:
+                return system_trust()
+            context = _client_context()
+            context.load_verify_locations(cafile=bundle)
+            return context
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            failure = DataeraiError(
+                f"{CA_BUNDLE_ENV_VAR} could not be read as a CA file: "
+                f"{shown(exc, 160)}" if bundle else
+                f"the system's trust store could not be read: {shown(exc, 160)}"
+            )
+        raise failure
 
     def _exchange(self, method: str, target: str, headers: dict[str, str],
                   payload: bytes | None) -> tuple[int, dict[str, str], bytes]:
@@ -443,6 +584,10 @@ class DataeraiHttp:
         read. What comes before the answer is bounded by the socket's own
         timeout: the connection per address tried, the TLS handshake and the
         sending of the request each as a whole.
+
+        **A header given twice is kept twice**, joined by ``", "`` as HTTP
+        joins a repeated field: kept as the last of the two, ``X-Has-More:
+        true`` then ``X-Has-More: false`` would end a listing short.
         """
         connection = self._connection()
         response: http.client.HTTPResponse | None = None
@@ -462,17 +607,22 @@ class DataeraiHttp:
             watchdog = threading.Timer(self._answer_deadline_s, cut)
             watchdog.daemon = True
             watchdog.start()
+            slow = False
             try:
                 response = connection.getresponse()
-                answer_headers = {k.lower(): v for k, v in response.getheaders()}
+                answer_headers: dict[str, str] = {}
+                for name, value in response.getheaders():
+                    name = name.lower()
+                    answer_headers[name] = (value if name not in answer_headers
+                                            else f"{answer_headers[name]}, {value}")
                 raw = self._read(response, expired)
             except Exception:
-                if expired.is_set():
-                    raise self._too_slow() from None
-                raise
+                if not expired.is_set():
+                    raise
+                slow = True  # raised below, outside this handler: no context
             finally:
                 watchdog.cancel()
-            if expired.is_set():
+            if slow or expired.is_set():
                 # A cut read may end quietly, as the end of the body would,
                 # and what was read before it is not the whole answer.
                 raise self._too_slow()
@@ -507,30 +657,37 @@ class DataeraiHttp:
         if re.fullmatch(r"[0-9]+", declared) and (
                 len(declared) > 18 or int(declared) > MAX_ANSWER_BYTES):
             raise DataeraiError(
-                f"{self.host} announced an answer of {printable(declared, 40)} "
+                f"{self.host} announced an answer of {shown(declared, 40)} "
                 f"bytes, over the {MAX_ANSWER_BYTES} nimbus reads. It is not "
                 f"what the API documents."
             )
         deadline = time.monotonic() + self._answer_deadline_s
-        chunks: list[bytes] = []
-        size = 0
+        body = bytearray()
         while True:
             chunk = response.read1(1024 * 1024)
             if not chunk:
                 break
-            size += len(chunk)
-            if size > MAX_ANSWER_BYTES:
+            if len(body) + len(chunk) > MAX_ANSWER_BYTES:
                 raise DataeraiError(
                     f"{self.host} sent an answer over {MAX_ANSWER_BYTES} bytes; "
                     f"nimbus stopped reading. It is not what the API documents."
                 )
             if time.monotonic() > deadline or (expired is not None and expired.is_set()):
                 raise self._too_slow()
-            chunks.append(chunk)
+            body += chunk
         if not response.chunked and response.length:
             # read1 ends quietly when the connection closes before the length
             # announced, as it does at the body's end. What came is not the
             # answer that was announced, even when it parses: a connection
             # cut, retried and reported as one.
-            raise http.client.IncompleteRead(b"".join(chunks), response.length)
-        return b"".join(chunks)
+            raise http.client.IncompleteRead(bytes(body), response.length)
+        return bytes(body)
+
+
+def _out_of_memory(host: str, what: str) -> DataeraiError:
+    """This PC could not hold an answer within nimbus's bounds: a refusal, not a ``MemoryError``."""
+    return DataeraiError(
+        f"this PC ran out of memory reading the answer of {host} to {what}, "
+        f"though it was within the {MAX_ANSWER_BYTES} bytes and "
+        f"{MAX_ANSWER_VALUES} values nimbus reads. Nothing was believed."
+    )

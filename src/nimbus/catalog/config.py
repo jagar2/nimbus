@@ -132,6 +132,48 @@ class CatalogConfigError(ValueError):
         self.variable = variable
 
 
+#: The categories of character ``printable`` drops: controls, formats (the
+#: invisible and the bidirectional overrides), lone surrogates, and the line
+#: and paragraph separators.
+_UNPRINTABLE = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+
+
+def _scanned(most: int) -> int:
+    """How many characters are looked at to find ``most`` printable ones.
+
+    Enough for text that is mostly escape sequences and invisible characters
+    to still show what it says, and no more: text of nothing but invisible
+    characters would otherwise be walked to its end, a character at a time.
+    """
+    return 16 * most + 4096
+
+
+def _printable_prefix(text: str, most: int) -> tuple[str, bool]:
+    """The first ``most`` printable characters of ``text``, and whether more follow.
+
+    **The cost is that of what is kept and not of the whole text.** At most
+    ``_scanned(most)`` characters are looked at, and the walk stops once it
+    has ``most``: a name of a megabyte from an instance is looked at as far
+    as is shown, and no further. When the walk stops at its bound before it
+    has ``most``, what it has is returned and more is said to follow.
+    """
+    scan = _scanned(most)
+    cut = len(text) > scan
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text[:scan])
+    text = re.sub(r"\x1b[@-_]", "", text)
+    kept: list[str] = []
+    category = unicodedata.category
+    for ch in text:
+        if ch in "\t\r\n":
+            ch = " "
+        elif category(ch) in _UNPRINTABLE:
+            continue
+        if len(kept) == most:
+            return "".join(kept), True
+        kept.append(ch)
+    return "".join(kept), cut
+
+
 def printable(text: object, limit: int = 300) -> str:
     """``text`` as it is safe to print: no control characters, at most ``limit``.
 
@@ -144,32 +186,115 @@ def printable(text: object, limit: int = 300) -> str:
     Lone surrogates are dropped too. JSON's ``"\\ud800"`` decodes to one, it
     is no character at all, and no UTF-8 stream can write it, so a name
     holding one would end whatever prints it in a ``UnicodeEncodeError``.
+
+    **This looks for no secret.** Text that someone other than nimbus wrote,
+    an instance or a person, is shown through ``shown``, which does.
     """
-    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(text))
-    text = re.sub(r"\x1b[@-_]", "", text)
-    kept = "".join(
-        " " if ch in "\t\r\n" else ch
-        for ch in text
-        if ch in "\t\r\n"
-        or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
-    )
-    if len(kept) > limit:
+    kept, more = _printable_prefix(str(text), limit)
+    if more:
+        kept = kept[: max(0, limit - 1)] + "…"
+    return kept
+
+
+#: What stands in a message where a secret was.
+SECRET_SHOWN_AS = "<the token>"
+
+
+def _as_text(value: object) -> str:
+    """``value`` as text, without ``repr`` touching what someone else wrote.
+
+    ``str`` of an exception or a container quotes the strings inside it with
+    ``repr``, which doubles a backslash and escapes a quote, so a secret that
+    holds either would no longer be found in the result. So an exception's
+    own words are taken as they were given, and bytes are decoded leniently,
+    which leaves every ASCII character, and so every token, as it was.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    if isinstance(value, OSError) and isinstance(value.strerror, str):
+        filename = value.filename
+        return value.strerror + (f": {filename}" if isinstance(filename, str) else "")
+    if isinstance(value, BaseException) and len(value.args) == 1 and isinstance(value.args[0], str):
+        return value.args[0]
+    return str(value)
+
+
+def _secrets(token: str | None) -> list[str]:
+    """The texts never to show: the token given, the environment's, and their ``repr`` forms.
+
+    The ``repr`` form is what ``str`` of an exception or a container makes
+    of a token holding a backslash or a quote; ``_as_text`` avoids it where
+    it can, and this catches it where it cannot. Longest first, so a token
+    that holds another is replaced whole.
+    """
+    found = set()
+    for secret in (token, os.environ.get(PAT_ENV_VAR)):
+        if secret:
+            found.add(secret)
+            found.add(repr(secret)[1:-1])
+    return sorted(found, key=len, reverse=True)
+
+
+def shown(text: object, limit: int = 300, *, token: str | None = None) -> str:
+    """Text someone other than nimbus wrote, as it is safe to show. **The one place.**
+
+    Everything an instance answers (a body, a header, a status line, a name,
+    an address) and everything a person set in the environment reaches a
+    message, an exception, a warning or a file through this, and nothing
+    reaches one any other way. The instance holds the token and may repeat
+    it anywhere; a person may paste it into the wrong variable. ``token`` is
+    the one a request sent; the environment's is looked for as well.
+
+    **The secret is looked for before the text is changed in any way.**
+    Lowering it, cutting it, decoding it or making it printable could each
+    turn the token into something that is no longer found, and then shown.
+    So, in this order:
+
+    1. the text as it came is searched, and every whole token replaced;
+    2. it is made printable, up to ``limit`` and one token's length more,
+       and searched again, since dropping an escape sequence or an invisible
+       character joins a token the instance split;
+    3. a token found there is held at its own length while the text is cut
+       at ``limit``, so a cut can neither leave a part of one nor let a
+       later one slide forward into what is shown; then it is named.
+
+    The cost is bounded by ``limit`` and not by the text: what lies past
+    what is shown is searched once, by ``str.replace``, and not made
+    printable.
+    """
+    secrets = _secrets(token)
+    raw = _as_text(text)
+    for secret in secrets:
+        raw = raw.replace(secret, SECRET_SHOWN_AS)
+    longest = len(secrets[0]) if secrets else 0
+    kept, more = _printable_prefix(raw, limit + longest)
+    for secret in secrets:
+        # \x00 cannot survive _printable_prefix, so it marks only a secret.
+        kept = kept.replace(secret, "\x00" * len(secret))
+    if more and len(kept) < limit + longest:
+        # The walk stopped at its bound, not at limit + longest, so the end
+        # of what it kept may be the front of a token whose rest it did not
+        # reach. That end is dropped.
+        kept = kept[: max(0, len(kept) - longest)]
+    if more or len(kept) > limit:
+        kept, more = kept[:limit], True
+    kept = re.sub("\x00+", SECRET_SHOWN_AS, kept)
+    if more or len(kept) > limit:
         kept = kept[: max(0, limit - 1)] + "…"
     return kept
 
 
 def _shown(value: str) -> str:
-    """A value a person set, quoted for a message, never with the token in it.
+    """A value a person set, quoted for a message, through ``shown``.
 
     A refusal is printed by ``nimbus check-catalog`` and written into a run's
     manifest by ``deposit_run``, so a token pasted into the wrong variable
-    must not follow the value there.
+    must not follow the value there. Quoted by hand and not by ``repr``,
+    which would change the text after it was searched.
     """
-    shown = printable(value, 10_000)
-    token = os.environ.get(PAT_ENV_VAR)
-    if token:
-        shown = shown.replace(token, "<the token>")
-    return repr(printable(shown, 120))
+    return f"'{shown(value, 120)}'"
 
 
 #: One label of a server's name, as DNS and every resolver take it: letters,
@@ -316,6 +441,20 @@ def dataerai_server(host: str) -> DataeraiServer:
         )
     if not parts.hostname or (port is not None and port == 0):
         raise CatalogConfigError(HOST_ENV_VAR, f"{shown} names no server.")
+    if "\\" in host:
+        # Said for what it is: the quote above stops at the backslash, so a
+        # refusal of the server's name would quote one that looks right.
+        raise CatalogConfigError(
+            HOST_ENV_VAR,
+            f"{shown} is followed by a backslash, which no server's URL holds. "
+            "Give https://<server> only.",
+        )
+    if "%" in parts.hostname and "[" not in parts.netloc:
+        raise CatalogConfigError(
+            HOST_ENV_VAR,
+            f"{shown} holds a %, which no server's name does: a name is given "
+            "as it is written, never percent-encoded.",
+        )
     if "[" in parts.netloc or "]" in parts.netloc or "%" in parts.hostname:
         if not _is_ipv6_literal(parts.netloc, parts.hostname):
             raise CatalogConfigError(
@@ -395,10 +534,10 @@ def _dataerai_timeout() -> float:
     if not value:
         return DATAERAI_DEFAULT_TIMEOUT_S
     low, high = DATAERAI_TIMEOUT_RANGE_S
-    try:
-        seconds = float(value)
-    except ValueError:
-        seconds = math.nan
+    # ASCII digits and one point only, as the threshold beside it: float()
+    # also takes "1_0", " 5 ", "1e2" and digits of other scripts, and a value
+    # read other than it reads is not what the person meant to set.
+    seconds = float(value) if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,6})?", value) else math.nan
     if not math.isfinite(seconds) or not low <= seconds <= high:
         raise CatalogConfigError(
             DATAERAI_TIMEOUT_ENV_VAR,
@@ -407,9 +546,14 @@ def _dataerai_timeout() -> float:
     return seconds
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class CatalogConfig:
-    """Where records go and how large payloads are handled."""
+    """Where records go and how large payloads are handled.
+
+    Its ``repr`` shows each text through ``shown``: a configuration is what a
+    traceback or a log line prints, and every value in it is one a person
+    set, into which a token may have been pasted.
+    """
 
     host: str
     #: Base URI for payloads held outside the catalog. Self-hosted MinIO, per
@@ -433,6 +577,14 @@ class CatalogConfig:
     dataerai_collection: str | None = None
     #: Dataerai only: the longest single wait, in seconds.
     timeout_s: float = DATAERAI_DEFAULT_TIMEOUT_S
+
+    def __repr__(self) -> str:
+        fields = []
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            text = _shown(value) if isinstance(value, str) else repr(value)
+            fields.append(f"{name}={text}")
+        return f"{type(self).__name__}({', '.join(fields)})"
 
     @property
     def token(self) -> str:
@@ -534,6 +686,11 @@ class CatalogConfig:
         (``nimbus check-catalog --places``) is how a person finds the two
         UUIDs, and must work before they are set. Anything that writes, or
         says where a deposit will land, needs both.
+
+        **Each is held to a UUID's shape here as well as in ``from_env``**,
+        so a configuration built by hand cannot put ``../../admin`` into the
+        path of a request that carries the token. Returned lower-cased, as
+        ``from_env`` gives them.
         """
         if not self.dataerai_project:
             raise CatalogConfigError(
@@ -547,7 +704,13 @@ class CatalogConfig:
                 "is not set. Give the UUID of the collection the records go "
                 "in; nimbus check-catalog --places lists a project's.",
             )
-        return self.dataerai_project, self.dataerai_collection
+        for variable, value in ((DATAERAI_PROJECT_ENV_VAR, self.dataerai_project),
+                                (DATAERAI_COLLECTION_ENV_VAR, self.dataerai_collection)):
+            if not isinstance(value, str) or not _UUID_RE.fullmatch(value):
+                raise CatalogConfigError(
+                    variable, f"{_shown(str(value))} is not a UUID. Give the ID "
+                    "itself, as nimbus check-catalog --places prints it.")
+        return self.dataerai_project.lower(), self.dataerai_collection.lower()
 
     def is_external(self, size_bytes: int) -> bool:
         """Whether a payload of this size goes outside the catalog.

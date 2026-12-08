@@ -753,3 +753,128 @@ def test_printable_drops_escape_sequences_controls_and_overrides():
     assert printable("left‮right") == "leftright"
     assert printable("two\nlines") == "two lines"
     assert printable("x" * 400) == "x" * 299 + "…"
+
+
+# --- config.shown: the one place what someone else wrote is shown through ----------------
+#
+# The fourth review of S-0001-1 (its F1, and the class it belongs to): the
+# token is looked for before the text is changed in any way, and what is made
+# printable is bounded by what is shown, not by the text.
+
+_SECRET = "zq9-Secret\\ABC;77"
+
+
+def _forms(token):
+    """The token and what lowering, cutting at ';' and ``repr`` would make of it."""
+    return [token, token.lower(), token.split(";")[0], repr(token)[1:-1]]
+
+
+def _leaks(text):
+    return [form for form in _forms(_SECRET) if form in text]
+
+
+@pytest.fixture
+def secret(monkeypatch):
+    monkeypatch.setenv(PAT_ENV_VAR, _SECRET)
+    return _SECRET
+
+
+def test_shown_finds_a_token_split_by_an_invisible_character_where_the_cut_falls(secret):
+    from nimbus.catalog.config import shown
+
+    text = "x" * 295 + secret[:3] + "​" + secret[3:] + "y" * 50
+    out = shown(text, 300)
+    assert not _leaks(out) and secret[:3] not in out
+    assert len(out) <= 300
+
+
+def test_shown_shows_no_front_of_a_token_past_where_it_stopped_looking(secret):
+    """Text of nothing but invisible characters is walked only so far; what it ends on is dropped."""
+    from nimbus.catalog.config import _scanned, shown
+
+    text = "​" * (_scanned(300 + len(secret)) - 5) + secret[:4] + "​" + secret[4:]
+    out = shown(text, 300)
+    assert secret[:4] not in out
+
+
+def test_shown_costs_what_is_shown_and_not_the_length_of_the_text(secret, monkeypatch):
+    """The fourth review's F2: a name was made printable whole before it was cut."""
+    import unicodedata
+
+    from nimbus.catalog import config
+    from nimbus.catalog.config import _scanned, shown
+
+    calls = []
+
+    class Counting:
+        @staticmethod
+        def category(ch):
+            calls.append(ch)
+            return unicodedata.category(ch)
+
+    monkeypatch.setattr(config, "unicodedata", Counting)
+    shown("A" * 2_000_000, 120)
+    shown("​" * 2_000_000, 120)
+    assert len(calls) <= 2 * _scanned(120 + len(secret))
+
+
+def test_shown_finds_a_token_that_str_of_an_exception_would_quote(secret):
+    """``str`` of an exception of two arguments is their ``repr``, which doubles a backslash."""
+    from nimbus.catalog.config import shown
+
+    assert not _leaks(shown(ValueError("refused", secret)))
+    assert not _leaks(shown(ValueError(f"refused {secret}")))
+    assert not _leaks(shown(FileNotFoundError(2, "No such file", f"/ca/{secret}.pem")))
+    assert not _leaks(shown(f"Bearer {secret}".encode()))
+
+
+def test_shown_looks_before_it_lowers_cuts_or_makes_printable(secret):
+    from nimbus.catalog.config import shown
+
+    assert shown(f"text/{secret}; charset=utf-8", 80) == "text/<the token>; charset=utf-8"
+    assert shown(f"\x1b[31m{secret}\x1b[0m", 300) == "<the token>"
+
+
+def test_a_value_a_person_set_is_quoted_without_repr(secret, monkeypatch):
+    """``repr`` would double the backslash after the value was searched, and print it."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import DATAERAI_TIMEOUT_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_TIMEOUT_ENV_VAR: secret})
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert not _leaks(str(excinfo.value)), str(excinfo.value)
+    assert "<the token>" in str(excinfo.value)
+
+
+def test_the_repr_of_a_configuration_shows_no_token_pasted_into_it(secret):
+    config = CatalogConfig(host=f"https://example.org/{secret}", external_base_uri=secret,
+                           ca_bundle=secret)
+    assert not _leaks(repr(config)), repr(config)
+    assert repr(config).startswith("CatalogConfig(host='https://example.org/<the token>'")
+
+
+@pytest.mark.parametrize("value", ["1_0", " 5 ", "1e2", "٣٠", "5.", "+5", "0x10"])
+def test_a_timeout_is_ascii_digits_and_a_point_only(monkeypatch, value):
+    """The first review's F11: ``float`` read each of these as a number."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import DATAERAI_TIMEOUT_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_TIMEOUT_ENV_VAR: value})
+    with pytest.raises(CatalogConfigError, match=DATAERAI_TIMEOUT_ENV_VAR):
+        CatalogConfig.from_env()
+
+
+@pytest.mark.parametrize("host, said", [
+    ("https://example.org\\evil.org", "backslash"),
+    ("https://example.org%00", "holds a %"),
+    ("https://exa%6dple.org", "holds a %"),
+])
+def test_a_refused_host_is_told_what_is_wrong_with_it(monkeypatch, host, said):
+    """The third review's F8: each was refused for what the quoted part did not show."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import HOST_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{HOST_ENV_VAR: host})
+    with pytest.raises(CatalogConfigError, match=said):
+        CatalogConfig.from_env()

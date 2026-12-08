@@ -32,6 +32,25 @@
   writes a character its output cannot encode as an escape, rather than
   stopping. Depositing into Dataerai is not built yet; a run with `dataerai`
   chosen is archived, and its deposit recorded as refused, never sent to Kadi.
+- **The connection to a Dataerai instance holds against one that is hostile
+  or broken.** The token is looked for in what an instance answers, or a
+  person set, before that text is lowered, cut, decoded, escaped or made
+  printable, and nothing reaches a message, an exception, a warning or a file
+  any other way: an instance that gives the token back as an answer's media
+  type, a status line or a name that is not text no longer has it printed,
+  and no exception keeps a cause that quotes it. What an instance can make
+  nimbus hold is bounded as a whole: a listing by its bytes over all its
+  pages, an item by an ID that must be a UUID and a name of at most 1024
+  characters, an answer by its count of values as well as its bytes, and
+  what is made printable by what is shown; running out of a bound is a
+  refusal that names it, never a `MemoryError`. A header given twice is read
+  as both values, an item listed twice is refused, and a `Retry-After` of no
+  wait still waits the floor. TLS trust is the system store or
+  `NIMBUS_CATALOG_CA_BUNDLE` alone: `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  `SSLKEYLOGFILE` are not read. A configuration built by hand is held to a
+  wait a socket takes and to UUIDs, and a path with a `.` or empty part is
+  not sent. The timeout takes ASCII digits only, and a host with a backslash
+  or a `%` is refused for that, by name.
 
 ### Fixed
 
