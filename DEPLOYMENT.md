@@ -59,7 +59,7 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 | Variable | What it is |
 |---|---|
 | `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Unset or empty means `kadi`; any other value is refused |
-| `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more, the server an IP address or a name of ASCII letters, digits, hyphens, underscores and dots (an international name in its `xn--` form); plain `http://` only to this machine |
+| `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more, the server an IP address or a name of ASCII letters, digits, hyphens, underscores and dots (an international name in its `xn--` form), or an IPv6 address in brackets without a zone, as `https://[2001:db8::1]:8443`; plain `http://` only to this machine |
 | `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored |
 | `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store. Default: the system trust store |
 | `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. The Dataerai backend refuses it |

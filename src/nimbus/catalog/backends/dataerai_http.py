@@ -8,13 +8,21 @@ library would do by default is decided here instead, on purpose:
 
 * **The token goes in ``Authorization: Bearer`` to the configured host, and
   nowhere else.** It is read from the environment for each request, never
-  kept on an object, and never put in a URL, a body, a log line or an error.
-  Anything the instance says is scrubbed of it before it is shown, an
-  error's detail and a name in a 2xx answer alike (``shown``).
+  kept on an object, and never put in a URL, a body, a log line or an error;
+  a request whose URL would hold it, because the instance handed it back as
+  a cursor or an ID, is not sent. Anything the instance says is scrubbed of
+  it before it is shown, an error's detail and a name in a 2xx answer alike
+  (``shown``).
+* **The host is held to its rules here, not only in ``from_env``.**
+  ``config.dataerai_server`` is asked again when a ``DataeraiHttp`` is made,
+  so a configuration built by hand cannot send the token in clear or to a
+  server other than the one written, and the port is always passed to
+  ``http.client``, which would otherwise read the last group of an IPv6
+  address as one.
 * **TLS is verified.** ``NIMBUS_CATALOG_CA_BUNDLE`` replaces the system trust
-  store with one named file; nothing switches verification off. Plain HTTP is
-  allowed only to this machine, and ``config.from_env`` has refused anything
-  else before a request is built.
+  store with one named file; nothing switches verification off, and a
+  configuration that asks for it is refused. Plain HTTP is allowed only to
+  this machine.
 * **A redirect is never followed.** A ``Location`` the instance names is a host
   nobody configured, and following it would hand that host the token.
   ``http.client`` follows nothing, which is one reason it is used rather than
@@ -48,14 +56,17 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote_plus, urlencode
 
 from ... import __version__
 from ..config import (
     CA_BUNDLE_ENV_VAR,
     HOST_ENV_VAR,
+    INSECURE_ENV_VAR,
     PAT_ENV_VAR,
     CatalogConfig,
+    CatalogConfigError,
+    dataerai_server,
     printable,
 )
 
@@ -191,11 +202,22 @@ class DataeraiHttp:
     def __init__(self, config: CatalogConfig, *,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.time):
+        # The host's rules are held here as well as in from_env: this is what
+        # sends the token, and a configuration built by hand has been through
+        # nothing. So plain HTTP to another machine, a user and password, a
+        # path, and an IPv6 host http.client would cut short are refused
+        # here too, and the port is always given.
+        if config.insecure:
+            raise CatalogConfigError(
+                INSECURE_ENV_VAR,
+                "the Dataerai backend never turns TLS verification off. Give "
+                f"the CA that signs the instance's certificate in {CA_BUNDLE_ENV_VAR}.",
+            )
+        server = dataerai_server(config.host)
         self._config = config
-        parts = urlsplit(config.host)
-        self._scheme = parts.scheme
-        self._hostname = parts.hostname or ""
-        self._port = parts.port
+        self._scheme = server.scheme
+        self._hostname = server.hostname
+        self._port = server.port
         self._timeout = float(config.timeout_s)
         self._sleep = sleep
         self._clock = clock
@@ -237,6 +259,16 @@ class DataeraiHttp:
         target = quote(path, safe="/-_.~")
         if query:
             target += "?" + urlencode(query)
+        if token in target or token in unquote_plus(target):
+            # Only the instance could have put it there, as a cursor or an ID
+            # it handed back; a URL is written to its access log and to any
+            # proxy's, which record URLs and not headers.
+            raise DataeraiError(
+                f"{self.host} handed back the token as part of the next "
+                f"address to ask ({method} {path}); nimbus does not put the "
+                "token in a URL, and sent nothing. It is not what the API "
+                "documents."
+            )
         payload = None
         headers = {
             "Authorization": f"Bearer {token}",
@@ -401,20 +433,31 @@ class DataeraiHttp:
         itself down, below TLS, so that no TLS state is changed by a thread
         other than the one reading. A failure past the deadline is reported
         as the slow answer it is, whichever exception the cut read raised.
+
+        **The watchdog holds the socket itself**, taken once the request is
+        sent, and not ``connection.sock``: for an answer that closes the
+        connection (``Connection: close``, or HTTP/1.0) ``getresponse`` hands
+        the socket to the response and sets ``connection.sock`` to ``None``,
+        and a watchdog that looked there at the deadline would find nothing
+        to cut while a chunk's size, or trailer lines without end, held the
+        read. What comes before the answer is bounded by the socket's own
+        timeout: the connection per address tried, the TLS handshake and the
+        sending of the request each as a whole.
         """
         connection = self._connection()
+        response: http.client.HTTPResponse | None = None
         try:
             connection.request(method, target, body=payload, headers=headers)
+            sock = connection.sock
             expired = threading.Event()
 
             def cut() -> None:
                 expired.set()
-                sock = connection.sock
                 if sock is not None:
                     try:
                         socket.socket.shutdown(sock, socket.SHUT_RDWR)
                     except OSError:
-                        pass
+                        pass  # closed already: nothing is left to wait on
 
             watchdog = threading.Timer(self._answer_deadline_s, cut)
             watchdog.daemon = True
@@ -435,6 +478,10 @@ class DataeraiHttp:
                 raise self._too_slow()
             return response.status, answer_headers, raw
         finally:
+            # The response owns the socket once the answer closes the
+            # connection, and connection.close() alone would leave it open.
+            if response is not None:
+                response.close()
             connection.close()
 
     @property

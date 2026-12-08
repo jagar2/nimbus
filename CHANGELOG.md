@@ -15,11 +15,17 @@
   can see. nimbus speaks to Dataerai over its documented REST API with
   Python's standard library: no new dependency, nothing of Dataerai's
   installed. What the instance answers is untrusted: an answer that trickles
-  in is cut at four timeouts, status line and headers included; one that is
+  in is cut at four timeouts, status line and headers included, whether it
+  keeps the connection or closes it; one that is
   malformed, nested past the parser or holds an unreadable `Retry-After` is a
   failure that says so; and the token is never printed, even where the
   instance repeats it in a name. A host that holds a user or password is
-  refused without being repeated, whatever else is wrong with it. The check
+  refused without being repeated, whatever else is wrong with it. An IPv6
+  host connects to the address written, on the scheme's port when it names
+  none; brackets around anything else, or an address with a zone, are
+  refused. The host's rules hold for a configuration built by hand as for one
+  read from the environment, and a URL that would carry the token, as a
+  cursor the instance handed back, is not sent. The check
   writes a character its output cannot encode as an escape, rather than
   stopping. Depositing into Dataerai is not built yet; a run with `dataerai`
   chosen is archived, and its deposit recorded as refused, never sent to Kadi.

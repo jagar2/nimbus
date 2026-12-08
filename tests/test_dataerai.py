@@ -340,10 +340,62 @@ def test_an_answer_nested_past_the_parser_is_not_believed(fake, token, status):
         assert excinfo.value.status == status
 
 
-def test_a_server_name_the_resolver_cannot_encode_is_a_failure_not_a_traceback(token):
-    """``config.from_env`` refuses such a name; a configuration built by hand still fails cleanly."""
-    with pytest.raises(DataeraiError, match="NIMBUS_CATALOG_HOST"):
-        _http("http://dataerai..example.org").get("/api/me/")
+def test_a_server_name_the_resolver_cannot_encode_is_refused_before_anything_is_sent(token):
+    """``config.from_env`` refuses such a name, and so does the client, for a configuration built by hand."""
+    from nimbus.catalog import CatalogConfigError
+
+    with pytest.raises(CatalogConfigError, match="NIMBUS_CATALOG_HOST"):
+        _http("http://dataerai..example.org")
+
+
+@pytest.mark.parametrize("host", [
+    "http://192.0.2.1",
+    "http://dataerai.example.org",
+    "https://me:s3cret-pw@dataerai.example.org",
+    "https://dataerai.example.org/dataerai",
+    "https://[fe80::1%eth0]",
+    "https://[v1.dataerai.example.org]",
+])
+def test_a_configuration_built_by_hand_is_held_to_the_host_s_rules(token, host):
+    """``CatalogConfig`` and ``DataeraiCatalog`` are both exported, so a site's script can skip from_env."""
+    from nimbus.catalog import CatalogConfigError
+
+    for build in (lambda: _http(host), lambda: DataeraiCatalog(_config(host))):
+        with pytest.raises(CatalogConfigError) as excinfo:
+            build()
+        assert excinfo.value.variable == "NIMBUS_CATALOG_HOST"
+        assert "s3cret-pw" not in str(excinfo.value)
+
+
+def test_a_configuration_built_by_hand_cannot_turn_tls_verification_off(token):
+    from nimbus.catalog import CatalogConfigError
+
+    with pytest.raises(CatalogConfigError, match="NIMBUS_CATALOG_INSECURE"):
+        _http("https://dataerai.example.org", insecure=True)
+
+
+@pytest.mark.parametrize("host, hostname, port", [
+    ("https://[::1]", "::1", 443),
+    ("https://[2001:db8::5]", "2001:db8::5", 443),
+    ("https://[2001:db8::1:8443]", "2001:db8::1:8443", 443),
+    ("https://[::1]:8443", "::1", 8443),
+    ("http://127.0.0.1", "127.0.0.1", 80),
+])
+def test_the_connection_goes_to_the_server_and_port_written(token, host, hostname, port):
+    """Not to the server cut at its last colon, which ``http.client`` given no port would take."""
+    connection = _http(host)._connection()
+    assert (connection.host, connection.port) == (hostname, port)
+
+
+def test_a_cursor_that_holds_the_token_is_not_sent_in_a_url(fake, token):
+    """Only the instance could hand it back; a URL reaches access logs that headers do not."""
+    fake.script("GET", "/api/projects/", Scripted(
+        200, [], {"X-Has-More": "true", "X-Next-Cursor": f"page-{TOKEN}"}))
+    with pytest.raises(DataeraiError, match="does not put the token in a URL") as excinfo:
+        DataeraiInstance(_config(fake.url)).projects()
+    assert TOKEN not in str(excinfo.value)
+    assert len(fake.seen) == 1
+    assert all(TOKEN not in seen.target for seen in fake.seen)
 
 
 class _OneAnswer:
@@ -389,10 +441,19 @@ class _OneAnswer:
         self._listener.close()
 
 
+_CHUNKED_CLOSE = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+
+
 @pytest.mark.parametrize("head, drip", [
     (b"HTTP/1.1 200 OK\r\n", b"X"),  # a header line that never ends
     (b"", b"H"),  # a status line that never ends
     (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", b" "),  # the body
+    # The answer closes the connection, so http.client hands the socket to the
+    # response and connection.sock is None: the watchdog must cut it anyway.
+    (_CHUNKED_CLOSE, b"1"),  # a chunk's size that never ends
+    (_CHUNKED_CLOSE + b"2\r\n{}\r\n0\r\n", b"X-T: y\r\n"),  # trailer lines without end
+    (b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n", b" "),  # HTTP/1.0
 ])
 def test_an_answer_that_trickles_in_is_cut_at_four_timeouts(token, head, drip):
     """A byte inside every socket timeout never trips it; the answer's deadline does.

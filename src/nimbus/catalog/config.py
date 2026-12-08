@@ -228,8 +228,31 @@ def _is_server_name(hostname: str) -> bool:
     return not labels[-1].isdigit()
 
 
-def _check_dataerai_host(host: str) -> None:
-    """Refuse a Dataerai host that is not ``https://<server>`` or loopback HTTP.
+@dataclass(frozen=True, slots=True)
+class DataeraiServer:
+    """Where a Dataerai host connects: its scheme, its server and its port.
+
+    **The port is always given**, the scheme's own when the host names none.
+    ``http.client`` given no port takes whatever follows the server's last
+    colon as one, so an IPv6 address passed to it without brackets and
+    without a port is cut at its last group: ``2001:db8::5`` would connect
+    to ``2001:db8:`` port 5, and ``::1:8443`` to ``::1`` port 8443, another
+    machine than the one configured, with the token.
+    """
+
+    scheme: str
+    #: A name, an IPv4 address, or an IPv6 address without its brackets.
+    hostname: str
+    port: int
+
+
+def dataerai_server(host: str) -> DataeraiServer:
+    """Where a Dataerai ``host`` connects; refused unless ``https://<server>`` or loopback HTTP.
+
+    Asked by ``from_env`` and again by whatever is about to send the token
+    there (``DataeraiHttp``), so a configuration built by hand, as a site's
+    own script may build one, is held to the same rules rather than trusted
+    for having been checked somewhere else.
 
     The token goes to this host on every request, so its shape is held
     tightly: a scheme, a server and an optional port, nothing more. A user
@@ -245,6 +268,13 @@ def _check_dataerai_host(host: str) -> None:
     refusal for that fault would otherwise carry the password into a run's
     manifest. No host nimbus accepts holds an ``@`` anywhere, so any ``@`` is
     taken as one. Every later message quotes the scheme and server only.
+
+    **Brackets hold an IPv6 address and nothing else**, without a zone:
+    ``urlsplit`` hands back what is between them as the server, so
+    ``https://[v1.x]`` would otherwise be looked up as the name ``v1.x``,
+    and a zone (``%eth0``) names an interface of this machine, which no
+    certificate can vouch for and which the same address reaches differently
+    on another PC. Returns where the host connects, its port always given.
     """
     if "@" in host:
         raise CatalogConfigError(
@@ -286,7 +316,16 @@ def _check_dataerai_host(host: str) -> None:
         )
     if not parts.hostname or (port is not None and port == 0):
         raise CatalogConfigError(HOST_ENV_VAR, f"{shown} names no server.")
-    if not _is_server_name(parts.hostname):
+    if "[" in parts.netloc or "]" in parts.netloc or "%" in parts.hostname:
+        if not _is_ipv6_literal(parts.netloc, parts.hostname):
+            raise CatalogConfigError(
+                HOST_ENV_VAR,
+                f"{shown} has brackets around something other than an IPv6 "
+                "address, or an address with a zone (%). Write an IPv6 "
+                "address as https://[2001:db8::1] or https://[2001:db8::1]:8443, "
+                "without a zone.",
+            )
+    elif not _is_server_name(parts.hostname):
         raise CatalogConfigError(
             HOST_ENV_VAR,
             f"{shown} is neither a server's name nor an IP address as a "
@@ -301,6 +340,24 @@ def _check_dataerai_host(host: str) -> None:
             "send the token in clear. Use https://, or http:// only to "
             "localhost.",
         )
+    return DataeraiServer(
+        scheme=parts.scheme,
+        hostname=parts.hostname,
+        port=port if port is not None else (443 if parts.scheme == "https" else 80),
+    )
+
+
+def _is_ipv6_literal(netloc: str, hostname: str) -> bool:
+    """Whether ``netloc`` holds one bracketed IPv6 address, with no zone, as its server."""
+    if "%" in hostname or netloc.count("[") != 1 or netloc.count("]") != 1:
+        return False
+    if not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]*)?", netloc):
+        return False
+    try:
+        ipaddress.IPv6Address(hostname)
+    except ValueError:
+        return False
+    return True
 
 
 def _uuid_variable(name: str) -> str | None:
@@ -452,7 +509,7 @@ class CatalogConfig:
                 f"Unset it, and give the CA that signs the instance's "
                 f"certificate in {CA_BUNDLE_ENV_VAR}.",
             )
-        _check_dataerai_host(host)
+        dataerai_server(host)
         ca_bundle = os.environ.get(CA_BUNDLE_ENV_VAR) or None
         if ca_bundle is not None and not os.path.isfile(ca_bundle):
             raise CatalogConfigError(

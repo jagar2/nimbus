@@ -488,6 +488,51 @@ def test_a_dataerai_host_of_another_shape_is_refused(monkeypatch, host):
     assert HOST_ENV_VAR in str(excinfo.value)
 
 
+@pytest.mark.parametrize("host, hostname, port", [
+    ("https://dataerai.example.org", "dataerai.example.org", 443),
+    ("https://dataerai.example.org:8443/", "dataerai.example.org", 8443),
+    ("http://localhost", "localhost", 80),
+    ("https://[::1]", "::1", 443),
+    ("http://[::1]", "::1", 80),
+    ("https://[::1]:8443", "::1", 8443),
+    ("https://[2001:db8::5]", "2001:db8::5", 443),
+    ("https://[2001:db8::abcd]", "2001:db8::abcd", 443),
+    # Written as the address 0:0:0:0:0:0:1:8443, and connected to as that,
+    # on 443: never as ::1 port 8443, which is another machine.
+    ("https://[::1:8443]", "::1:8443", 443),
+])
+def test_a_dataerai_host_connects_to_the_server_written_and_its_port_is_always_given(
+        monkeypatch, host, hostname, port):
+    """http.client given no port reads the last group of an IPv6 address as one."""
+    from nimbus.catalog.config import dataerai_server
+
+    monkeypatch.setenv(PAT_ENV_VAR, "a-token-of-some-length")
+    server = dataerai_server(host)
+    assert (server.hostname, server.port) == (hostname, port)
+
+
+@pytest.mark.parametrize("host", [
+    "https://[fe80::1%eth0]",
+    "https://[fe80::1%25eth0]:8443",
+    "https://[v1.dataerai.example.org]",
+    "https://[::1",
+    "https://[::1]]",
+    "https://[[::1]]",
+    "https://[::1]x:8443",
+    "https://[127.0.0.1]",
+    "https://[dataerai.example.org]",
+])
+def test_brackets_around_anything_but_an_ipv6_address_without_a_zone_are_refused(monkeypatch, host):
+    """``urlsplit`` hands back what is between brackets as the server, IPvFuture and all."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import HOST_ENV_VAR
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == HOST_ENV_VAR
+
+
 @pytest.mark.parametrize("host", [
     "https://me:s3cret-pw@dataerai.example.org",
     "ftp://me:s3cret-pw@dataerai.example.org",
