@@ -1,9 +1,10 @@
 """The catalog backend seam.
 
-Only one real implementation is planned, and the protocol is still worth
-having. It is what makes ``catalog/`` testable with no instance and no network,
-and it is the thirty lines that buy optionality if a funder ever mandates an
-external deposit — at which point that is a new backend rather than a redesign.
+Two catalogues sit behind it: Kadi4Mat (``kadi.py``, the default) and
+Dataerai (``dataerai.py``), chosen by ``NIMBUS_CATALOG_BACKEND``. The protocol
+is what makes ``catalog/`` testable with no instance and no network, and it is
+why the second catalogue was a new backend rather than a redesign. A
+configuration becomes a backend in one place, ``backends.backend_for``.
 
 It also serves a requirement stated up front: the host must be swappable. A
 public instance now, the institute instance later, migration a matter of host

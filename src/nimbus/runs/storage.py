@@ -399,14 +399,36 @@ def deposit_run(
     The record is rebuilt from the store rather than held in memory, which is
     what makes that retry possible at all: the same function serves the run's
     own teardown and a deposit weeks afterwards.
+
+    **A configuration fault is a failed deposit, recorded like any other.** A
+    backend nimbus does not know, or a Dataerai setting that is wrong, is
+    found before anything is sent and returned as the error, naming the
+    variable — never raised into a run's teardown, and never answered by
+    sending the run to the other catalogue.
     """
     if backend is None:
-        from ..catalog import CatalogConfig, KadiCatalog
+        from ..catalog import CatalogConfig, CatalogConfigError, backend_for
 
-        config = CatalogConfig.from_env()
+        try:
+            config = CatalogConfig.from_env()
+        except CatalogConfigError as exc:
+            return _deposit_failed(directory, exc)
         if config is None:
             return None
-        backend = KadiCatalog(config)
+        try:
+            backend = backend_for(config)
+            if config.backend == "dataerai":
+                # Until depositing into Dataerai is built, it is refused here,
+                # after the configuration was checked whole and before a
+                # record is built or a request sent.
+                raise NotImplementedError(
+                    "depositing a run into Dataerai is not built in this "
+                    "version of nimbus; nothing was sent to "
+                    f"{config.host}. nimbus check-catalog checks the instance "
+                    "and says where deposits will land."
+                )
+        except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
+            return _deposit_failed(directory, exc)
 
     from ..catalog import record_from_tree
     from ..nxem.package import read_store
@@ -446,16 +468,21 @@ def deposit_run(
                 )
         return {"identifier": identifier, "error": None}
     except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
-        warnings.warn(
-            # Neutral about how the run ended, as in _teardown_step: this also
-            # fires for an interrupted run, where "completed" would be false.
-            f"the run was archived, but depositing it into the "
-            f"catalog failed: {type(exc).__name__}: {exc}. The archive is at "
-            f"{directory}. Retry with: nimbus deposit {directory}",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return {"identifier": None, "error": f"{type(exc).__name__}: {exc}"}
+        return _deposit_failed(directory, exc)
+
+
+def _deposit_failed(directory: Path, exc: BaseException) -> dict[str, Any]:
+    """Warn that a deposit failed, and return the outcome the manifest records."""
+    warnings.warn(
+        # Neutral about how the run ended, as in _teardown_step: this also
+        # fires for an interrupted run, where "completed" would be false.
+        f"the run was archived, but depositing it into the "
+        f"catalog failed: {type(exc).__name__}: {exc}. The archive is at "
+        f"{directory}. Retry with: nimbus deposit {directory}",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return {"identifier": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,

@@ -636,3 +636,74 @@ def test_a_per_user_run_is_still_enumerable_from_its_manifest(tmp_path, monkeypa
     assert manifest["sample_id"] == "fkf-test-20260808-01"
     assert manifest["run_id"]
     assert manifest["complete"] is True
+
+
+def _deposit_quietly(directory):
+    import warnings
+
+    from nimbus.runs.storage import deposit_run
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        outcome = deposit_run(directory, sample_id="fkf-test-20260808-01", run_id="r")
+    return outcome, [str(w.message) for w in caught]
+
+
+def test_a_catalogue_misconfiguration_is_a_failed_deposit_not_an_exception(
+        tmp_path, monkeypatch):
+    """Found before anything is sent, named by its variable, and recorded like any failure.
+
+    Raised, it would reach a run's teardown; recorded, the archive is kept
+    and ``nimbus deposit`` redoes it once the variable is fixed.
+    """
+    from nimbus.catalog.config import BACKEND_ENV_VAR, HOST_ENV_VAR
+
+    directory = _deposit_fixture(tmp_path)
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(BACKEND_ENV_VAR, "datarai")
+
+    outcome, warned = _deposit_quietly(directory)
+
+    assert outcome["identifier"] is None
+    assert BACKEND_ENV_VAR in outcome["error"] and "datarai" in outcome["error"]
+    assert any("nimbus deposit" in w for w in warned)
+
+
+def test_a_dataerai_deposit_is_refused_until_it_is_built_and_never_sent_to_kadi(
+        tmp_path, monkeypatch):
+    """Choosing Dataerai must never quietly deposit into Kadi instead."""
+    from nimbus.catalog.backends import kadi
+
+    directory = _deposit_fixture(tmp_path)
+
+    def _no_kadi(*args, **kwargs):
+        raise AssertionError("a Dataerai deposit reached the Kadi backend")
+
+    monkeypatch.setattr(kadi.KadiCatalog, "__init__", _no_kadi)
+    monkeypatch.setenv("NIMBUS_CATALOG_BACKEND", "dataerai")
+    monkeypatch.setenv("NIMBUS_CATALOG_HOST", "http://127.0.0.1:9")
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_PROJECT", "4d2a9c1e-0b3f-4e6a-8c7d-1e2f3a4b5c6d")
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_COLLECTION", "7e6d5c4b-3a2f-4e1d-9c8b-7a6f5e4d3c2b")
+
+    outcome, _ = _deposit_quietly(directory)
+
+    assert outcome["identifier"] is None
+    assert "Dataerai is not built" in outcome["error"]
+
+
+def test_a_dataerai_deposit_with_no_collection_names_the_variable(tmp_path, monkeypatch):
+    directory = _deposit_fixture(tmp_path)
+    monkeypatch.setenv("NIMBUS_CATALOG_BACKEND", "dataerai")
+    monkeypatch.setenv("NIMBUS_CATALOG_HOST", "http://127.0.0.1:9")
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_PROJECT", "4d2a9c1e-0b3f-4e6a-8c7d-1e2f3a4b5c6d")
+
+    outcome, _ = _deposit_quietly(directory)
+
+    assert "NIMBUS_CATALOG_DATAERAI_COLLECTION" in outcome["error"]
+
+
+def test_the_test_suite_clears_every_catalogue_variable_a_shell_may_set():
+    """A shell configured for Dataerai must not reach a test through a name the list missed."""
+    import os
+
+    assert not [name for name in os.environ if name.startswith("NIMBUS_CATALOG_")]

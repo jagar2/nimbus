@@ -1,0 +1,558 @@
+"""The Dataerai backend: how nimbus reaches an instance, and what it reads there.
+
+Run against ``tests/fake_dataerai.py``, a double on the loopback, so what is
+tested is what goes over the wire. No test here waits in real time for a
+retry: the transport's ``sleep`` is replaced by one that records the waits.
+"""
+
+from __future__ import annotations
+
+import email.utils
+import http.server
+import socket
+import threading
+
+import pytest
+
+from nimbus.catalog import CatalogBackend, CatalogConfig, DataeraiCatalog
+from nimbus.catalog.backends import dataerai_http
+from nimbus.catalog.backends.dataerai import DataeraiInstance
+from nimbus.catalog.backends.dataerai_http import DataeraiError, DataeraiHttp
+
+from .fake_dataerai import COLLECTION, PROJECT, TOKEN, FakeDataerai, Scripted
+
+PAT = "NIMBUS_CATALOG_PAT"
+
+
+@pytest.fixture
+def fake():
+    with FakeDataerai() as server:
+        yield server.standard()
+
+
+def _config(host, **changes):
+    values = dict(host=host, backend="dataerai", dataerai_project=PROJECT,
+                  dataerai_collection=COLLECTION, timeout_s=5.0)
+    values.update(changes)
+    return CatalogConfig(**values)
+
+
+def _http(host, waits=None, now=1_000_000.0, **changes):
+    """A transport whose waits are recorded, not slept."""
+    record = waits if waits is not None else []
+    return DataeraiHttp(_config(host, **changes), sleep=record.append, clock=lambda: now)
+
+
+@pytest.fixture
+def token(monkeypatch):
+    monkeypatch.setenv(PAT, TOKEN)
+    return TOKEN
+
+
+def _env(monkeypatch, host, **changes):
+    values = {
+        "NIMBUS_CATALOG_BACKEND": "dataerai",
+        "NIMBUS_CATALOG_HOST": host,
+        PAT: TOKEN,
+        "NIMBUS_CATALOG_DATAERAI_PROJECT": PROJECT,
+        "NIMBUS_CATALOG_DATAERAI_COLLECTION": COLLECTION,
+    }
+    values.update(changes)
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+# --- the request ------------------------------------------------------------------
+
+
+def test_a_request_carries_the_token_once_and_the_documented_headers(fake, token):
+    _http(fake.url).get("/api/me/", {"limit": "1"})
+
+    (seen,) = fake.seen
+    assert seen.header("Authorization") == [f"Bearer {TOKEN}"]
+    assert seen.header("Accept") == ["application/json"]
+    assert len(seen.header("User-Agent")) == 1
+    assert seen.header("User-Agent")[0].startswith("nimbus/")
+    assert seen.header("Cookie") == []
+    assert TOKEN not in seen.target
+
+
+def test_a_body_is_strict_json_in_utf8(fake, token):
+    """``NaN`` is not JSON, and Dataerai's parser need not accept what Python's would."""
+    http = _http(fake.url)
+    with pytest.raises(DataeraiError, match="405"):  # the double writes nothing yet
+        http.request("POST", "/api/me/", body={"name": "Ångström"})
+    (seen,) = fake.seen
+    assert seen.header("Content-Type") == ["application/json"]
+    assert seen.body == '{"name": "Ångström"}'.encode("utf-8")
+
+    with pytest.raises(ValueError):
+        http.request("POST", "/api/me/", body={"x": float("nan")})
+    assert len(fake.seen) == 1, "a body that is not JSON is not sent"
+
+
+def test_with_no_token_nothing_is_sent_and_the_variable_is_named(fake, monkeypatch):
+    monkeypatch.delenv(PAT, raising=False)
+    with pytest.raises(RuntimeError, match=PAT):
+        _http(fake.url).get("/api/me/")
+    assert fake.seen == []
+
+
+def test_a_token_a_header_cannot_carry_is_refused_without_repeating_it(fake, monkeypatch):
+    """http.client's own refusal quotes the header's value, token and all."""
+    monkeypatch.setenv(PAT, "abc-secret\r\nX-Injected: 1")
+    with pytest.raises(DataeraiError) as excinfo:
+        _http(fake.url).get("/api/me/")
+    assert PAT in str(excinfo.value)
+    assert "abc-secret" not in str(excinfo.value)
+    assert fake.seen == []
+
+
+def test_only_a_path_under_api_is_sent():
+    with pytest.raises(ValueError):
+        _http("http://127.0.0.1:9").get("https://elsewhere.example/api/me/")
+
+
+def test_a_404_is_returned_as_absent_and_nothing_else_is(fake, token):
+    answer = _http(fake.url).get("/api/projects/00000000-0000-4000-8000-000000000000/")
+    assert answer.status == 404 and answer.body is None
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 409, 422, 500])
+def test_any_other_failure_is_raised_once_with_its_status(fake, token, status):
+    fake.script("GET", "/api/me/", Scripted(status, {"detail": "no"}))
+    waits = []
+    with pytest.raises(DataeraiError) as excinfo:
+        _http(fake.url, waits).get("/api/me/")
+    assert excinfo.value.status == status
+    assert str(status) in str(excinfo.value)
+    assert len(fake.seen) == 1 and waits == []
+
+
+def test_what_the_instance_says_is_shown_cut_short_without_the_token_or_controls(fake, token):
+    """An instance that echoes the Authorization header must not put the token in an error."""
+    fake.script("GET", "/api/me/", Scripted(
+        400, {"detail": f"you sent Bearer {TOKEN}\x1b[2J" + "x" * 5000}))
+    with pytest.raises(DataeraiError) as excinfo:
+        _http(fake.url).get("/api/me/")
+    text = str(excinfo.value)
+    assert TOKEN not in text
+    assert "\x1b" not in text
+    assert len(excinfo.value.detail) <= dataerai_http.MAX_SHOWN_CHARS
+
+
+# --- what an answer must be -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("body, content_type", [
+    (b"<html><body>Sign in</body></html>", "text/html"),
+    (b"<html><body>Sign in</body></html>", "application/json"),
+    (b'{"id": NaN}', "application/json"),
+    (b"\xff\xfe", "application/json"),
+])
+def test_an_answer_that_is_not_strict_json_is_not_believed(fake, token, body, content_type):
+    fake.script("GET", "/api/me/", Scripted(200, body, {"Content-Type": content_type}))
+    with pytest.raises(DataeraiError, match="not what the API documents"):
+        _http(fake.url).get("/api/me/")
+
+
+def test_an_answer_announced_over_the_limit_is_not_read(fake, token, monkeypatch):
+    monkeypatch.setattr(dataerai_http, "MAX_ANSWER_BYTES", 100)
+    fake.script("GET", "/api/me/", Scripted(200, b"[" + b"1," * 100 + b"1]"))
+    with pytest.raises(DataeraiError, match="100"):
+        _http(fake.url).get("/api/me/")
+
+
+def test_an_answer_over_the_limit_is_cut_off_while_it_is_read(token, monkeypatch):
+    """With no length announced, reading stops at the limit rather than at the end."""
+    monkeypatch.setattr(dataerai_http, "MAX_ANSWER_BYTES", 64 * 1024)
+
+    class Endless(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            try:
+                for _ in range(10_000):
+                    self.wfile.write(b" " * 4096)
+            except OSError:
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endless)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(DataeraiError, match="stopped reading"):
+            _http(f"http://127.0.0.1:{server.server_address[1]}").get("/api/me/")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --- redirects ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_never_followed(token, status):
+    with FakeDataerai() as elsewhere, FakeDataerai() as fake:
+        fake.script("GET", "/api/me/", Scripted(
+            status, None, {"Location": f"{elsewhere.url}/api/me/"}))
+        with pytest.raises(DataeraiError, match="redirect") as excinfo:
+            _http(fake.url).get("/api/me/")
+        assert excinfo.value.status == status
+        assert len(fake.seen) == 1
+        assert elsewhere.seen == []
+
+
+# --- retries --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_a_busy_instance_is_retried_as_long_as_it_asks(fake, token, status):
+    fake.script("GET", "/api/me/",
+                Scripted(status, {"detail": "busy"}, {"Retry-After": "1"}),
+                Scripted(status, {"detail": "busy"}, {"Retry-After": "1"}),
+                Scripted(200, {"id": "u"}))
+    waits = []
+    assert _http(fake.url, waits).get("/api/me/").body == {"id": "u"}
+    assert len(fake.seen) == 3
+    assert waits == [1.0, 1.0]
+
+
+def test_with_no_retry_after_the_waits_grow_and_the_tries_stop_at_four(fake, token):
+    fake.script("GET", "/api/me/", Scripted(503, {"detail": "busy"}))
+    waits = []
+    with pytest.raises(DataeraiError, match="503") as excinfo:
+        _http(fake.url, waits).get("/api/me/")
+    assert excinfo.value.status == 503
+    assert len(fake.seen) == dataerai_http.MAX_ATTEMPTS == 4
+    assert len(waits) == 3
+    for wait, floor in zip(waits, (0.5, 1.0, 2.0)):
+        assert floor <= wait <= floor * 1.25
+
+
+def test_a_retry_after_longer_than_a_minute_fails_at_once(fake, token):
+    """An instance down for an hour must not hold a run's teardown for an hour."""
+    fake.script("GET", "/api/me/", Scripted(503, {"detail": "down"}, {"Retry-After": "3600"}))
+    waits = []
+    with pytest.raises(DataeraiError, match="3600"):
+        _http(fake.url, waits).get("/api/me/")
+    assert len(fake.seen) == 1 and waits == []
+
+
+def test_a_retry_after_given_as_a_date_is_honoured(fake, token):
+    now = 1_000_000.0
+    when = email.utils.formatdate(now + 2, usegmt=True)
+    fake.script("GET", "/api/me/",
+                Scripted(503, {"detail": "busy"}, {"Retry-After": when}),
+                Scripted(200, {"id": "u"}))
+    waits = []
+    _http(fake.url, waits, now=now).get("/api/me/")
+    assert waits == [pytest.approx(2.0)]
+
+
+def test_a_connection_that_cannot_be_made_is_tried_four_times(token):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    waits = []
+    with pytest.raises(DataeraiError, match="could not reach") as excinfo:
+        _http(f"http://127.0.0.1:{port}", waits).get("/api/me/")
+    assert len(waits) == 3
+    assert TOKEN not in str(excinfo.value)
+
+
+def test_an_instance_that_never_answers_fails_within_its_timeouts(token):
+    """Four connections, each waiting at most the timeout."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    try:
+        waits = []
+        with pytest.raises(DataeraiError, match="did not answer in time"):
+            _http(f"http://127.0.0.1:{listener.getsockname()[1]}", waits,
+                  timeout_s=0.2).get("/api/me/")
+        assert len(waits) == 3
+    finally:
+        listener.close()
+
+
+def test_the_retry_after_reader():
+    read = dataerai_http._retry_after
+    assert read(None, 0) is None
+    assert read("", 0) is None
+    assert read("7", 0) == 7.0
+    assert read("soon", 0) is None
+    assert read(email.utils.formatdate(100, usegmt=True), 103) == 0.0
+
+
+# --- TLS ------------------------------------------------------------------------------
+
+
+def test_https_is_verified_and_a_failure_names_the_ca_bundle(token):
+    """A plain server on the HTTPS port fails the handshake; no certificate is assumed good."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def _speak_plain():
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(1024)
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=_speak_plain, daemon=True).start()
+    try:
+        with pytest.raises(DataeraiError, match="NIMBUS_CATALOG_CA_BUNDLE"):
+            _http(f"https://127.0.0.1:{listener.getsockname()[1]}").get("/api/me/")
+    finally:
+        listener.close()
+
+
+def test_a_ca_bundle_that_is_not_a_certificate_is_named(token, tmp_path):
+    bundle = tmp_path / "ca.pem"
+    bundle.write_text("not a certificate")
+    with pytest.raises(DataeraiError, match="NIMBUS_CATALOG_CA_BUNDLE"):
+        _http("https://127.0.0.1:9", ca_bundle=str(bundle)).get("/api/me/")
+
+
+# --- what the token can see -------------------------------------------------------------
+
+
+def test_the_project_and_the_collection_are_read_by_their_ids(fake, token):
+    instance = DataeraiInstance(_config(fake.url))
+    assert instance.me()["id"]
+    project = instance.project(PROJECT)
+    collection = instance.collection(COLLECTION)
+    assert (project.id, project.name) == (PROJECT, "Microscopy")
+    assert (collection.name, collection.owner_project) == ("TEM runs", PROJECT)
+    assert {s.method for s in fake.seen} == {"GET"}
+
+
+def test_an_unseen_project_is_none(fake, token):
+    assert DataeraiInstance(_config(fake.url)).project(
+        "00000000-0000-4000-8000-000000000000") is None
+
+
+def test_an_item_of_another_id_is_not_believed(fake, token):
+    fake.script("GET", f"/api/projects/{PROJECT}/",
+                Scripted(200, {"id": COLLECTION, "name": "Other"}))
+    with pytest.raises(DataeraiError, match="another ID"):
+        DataeraiInstance(_config(fake.url)).project(PROJECT)
+
+
+@pytest.mark.parametrize("body", [[], {"name": "no id"}, {"id": "x"}, {"id": 1, "name": "n"}])
+def test_an_item_of_the_wrong_shape_is_not_believed(fake, token, body):
+    fake.script("GET", f"/api/projects/{PROJECT}/", Scripted(200, body))
+    with pytest.raises(DataeraiError, match="not what the API documents"):
+        DataeraiInstance(_config(fake.url)).project(PROJECT)
+
+
+def test_a_listing_is_read_over_every_page(fake, token):
+    for n in range(5):
+        fake.add_project(f"00000000-0000-4000-8000-00000000000{n}", f"P{n}")
+    projects = DataeraiInstance(_config(fake.url)).projects()
+    assert len(projects) == 6
+    assert len(fake.seen) == 3
+    assert all(s.query.get("limit") for s in fake.seen), "always paged, never the cut legacy array"
+
+
+def test_a_listing_that_says_more_and_gives_no_cursor_fails(fake, token):
+    fake.script("GET", "/api/projects/", Scripted(200, [], {"X-Has-More": "true"}))
+    with pytest.raises(DataeraiError, match="no cursor"):
+        DataeraiInstance(_config(fake.url)).projects()
+
+
+def test_a_listing_whose_cursor_repeats_fails_rather_than_looping(fake, token):
+    fake.script("GET", "/api/projects/", Scripted(
+        200, [{"id": PROJECT, "name": "M"}], {"X-Has-More": "true", "X-Next-Cursor": "same"}))
+    with pytest.raises(DataeraiError, match="repeats"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 2
+
+
+def test_a_listing_that_never_ends_is_cut_at_max_pages(fake, token, monkeypatch):
+    from nimbus.catalog.backends import dataerai
+
+    monkeypatch.setattr(dataerai, "MAX_PAGES", 3)
+    count = iter(range(1000))
+
+    original = fake._answer
+
+    def endless(req):
+        if req.path == "/api/projects/":
+            return Scripted(200, [], {"X-Has-More": "true", "X-Next-Cursor": str(next(count))})
+        return original(req)
+
+    fake._answer = endless
+    with pytest.raises(DataeraiError, match="more than 3 pages"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 3
+
+
+def test_the_collections_of_a_project_are_asked_for_by_owner(fake, token):
+    fake.add_collection("11111111-1111-4111-8111-111111111111", "Elsewhere", None)
+    places = DataeraiInstance(_config(fake.url)).collections_of(PROJECT)
+    assert [p.name for p in places] == ["TEM runs"]
+    assert fake.seen[0].query["owner_type"] == ["project"]
+    assert fake.seen[0].query["owner_id"] == [PROJECT]
+
+
+# --- the backend -------------------------------------------------------------------------
+
+
+def test_the_backend_satisfies_the_protocol():
+    assert isinstance(DataeraiCatalog(_config("http://127.0.0.1:9")), CatalogBackend)
+
+
+def test_constructing_the_backend_needs_neither_token_nor_network(monkeypatch):
+    monkeypatch.delenv(PAT, raising=False)
+    DataeraiCatalog(_config("http://127.0.0.1:9"))
+
+
+@pytest.mark.parametrize("unset, variable", [
+    ("dataerai_project", "NIMBUS_CATALOG_DATAERAI_PROJECT"),
+    ("dataerai_collection", "NIMBUS_CATALOG_DATAERAI_COLLECTION"),
+])
+def test_the_backend_will_not_start_without_knowing_where_to_write(unset, variable):
+    from nimbus.catalog import CatalogConfigError
+
+    with pytest.raises(CatalogConfigError, match=variable):
+        DataeraiCatalog(_config("http://127.0.0.1:9", **{unset: None}))
+
+
+def test_the_backend_refuses_a_kadi_configuration():
+    with pytest.raises(ValueError, match="kadi"):
+        DataeraiCatalog(CatalogConfig(host="https://kadi.invalid"))
+
+
+@pytest.mark.parametrize("call", [
+    lambda b: b.upsert(None),
+    lambda b: b.get("fkf-tio2-20260808-01-run-1"),
+    lambda b: b.link("a", "b", "parent"),
+    lambda b: b.relations("a"),
+    lambda b: b.attach("a", "/nowhere"),
+])
+def test_an_operation_not_yet_built_names_the_token_first_and_sends_nothing(
+        fake, monkeypatch, call):
+    backend = DataeraiCatalog(_config(fake.url))
+    monkeypatch.delenv(PAT, raising=False)
+    with pytest.raises(RuntimeError, match=PAT):
+        call(backend)
+    monkeypatch.setenv(PAT, TOKEN)
+    with pytest.raises(NotImplementedError, match="not built"):
+        call(backend)
+    assert fake.seen == []
+
+
+def test_backend_for_builds_the_backend_the_configuration_names():
+    from nimbus.catalog import KadiCatalog, backend_for
+
+    assert isinstance(backend_for(CatalogConfig(host="https://kadi.invalid")), KadiCatalog)
+    assert isinstance(backend_for(_config("http://127.0.0.1:9")), DataeraiCatalog)
+    with pytest.raises(ValueError, match="openbis"):
+        backend_for(CatalogConfig(host="https://x.invalid", backend="openbis"))
+
+
+# --- nimbus check-catalog ---------------------------------------------------------------
+
+
+def _check(capsys, *args):
+    from nimbus.tools import check_catalog
+
+    capsys.readouterr()
+    code = check_catalog.main(list(args))
+    return code, capsys.readouterr().out
+
+
+def test_the_check_says_where_deposits_will_land_and_only_reads(fake, monkeypatch, capsys):
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 0, out
+    assert fake.url in out and "Microscopy" in out and "TEM runs" in out
+    assert "token was accepted" in out
+    assert "not run" in out and "--write" in out
+    assert {s.method for s in fake.seen} == {"GET"}
+
+
+def test_the_check_reports_a_refused_token_by_its_variable(fake, monkeypatch, capsys):
+    fake.token = "another"
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 1
+    assert PAT in out and "refused or has expired" in out
+    assert len(fake.seen) == 1, "nothing more is asked once the token is refused"
+
+
+def test_the_check_reports_a_collection_of_another_project(fake, monkeypatch, capsys):
+    """A deposit would land somewhere nobody configured, so it is a fault."""
+    fake.add_collection(COLLECTION, "TEM runs", "22222222-2222-4222-8222-222222222222")
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 1
+    assert "belongs to 22222222-2222-4222-8222-222222222222" in out
+    assert "did NOT hold" in out
+
+
+def test_the_check_runs_both_place_probes_when_the_first_fails(fake, monkeypatch, capsys):
+    del fake.projects[PROJECT]
+    del fake.collections[COLLECTION]
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 1
+    assert "NIMBUS_CATALOG_DATAERAI_PROJECT" in out
+    assert "NIMBUS_CATALOG_DATAERAI_COLLECTION" in out
+    assert out.count("not visible to this token") == 2
+
+
+def test_the_check_names_a_missing_token_and_sends_nothing(fake, monkeypatch, capsys):
+    _env(monkeypatch, fake.url, **{PAT: None})
+    code, out = _check(capsys)
+    assert code == 2 and PAT in out
+    assert fake.seen == []
+
+
+@pytest.mark.parametrize("flag", ["--write", "--keep"])
+def test_the_writing_probes_are_refused_until_they_are_built(fake, monkeypatch, capsys, flag):
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys, flag)
+    assert code == 2 and "--write" in out
+    assert fake.seen == []
+
+
+def test_places_lists_projects_and_the_projects_collections(fake, monkeypatch, capsys):
+    fake.add_project("33333333-3333-4333-8333-333333333333", "Bad \x1b]0;title\x07name")
+    _env(monkeypatch, fake.url, NIMBUS_CATALOG_DATAERAI_COLLECTION=None)
+    code, out = _check(capsys, "--places")
+    assert code == 0, out
+    assert PROJECT in out and "Microscopy" in out
+    assert "33333333-3333-4333-8333-333333333333" in out
+    assert COLLECTION in out and "TEM runs" in out
+    assert "\x1b" not in out and "\x07" not in out
+
+
+def test_places_without_a_project_lists_projects_only(fake, monkeypatch, capsys):
+    _env(monkeypatch, fake.url, NIMBUS_CATALOG_DATAERAI_PROJECT=None,
+         NIMBUS_CATALOG_DATAERAI_COLLECTION=None)
+    code, out = _check(capsys, "--places")
+    assert code == 0
+    assert PROJECT in out and COLLECTION not in out
+    assert all(not s.path.startswith("/api/collections/") for s in fake.seen)
+
+
+def test_places_is_refused_for_kadi(monkeypatch, capsys):
+    monkeypatch.setenv("NIMBUS_CATALOG_HOST", "https://kadi.invalid")
+    code, out = _check(capsys, "--places")
+    assert code == 2 and "Dataerai" in out
+
+
+def test_a_misconfiguration_is_reported_with_exit_two(monkeypatch, capsys):
+    _env(monkeypatch, "http://192.0.2.1")
+    code, out = _check(capsys)
+    assert code == 2 and "NIMBUS_CATALOG_HOST" in out

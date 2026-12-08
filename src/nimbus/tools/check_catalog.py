@@ -1,4 +1,19 @@
-"""First contact with a real Kadi instance: test the assumptions, then trust it.
+"""First contact with a real catalogue: test the assumptions, then trust it.
+
+For Dataerai (``NIMBUS_CATALOG_BACKEND=dataerai``)::
+
+    nimbus check-catalog --places         # the projects and collections a token sees
+    nimbus check-catalog                  # where deposits will land; reads only
+
+The Dataerai check reads and never writes: it signs in with the token, reads
+the configured project and collection by their UUIDs, and prints their names,
+so a person sees where deposits will land before the first one is made. Each
+fault is named by the variable that fixes it. ``--places`` lists what the
+token can see, and works before the project and the collection are set,
+because it is how a person finds them. The probes that write are not built for
+Dataerai in this version.
+
+For Kadi4Mat, the backend when ``NIMBUS_CATALOG_BACKEND`` is unset:
 
     export NIMBUS_CATALOG_HOST=https://kadi.example.org
     export NIMBUS_CATALOG_PAT=...
@@ -38,6 +53,7 @@ import argparse
 import datetime
 import json
 import sys
+from typing import Any
 
 #: Prefix for the record this creates, so it is recognisable in a listing and
 #: obviously disposable. Deliberately not a real sample id — it must never
@@ -67,15 +83,36 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="do not delete the probe record at the end",
     )
+    parser.add_argument(
+        "--places",
+        action="store_true",
+        help="Dataerai: list the projects the token can see, and the "
+        "collections of NIMBUS_CATALOG_DATAERAI_PROJECT; reads only",
+    )
     args = parser.parse_args(argv)
 
-    from ..catalog import CatalogConfig, KadiCatalog
+    from ..catalog import CatalogConfig, CatalogConfigError, KadiCatalog
 
-    config = CatalogConfig.from_env()
+    try:
+        config = CatalogConfig.from_env()
+    except CatalogConfigError as exc:
+        # Before anything is sent, and an exit of 2 like every other
+        # configuration fault here: the environment is wrong, not the instance.
+        print(f"The catalogue is misconfigured, and nothing was sent.\n  {exc}")
+        return 2
     if config is None:
         print(
             "No catalog configured. Set NIMBUS_CATALOG_HOST to the instance "
             "and NIMBUS_CATALOG_PAT to a personal access token."
+        )
+        return 2
+
+    if config.backend == "dataerai":
+        return _check_dataerai(config, args)
+    if args.places:
+        print(
+            "--places lists a Dataerai instance's projects and collections; "
+            "NIMBUS_CATALOG_BACKEND is kadi."
         )
         return 2
 
@@ -272,6 +309,175 @@ def main(argv: list[str] | None = None) -> int:
               "assumption looks correct and is not.")
         return 1
     print("Every assumption held. KadiCatalog's double matches this instance.")
+    return 0
+
+
+# --- Dataerai -------------------------------------------------------------------
+
+
+def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
+    """The read-only Dataerai check, or ``--places``. 0 good, 1 found a fault, 2 misconfigured."""
+    from ..catalog.backends.dataerai import DataeraiInstance
+    from ..catalog.backends.dataerai_http import DataeraiError
+    from ..catalog.config import (
+        DATAERAI_COLLECTION_ENV_VAR,
+        DATAERAI_PROJECT_ENV_VAR,
+        PAT_ENV_VAR,
+        CatalogConfigError,
+        printable,
+    )
+
+    if args.write or args.keep:
+        print(
+            "The probes that write (--write) are not built for Dataerai in this "
+            "version of nimbus, and nothing was sent. Run nimbus check-catalog "
+            "without --write to check the instance and see where deposits will "
+            "land."
+        )
+        return 2
+
+    print(f"catalog: {printable(config.host)} (Dataerai)")
+    try:
+        config.token
+    except RuntimeError as exc:
+        print(f"  {exc}")
+        return 2
+    if not args.places:
+        try:
+            project_id, collection_id = config.require_dataerai_place()
+        except CatalogConfigError as exc:
+            print(f"  {exc}")
+            return 2
+
+    instance = DataeraiInstance(config)
+
+    def refused(exc: DataeraiError, what: str) -> str:
+        """Why a read failed, in the words that fix it."""
+        if exc.status == 401:
+            return (
+                f"the token was refused or has expired (401). Make a new one "
+                f"in Dataerai's web app and set it in {PAT_ENV_VAR}."
+            )
+        if exc.status == 403:
+            return (
+                f"the instance refused {what} (403): "
+                f"{exc.detail or 'it gave no reason'}"
+            )
+        return str(exc)
+
+    if args.places:
+        return _dataerai_places(config, instance, refused, printable)
+
+    # 0. the token
+    try:
+        me = instance.me()
+    except DataeraiError as exc:
+        _report("0", "is the token accepted?", f"FAILED — {refused(exc, 'the token')}")
+        return 1
+    who = printable(me.get("name") or me.get("email") or me["id"], 120)
+    _report("0", "is the token accepted?", f"OK — the token was accepted; signed in as {who}.")
+    _detail("This does not prove the token may write: a token without the write")
+    _detail("scope is refused at the first deposit.")
+
+    failures = 0
+
+    # 1. the project
+    project = None
+    question = f"can the token see the project ({DATAERAI_PROJECT_ENV_VAR})?"
+    try:
+        project = instance.project(project_id)
+    except DataeraiError as exc:
+        failures += 1
+        _report("1", question, f"FAILED — {refused(exc, 'the project')}")
+    else:
+        if project is None:
+            failures += 1
+            _report("1", question,
+                    f"FAILED — {DATAERAI_PROJECT_ENV_VAR} {project_id} was not "
+                    "found, or is not visible to this token (404).")
+            _detail("nimbus check-catalog --places lists the projects it can see.")
+        else:
+            _report("1", question,
+                    f"OK — {project.id}: {printable(project.name, 120)}")
+
+    # 2. the collection, and that the project owns it
+    collection = None
+    question = f"can the token see the collection ({DATAERAI_COLLECTION_ENV_VAR})?"
+    try:
+        collection = instance.collection(collection_id)
+    except DataeraiError as exc:
+        failures += 1
+        _report("2", question, f"FAILED — {refused(exc, 'the collection')}")
+    else:
+        if collection is None:
+            failures += 1
+            _report("2", question,
+                    f"FAILED — {DATAERAI_COLLECTION_ENV_VAR} {collection_id} was "
+                    "not found, or is not visible to this token (404).")
+            _detail("nimbus check-catalog --places lists the project's collections.")
+        elif (collection.owner_project or "").lower() != project_id:
+            # Assets are owned by the project and placed in the collection; a
+            # collection of another project is a deposit landing somewhere
+            # nobody configured, so it is a fault and not a detail.
+            failures += 1
+            owner = printable(collection.owner_project or "no project", 60)
+            _report("2", question,
+                    f"FAILED — {printable(collection.name, 120)} belongs to "
+                    f"{owner}, not to {DATAERAI_PROJECT_ENV_VAR} {project_id}.")
+        else:
+            _report("2", question,
+                    f"OK — {collection.id}: {printable(collection.name, 120)}, "
+                    "owned by that project.")
+
+    print("\n" + "=" * 62)
+    if failures:
+        print(f"{failures} check(s) did NOT hold. Nothing was written; fix the "
+              "variable named above and run nimbus check-catalog again.")
+        return 1
+    print(
+        f"Deposits will land at {printable(config.host)}, in project "
+        f"{printable(project.name, 120)} ({project.id}), collection "
+        f"{printable(collection.name, 120)} ({collection.id})."
+    )
+    print(
+        "Only reads were sent. The probes that write were not run: "
+        "nimbus check-catalog --write is not built for Dataerai in this version."
+    )
+    return 0
+
+
+def _dataerai_places(config: Any, instance: Any, refused: Any, printable: Any) -> int:
+    """``--places``: every project the token sees, and the configured project's collections."""
+    from ..catalog.backends.dataerai_http import DataeraiError
+
+    try:
+        projects = instance.projects()
+    except DataeraiError as exc:
+        print(f"  could not list the projects: {refused(exc, 'the listing')}")
+        return 1
+    print(f"\nProjects this token can see ({len(projects)}), for "
+          "NIMBUS_CATALOG_DATAERAI_PROJECT:")
+    for place in projects:
+        access = f"  [{printable(place.access, 20)}]" if place.access else ""
+        print(f"  {printable(place.id, 40)}  {printable(place.name, 120)}{access}")
+    if not projects:
+        print("  (none)")
+
+    if not config.dataerai_project:
+        print("\nSet NIMBUS_CATALOG_DATAERAI_PROJECT to one of these, and run "
+              "--places again to list its collections.")
+        return 0
+    try:
+        collections = instance.collections_of(config.dataerai_project)
+    except DataeraiError as exc:
+        print(f"  could not list the collections: {refused(exc, 'the listing')}")
+        return 1
+    print(f"\nCollections of project {config.dataerai_project} ({len(collections)}), "
+          "for NIMBUS_CATALOG_DATAERAI_COLLECTION:")
+    for place in collections:
+        print(f"  {printable(place.id, 40)}  {printable(place.name, 120)}")
+    if not collections:
+        print("  (none)")
     return 0
 
 

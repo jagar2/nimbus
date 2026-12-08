@@ -58,9 +58,16 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 
 | Variable | What it is |
 |---|---|
-| `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive |
-| `NIMBUS_CATALOG_PAT` | Access token |
+| `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Unset or empty means `kadi`; any other value is refused |
+| `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more; plain `http://` only to this machine |
+| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored |
+| `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store. Default: the system trust store |
+| `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. The Dataerai backend refuses it |
 | `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog |
+| `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
+| `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the collection the records go in. Required |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded. Default: 4294967296 for Dataerai, none for Kadi |
+| `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
 
 ```bash
@@ -85,6 +92,16 @@ when somebody cannot find their data. Refusing is the cheaper failure.
 installation keeps working. Set it. It is validated at import, so a malformed
 one fails immediately rather than after a run has minted identifiers the
 catalog will refuse.
+
+**Choosing Dataerai.** Set `NIMBUS_CATALOG_BACKEND=dataerai`, the host and
+the token, then run `nimbus check-catalog --places` to list the projects the
+token can see (and, once the project is set, its collections), and set the two
+UUIDs. `nimbus check-catalog` then signs in, reads the project and the
+collection, and prints their names: where deposits will land. It sends only
+reads. Each fault is named by the variable that fixes it, before anything is
+sent. In this version depositing into Dataerai is not built yet: a run with
+`dataerai` chosen is archived as always, and its deposit is recorded as
+refused, never sent to Kadi instead.
 
 **Installing a new microscope changes none of this** — that is a new client
 subclass (see `microscopes/tfs/themis.py` for the pattern), not configuration.

@@ -345,3 +345,263 @@ def test_constructing_a_catalog_needs_neither_token_nor_network():
     from nimbus.catalog import CatalogConfig, KadiCatalog
 
     KadiCatalog(CatalogConfig(host="https://kadi.invalid"))
+
+
+# --- choosing the backend, and Dataerai's configuration ------------------------
+
+_PROJECT = "4d2a9c1e-0b3f-4e6a-8c7d-1e2f3a4b5c6d"
+_COLLECTION = "7e6d5c4b-3a2f-4e1d-9c8b-7a6f5e4d3c2b"
+
+
+def _dataerai_env(monkeypatch, **changes):
+    """Configured for Dataerai at a loopback host, with ``changes`` (``None`` unsets)."""
+    from nimbus.catalog import config as c
+
+    values = {
+        c.BACKEND_ENV_VAR: "dataerai",
+        c.HOST_ENV_VAR: "http://127.0.0.1:8000",
+        c.DATAERAI_PROJECT_ENV_VAR: _PROJECT,
+        c.DATAERAI_COLLECTION_ENV_VAR: _COLLECTION,
+    }
+    values.update(changes)
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+def test_a_kadi_deployment_that_sets_nothing_new_reads_what_it_read_before(monkeypatch):
+    """The second backend may not change the first: same host, no threshold, kadi."""
+    from nimbus.catalog.config import HOST_ENV_VAR, INSECURE_ENV_VAR
+
+    monkeypatch.setenv(HOST_ENV_VAR, "kadi.example.org/not-even-a-url")
+    monkeypatch.setenv(INSECURE_ENV_VAR, "1")
+    config = CatalogConfig.from_env()
+
+    assert config.backend == "kadi"
+    assert config.host == "kadi.example.org/not-even-a-url", "Kadi's host is not validated"
+    assert config.insecure is True, "Kadi keeps its demonstration switch"
+    assert config.upload_max_bytes is None
+    assert config.dataerai_project is None and config.dataerai_collection is None
+
+
+@pytest.mark.parametrize("value", ["", "kadi"])
+def test_an_empty_or_kadi_backend_is_kadi(monkeypatch, value):
+    from nimbus.catalog.config import BACKEND_ENV_VAR, HOST_ENV_VAR
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(BACKEND_ENV_VAR, value)
+    assert CatalogConfig.from_env().backend == "kadi"
+
+
+@pytest.mark.parametrize("value", ["Dataerai", "KADI", " dataerai", "datarai", "openbis"])
+def test_a_backend_nimbus_does_not_know_is_refused_not_guessed(monkeypatch, value):
+    """A typo must not route a run to the other catalogue, so matching is exact."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import BACKEND_ENV_VAR, HOST_ENV_VAR
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(BACKEND_ENV_VAR, value)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    message = str(excinfo.value)
+    assert excinfo.value.variable == BACKEND_ENV_VAR
+    assert BACKEND_ENV_VAR in message and value.strip() in message
+    assert "'kadi'" in message and "'dataerai'" in message
+
+
+def test_no_host_is_no_catalogue_whatever_the_backend_says(monkeypatch):
+    """A stray backend setting cannot make a lab without a catalogue fail."""
+    from nimbus.catalog.config import BACKEND_ENV_VAR, HOST_ENV_VAR
+
+    monkeypatch.delenv(HOST_ENV_VAR, raising=False)
+    for value in ("dataerai", "openbis"):
+        monkeypatch.setenv(BACKEND_ENV_VAR, value)
+        assert CatalogConfig.from_env() is None
+
+
+def test_dataerai_defaults(monkeypatch):
+    """4 GiB stays under the inferred single-upload ceiling; 30 s is a wait, not a hang."""
+    from nimbus.catalog.config import DATAERAI_DEFAULT_UPLOAD_MAX_BYTES
+
+    _dataerai_env(monkeypatch)
+    config = CatalogConfig.from_env()
+    assert config.backend == "dataerai"
+    assert config.upload_max_bytes == DATAERAI_DEFAULT_UPLOAD_MAX_BYTES == 4294967296
+    assert config.timeout_s == 30.0
+    assert config.insecure is False
+    assert config.dataerai_project == _PROJECT
+    assert config.require_dataerai_place() == (_PROJECT, _COLLECTION)
+
+
+def test_dataerai_uuids_are_kept_lower_case(monkeypatch):
+    from nimbus.catalog.config import DATAERAI_PROJECT_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_PROJECT_ENV_VAR: _PROJECT.upper()})
+    assert CatalogConfig.from_env().dataerai_project == _PROJECT
+
+
+@pytest.mark.parametrize("host", [
+    "https://dataerai.example.org",
+    "https://dataerai.example.org/",
+    "https://dataerai.example.org:8443",
+    "http://127.0.0.1:8000",
+    "http://127.9.9.9",
+    "http://localhost:8000",
+    "http://LOCALHOST",
+    "http://[::1]:8000",
+])
+def test_a_dataerai_host_of_the_documented_shape_is_accepted(monkeypatch, host):
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    assert CatalogConfig.from_env().host == host
+
+
+@pytest.mark.parametrize("host", [
+    "dataerai.example.org",
+    "127.0.0.1:8000",
+    "ftp://dataerai.example.org",
+    "https://user:pw@dataerai.example.org",
+    "https://user@dataerai.example.org",
+    "https://dataerai.example.org/?a=1",
+    "https://dataerai.example.org/?",
+    "https://dataerai.example.org/#top",
+    "https://dataerai.example.org/dataerai",
+    "https://dataerai.example.org/api/",
+    "http://192.0.2.1",
+    "http://dataerai.example.org",
+    "http://localhost.example.org",
+    "https://",
+    "https://dataerai.example.org:99999",
+    "https://data erai.example.org",
+    "https://dataerai.example.org\n",
+])
+def test_a_dataerai_host_of_another_shape_is_refused(monkeypatch, host):
+    """The token goes to this host: anything but a server, or clear text off this machine, is refused."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import HOST_ENV_VAR
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == HOST_ENV_VAR
+    assert HOST_ENV_VAR in str(excinfo.value)
+
+
+def test_a_password_in_the_host_is_not_repeated_in_the_refusal(monkeypatch):
+    from nimbus.catalog import CatalogConfigError
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST="https://me:s3cret-pw@dataerai.example.org")
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert "s3cret-pw" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["1", "true", "yes"])
+def test_dataerai_refuses_to_turn_tls_verification_off(monkeypatch, value):
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import CA_BUNDLE_ENV_VAR, INSECURE_ENV_VAR
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_INSECURE=value)
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == INSECURE_ENV_VAR
+    assert CA_BUNDLE_ENV_VAR in str(excinfo.value), "the refusal names the way that is allowed"
+
+
+def test_dataerai_accepts_insecure_set_to_zero(monkeypatch):
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_INSECURE="0")
+    assert CatalogConfig.from_env().insecure is False
+
+
+@pytest.mark.parametrize("variable", [
+    "NIMBUS_CATALOG_DATAERAI_PROJECT", "NIMBUS_CATALOG_DATAERAI_COLLECTION"])
+@pytest.mark.parametrize("value", [
+    "Microscopy", "9b7e6d5c-4a3b", "{4d2a9c1e-0b3f-4e6a-8c7d-1e2f3a4b5c6d}",
+    "4d2a9c1e0b3f4e6a8c7d1e2f3a4b5c6d", "urn:uuid:4d2a9c1e-0b3f-4e6a-8c7d-1e2f3a4b5c6d"])
+def test_a_project_or_collection_that_is_not_a_uuid_is_refused(monkeypatch, variable, value):
+    """Pasted text is used as it is or refused; a near-UUID is not repaired."""
+    from nimbus.catalog import CatalogConfigError
+
+    _dataerai_env(monkeypatch, **{variable: value})
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == variable
+
+
+@pytest.mark.parametrize("variable", [
+    "NIMBUS_CATALOG_DATAERAI_PROJECT", "NIMBUS_CATALOG_DATAERAI_COLLECTION"])
+def test_an_unset_place_is_read_as_none_and_required_on_use(monkeypatch, variable):
+    """``--places`` must work without them; anything that writes must not."""
+    from nimbus.catalog import CatalogConfigError
+
+    _dataerai_env(monkeypatch, **{variable: None})
+    config = CatalogConfig.from_env()
+    with pytest.raises(CatalogConfigError) as excinfo:
+        config.require_dataerai_place()
+    assert excinfo.value.variable == variable
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "lots", "1e9", " 10"])
+def test_an_upload_threshold_that_is_not_a_whole_number_above_zero_is_refused(monkeypatch, value):
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import UPLOAD_MAX_BYTES_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{UPLOAD_MAX_BYTES_ENV_VAR: value})
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == UPLOAD_MAX_BYTES_ENV_VAR
+
+
+def test_an_upload_threshold_is_read_for_kadi_only_when_set(monkeypatch):
+    from nimbus.catalog.config import HOST_ENV_VAR, UPLOAD_MAX_BYTES_ENV_VAR
+
+    monkeypatch.setenv(HOST_ENV_VAR, "https://kadi.invalid")
+    monkeypatch.setenv(UPLOAD_MAX_BYTES_ENV_VAR, "1000")
+    assert CatalogConfig.from_env().upload_max_bytes == 1000
+
+
+@pytest.mark.parametrize("value, expected", [("1", 1.0), ("300", 300.0), ("2.5", 2.5)])
+def test_a_timeout_from_one_to_three_hundred_seconds_is_accepted(monkeypatch, value, expected):
+    from nimbus.catalog.config import DATAERAI_TIMEOUT_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_TIMEOUT_ENV_VAR: value})
+    assert CatalogConfig.from_env().timeout_s == expected
+
+
+@pytest.mark.parametrize("value", ["0", "0.99", "300.5", "nan", "inf", "soon"])
+def test_a_timeout_outside_one_to_three_hundred_seconds_is_refused(monkeypatch, value):
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import DATAERAI_TIMEOUT_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_TIMEOUT_ENV_VAR: value})
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == DATAERAI_TIMEOUT_ENV_VAR
+
+
+def test_a_ca_bundle_that_is_not_a_file_is_refused_for_dataerai(monkeypatch, tmp_path):
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import CA_BUNDLE_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{CA_BUNDLE_ENV_VAR: str(tmp_path / "absent.pem")})
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.variable == CA_BUNDLE_ENV_VAR
+
+
+def test_a_dataerai_config_carries_no_token(monkeypatch):
+    _dataerai_env(monkeypatch)
+    monkeypatch.setenv(PAT_ENV_VAR, "secret-value")
+    assert "secret-value" not in repr(CatalogConfig.from_env())
+
+
+def test_printable_drops_escape_sequences_controls_and_overrides():
+    """What an instance names a project must not recolour or reorder a terminal."""
+    from nimbus.catalog.config import printable
+
+    assert printable("Beamline \x1b[31mRed\x1b[0m") == "Beamline Red"
+    assert printable("a\x07b\x7fc\x9bd") == "abcd"
+    assert printable("left‮right") == "leftright"
+    assert printable("two\nlines") == "two lines"
+    assert printable("x" * 400) == "x" * 299 + "…"

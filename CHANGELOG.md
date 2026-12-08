@@ -2,6 +2,21 @@
 
 ## 2.0.1 — Unreleased
 
+### Added
+
+- **Dataerai can be chosen, configured and checked.** `NIMBUS_CATALOG_BACKEND`
+  is `kadi` (the default, when unset) or `dataerai`; any other value is
+  refused by name. A Dataerai configuration names its project and collection
+  by UUID and is checked whole before anything is sent: the host's shape,
+  plain HTTP only to this machine, `NIMBUS_CATALOG_INSECURE` refused, the size
+  threshold and the timeout in range. `nimbus check-catalog` signs in and says
+  by name where deposits will land, sending only reads, and
+  `nimbus check-catalog --places` lists the projects and collections a token
+  can see. nimbus speaks to Dataerai over its documented REST API with
+  Python's standard library: no new dependency, nothing of Dataerai's
+  installed. Depositing into Dataerai is not built yet; a run with `dataerai`
+  chosen is archived, and its deposit recorded as refused, never sent to Kadi.
+
 ### Fixed
 
 - **A refused run is not a run.** A run refused because another client holds
@@ -10,8 +25,9 @@
   marked incomplete; the refusal is reported to whoever asked. A lock lost
   after steps were written is still archived as an interrupted run.
 - **The test suite no longer deposits into a real catalogue.** Tests clear
-  `NIMBUS_CATALOG_*`, so a shell configured for a live instance cannot receive
-  a record per test.
+  every `NIMBUS_CATALOG_*` variable, by its prefix, so a shell configured for a
+  live instance cannot receive a record per test. (The first version cleared a
+  list of five names, which a new variable would have slipped past.)
 - A failed deposit's warning no longer says the run "completed": it also fires
   for interrupted runs.
 

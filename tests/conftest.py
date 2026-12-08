@@ -14,9 +14,10 @@ whose shell configures one would otherwise deposit every test run into it.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
-from nimbus.catalog import config as catalog_config
 from nimbus.runs.storage import DATA_ROOT_ENV_VAR
 
 
@@ -57,12 +58,12 @@ def _no_catalog(monkeypatch):
     a record per test into it, under fixture sample ids. Tests that exercise
     the environment set the variables they need with ``monkeypatch.setenv``,
     which runs after this.
+
+    **Every ``NIMBUS_CATALOG_*`` variable, by its prefix**, not a list of
+    names. A list falls behind the first time a variable is added: a shell set
+    for Dataerai would keep ``NIMBUS_CATALOG_BACKEND=dataerai`` while a test
+    set a Kadi host, and that test would then speak to the wrong catalogue.
     """
-    for name in (
-        catalog_config.HOST_ENV_VAR,
-        catalog_config.PAT_ENV_VAR,
-        catalog_config.EXTERNAL_BASE_URI_ENV_VAR,
-        catalog_config.CA_BUNDLE_ENV_VAR,
-        catalog_config.INSECURE_ENV_VAR,
-    ):
-        monkeypatch.delenv(name, raising=False)
+    for name in list(os.environ):
+        if name.startswith("NIMBUS_CATALOG_"):
+            monkeypatch.delenv(name, raising=False)
