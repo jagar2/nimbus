@@ -203,6 +203,19 @@ second live report, sections C and E):
   refusal. ``.../abort/`` answers 204 and fails the transfer and its version
   (9.12l to 9.12n); ``.../cancel/`` 200 ``canceled`` (9.12d).
 
+For S-0001-7 (the first-contact check):
+
+* ``DELETE /api/assets/{id}/`` answers 204 with no body and puts the asset in
+  Trash (first live report, item 7; transcript 7.1, 7.2).
+* A completion marks a ``blake3:`` checksum verified, as it marks a
+  ``sha256:`` one: the daemon's uploads were measured to be listed so
+  (second live report, transcript D.11e).
+* ``same_title_upsert``, ``folder_tree_reuses``, ``metadata_lock``,
+  ``replace_merges``, ``keeps_base_files`` and ``alter_metadata`` are the
+  measured behaviour by default; a test changes one to stand for an instance
+  that breaks that one assumption (AC-0001-48). None of those changes is
+  Dataerai's behaviour.
+
 ``StorageServer`` takes a ``PUT`` to any path with no token, reads its body as
 it comes without keeping it (so a test of memory counts none of it), and
 keeps the length and SHA-256 of what it received; it answers 200 with an
@@ -681,6 +694,16 @@ def measured_integer(value: float) -> int:
     return int(Decimal(repr(value)))
 
 
+def _deep_merge(held: Any, given: Any) -> Any:
+    """``given`` laid over ``held``, object by object, every key of ``held`` kept."""
+    if not (isinstance(held, dict) and isinstance(given, dict)):
+        return given
+    merged = dict(held)
+    for key, value in given.items():
+        merged[key] = _deep_merge(held.get(key), value) if key in held else value
+    return merged
+
+
 def normalised_tags(tags: list[Any]) -> list[str]:
     """Tags as the instance keeps them: white space collapsed, de-duplicated by case."""
     kept: list[str] = []
@@ -828,6 +851,21 @@ class DataeraiServer:
         self.already_present_sha256: set[str] = set()
         #: When true, every completion is refused, as measured: 200, ``failed``.
         self.refuse_completion = False
+        # For the criteria about an instance that does not behave as measured
+        # (S-0001-7's AC-0001-48). Each default is the measured behaviour; a
+        # test changes one to stand for an instance that breaks one assumption.
+        #: A create of a title the collection holds answers it, writing nothing.
+        self.same_title_upsert = True
+        #: ``folder-tree`` reuses a child of the title asked for.
+        self.folder_tree_reuses = True
+        #: ``merge-metadata`` in replace mode refuses a stamp that is not the asset's.
+        self.metadata_lock = True
+        #: ``merge-metadata`` in replace mode merges instead (not measured: a broken instance).
+        self.replace_merges = False
+        #: A declaration with ``base_content_id`` keeps the base's other files.
+        self.keeps_base_files = True
+        #: Given the metadata as the instance keeps it, what it keeps instead.
+        self.alter_metadata: Callable[[Any], Any] | None = None
         #: The instance's own clock, in seconds since the epoch, when a test
         #: fixed it (``fix_clock``); ``None`` is the machine's clock. It gives
         #: the ``Date`` of every answer and every stamp the server makes.
@@ -1093,7 +1131,9 @@ class DataeraiServer:
             names = {e["filename"] for e in declared}
             carried = [{k: v for k, v in f.items() if k in ("filename", "size", "checksum")}
                        for f in current["files"] if f.get("filename") not in names]
-        content = self._new_content_held(asset_id, carried + declared, "uploading")
+            if not self.keeps_base_files:
+                carried = []
+        content =self._new_content_held(asset_id, carried + declared, "uploading")
         self._declared[content["id"]] = [e["filename"] for e in declared]
         self._refresh_current(asset_id)
         return Canned(201, json.loads(json.dumps(content)))
@@ -1171,7 +1211,10 @@ class DataeraiServer:
             content["fixity_status"] = "baselined"
             verified = datetime.now(timezone.utc).isoformat()
             for entry in content["files"]:
-                if str(entry.get("checksum", "")).startswith("sha256:") \
+                # ``blake3:`` as the daemon declares it is verified too (second live
+                # report, transcript D.11e); the stand-in's value cannot be recomputed
+                # here, so it is marked as the repository agent marked the real one.
+                if str(entry.get("checksum", "")).startswith(("sha256:", "blake3:")) \
                         and entry.get("filename") in self._declared.get(content["id"], []):
                     entry["checksum_verified_at"] = verified
                     entry["checksum_verification"] = "repository_agent"
@@ -1464,6 +1507,11 @@ class DataeraiServer:
             if method == "PATCH":
                 body = _json_body(req)
                 return body if isinstance(body, Canned) else self._patch_asset(asset_id, body)
+            if method == "DELETE":
+                # Measured (first live report, item 7; transcript 7.1, 7.2): 204 with
+                # no body, and the asset is in Trash, kept as it was.
+                self.trashed.add(asset_id)
+                return Canned(204, b"", {"Content-Type": "text/plain"})
             return Canned(405, {"detail": f'Method "{method}" not allowed.'})
         if parts[3] == "relationships" and len(parts) == 4 and method == "GET":
             listed, cut = self._relationship_listing(asset_id)
@@ -1535,6 +1583,8 @@ class DataeraiServer:
                 if not isinstance(body["metadata"], dict):
                     return Canned(400, {"metadata": ["metadata must be a JSON object."]})
                 kept["metadata"] = stored_as_measured(body["metadata"])
+                if self.alter_metadata is not None:
+                    kept["metadata"] = self.alter_metadata(kept["metadata"])
         except _ServerError:
             return Canned(500, b"DataError: invalid byte sequence or character in the text",
                           {"Content-Type": "text/plain; charset=utf-8"})
@@ -1561,7 +1611,7 @@ class DataeraiServer:
         same = [i for i, a in self.assets.items()
                 if i not in self.trashed and a.get("title") == body["title"]
                 and a.get("owner_id") == owner_id and self.placement.get(i) == collection_id]
-        if same:
+        if same and self.same_title_upsert:
             # Measured: 200 with the asset held, writing nothing (the newest, after a restore).
             return Canned(200, json.loads(json.dumps(self.assets[same[-1]])))
         new_id = str(uuid.uuid4())
@@ -1595,13 +1645,17 @@ class DataeraiServer:
             if stamp is None:
                 return Canned(400, {"expected_updated_at": [
                     "This field is required in replace mode."]})
-            if _instant(stamp) is None or _instant(stamp) != _instant(asset["updated_at"]):
+            if self.metadata_lock and (_instant(stamp) is None
+                                       or _instant(stamp) != _instant(asset["updated_at"])):
                 return Canned(409, {"detail": STALE_STAMP})
         kept = self._checked_fields({"metadata": body["metadata"]})
         if isinstance(kept, Canned):
             return kept
-        if mode == "replace":
+        if mode == "replace" and not self.replace_merges:
             asset["metadata"] = kept["metadata"]
+        elif mode == "replace":
+            # A broken instance: replace mode merges, at every depth, so no key is dropped.
+            asset["metadata"] = _deep_merge(asset["metadata"], kept["metadata"])
         else:
             # Documented default: a shallow merge of the top-level keys.
             asset["metadata"] = {**asset["metadata"], **kept["metadata"]}
@@ -1696,7 +1750,7 @@ class DataeraiServer:
                 title = segments[depth - 1]
                 found = [c for c in self.collections.values()
                          if c.get("parent_id") == current and c.get("title") == title]
-                if found:
+                if found and self.folder_tree_reuses:
                     child, created = found[0]["id"], False
                 else:
                     child, created = str(uuid.uuid4()), True

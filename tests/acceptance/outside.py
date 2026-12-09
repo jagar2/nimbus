@@ -606,6 +606,79 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
 '''
 
 
+#: Run in a child by ``python -I -c``: make the modules named first unimportable,
+#: put the folder named second (if any) first on the import path, let no name
+#: but the loopback's resolve (any other is answered as a name that does not
+#: exist) and no connection but to the loopback be made, then run ``nimbus``
+#: with the arguments that follow and exit with its code.
+OFFLINE_CHILD = r'''
+import importlib.abc, socket, sys
+
+BLOCKED = {m for m in sys.argv[1].split(",") if m}
+
+
+class _Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.split(".")[0] in BLOCKED:
+            raise ImportError(f"{name} is made unimportable by the acceptance test")
+        return None
+
+
+sys.meta_path.insert(0, _Block())
+if sys.argv[2]:
+    sys.path.insert(0, sys.argv[2])
+
+
+def _loopback(host):
+    host = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
+    return (host in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+            or host.startswith("127.") or host.endswith(".localhost"))
+
+
+_getaddrinfo = socket.getaddrinfo
+
+
+def _resolve(host, *args, **kwargs):
+    if host is not None and not _loopback(host):
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+    return _getaddrinfo(host, *args, **kwargs)
+
+
+socket.getaddrinfo = _resolve
+_connect = socket.socket.connect
+
+
+def _only_loopback(sock, address):
+    if isinstance(address, tuple) and not _loopback(address[0]):
+        raise ConnectionRefusedError(111, "refused by the acceptance test")
+    return _connect(sock, address)
+
+
+socket.socket.connect = _only_loopback
+from nimbus.tools.__main__ import main
+
+sys.exit(main(sys.argv[3:]))
+'''
+
+
+def run_offline(args: list[str], variables: dict[str, str], home: Path, *,
+                blocked: tuple[str, ...] = (), path: Path | None = None,
+                timeout: float = 240) -> subprocess.CompletedProcess[str]:
+    """``nimbus <args>`` in a child that reaches the loopback only and resolves no other name.
+
+    ``blocked`` modules are unimportable in it; ``path``, where given, is put
+    first on its import path (the stand-in SDK's folder). A host other than
+    the loopback fails as a name that does not resolve, without a lookup
+    leaving the machine.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    return subprocess.run(
+        [PYTHON, "-I", "-c", OFFLINE_CHILD, ",".join(blocked), str(path or ""), *args],
+        env=subprocess_env(variables, home), cwd=str(home),
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
 def run_seeing(args: list[str], variables: dict[str, str], home: Path,
                allowed_ports: tuple[int, ...] = (), timeout: float = 60
                ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:

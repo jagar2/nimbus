@@ -6670,3 +6670,768 @@ def test_ac_0001_98_nothing_of_the_sdk_or_the_daemon_makes_a_secret_show_and_the
         added = set(c.get("env_holds", [])) | set(c.get("daemon_env_holds", []))
         assert added <= allowed, (c["call"], sorted(added - allowed))
     assert _files_under(xdg) == before, "a file under the SDK's configuration folder changed"
+
+
+# === S-0001-7: the first-contact check ==========================================
+#
+# Each check runs as a person runs it: ``nimbus check-catalog`` in a child
+# process (``run_offline``) that reaches the loopback only and resolves no
+# other name. The instance is AC-0001-05's (``P`` ``Microscopy``, ``C`` ``TEM
+# runs``), with the storage, and stores what it is sent.
+#
+# A finding is read from the output as loosely as the criteria allow: a line
+# that begins with its number, as the Kadi check prints one (``[3]``) or as
+# ``3.``, ``3)`` or ``Finding 3:``, and what follows it, up to the next such
+# line or up to a blank line after which the text is no longer indented. A
+# block that says neither ``OK`` nor ``FAILED`` is not a finding. A finding
+# says ``OK`` where it holds ``OK`` and not ``FAILED``.
+#
+# The read-only part of the check, as S-0001-1 built it, already prints
+# findings numbered ``[0]``, ``[1]`` and ``[2]``; the criteria number the
+# findings of ``--write`` 1 to 8. So the findings of ``--write`` are read from
+# the last finding numbered 1 on: the read-only part comes first.
+
+from .outside import run_offline  # noqa: E402
+from .stand_in_sdk import install as install_stand_in  # noqa: E402
+
+SELFCHECK = "nimbus-selfcheck"
+PROBE_TITLE = re.compile(r"nimbus-selfcheck-(\d{8}t\d{6})")
+FINDING_HEAD = re.compile(r"^[ \t]*(?:\[(\d{1,2})\]|(?:finding[ \t]+)?(\d{1,2})[.):])(?=\s|$)", re.I)
+#: The longest a check is given before the test stops waiting for it.
+CHECK_S = 240
+ALL_HELD = "Every assumption held"
+CHECK_NOT_HELD = "did NOT hold"
+ASSET_PATH = re.compile(r"/api/assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/")
+
+
+def _findings(text: str) -> dict[int, list[str]]:
+    """Each numbered finding of ``--write`` in a check's output, by its number, as the section's header says."""
+    lines = text.splitlines()
+    heads = [(i, int(m.group(1) or m.group(2))) for i, line in enumerate(lines)
+             if (m := FINDING_HEAD.match(line))]
+    firsts = [k for k, (_, number) in enumerate(heads) if number == 1]
+    heads = heads[firsts[-1]:] if firsts else heads
+    found: dict[int, list[str]] = {}
+    for k, (start, number) in enumerate(heads):
+        stop = heads[k + 1][0] if k + 1 < len(heads) else len(lines)
+        block = [lines[start]]
+        for n in range(start + 1, stop):
+            line = lines[n]
+            if not line.strip():
+                following = next((x for x in lines[n + 1:stop] if x.strip()), None)
+                if following is None or not following[:1].isspace():
+                    break
+            block.append(line)
+        said = "\n".join(block)
+        if re.search(r"\bOK\b|FAILED", said):
+            found.setdefault(number, []).append(said)
+    return found
+
+
+def _says_ok(block: str) -> bool:
+    return bool(re.search(r"\bOK\b", block)) and "FAILED" not in block
+
+
+def _last_lines(text: str, n: int = 6) -> str:
+    return "\n".join([line for line in text.splitlines() if line.strip()][-n:])
+
+
+def _shown(done: subprocess.CompletedProcess[str]) -> str:
+    return f"{done.stdout}\n{done.stderr}"
+
+
+def _start_instance() -> tuple[DataeraiServer, StorageServer]:
+    """The server, AC-0001-05's instance, and the storage it gives addresses on."""
+    server = DataeraiServer(TOKEN).start()
+    storage = StorageServer().start()
+    server.storage = storage
+    _microscopy_server(server)
+    return server, storage
+
+
+def _check(server: DataeraiServer, home: Path, *args: str, sdk_root: Path | None = None
+           ) -> subprocess.CompletedProcess[str]:
+    """``nimbus check-catalog <args>``, configured for Dataerai at ``server``.
+
+    Without ``sdk_root`` ``dataerai`` is not importable; with it, the stand-in
+    SDK written there is.
+    """
+    return run_offline(["check-catalog", *args], dataerai_env(server.url), home,
+                       blocked=() if sdk_root else ("dataerai",), path=sdk_root,
+                       timeout=CHECK_S)
+
+
+def _probe_titles(server: DataeraiServer, since: int = 0) -> list[str]:
+    """The titles nimbus's creates carried, first sent first."""
+    titles: list[str] = []
+    for r in server.requests()[since:]:
+        if r.method == "POST" and r.path == "/api/assets/":
+            title = (r.json() or {}).get("title")
+            if title not in titles:
+                titles.append(title)
+    return titles
+
+
+def _ids_titled(server: DataeraiServer, titles) -> list[str]:
+    """The IDs of every asset the server holds of those titles, Trash included, first made first."""
+    return [i for i, a in server.assets.items() if a.get("title") in set(titles)]
+
+
+def _selfcheck_children(server: DataeraiServer) -> list[dict]:
+    return [c for c in server.children_of(COLLECTION_C) if c.get("title") == SELFCHECK]
+
+
+def _leaves(value, key=None):
+    """Every leaf of a JSON document, with the key it stands under."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from _leaves(v, k)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _leaves(v, key)
+    else:
+        yield key, value
+
+
+def _outside_its_own(server: DataeraiServer, storage: StorageServer, titles: list[str]) -> list[str]:
+    """Every request but a ``GET`` that is none of those AC-0001-47 allows the check to send."""
+    ids = set(_ids_titled(server, titles))
+    contents = {c["id"] for i in ids for c in server.contents_of(i)}
+    transfers = {t for t, held in server.transfers.items() if held["asset_id"] in ids}
+    wrong = []
+    for r in server.requests():
+        if r.method == "GET":
+            continue
+        body = r.json() if r.body else None
+        body = body if isinstance(body, dict) else {}
+        parts = r.path.split("/")
+        if r.method == "POST" and r.path == FOLDER_TREE_C and body.get("paths") == [SELFCHECK]:
+            continue
+        if r.method == "POST" and r.path == "/api/assets/" and body.get("title") in titles:
+            continue
+        if any(r.path.startswith(f"/api/assets/{i}/") for i in ids):
+            continue
+        if r.method == "POST" and r.path == "/api/transfers/" and body.get("content_id") in contents:
+            continue
+        if r.path.startswith("/api/transfers/") and len(parts) > 4 and parts[3] in transfers:
+            continue
+        wrong.append(f"{r.method} {r.target[:160]}")
+    wrong += [f"storage {r.method} {r.path}" for r in storage.requests() if r.method != "PUT"]
+    return wrong
+
+
+def _assert_titles_of_now(titles: list[str], started: datetime, ended: datetime) -> None:
+    """Two titles, ``nimbus-selfcheck-<yyyymmdd>t<hhmmss>`` in UTC of the run, and the same with ``-b``."""
+    assert len(titles) == 2, titles
+    first = PROBE_TITLE.fullmatch(titles[0]) or PROBE_TITLE.fullmatch(titles[1])
+    assert first is not None, titles
+    main_title = first.group(0)
+    assert sorted(titles) == sorted([main_title, f"{main_title}-b"]), titles
+    stamp = datetime.strptime(first.group(1), "%Y%m%dt%H%M%S").replace(tzinfo=timezone.utc)
+    assert started.replace(microsecond=0) - timedelta(seconds=1) <= stamp <= ended, (
+        "the title is not the UTC time of the run", stamp, started, ended)
+
+
+def _assert_every_assumption_held(done: subprocess.CompletedProcess[str]) -> dict[int, list[str]]:
+    shown = _shown(done)
+    assert done.returncode == 0, shown[-4000:]
+    assert ALL_HELD in _last_lines(done.stdout), _last_lines(done.stdout)
+    found = _findings(done.stdout)
+    for n in range(1, 9):
+        assert len(found.get(n, [])) == 1, (f"finding {n} is printed {len(found.get(n, []))} "
+                                            "times, not once", done.stdout[-4000:])
+        assert _says_ok(found[n][0]), (f"finding {n} does not say OK", found[n][0])
+    return found
+
+
+# --- AC-0001-47 ---------------------------------------------------------------
+
+#: The texts finding 4 says come back as texts, and the one finding 5 says comes back a list.
+TEXTS_47 = ("7054117", "true", "1e5", "2026-09-18")
+LISTED_47 = "[1, 2]"
+KEPT_COLLECTION = re.compile(
+    r"nimbus-selfcheck(?![-\w]).{0,200}?\b(left|kept|keep|remain|stay|next)"
+    r"|\b(left|kept|keep|remain|stay|next)\b.{0,200}?nimbus-selfcheck(?![-\w])", re.I | re.S)
+
+
+def test_ac_0001_47_against_an_instance_that_behaves_every_assumption_is_shown_to_hold(
+        dataerai, storage, tmp_path):
+    """``check-catalog --write``, then ``--keep``: eight findings, each OK, and only the check's own writes.
+
+    The server answers as measured: a repeated create 200 writing nothing
+    (first live report, item 3.5c), ``folder-tree`` a find-or-create (second
+    live report, section B), ``merge-metadata`` 409 on a stale stamp (section
+    C), ``DELETE /api/assets/<id>/`` 204 into Trash (first live report, item
+    7), a completion that marks the checksum verified (item 9). Beyond the
+    output, the test sees on the server that each probe was made: a create
+    answered 200, a replace answered 409, the values of findings 4 and 5
+    sent, one ``derived-from`` edge, a version listing two verified files.
+    """
+    _microscopy_server(dataerai)
+    started = datetime.now(timezone.utc)
+    done = _check(dataerai, tmp_path / "home", "--write")
+    ended = datetime.now(timezone.utc)
+
+    found = _assert_every_assumption_held(done)
+    assert any(t in found[8][0] for t in DSS_6870_RECORD_TYPES), (
+        "finding 8 does not say which type a run will be written with", found[8][0])
+
+    titles = _probe_titles(dataerai)
+    _assert_titles_of_now(titles, started, ended)
+    ids = _ids_titled(dataerai, titles)
+    assert len(ids) == 2, ("one asset of each title, not", ids)
+    children = _selfcheck_children(dataerai)
+    assert len(children) == 1, children
+    assert {dataerai.collection_of(i) for i in ids} == {children[0]["id"]}
+    assert _outside_its_own(dataerai, storage, titles) == []
+    assert _request_problems(dataerai) == {}
+
+    requests = dataerai.requests()
+    assert any(r.method == "POST" and r.path == "/api/assets/" and r.status == 200
+               for r in requests), "no repeated create was answered 200"
+    assert any(r.path.endswith("/merge-metadata/") and r.status == 409 for r in requests), \
+        "no replace with the stamp of before was sent"
+    leaves = [leaf for r in requests
+              if r.method == "POST" and (r.path == "/api/assets/" or r.path.endswith("/merge-metadata/"))
+              and isinstance(r.json(), dict)
+              for leaf in _leaves(r.json().get("metadata"))]
+    texts = {v for _, v in leaves if isinstance(v, str)}
+    assert set(TEXTS_47) | {LISTED_47} <= texts, sorted(set(TEXTS_47) | {LISTED_47} - texts)
+    assert any(isinstance(v, float) and v == 1e23 for _, v in leaves), "1e23 was not sent"
+    assert {"value", "unit", "term_iri"} <= {k for k, _ in leaves}
+    assert any(v is None for _, v in leaves), "no null was sent"
+    edges = [e for i in ids for e in dataerai.edges.get(i, []) if e["direction"] == "outgoing"]
+    assert [e["type"] for e in edges] == ["derived-from"], edges
+    verified = [c for i in ids for c in dataerai.contents_of(i) if c["status"] == "available"
+                and len(c["files"]) >= 2
+                and all(str(f.get("checksum", "")).startswith("sha256:")
+                        and f.get("checksum_verified_at") for f in c["files"])]
+    assert verified, [dataerai.contents_of(i) for i in ids]
+    assert [r.method for r in storage.requests()] == ["PUT", "PUT"], \
+        "two files, each uploaded once"
+
+    writes = [r for r in requests if r.method != "GET"]
+    assert {(r.method, r.path) for r in writes[-2:]} == {
+        ("DELETE", f"/api/assets/{i}/") for i in ids}, _writes(requests)[-4:]
+    assert set(ids) <= dataerai.trashed
+    shown = _shown(done)
+    assert re.search(r"trash", shown, re.I), shown[-2000:]
+    assert re.search(r"quota", shown, re.I), shown[-2000:]
+    assert KEPT_COLLECTION.search(shown), shown[-2000:]
+
+    since = len(dataerai.requests())
+    started = datetime.now(timezone.utc)
+    kept = _check(dataerai, tmp_path / "home-keep", "--write", "--keep")
+    ended = datetime.now(timezone.utc)
+
+    _assert_every_assumption_held(kept)
+    assert [r for r in dataerai.requests()[since:] if r.method == "DELETE"] == []
+    kept_titles = _probe_titles(dataerai, since)
+    _assert_titles_of_now(kept_titles, started, ended)
+    assert all(t in kept.stdout for t in kept_titles), (kept_titles, kept.stdout[-2000:])
+    assert len(_selfcheck_children(dataerai)) == 1, "the collection was not reused"
+
+
+# --- AC-0001-48 ---------------------------------------------------------------
+
+OTHER_TITLE_48 = "nimbus-selfcheck-another-asset"
+SEE_NOTE = "[see note 4]"
+
+
+def _edited(canned: Canned, change) -> Canned:
+    """``canned`` with ``change`` made to a copy of its JSON body."""
+    if not isinstance(canned.body, (dict, list)):
+        return canned
+    body = json.loads(json.dumps(canned.body))
+    change(body)
+    return Canned(canned.status, body, dict(canned.headers), extra=list(canned.extra))
+
+
+def _walked(value, leaf=lambda k, v: v, drop=lambda k, v: False, key=None):
+    """A JSON document with each leaf mapped by ``leaf`` and each key ``drop`` names left out."""
+    if isinstance(value, dict):
+        return {k: _walked(v, leaf, drop, k) for k, v in value.items() if not drop(k, v)}
+    if isinstance(value, list):
+        return [_walked(v, leaf, drop, key) for v in value]
+    return leaf(key, value)
+
+
+def _strip_checksums(body) -> None:
+    """Every file list in ``body`` with no checksum and nothing said of one."""
+    for files in [v for k, v in _items_named(body, "files") if isinstance(v, list)]:
+        for f in files:
+            if isinstance(f, dict):
+                for name in ("checksum", "checksum_verified_at", "checksum_verification"):
+                    f.pop(name, None)
+
+
+def _items_named(value, name):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == name:
+                yield k, v
+            yield from _items_named(v, name)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _items_named(v, name)
+
+
+def _create_answered_otherwise(server: DataeraiServer) -> None:
+    def _decorate(req: Received, canned: Canned) -> Canned:
+        if req.method == "POST" and req.path == "/api/assets/" and canned.status in (200, 201):
+            return _edited(canned, lambda b: b.__setitem__("title", OTHER_TITLE_48))
+        return canned
+    server.decorate(_decorate)
+
+
+def _lookup_finds_nothing(server: DataeraiServer) -> None:
+    server.respond(lambda r: asset_page([]) if r.method == "GET" and r.path == "/api/assets/"
+                   and "title" in r.query else None)
+
+
+def _relation_read_back_otherwise(server: DataeraiServer) -> None:
+    def _rename(body) -> None:
+        for edge in body if isinstance(body, list) else []:
+            if isinstance(edge, dict) and edge.get("type") == "derived-from":
+                edge["type"] = "derived_from"
+
+    server.decorate(lambda req, canned: _edited(canned, _rename)
+                    if req.method == "GET" and req.path.endswith("/relationships/") else canned)
+
+
+def _no_checksum_shown(server: DataeraiServer) -> None:
+    server.decorate(lambda req, canned: _edited(canned, _strip_checksums)
+                    if req.method == "GET" and req.path.startswith("/api/assets/") else canned)
+
+
+def _no_address(server: DataeraiServer) -> None:
+    def _drop(body) -> None:
+        for f in body.get("files", []) if isinstance(body, dict) else []:
+            if isinstance(f, dict):
+                f.pop("put_url", None)
+
+    server.decorate(lambda req, canned: _edited(canned, _drop)
+                    if req.method == "POST" and req.path == "/api/transfers/" else canned)
+
+
+def _setting(name: str, value):
+    return lambda server: setattr(server, name, value)
+
+
+def _altering(**walk):
+    return lambda server: setattr(server, "alter_metadata", lambda m: _walked(m, **walk))
+
+
+def _other_ids(groups: list[list[str]]) -> list[str]:
+    """Of each group of IDs, all but the first made."""
+    return [i for group in groups if len(group) > 1 for i in group[1:]]
+
+
+def _second_assets(server: DataeraiServer) -> list[str]:
+    titles = _probe_titles(server)
+    return _other_ids([_ids_titled(server, [t]) for t in titles])
+
+
+def _second_collections(server: DataeraiServer) -> list[str]:
+    return _other_ids([[c["id"] for c in _selfcheck_children(server)]])
+
+
+#: Each way the instance misbehaves: the finding that must fail, how the server
+#: is made to misbehave, and what came back, which the finding must name (a
+#: list of texts, any one of which will do, or a function of the server giving
+#: them), or ``None`` where what came back has no one text to look for.
+CASES_48 = {
+    "a-create-answers-another-title": (1, _create_answered_otherwise, [OTHER_TITLE_48]),
+    "b-repeated-create-makes-a-second": (1, _setting("same_title_upsert", False), _second_assets),
+    "c-lookup-does-not-find-it": (1, _lookup_finds_nothing, None),
+    "d-folder-tree-makes-a-second": (2, _setting("folder_tree_reuses", False), _second_collections),
+    "e-stale-stamp-taken": (3, _setting("metadata_lock", False), None),
+    "e-replace-merges": (3, _setting("replace_merges", True), None),
+    "f-text-comes-back-a-number": (4, _altering(leaf=lambda k, v: 7054117 if v == "7054117" else v),
+                                   ["7054117"]),
+    "g-term-iri-dropped": (4, _altering(drop=lambda k, v: k == "term_iri"), ["term_iri"]),
+    "g-unit-dropped": (4, _altering(drop=lambda k, v: k == "unit"), ["unit"]),
+    "g-null-loses-its-key": (4, _altering(drop=lambda k, v: v is None), None),
+    "h-float-comes-back-otherwise": (5, _altering(
+        leaf=lambda k, v: 2 * 10 ** 23 if not isinstance(v, bool) and v in (10 ** 23, 1e23) else v),
+        None),
+    "h-text-comes-back-altered": (5, _altering(
+        leaf=lambda k, v: "(see note 4)" if v == SEE_NOTE else v), ["see note 4"]),
+    "i-relation-reads-back-renamed": (6, _relation_read_back_otherwise, ["derived_from"]),
+    "j-no-checksum-after-upload": (7, _no_checksum_shown, None),
+    "j-second-file-drops-the-first": (7, _setting("keeps_base_files", False), None),
+    "k-no-address-to-put-to": (7, _no_address, None),
+    "l-completion-says-failed": (7, _setting("refuse_completion", True), None),
+}
+
+
+def _judge_48(case: str, done, server: DataeraiServer) -> list[str]:
+    number, _, came_back = CASES_48[case]
+    if isinstance(done, BaseException):
+        return [f"the check did not run to its end: {type(done).__name__}: {done}"]
+    problems = []
+    shown = _shown(done)
+    if done.returncode != 1:
+        problems.append(f"exit {done.returncode}, not 1")
+    if CHECK_NOT_HELD not in _last_lines(done.stdout):
+        problems.append(f"the last lines do not say {CHECK_NOT_HELD!r}: {_last_lines(done.stdout)!r}")
+    found = _findings(done.stdout)
+    failed = [b for b in found.get(number, []) if "FAILED" in b]
+    if not failed:
+        problems.append(f"finding {number} does not say FAILED: {found.get(number)}")
+    elif came_back is not None:
+        texts = came_back(server) if callable(came_back) else came_back
+        if not texts or not any(t in b for t in texts for b in failed):
+            problems.append(f"finding {number} does not say what came back ({texts}): {failed}")
+    if case == "l-completion-says-failed" and failed \
+            and not any(re.search(r"\bfailed\b", b) for b in failed):
+        problems.append(f"finding 7 does not say the completion came back 'failed': {failed}")
+    not_run = [n for n in range(1, 9) if n not in found]
+    if not_run:
+        problems.append(f"the probes of findings {not_run} did not run")
+    if shows_secret(shown, TOKEN):
+        problems.append("the token is shown")
+    if "Traceback" in shown:
+        problems.append("a traceback is printed")
+    if not any(r.method == "DELETE" and ASSET_PATH.fullmatch(r.path) for r in server.requests()):
+        problems.append("the clean-up was not tried: no DELETE of an asset")
+    return problems
+
+
+def test_ac_0001_48_against_an_instance_that_does_not_it_says_which_assumption_failed(tmp_path):
+    """``check-catalog --write`` against each of twelve misbehaviours, one at a time.
+
+    Where a case of the criterion names two misbehaviours, (e), (g), (h) and
+    (j), each is its own case, so that each alone is seen to fail the finding.
+    None of these is Dataerai's behaviour: each stands for an instance that
+    breaks the assumption of that finding (``dataerai_server``'s
+    ``same_title_upsert`` and the rest). "What was sent and what came back"
+    is judged where what came back is one text: the other title (a), the
+    second asset's or collection's ID (b, d), the altered values (f, g, h),
+    ``derived_from`` (i) and the status ``failed`` (l).
+    """
+    started = {case: _start_instance() for case in CASES_48}
+    try:
+        for case, (_, misbehave, _) in CASES_48.items():
+            misbehave(started[case][0])
+        results = run_all({case: (lambda c=case: _check(started[c][0], tmp_path / c, "--write"))
+                           for case in CASES_48})
+        wrong = {case: problems for case in CASES_48
+                 if (problems := _judge_48(case, results[case], started[case][0]))}
+    finally:
+        for server, storage in started.values():
+            server.stop()
+            storage.stop()
+    assert wrong == {}, _report(wrong, len(CASES_48))
+
+
+# --- AC-0001-49 ---------------------------------------------------------------
+
+KADI_CHECK_TESTS = ("test_check_catalog_reports_a_backend_that_duplicates",
+                    "test_check_catalog_passes_against_a_conforming_manager")
+
+
+def _function_text(source: str, name: str) -> str | None:
+    """The text of the module-level function ``name``, its decorators included."""
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            return "\n".join(source.splitlines()[first - 1:node.end_lineno])
+    return None
+
+
+def test_ac_0001_49_kadis_check_is_as_it_was(tmp_path):
+    """The criterion's command passes both of Kadi's check tests, whose text is the base's.
+
+    The outcome of each is read from a JUnit report in the test's own folder;
+    ``-p no:cacheprovider`` keeps the run from leaving a cache in the checkout.
+    """
+    report = tmp_path / "check.xml"
+    env = dict(_os.environ, PYTHONDONTWRITEBYTECODE="1")
+    done = subprocess.run(
+        [PYTHON, "-m", "pytest", "-q", CONTRACT, "-k", "check_catalog", "-p", "no:cacheprovider",
+         f"--junitxml={report}"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
+    tail = (done.stdout + done.stderr)[-3000:]
+    assert report.exists(), tail
+    cases = _junit_cases(report)
+    for name in KADI_CHECK_TESTS:
+        assert cases.get(name) == "passed", (name, cases, tail)
+
+    old = subprocess.run(["git", "show", f"{CONTRACT_BASE_REF}:{CONTRACT}"], cwd=REPO,
+                         capture_output=True, text=True, check=True).stdout
+    new = (REPO / CONTRACT).read_text(encoding="utf-8")
+    for name in KADI_CHECK_TESTS:
+        assert _function_text(old, name) is not None, (name, f"not in {CONTRACT_BASE_REF}")
+        assert _function_text(new, name) == _function_text(old, name), f"{name} was changed"
+
+
+# --- AC-0001-67 ---------------------------------------------------------------
+
+SCOPE_67 = {"detail": "Token does not have the required scope."}
+TERMS_67 = {"code": "terms_acceptance_required", "pending": []}
+ALLOCATION_67 = ("No default allocation found for this asset owner. "
+                 "Ask a system admin to create one.")
+PERMISSION_67 = {"detail": "You do not have permission to perform this action."}
+UNRESOLVABLE_67 = "storage.invalid"
+CONTENT_DECLARATION = re.compile(r"/api/assets/[^/]+/content/")
+MAY_NOT_67 = r"(may|can)\s*not|cannot|can't|not (allowed|permitted)|no permission|lacks?\b"
+
+
+def _answering(test, canned: Canned):
+    return lambda server: server.respond(lambda r: canned if test(r) else None)
+
+
+def _unresolvable_address(server: DataeraiServer) -> None:
+    def _rewrite(name: str, made: str) -> str:
+        split = urlsplit(made)
+        return f"https://{UNRESOLVABLE_67}{split.path}?{split.query}"
+
+    server.put_url_rewrite = _rewrite
+
+
+#: Each case: how the instance answers, the runs (``--write``, and for (b) the
+#: read-only check too), and what the output must say, each a pattern.
+CASES_67 = {
+    "a-read-scope-only": (
+        _answering(lambda r: r.method != "GET", Canned(403, SCOPE_67)), [("--write",)],
+        [r"\bread\b",
+         r"(may|can)\s*not\s+write|can't write|not (allowed|permitted) to write|without write"
+         r"|no write|read[- ]only (token|scope)",
+         r"read and write|read/write|read-write|read & write|read \+ write",
+         r"nothing\b.{0,60}\b(clean|remov|delet|trash)|no clean-?up"]),
+    "b-terms-not-accepted": (
+        _answering(lambda r: not (r.method == "GET" and r.path == ME), Canned(403, TERMS_67)),
+        [("--write",), ()],
+        [r"\bterms\b", r"accept", r"web ?app|browser|web interface"]),
+    "c-no-default-allocation": (
+        _answering(lambda r: r.method == "POST" and CONTENT_DECLARATION.fullmatch(r.path),
+                   Canned(400, {"detail": ALLOCATION_67})), [("--write",)],
+        [re.escape(ALLOCATION_67), r"admin", r"allocation"]),
+    "d-storage-does-not-resolve": (
+        _unresolvable_address, [("--write",)],
+        [re.escape(UNRESOLVABLE_67), r"reach|resolv|connect", r"from (here|this)", r"admin",
+         r"endpoint"]),
+    "e-may-not-add-a-collection": (
+        _answering(lambda r: r.method == "POST" and r.path == FOLDER_TREE_C,
+                   Canned(403, PERMISSION_67)), [("--write",)],
+        [rf"({MAY_NOT_67})\W+(\w+\W+){{0,6}}(add|make|creat)\w*\W+(\w+\W+){{0,6}}collection",
+         re.escape(COLLECTION_VAR), r"parent|under"]),
+    "f-may-write-not-upload": (
+        _answering(lambda r: r.method == "POST" and CONTENT_DECLARATION.fullmatch(r.path),
+                   Canned(403, PERMISSION_67)), [("--write",)],
+        [rf"({MAY_NOT_67})\W+(\w+\W+){{0,6}}upload", r"\bwrite\b|\brecords?\b", r"admin",
+         r"grant|permission|role"]),
+}
+
+
+def _judge_67(case: str, runs: list, server: DataeraiServer) -> list[str]:
+    _, _, said = CASES_67[case]
+    problems = []
+    for args, done in runs:
+        name = " ".join(["check-catalog", *args])
+        if isinstance(done, BaseException):
+            problems.append(f"{name} did not run to its end: {type(done).__name__}: {done}")
+            continue
+        shown = _shown(done)
+        if done.returncode != 1:
+            problems.append(f"{name} exited {done.returncode}, not 1: {shown[-600:]!r}")
+        if shows_secret(shown, TOKEN):
+            problems.append(f"{name} shows the token")
+        if "Traceback" in shown:
+            problems.append(f"{name} prints a traceback")
+        unsaid = [p for p in said if not re.search(p, shown, re.I | re.S)]
+        if unsaid:
+            problems.append(f"{name} does not say {unsaid}: {shown[-1500:]!r}")
+    if case == "a-read-scope-only" and any(r.method == "DELETE" for r in server.requests()):
+        problems.append("it had nothing to clean up, and sent a DELETE")
+    return problems
+
+
+def test_ac_0001_67_the_check_names_what_the_token_or_the_deployment_lacks(tmp_path):
+    """Each lack, one at a time, against ``check-catalog --write`` (and for (b) the read-only check).
+
+    (a) and (e), (f): the 403s as measured (first live report, item 2 and
+    section 7.0a, "Token does not have the required scope."; second live
+    report, section B, "Permissions", and its finding that the collection
+    role "Write" does not include content upload). (b) and (c): read in
+    Dataerai's code, not measured (first live report, items 9 and 46 of its
+    summary). (d): the transfer's address names ``storage.invalid``, which
+    the child resolves as a name that does not exist, without a lookup
+    leaving the machine.
+    """
+    started = {case: _start_instance() for case in CASES_67}
+    try:
+        for case, (lacking, _, _) in CASES_67.items():
+            lacking(started[case][0])
+        jobs = {f"{case} {' '.join(args)}": (
+            lambda c=case, a=args: _check(started[c][0], tmp_path / f"{c}{len(a)}", *a))
+            for case, (_, runs, _) in CASES_67.items() for args in runs}
+        results = run_all(jobs)
+        wrong = {}
+        for case, (_, runs, _) in CASES_67.items():
+            done = [(args, results[f"{case} {' '.join(args)}"]) for args in runs]
+            problems = _judge_67(case, done, started[case][0])
+            if problems:
+                wrong[case] = problems
+    finally:
+        for server, storage in started.values():
+            server.stop()
+            storage.stop()
+    assert wrong == {}, _report(wrong)
+
+
+# --- AC-0001-99 ---------------------------------------------------------------
+
+OTHER_ORIGIN_99 = "https://dataerai.example.org"
+DEFAULT_DAEMON_MIN = "1073741824"
+THOUSANDS = re.compile(r"(?<=\d)[,_   '](?=\d{3}\b)")
+
+
+def _sdk_for(server: DataeraiServer, root: Path, case: str) -> Path | None:
+    """The stand-in SDK for ``case``, its daemon signed in as the server's user; ``None`` for (a) and (d)."""
+    if case not in ("b-daemon-usable", "c-daemon-signed-in-elsewhere"):
+        return None
+    server.accept_token(DAEMON_TOKEN)
+    sdk = install_stand_in(root, mode="given", signed_in=True, server_url=server.url,
+                           watch=[TOKEN])
+    behaviour = {"server_url": OTHER_ORIGIN_99} if case.startswith("c-") else {}
+    sdk.daemon(server.url, **behaviour)
+    return root
+
+
+def _files_of(content: dict) -> list[dict]:
+    return [f for f in content.get("files", []) if isinstance(f, dict)]
+
+
+def _daemon_findings(done) -> list[str]:
+    """The findings numbered other than 1 to 8 that speak of the daemon."""
+    return [b for n, blocks in _findings(done.stdout).items() if n not in range(1, 9)
+            for b in blocks if re.search(r"daemon", b, re.I)]
+
+
+def _judge_99_read_only(case: str, done, server: DataeraiServer, storage: StorageServer,
+                        root: Path | None) -> list[str]:
+    shown = THOUSANDS.sub("", _shown(done))
+    problems = []
+    if case.startswith("a-"):
+        said = [r"dataerai", r"\bextra\b", r"not installed|isn't installed|is not installed",
+                r"\b(single|one)\b.{0,60}\b(upload|PUT)|(upload|PUT)\w*\b.{0,60}\b(single|one)\b",
+                r"whatever|regardless|any size|every file|all files|of any size|however large"]
+    elif case.startswith("b-"):
+        said = [r"daemon", rf"{DEFAULT_DAEMON_MIN}\s*(bytes|B)\b"]
+    else:
+        said = [r"daemon", rf"{re.escape(server.url)}|127\.0\.0\.1:{server.port}",
+                re.escape(OTHER_ORIGIN_99), r"another|other|different",
+                r"not be used|won't be used|not used|will not use|won't use|unused"]
+    unsaid = [p for p in said if not re.search(p, shown, re.I | re.S)]
+    if unsaid:
+        problems.append(f"it does not say {unsaid}: {shown[-1500:]!r}")
+    writes = _writes(server.requests())
+    if writes:
+        problems.append(f"the read-only check wrote: {writes}")
+    if storage.requests():
+        problems.append("the read-only check reached the storage")
+    if root is not None:
+        from .stand_in_sdk import StandInSdk
+
+        if StandInSdk(root).calls("update_content"):
+            problems.append("the read-only check asked the daemon to upload")
+    return problems
+
+
+def _judge_99_write(case: str, done, server: DataeraiServer, root: Path | None) -> list[str]:
+    problems = []
+    if case.startswith("b-"):
+        from .stand_in_sdk import StandInSdk
+
+        daemon = _daemon_findings(done)
+        if not daemon or not all(_says_ok(b) for b in daemon):
+            problems.append(f"no finding beyond the eight says the daemon's upload is OK: {daemon}")
+        if not StandInSdk(root).calls("update_content"):
+            problems.append("the daemon was not asked to upload")
+        listed = [c for versions in server.contents.values() for c in versions
+                  if c["status"] == "available" and len(c["files"]) >= 2
+                  and any(str(f.get("checksum", "")).startswith("blake3:")
+                          and f.get("checksum_verified_at") for f in _files_of(c))]
+        if not listed:
+            problems.append("no version made by the daemon lists its file, verified, beside another")
+    elif case.startswith("c-"):
+        from .stand_in_sdk import StandInSdk
+
+        daemon = _daemon_findings(done)
+        if not daemon or not any("FAILED" in b for b in daemon):
+            problems.append(f"the daemon's finding does not say FAILED: {daemon}")
+        if done.returncode != 1:
+            problems.append(f"exit {done.returncode}, not 1")
+        if StandInSdk(root).calls("update_content"):
+            problems.append("a daemon signed in to another server was asked to upload")
+    else:
+        eighth = _findings(done.stdout).get(8, [])
+        if len(eighth) != 1 or not _says_ok(eighth[0]):
+            problems.append(f"finding 8 is not one finding saying OK: {eighth}")
+        else:
+            said = [r"\bmeasurement\b",
+                    r"(does not|doesn't|do not|not) (yet )?have|lacks?|without|missing"
+                    r"|not (yet )?(available|known|offered|support)",
+                    r"electron|DSS-6870|\bnine\b"]
+            unsaid = [p for p in said if not re.search(p, eighth[0], re.I | re.S)]
+            if unsaid:
+                problems.append(f"finding 8 does not say {unsaid}: {eighth[0]!r}")
+    return problems
+
+
+#: Each case, and whether the read-only check and ``--write`` are judged in it.
+CASES_99 = {
+    "a-no-sdk": ("read-only",),
+    "b-daemon-usable": ("read-only", "write"),
+    "c-daemon-signed-in-elsewhere": ("read-only", "write"),
+    "d-29-record-types-only": ("write",),
+}
+
+
+def test_ac_0001_99_the_check_shows_how_this_control_pc_signs_in_and_which_way_a_large_file_will_go(
+        tmp_path):
+    """The read-only check says which way a large file goes; ``--write`` tries the daemon and the types.
+
+    (b) and (c): the stand-in SDK, its daemon signed in with its own token as
+    the server's user, acting on the server as measured (second live report,
+    section D); in (c) its ``auth_status()`` names another server (D.9d,
+    D.15c). Configured for Dataerai sets no threshold, so it is the default,
+    1073741824 bytes, which the read-only check prints. (d): the server takes
+    the 29 documented record types only, and refuses another 400 naming
+    ``record_type`` (measured, Q16). Each run has its own instance.
+    """
+    started, roots = {}, {}
+    try:
+        for case, modes in CASES_99.items():
+            for mode in modes:
+                key = f"{case} {mode}"
+                started[key] = _start_instance()
+                if case.startswith("d-"):
+                    started[key][0].record_types = set(DOCUMENTED_RECORD_TYPES)
+                roots[key] = _sdk_for(started[key][0], tmp_path / f"sdk-{case}-{mode}", case)
+        results = run_all({key: (lambda k=key: _check(
+            started[k][0], tmp_path / k.replace(" ", "-"),
+            *(("--write",) if k.endswith(" write") else ()), sdk_root=roots[k]))
+            for key in started})
+        wrong = {}
+        for key, done in results.items():
+            case, mode = key.split(" ")
+            server, storage = started[key]
+            if isinstance(done, BaseException):
+                wrong[key] = [f"the check did not run to its end: {type(done).__name__}: {done}"]
+                continue
+            problems = (_judge_99_read_only(case, done, server, storage, roots[key])
+                        if mode == "read-only" else _judge_99_write(case, done, server, roots[key]))
+            if shows_secret(_shown(done), TOKEN):
+                problems.append("the token is shown")
+            if "Traceback" in _shown(done):
+                problems.append("a traceback is printed")
+            if problems:
+                wrong[key] = problems
+    finally:
+        for server, storage in started.values():
+            server.stop()
+            storage.stop()
+    assert wrong == {}, _report(wrong)
