@@ -5,8 +5,9 @@ every asset's ID itself, and nimbus sends none (the developer's decision D2
 of 2026-12-08): a record is found by its identifier, which is the asset's
 title, and Dataerai's ID is never a record's name in nimbus. nimbus speaks to
 it over its documented REST API, through ``dataerai_http``; Dataerai's SDK is
-imported only to find a stored sign-in (``dataerai_signin``), where its extra
-is installed.
+imported only to find a stored sign-in (``dataerai_signin``) and to upload a
+large file through Dataerai's daemon (``dataerai_daemon``), where its extra is
+installed.
 
 **Where records go is configured, never guessed.** Every asset nimbus writes is
 owned by one project and placed under one **parent** collection, each named by
@@ -64,14 +65,19 @@ left ``uploading``, which blocks every upload that keeps the record's other
 files, is removed only where nimbus can show it is dead: declared as nimbus
 declares, and older than an upload's address lives, by the instance's own
 clock (Q20). Any other is left alone, and the attach fails naming it
-(``_clear_dead_versions``).
+(``_clear_dead_versions``). A file at or above
+``NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES`` goes through Dataerai's daemon
+where it is signed in to this host as the token's user, with the record's
+other files sent again with it, since a daemon upload keeps only what it is
+given; where it cannot be used, by ``PUT``, with a warning
+(``_through_daemon``).
 
 **Built so far: choosing, configuring and reaching the instance; creating a
 record where it belongs, of the type the rule gives it; writing it again,
 with its links; uploading and referencing a payload, and clearing an upload
-left provably dead; reading it back; and linking records and reading their
-links.** It passes the contract suite (``tests/test_catalog_contract.py``).
-Uploading through Dataerai's daemon is not built in this version.
+left provably dead; uploading a large file through Dataerai's daemon;
+reading it back; and linking records and reading their links.** It passes the
+contract suite (``tests/test_catalog_contract.py``).
 ``deposit_run`` refuses a Dataerai deposit before it starts, and never falls
 back to Kadi.
 """
@@ -91,12 +97,14 @@ from typing import Any
 from ...metadata.conventions import is_catalog_identifier
 from ..config import (
     DATAERAI_COLLECTION_ENV_VAR,
+    DATAERAI_DAEMON_MIN_BYTES_ENV_VAR,
     DATAERAI_PROJECT_ENV_VAR,
     PAT_ENV_VAR,
     CatalogConfig,
     shown,
 )
 from ..record import CatalogRecord
+from . import dataerai_daemon
 from .dataerai_http import (
     Answer,
     DataeraiError,
@@ -188,6 +196,14 @@ EDGES_CUT_AT = 500
 _HASH_CHUNK_BYTES = 1024 * 1024
 
 #: An ID as Dataerai documents every one: a UUID, 36 characters.
+#: A SHA-256 as nimbus records one: 64 hex digits in lower case.
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+#: A checksum the content lists for a file the daemon sent: its algorithm and
+#: its digest in hex (measured as ``blake3:<hex>``, second live report of
+#: 2026-12-08, D.11g).
+_LISTED_CHECKSUM_RE = re.compile(r"[a-z0-9]{1,16}:[0-9a-fA-F]{16,128}")
+
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -1653,35 +1669,40 @@ class DataeraiCatalog:
            ``sha256:<hex>``, or the checksum its ``nimbus_payloads`` entry
            ties to that SHA-256, nothing is sent but its entry, where that
            is not as it should be.
-        4. **An unfinished version is cleared only where it is provably
+        4. **A file at or above ``NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES``
+           goes through Dataerai's daemon where it can be used**
+           (``_through_daemon``), and the steps below are not taken. Where
+           it cannot, a warning says why, and the file goes on by them,
+           whatever its size (Q18).
+        5. **An unfinished version is cleared only where it is provably
            dead** (``_clear_dead_versions``): before a declaration that
            names a base, which any version left ``uploading`` blocks.
-        5. **Declared** at ``POST /api/assets/<id>/content/`` with its size
+        6. **Declared** at ``POST /api/assets/<id>/content/`` with its size
            and ``checksum`` ``sha256:<hex>``, which is what makes the
            instance check the bytes it receives and list the checksum
            (measured: a declaration without it is never verified, first
            live report of 2026-12-08, item 9), and with ``base_content_id``
            the current version where it is ``available``, which keeps that
            version's other files (measured, same item).
-        6. **A transfer** at ``POST /api/transfers/``, asking for
+        7. **A transfer** at ``POST /api/transfers/``, asking for
            ``s3-presigned``. Of its answer nimbus keeps the transfer's ID
            and the file's address; the storage credentials it also carries
            are never read (REQ-0001, "Uploads"). A file the instance marks
            ``already_present`` is not sent.
-        7. **One ``PUT``** to that address (``DataeraiHttp.put_payload``),
+        8. **One ``PUT``** to that address (``DataeraiHttp.put_payload``),
            outside the operation's time: the bytes of a payload on their way
            are not the instance's delay.
-        8. **Completed**, with ``{}``. Measured, a completion the instance
+        9. **Completed**, with ``{}``. Measured, a completion the instance
            refuses is a 200 whose transfer is ``failed``; one answered 409
            was completed already (its answer lost and sent again) or ended
            otherwise, and which is for the content to say.
-        9. **Believed only when the asset's content shows it**: its current
-           version is the one declared, ``available``, and lists the file
-           with the size and the checksum declared (``_verify``).
-        10. **Recorded**: the file's entry in ``nimbus_payloads``, written
-           under the metadata lock over the asset as read after the upload,
-           which moved its ``updated_at`` (measured, second live report,
-           section C).
+        10. **Believed only when the asset's content shows it**: its current
+            version is the one declared, ``available``, and lists the file
+            with the size and the checksum declared (``_verify``).
+        11. **Recorded**: the file's entry in ``nimbus_payloads``, written
+            under the metadata lock over the asset as read after the upload,
+            which moved its ``updated_at`` (measured, second live report,
+            section C).
 
         **A transfer of nimbus's own that fails is aborted at once**, so no
         version it made is left ``uploading`` to block the next declaration
@@ -1713,6 +1734,10 @@ class DataeraiCatalog:
                                      uploaded=False)
                 return
             base = current["id"] if available else None
+        if size >= self._config.daemon_min_bytes and self._through_daemon(
+                identifier, asset_id, current if available else None, entries, entry):
+            return
+        with self._http.operation():
             if base is not None:
                 self._clear_dead_versions(identifier, asset_id, name)
             content_id = self._declare(identifier, asset_id, name, size, sha, base)
@@ -1741,6 +1766,155 @@ class DataeraiCatalog:
                     raise failure
                 self._abort_and_raise(transfer_id, failure)
             self._record_payload(identifier, held, dict(entry, checksum=checksum), uploaded=True)
+
+    # --- uploading through Dataerai's daemon ----------------------------------------
+
+    def _through_daemon(self, identifier: str, asset_id: str, current: dict[str, Any] | None,
+                        entries: list[dict[str, Any]], entry: dict[str, Any]) -> bool:
+        """Upload the file of ``entry`` through Dataerai's daemon, and record it; ``False`` where the daemon is not used.
+
+        REQ-0001's "Through the daemon" (D10, Q18 to Q20). Measured, a
+        daemon upload makes a new content version that holds only the files
+        of that call, each listed with a ``blake3:`` checksum the
+        repository agent verified (second live report of 2026-12-08,
+        D.11e to D.12d). So:
+
+        * **The daemon must be usable** (``dataerai_daemon.reach``): the
+          SDK imports, the daemon is reached or started, and it is signed
+          in to this host as the user of nimbus's token. nimbus gives it
+          nothing of its own.
+        * **The call carries every other file of the current version**,
+          each read again from the ``source`` its ``nimbus_payloads`` entry
+          records, once its size and SHA-256 are shown to be the entry's
+          (``_resendable``), so the record keeps its other files. Where one
+          cannot be sent again, the daemon is not used for this file (Q19).
+        * **A ``paused`` or ``failed`` transfer of one of these files** that
+          the daemon holds is cancelled first, which removes its version
+          (Q20).
+
+        Where the daemon is not used, a warning says why, and ``False``
+        sends the file by presigned ``PUT``, whatever its size; without the
+        ``dataerai`` extra there is nothing to warn of.
+
+        **Once the daemon is asked to upload, the file is never sent
+        another way**: a refusal, a stall or a daemon that stops answering
+        fails the attach (``dataerai_daemon.Daemon.upload``). An upload is
+        believed only when the asset's content shows it, as a presigned one
+        is: its current version is the one the daemon names, ``available``,
+        listing each file with its size (``_verify``); and each file is
+        hashed again, so bytes that changed on disk while the daemon read
+        them are not recorded as the ones hashed before. Then every file's
+        entry is written in ``nimbus_payloads`` by one write under the lock,
+        each with the checksum the content lists for it.
+        """
+        name = entry["filename"]
+
+        def not_used(why: str) -> bool:
+            warnings.warn(shown(
+                f"{name!r} of {identifier!r}, {entry['size_bytes']} bytes, is at or above "
+                f"{DATAERAI_DAEMON_MIN_BYTES_ENV_VAR} and did not go through Dataerai's daemon: "
+                f"{why}. It goes by one presigned PUT instead, which the storage may refuse "
+                "for its size.", 2000), RuntimeWarning, stacklevel=4)
+            return False
+
+        reached = dataerai_daemon.reach(self._config.host, lambda: self.instance().me().id)
+        if reached.daemon is None:
+            return False if reached.why_not is None else not_used(reached.why_not)
+        daemon = reached.daemon
+        failure: DataeraiError | None = None
+        try:
+            others, why = self._resendable(identifier, current, entries, name)
+            if why is not None:
+                return not_used(why)
+            files = [dict(entry), *others]
+            paths = [f["source"] for f in files]
+            held, why = daemon.clear_stuck(paths)
+            if why is not None:
+                return not_used(why)
+            content_id = ""
+            try:
+                content_id = daemon.upload(asset_id, paths, held)
+            except dataerai_daemon.DaemonFailed as exc:
+                failure = DataeraiError(
+                    f"could not upload {name!r} to {identifier!r} through Dataerai's daemon: "
+                    f"{exc} The upload is not recorded.", code=exc.code)
+        finally:
+            daemon.close()
+        if failure is not None:
+            raise failure
+        with self._http.operation():
+            asset = self._read_again(identifier, asset_id)
+            for f in files:
+                f["checksum"] = self._verify(identifier, asset, content_id, f["filename"],
+                                             f["size_bytes"], f["sha256"], any_checksum=True)
+        for f in files:
+            if _file_facts(identifier, f["source"]) != (f["size_bytes"], f["sha256"]):
+                raise DataeraiError(
+                    f"the file {f['filename']!r} at {f['source']!r} changed on disk while "
+                    f"Dataerai's daemon uploaded it to {identifier!r}, so which bytes the "
+                    "content now holds is not known. nimbus records nothing of the upload; "
+                    "attach it again once the file is still.")
+        with self._http.operation():
+            self._record_payloads(identifier, asset, files, uploaded=True)
+        return True
+
+    def _resendable(self, identifier: str, current: dict[str, Any] | None,
+                    entries: list[dict[str, Any]],
+                    name: str) -> tuple[list[dict[str, Any]], str | None]:
+        """The current version's other files, as entries to send again with ``name``; or why one cannot be.
+
+        Each must be one nimbus uploaded: its ``nimbus_payloads`` entry gives
+        the ``source`` it was read from, its size and its SHA-256, and the
+        content lists it as the entry records it. It is then read again from
+        that source, and must still be those bytes: a file that is gone, or
+        changed, would leave the record or replace a file with other bytes.
+        The source is the absolute path nimbus recorded, its name the
+        file's; nothing else is read.
+        """
+        if current is None:
+            return [], None
+        out: list[dict[str, Any]] = []
+        for listed in current["files"]:
+            fname = listed.get("filename")
+            if fname == name:
+                continue
+            label = shown(fname, 255) if isinstance(fname, str) else "a file with no name"
+            mine = [e for e in entries if e.get("filename") == fname]
+            held = mine[0] if len(mine) == 1 else {}
+            source, size, sha = held.get("source"), held.get("size_bytes"), held.get("sha256")
+            keep = (f"a daemon upload keeps only the files it is given, so '{label}' of the "
+                    "record's current version would leave it")
+            if not (isinstance(source, str) and os.path.isabs(source)
+                    and os.path.basename(source) == fname
+                    and isinstance(size, int) and not isinstance(size, bool)
+                    and isinstance(sha, str) and _SHA256_RE.fullmatch(sha)):
+                return [], (f"nimbus has no entry of '{label}' in {PAYLOADS_KEY} that says "
+                            f"where it was read from, with its size and SHA-256, so it cannot "
+                            f"be sent again with this file; {keep}")
+            if listed.get("size") != size or listed.get("checksum") not in (
+                    unchanged_checksums(entries, fname, sha)):
+                return [], (f"the record's current version lists '{label}' otherwise than its "
+                            f"entry in {PAYLOADS_KEY} records it, so the file at its source is "
+                            f"not shown to be the one it holds; {keep}")
+            if not os.path.isfile(source):
+                return [], (f"'{label}' is no longer at {shown(source, 300)}, where its entry "
+                            f"says it was read from (not found), so it cannot be sent again "
+                            f"with this file; {keep}")
+            facts: tuple[int, str] | None = None
+            try:
+                facts = _file_facts(identifier, source)
+            except ValueError:
+                facts = None
+            if facts is None:
+                return [], (f"'{label}' at {shown(source, 300)} could not be read, so it cannot "
+                            f"be sent again with this file; {keep}")
+            if facts != (size, sha):
+                return [], (f"'{label}' at {shown(source, 300)} has changed since it was "
+                            "uploaded: its bytes differ from the size and SHA-256 its entry "
+                            f"records, so it is not the file the record holds; {keep}")
+            out.append({"filename": fname, "size_bytes": size, "sha256": sha,
+                        "source": source})
+        return out, None
 
     def _payloads_of(self, identifier: str, asset: dict[str, Any]) -> list[dict[str, Any]]:
         """The asset's ``nimbus_payloads``, or a failure where they are not what nimbus writes."""
@@ -2051,7 +2225,7 @@ class DataeraiCatalog:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _verify(self, identifier: str, held: dict[str, Any], content_id: str, name: str,
-                size: int, sha: str) -> str:
+                size: int, sha: str, *, any_checksum: bool = False) -> str:
         """The checksum the content lists for the file, **once the asset's content shows the upload**; a failure saying what it shows otherwise.
 
         A completion answered ``completed`` is the instance's word for the
@@ -2060,6 +2234,11 @@ class DataeraiCatalog:
         the version declared, ``available``, listing the file with the size
         declared and the checksum ``sha256:<hex>``, which the instance
         checked against the bytes it received.
+
+        ``any_checksum`` is for a version Dataerai's daemon made: it declares
+        its own checksum, ``blake3:``, which nimbus does not compute, and the
+        repository agent verified (measured). The file must then be listed
+        with the size and with a checksum of that shape, which is returned.
         """
         declared = f"sha256:{sha}"
         current = self._content_of(identifier, held)
@@ -2081,7 +2260,13 @@ class DataeraiCatalog:
                 found = (f"{name!r} of '{shown_(str(listed.get('size')), 40)}' bytes, "
                          f"where {size} were declared")
             elif not isinstance(checksum, str) or not checksum:
-                found = f"{name!r} with no checksum, where {declared} was declared"
+                found = (f"{name!r} with no checksum, where "
+                         f"{'one' if any_checksum else declared} was declared")
+            elif any_checksum:
+                if _LISTED_CHECKSUM_RE.fullmatch(checksum):
+                    return checksum
+                found = (f"{name!r} with the checksum '{shown_(checksum, 120)}', which is not "
+                         "an algorithm and a digest in hex")
             elif checksum != declared:
                 found = (f"{name!r} with the checksum '{shown_(checksum, 120)}', where "
                          f"{declared} was declared")
@@ -2094,7 +2279,12 @@ class DataeraiCatalog:
 
     def _record_payload(self, identifier: str, asset: dict[str, Any], entry: dict[str, Any],
                         *, uploaded: bool) -> None:
-        """Write the file's entry in ``nimbus_payloads`` under the lock, over ``asset`` as read; nothing where it is there already.
+        """Write the file's entry in ``nimbus_payloads``; see ``_record_payloads``."""
+        self._record_payloads(identifier, asset, [entry], uploaded=uploaded)
+
+    def _record_payloads(self, identifier: str, asset: dict[str, Any],
+                         new_entries: list[dict[str, Any]], *, uploaded: bool) -> None:
+        """Write each file's entry in ``nimbus_payloads`` by one write under the lock, over ``asset`` as read; nothing where they are there already.
 
         Every other key of the metadata stays as the asset holds it: the
         entry of the file's name is replaced, or added (``with_payload``).
@@ -2105,8 +2295,12 @@ class DataeraiCatalog:
 
         def composed(held: dict[str, Any]) -> dict[str, Any] | None:
             entries = self._payloads_of(identifier, held)
-            new = with_payload(entries, entry)
-            return None if new is None else dict(held["metadata"], **{PAYLOADS_KEY: new})
+            changed = False
+            for entry in new_entries:
+                new = with_payload(entries, entry)
+                if new is not None:
+                    entries, changed = new, True
+            return dict(held["metadata"], **{PAYLOADS_KEY: entries}) if changed else None
 
         failure: DataeraiError | None = None
         try:
@@ -2114,10 +2308,11 @@ class DataeraiCatalog:
         except DataeraiError as exc:
             if not uploaded:
                 raise
+            names = ", ".join(repr(e["filename"]) for e in new_entries)
             failure = DataeraiError(
-                f"{exc} The file {entry['filename']!r} was uploaded to {identifier!r} and "
-                "the content shows it; its entry in the record was not written. Attach it "
-                "again to write it: it is not uploaded twice.",
+                f"{exc} The file(s) {names} were uploaded to {identifier!r} and the content "
+                "shows them; their entries in the record were not written. Attach the file "
+                "again to write them: it is not uploaded twice.",
                 status=exc.status, detail=exc.detail, code=exc.code)
         if failure is not None:
             raise failure

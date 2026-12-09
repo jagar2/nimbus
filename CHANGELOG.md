@@ -215,7 +215,28 @@
   is sent and alters it as the instance was measured to (JSON text to
   structure, large floats to integers, −0.0 to 0.0, U+0000 answered 500); a
   test outside the suite holds that the suite's record carries none of those.
-  Uploads through Dataerai's daemon are not built yet.
+  Uploads through Dataerai's daemon were not built then.
+- **A large file goes through Dataerai's daemon, where it can be used.** A
+  file at or above `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` (1 GiB unless
+  set) is given to Dataerai's daemon, through the SDK of the `dataerai` extra,
+  imported only then. The daemon is used only where it can be reached or
+  started and is signed in, by its own sign-in, to the configured host as the
+  user of nimbus's token; nimbus gives it nothing of its own. A daemon upload
+  makes a version holding only the files it is given, so the call carries
+  every other file of the record's current version, each read again from the
+  path its entry records once its size and SHA-256 are shown unchanged. A
+  `paused` or `failed` transfer of one of those files that the daemon holds
+  is cancelled first. Where the daemon cannot be used, or another file cannot
+  be sent again, a warning says why and the file goes by presigned `PUT`, as
+  every file does without the extra. Once the daemon has the file it is never
+  sent another way: a refusal fails the attach, said for what it is, with the
+  daemon's code and at most 300 characters of its message, every run that
+  could be a secret taken out; an upload that finishes no part for 600 s is
+  cancelled; a daemon that stops answering fails the attach within a minute.
+  The upload is believed only once the asset's content shows the version the
+  daemon names, available, with each file at its size, and the files are
+  unchanged on disk; then every file's entry, with the `blake3:` checksum the
+  content lists, is written by one write under the metadata lock.
 
 ### Fixed
 

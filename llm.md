@@ -76,7 +76,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
 | `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
-| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/memory.py`, `config.py` |
+| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/dataerai_daemon.py` (a large file through Dataerai's daemon), `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
 | `processing/` | Image analysis used to *decide where to point the beam* — particle finding, tilt stacks. Never used to acquire |
@@ -200,6 +200,13 @@ other files, is removed only where it is provably dead: declared with
 `sha256:` on every file, as nimbus declares, and over an hour old by the
 instance's own clock (`Date` against `created_at`), past any upload
 address's life. Any other is left alone and the attach fails, naming it.
+A file at or above the daemon's threshold goes through Dataerai's daemon
+(`dataerai_daemon.py`) where it is signed in to the host as the token's user,
+with every other file of the current version read again from the `source`
+its entry records, since a daemon upload keeps only the files it is given;
+otherwise by `PUT`, with a warning. Once the daemon has a file it is never
+sent another way: a refusal, a stall of 600 s or a silent daemon fails the
+attach.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.
@@ -302,7 +309,9 @@ beam*, never for acquiring), `catalog` (kadi-apy), `nxem` (pynxtools, pinned,
 for validation), `companion` (fastapi/uvicorn), `quantem`, `hyperspy`,
 `zarr` (a redundant alias of the core pins), `dev` (pytest), `dataerai`
 (Dataerai's SDK and command, imported only by `catalog/backends/dataerai_signin.py`
-to read a stored sign-in, and only when `NIMBUS_CATALOG_PAT` is unset).
+to read a stored sign-in, when `NIMBUS_CATALOG_PAT` is unset, and by
+`catalog/backends/dataerai_daemon.py` to upload a file at or above the daemon's
+threshold).
 
 The acquisition half must stay importable without any extra, because it runs
 where installing things may be impossible. `opencv-python-headless`

@@ -106,7 +106,7 @@ def _sdk_rest() -> Any:
     return importlib.import_module("dataerai.rest")
 
 
-def _origin(url: str) -> tuple[str, str, int] | None:
+def origin(url: str) -> tuple[str, str, int] | None:
     """The scheme, server and port of ``url``, or ``None`` when it is no bare origin.
 
     The port is always given, the scheme's own when the URL names none, so
@@ -175,7 +175,7 @@ def _stored_token(host: str) -> str:
 
     configured = dataerai_server(host)
     want = (configured.scheme, configured.hostname.lower(), configured.port)
-    if not isinstance(server, str) or _origin(server) != want:
+    if not isinstance(server, str) or origin(server) != want:
         said = shown(server, 200) if isinstance(server, str) else "no server"
         raise SignInError(
             f"the stored sign-in is for another server: it was made for "
