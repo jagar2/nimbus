@@ -71,6 +71,63 @@ Where the answers to hostile or broken behaviour come from:
 
 ``SilentServer`` accepts connections and never answers.
 
+For the stories that write (S-0001-3 on), the server also keeps assets and
+makes collections, as the requirement's terms "as measured" and "stores what
+it is sent" say. Each behaviour, and where it comes from:
+
+* ``GET /api/assets/`` lists the assets in no Trash, each the whole asset with
+  its metadata, filtered by ``owner_type`` and ``owner_id`` across the whole
+  project, by ``collection_id`` to direct members, and by ``title`` (exact,
+  case-sensitive, repeatable). It is always paged: ``X-Page-Limit`` (``limit``
+  clamped to 1 to 100) and ``X-Has-More``, ``X-Next-Cursor`` only while there
+  is more. Measured (first live report, items 1 and 11; second live report,
+  section A, "project-wide owner_type=project&owner_id=P works").
+* ``GET /api/assets/{id}/`` answers the asset; ``GET
+  /api/assets/{id}/relationships/`` a bare array of its edges (documented as
+  an array of ``AssetRelationship``; measured, first live report, item 8). An
+  unknown asset is 404 ``{"detail": "Not found."}``.
+* ``POST /api/assets/`` with no ``client_asset_id`` answers 201 with a new
+  asset at an ID of the server's choosing; where an asset of that title, owner
+  and collection is held (in no Trash), 200 with it, writing nothing
+  (measured: first live report, item 3.5c; second live report, section A).
+  The answer has no ``collection_id`` (measured, item 3.1): where an asset
+  lies is kept by the server, for a test to read (``collection_of``).
+  ``record_type`` outside ``record_types`` is 400 ``{"record_type": ["\"x\" is
+  not a valid choice."]}``; the default list is the documented one plus the
+  nine of DSS-6870, so an instance that has them is the default (Q16). A
+  ``collection_id`` the server does not hold for that owner is 400
+  ``{"collection_id": "Collection not found."}`` (measured, item 2). A missing
+  title, owner type or owner is 400 naming each (measured, item 3.9).
+* ``PATCH /api/assets/{id}/`` replaces the fields it is given (``tags`` whole),
+  ignores what it does not know, and moves ``updated_at`` every time
+  (measured, item 5).
+* ``POST /api/assets/{id}/merge-metadata/`` in ``replace`` mode replaces the
+  metadata whole and answers 200 with the asset; 400 without
+  ``expected_updated_at``; 409 with the measured text where it is not the
+  asset's ``updated_at`` to the microsecond (second live report, section C).
+  Other modes are not modelled.
+* Every metadata write alters what it keeps as measured (first live report,
+  item 4): a string that, trimmed, is a JSON object or array becomes that
+  structure, recursively; a float of magnitude 1e16 or more becomes an
+  integer; -0.0 becomes 0.0. A string or key holding U+0000 or a lone
+  surrogate is answered 500 with a plain-text page; a ``__proto__`` key 400.
+  Tags have white space collapsed and are de-duplicated without regard to
+  case (item 5).
+* ``POST /api/collections/{parent}/folder-tree/`` is an atomic find-or-create
+  of each path's child under the parent, reusing the first-made where several
+  share the title, and answers 200 ``{"items": [{"path", "collection_id",
+  "created"}], "created_count", "reused_count"}`` (second live report, section
+  B; transcript items B.3a to B.3k). An unknown parent is 404.
+  ``POST /api/collections/`` makes a new collection every time (section B,
+  "8 parallel gave 8").
+* A request body above ``BODY_LIMIT`` (2621440 bytes) is answered 400 with an
+  HTML page, before it is read, and the connection is closed (first live
+  report, item 10; second live report, section C). Such a request is kept
+  with ``oversize`` set and the body unread.
+
+``kadi_records(server)`` answers Kadi's record paths instead, enough for
+``KadiCatalog.upsert`` to go through: it stands for no part of Dataerai.
+
 For S-0001-11's criteria, which state what nimbus does against an instance
 that is hostile or broken, an answer may also be any bytes at all
 (``Canned.raw``: a status line that is not HTTP, a header that repeats or
@@ -86,6 +143,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import socket
 import ssl
@@ -94,6 +152,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -128,9 +187,26 @@ class Received:
     #: When it arrived: ``time.monotonic()`` and ``time.time()``.
     at: float = 0.0
     wall: float = 0.0
+    #: True when the body was above ``BODY_LIMIT`` and was refused unread.
+    oversize: bool = False
 
     def header_values(self, name: str) -> list[str]:
         return [v for k, v in self.headers if k.lower() == name.lower()]
+
+    @property
+    def body_size(self) -> int:
+        """The body's size in bytes, as read or, refused unread, as announced."""
+        if self.oversize:
+            given = self.header_values("Content-Length")
+            return int(given[0]) if given and given[0].strip().isdigit() else BODY_LIMIT + 1
+        return len(self.body)
+
+    def json(self) -> Any:
+        """The body as JSON, or ``None`` when it is not."""
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except ValueError:
+            return None
 
 
 @dataclass
@@ -173,6 +249,91 @@ def project_item(project_id: Any, name: Any, owner_id: Any = None) -> dict[str, 
         "is_starred": False,
         "access_scope": "direct",
     }
+
+
+#: The offset the measured instance gave its asset stamps in (first live report, item (d)).
+_STAMP_ZONE = timezone(timedelta(hours=-6))
+
+
+def asset_item(asset_id: Any, title: Any, owner_id: Any, metadata: Any = None, *,
+               description: str = "", alias: str | None = None,
+               record_type: str = "dataset", tags: list[str] | None = None,
+               updated_at: str = "2026-12-08T11:29:06.683603-06:00") -> dict[str, Any]:
+    """An asset as the instance answers it: the 42 fields of the measured answer.
+
+    First live report, item 3.1, which lists them; there is no ``collection_id``.
+    Values are put in as given, whatever their type, so a test may hand back
+    what the documented API never would.
+    """
+    return {
+        "id": asset_id,
+        "title": title,
+        "description": description,
+        "alias": title if alias is None else alias,
+        "record_type": record_type,
+        "tags": list(tags or []),
+        "metadata": {} if metadata is None else metadata,
+        "is_locked": False,
+        "owner_type": "project",
+        "owner_id": owner_id,
+        "owner_name": "Microscopy",
+        "owner_organization_id": "44ed51e9-a653-4451-9530-8cf7a4a4fddb",
+        "materials_project_enabled": True,
+        "notes_enabled": True,
+        "interaction_policy": {"comments": True, "notes": True, "reactions": True},
+        "creator_id": "6a1d0c43-8c55-4c1b-9d4e-0f2a7b9e1c01",
+        "created_at": "2026-12-08T11:29:06.683526-06:00",
+        "updated_at": updated_at,
+        "current_content": None,
+        "creator_name": "Acceptance Operator",
+        "effective_flags": 4095,
+        "preferred_repository_id": "4d8713dc-4f61-4bf2-9636-ede423942a1a",
+        "is_migrating": False,
+        "is_starred": False,
+        "provenance_token": "AEAACANCK2Z3EKLRJ2226PGG56WTU4CCKQOZBI7KKXVYIWR5L64HNFD3",
+        "authors": [],
+        "image_url": None,
+        "preview_image_available": False,
+        "did": f"did:dataerai:dev:asset:{str(asset_id).replace('-', '')[:32]}",
+        "cited_work": None,
+        "cited_works": [],
+        "access_scope": "personal",
+        "embargo_until": None,
+        "embargo_mode": "metadata",
+        "embargo_policy": None,
+        "flatten_imported_metadata": True,
+        "record_created_at": "2026-12-08T11:29:06.683526-06:00",
+        "source_created_at": None,
+        "source_created_at_key": "",
+        "effective_created_at": "2026-12-08T11:29:06.683526-06:00",
+        "license_spdx": None,
+        "containing_collections_count": 1,
+    }
+
+
+def asset_page(items: list[Any], *, more: bool = False, cursor: str | None = None) -> Canned:
+    """A page of the asset listing as the instance gives it: always with its paging headers."""
+    headers = {"X-Page-Limit": str(ASSET_PAGE_LIMIT), "X-Has-More": "true" if more else "false"}
+    if cursor is not None:
+        headers["X-Next-Cursor"] = cursor
+    return Canned(200, items, headers)
+
+
+def is_lookup(req: Received, identifier: str | None = None) -> bool:
+    """Whether ``req`` is the requirement's lookup (of ``identifier``, where given)."""
+    if req.method != "GET" or req.path != "/api/assets/":
+        return False
+    return identifier is None or req.query.get("title") == [identifier]
+
+
+def is_lookup_of(req: Received, identifier: str, project: str) -> bool:
+    """Whether ``req`` is "the lookup of I" exactly as the requirement's terms say."""
+    if not is_lookup(req, identifier):
+        return False
+    limit = req.query.get("limit") or []
+    return (req.query.get("owner_type") == ["project"]
+            and req.query.get("owner_id") == [project]
+            and len(limit) == 1 and limit[0].isdigit() and 1 <= int(limit[0]) <= 100)
 
 
 def dribble(data: bytes, every: float = 0.4, *, first: bytes = b"", then: bytes | None = None,
@@ -271,6 +432,100 @@ def sequence(*answers: Canned | None) -> Callable[[], Canned | None]:
 
 #: Dataerai's largest page, measured: ``limit=5000`` gives ``X-Page-Limit: 500``.
 MAX_PAGE_LIMIT = 500
+#: The largest page of assets: the asset listing always sends ``X-Page-Limit: 100`` (measured).
+ASSET_PAGE_LIMIT = 100
+#: The largest request body the instance takes with a bearer token (measured; D12).
+BODY_LIMIT = 2621440
+
+#: The page Dataerai gives for a body above ``BODY_LIMIT`` (measured: HTML, 400).
+TOO_LARGE_PAGE = (b"<!DOCTYPE html><html><head><title>Bad Request (400)</title></head>"
+                  b"<body><h1>Bad Request (400)</h1></body></html>")
+
+#: Dataerai's record types, as documented (``RecordTypeEnum``).
+DOCUMENTED_RECORD_TYPES = frozenset((
+    "instrument", "instrument_part", "supply", "dataset", "figure", "sample_specimen",
+    "synthesis", "fabrication", "processing", "assembly", "measurement", "imaging",
+    "spectroscopy", "diffraction_scattering", "mechanical_testing", "thermal_analysis",
+    "electrical_testing", "chemical_assay", "biological_assay", "environmental_observation",
+    "calibration", "quality_control", "simulation", "analysis", "model", "protocol_workflow",
+    "software_code", "jupyter_notebook", "log",
+))
+#: The nine record types DSS-6870 adds (D3), as the requirement names them.
+DSS_6870_RECORD_TYPES = frozenset((
+    "experiment", "electron_microscopy", "stem_imaging", "tem_imaging", "eds", "eels",
+    "electron_diffraction", "four_d_stem", "electron_tomography",
+))
+
+#: The text of the 409 ``merge-metadata`` gives on a stale stamp (measured).
+STALE_STAMP = "Record changed since review. Reload it and review your metadata again."
+
+
+class _ServerError(Exception):
+    """A write the measured instance answers 500 (U+0000, a lone surrogate)."""
+
+
+def _has_bad_character(text: str) -> bool:
+    return "\x00" in text or any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def _object_depth(value: Any) -> int:
+    if isinstance(value, dict):
+        return 1 + max((_object_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return max((_object_depth(v) for v in value), default=0)
+    return 0
+
+
+def stored_as_measured(value: Any) -> Any:
+    """``value`` as the measured instance keeps it; raises for what it answers 500 or 400.
+
+    A string that, trimmed, is a JSON object or array becomes that structure,
+    recursively, unless it holds 12 or more levels of objects; a float of
+    magnitude 1e16 or more becomes an integer; -0.0 becomes 0.0. A string or
+    key holding U+0000 or a lone surrogate raises ``_ServerError``; a key
+    ``__proto__`` raises ``ValueError``.
+    """
+    if isinstance(value, dict):
+        kept = {}
+        for key, item in value.items():
+            if _has_bad_character(key):
+                raise _ServerError(key)
+            if key == "__proto__":
+                raise ValueError("metadata contains a reserved key: __proto__")
+            kept[key] = stored_as_measured(item)
+        return kept
+    if isinstance(value, list):
+        return [stored_as_measured(item) for item in value]
+    if isinstance(value, str):
+        if _has_bad_character(value):
+            raise _ServerError(value[:20])
+        trimmed = value.strip()
+        if trimmed[:1] in ("{", "[") and trimmed[-1:] in ("}", "]"):
+            try:
+                parsed = json.loads(trimmed)
+            except ValueError:
+                return value
+            if isinstance(parsed, (dict, list)) and _object_depth(parsed) < 12:
+                return stored_as_measured(parsed)
+        return value
+    if isinstance(value, float):
+        if value == 0.0:
+            return 0.0
+        if math.isfinite(value) and abs(value) >= 1e16:
+            return int(value)
+    return value
+
+
+def normalised_tags(tags: list[Any]) -> list[str]:
+    """Tags as the instance keeps them: white space collapsed, de-duplicated by case."""
+    kept: list[str] = []
+    seen: set[str] = set()
+    for tag in tags:
+        text = " ".join(str(tag).split())
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            kept.append(text)
+    return kept
 
 #: A UUID in its text form, in either case.
 UUID_TEXT = re.compile(
@@ -285,6 +540,7 @@ ROUTED_PATHS = [re.compile(p.replace("{uuid}", _LOWER_UUID)) for p in (
     r"/api/projects/{uuid}/",
     r"/api/collections/",
     r"/api/collections/{uuid}/",
+    r"/api/collections/{uuid}/[a-z_-]+/",
     r"/api/assets/",
     r"/api/assets/{uuid}/",
     r"/api/assets/{uuid}/[a-z_-]+/",
@@ -311,6 +567,37 @@ NOT_ROUTED_PAGE = (b"<!DOCTYPE html><html><head><title>Page not found</title></h
 UUID_BODY_FIELDS = ("owner_id", "collection_id", "base_content_id", "content_id", "to_asset_id")
 #: A body field no request may hold: Dataerai chooses every ID (AC-0001-69, D2).
 CLIENT_CHOSEN_ID = "client_asset_id"
+
+
+def _json_body(req: Received) -> "dict[str, Any] | Canned":
+    """A write's body as a JSON object, or the answer the instance gives when it is not one.
+
+    Measured (first live report, item 10): a body that is not JSON, or holds
+    ``NaN``, is 400 ``{"detail": "JSON parse error - ..."}``; one that is JSON
+    but not an object is 400 ``{"non_field_errors": [...]}``.
+    """
+
+    def _refuse(constant: str) -> Any:
+        raise ValueError(constant)
+
+    try:
+        body = json.loads(req.body.decode("utf-8"), parse_constant=_refuse)
+    except (ValueError, UnicodeDecodeError):
+        return Canned(400, {"detail": "JSON parse error - Expecting value"})
+    if not isinstance(body, dict):
+        return Canned(400, {"non_field_errors": [
+            f"Invalid data. Expected a dictionary, but got {type(body).__name__}."]})
+    return body
+
+
+def _instant(stamp: Any) -> datetime | None:
+    """The instant a stamp names; ``Z``, an offset and a space for ``T`` are all taken (measured)."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def _cursor(offset: int) -> str:
@@ -344,6 +631,17 @@ class DataeraiServer:
         self.projects: dict[str, dict[str, Any]] = {}
         #: id -> collection, as ``CollectionDetail``.
         self.collections: dict[str, dict[str, Any]] = {}
+        #: id -> asset, as ``asset_item`` gives it.
+        self.assets: dict[str, dict[str, Any]] = {}
+        #: asset id -> the collection it lies in, or ``None``.
+        self.placement: dict[str, str | None] = {}
+        #: asset ids in Trash: in no listing, and 404 on their own paths.
+        self.trashed: set[str] = set()
+        #: asset id -> its edges, as the relationships listing gives them.
+        self.edges: dict[str, list[dict[str, Any]]] = {}
+        #: The record types ``POST`` and ``PATCH`` take.
+        self.record_types: set[str] = set(DOCUMENTED_RECORD_TYPES | DSS_6870_RECORD_TYPES)
+        self._stamp = datetime(2026, 12, 8, 11, 30, 0, tzinfo=_STAMP_ZONE)
         self.received: list[Received] = []
         self.connections = 0
         #: Connections whose TLS handshake failed, so no handler saw them.
@@ -402,6 +700,40 @@ class DataeraiServer:
         }
         if parent is not None:
             assert parent["owner_project_id"] == project_id, "a child is its parent's project's"
+
+    def add_asset(self, title: str, project_id: str, collection_id: str | None,
+                  metadata: dict[str, Any] | None = None, *, asset_id: str | None = None,
+                  **fields: Any) -> str:
+        """An asset the instance holds, as if made earlier; its ID, chosen here unless given."""
+        new_id = asset_id or str(uuid.uuid4())
+        with self._lock:
+            self.assets[new_id] = asset_item(new_id, title, project_id, metadata or {},
+                                             updated_at=self._next_stamp(), **fields)
+            self.placement[new_id] = collection_id
+            self.edges.setdefault(new_id, [])
+        return new_id
+
+    def collection_of(self, asset_id: str) -> str | None:
+        """The collection an asset lies in, which the asset's own answer does not say."""
+        with self._lock:
+            return self.placement.get(asset_id)
+
+    def children_of(self, parent_id: str) -> list[dict[str, Any]]:
+        """The collections directly under ``parent_id``, first-made first."""
+        with self._lock:
+            return [dict(c) for c in self.collections.values() if c.get("parent_id") == parent_id]
+
+    def assets_titled(self, title: str) -> list[str]:
+        """The IDs of the assets in no Trash titled ``title``."""
+        with self._lock:
+            return [i for i, a in self.assets.items()
+                    if a.get("title") == title and i not in self.trashed]
+
+    def _next_stamp(self) -> str:
+        """A new ``updated_at``, later than every earlier one, to the microsecond."""
+        now = datetime.now(_STAMP_ZONE)
+        self._stamp = max(now, self._stamp + timedelta(microseconds=1))
+        return self._stamp.isoformat(timespec="microseconds")
 
     def answer(self, method: str, path: str, status: int, body: Any = None,
                headers: dict[str, str] | None = None) -> None:
@@ -530,6 +862,12 @@ class DataeraiServer:
             return Canned(401, {"detail": "Authentication credentials were not provided."},
                           {"WWW-Authenticate": 'Bearer realm="api"'})
         parts = [p for p in req.path.split("/") if p]
+        if (parts[:2] == ["api", "assets"]
+                or (len(parts) == 4 and parts[:2] == ["api", "collections"]
+                    and parts[3] == "folder-tree")
+                or (parts == ["api", "collections"] and req.method == "POST")):
+            with self._lock:
+                return self._assets_and_places(req, parts)
         if req.method != "GET":
             return Canned(405, {"detail": f'Method "{req.method}" not allowed.'})
         if parts == ["api", "me"]:
@@ -561,6 +899,231 @@ class DataeraiServer:
         if len(parts) == 3 and parts[:2] == ["api", "collections"]:
             return self._item(self.collections, parts[2])
         return Canned(404, {"detail": "Not found."})
+
+    # --- assets and the places they lie in (called holding ``_lock``) --------
+
+    def _assets_and_places(self, req: Received, parts: list[str]) -> Canned:
+        method = req.method
+        if parts[:2] == ["api", "collections"]:
+            if method != "POST":
+                return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+            body = _json_body(req)
+            if isinstance(body, Canned):
+                return body
+            if len(parts) == 2:
+                return self._new_collection(body)
+            return self._folder_tree(parts[2], body)
+        if len(parts) == 2:
+            if method == "GET":
+                return self._asset_listing(req)
+            if method == "POST":
+                body = _json_body(req)
+                return body if isinstance(body, Canned) else self._create_asset(body)
+            return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+        asset_id = parts[2]
+        if asset_id not in self.assets or asset_id in self.trashed:
+            return Canned(404, {"detail": "Not found."})
+        if len(parts) == 3:
+            if method == "GET":
+                return Canned(200, json.loads(json.dumps(self.assets[asset_id])))
+            if method == "PATCH":
+                body = _json_body(req)
+                return body if isinstance(body, Canned) else self._patch_asset(asset_id, body)
+            return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+        if parts[3] == "relationships" and len(parts) == 4 and method == "GET":
+            return Canned(200, list(self.edges.get(asset_id, [])))
+        if parts[3] == "merge-metadata" and len(parts) == 4:
+            if method != "POST":
+                return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+            body = _json_body(req)
+            return body if isinstance(body, Canned) else self._merge_metadata(asset_id, body)
+        return Canned(404, {"detail": "Not found."})
+
+    def _asset_listing(self, req: Received) -> Canned:
+        held = [(i, a) for i, a in self.assets.items() if i not in self.trashed]
+        owner_id = (req.query.get("owner_id") or [None])[0]
+        if owner_id is not None:
+            held = [(i, a) for i, a in held if a.get("owner_id") == owner_id]
+        collection_id = (req.query.get("collection_id") or [None])[0]
+        if collection_id is not None:
+            if not UUID_TEXT.fullmatch(collection_id):
+                return Canned(400, {"collection_id": "Must be a valid UUID."})
+            held = [(i, a) for i, a in held if self.placement.get(i) == collection_id]
+        titles = req.query.get("title")
+        if titles:
+            held = [(i, a) for i, a in held if a.get("title") in titles]
+        items = [json.loads(json.dumps(a)) for _, a in held]
+        start = 0
+        cursor = (req.query.get("cursor") or [None])[0]
+        if cursor is not None:
+            offset = _offset(cursor)
+            if offset is None:
+                return Canned(400, {"detail": "Invalid cursor."})
+            start = offset
+        limit = ASSET_PAGE_LIMIT
+        limit_text = (req.query.get("limit") or [None])[0]
+        if limit_text is not None:
+            try:
+                limit = max(1, min(int(limit_text), ASSET_PAGE_LIMIT))
+            except ValueError:
+                return Canned(400, {"limit": "A valid integer is required."})
+        page = items[start:start + limit]
+        more = start + limit < len(items)
+        return asset_page(page, more=more, cursor=_cursor(start + limit) if more else None)
+
+    def _checked_fields(self, body: dict[str, Any]) -> Canned | dict[str, Any]:
+        """The asset fields of a body as the instance keeps them, or its refusal."""
+        kept: dict[str, Any] = {}
+        try:
+            for name in ("title", "alias", "description"):
+                if name in body:
+                    value = body[name]
+                    if isinstance(value, str) and _has_bad_character(value):
+                        raise _ServerError(name)
+                    kept[name] = value
+            if "record_type" in body:
+                if body["record_type"] not in self.record_types:
+                    return Canned(400, {"record_type": [
+                        f'"{body["record_type"]}" is not a valid choice.']})
+                kept["record_type"] = body["record_type"]
+            if "tags" in body:
+                if not isinstance(body["tags"], list):
+                    return Canned(400, {"tags": ['Expected a list of items but got type "str".']})
+                kept["tags"] = normalised_tags(body["tags"])
+            if "metadata" in body:
+                if not isinstance(body["metadata"], dict):
+                    return Canned(400, {"metadata": ["metadata must be a JSON object."]})
+                kept["metadata"] = stored_as_measured(body["metadata"])
+        except _ServerError:
+            return Canned(500, b"DataError: invalid byte sequence or character in the text",
+                          {"Content-Type": "text/plain; charset=utf-8"})
+        except ValueError as exc:
+            return Canned(400, {"metadata": [str(exc)]})
+        return kept
+
+    def _create_asset(self, body: dict[str, Any]) -> Canned:
+        missing = {name: ["This field is required."]
+                   for name in ("title", "owner_type", "owner_id") if name not in body}
+        if missing:
+            return Canned(400, missing)
+        if body["title"] == "":
+            return Canned(400, {"title": ["This field may not be blank."]})
+        kept = self._checked_fields(body)
+        if isinstance(kept, Canned):
+            return kept
+        owner_id = body["owner_id"]
+        collection_id = body.get("collection_id")
+        if collection_id is not None:
+            held = self.collections.get(str(collection_id))
+            if held is None or held.get("owner_project_id") != owner_id:
+                return Canned(400, {"collection_id": "Collection not found."})
+        same = [i for i, a in self.assets.items()
+                if i not in self.trashed and a.get("title") == body["title"]
+                and a.get("owner_id") == owner_id and self.placement.get(i) == collection_id]
+        if same:
+            # Measured: 200 with the asset held, writing nothing (the newest, after a restore).
+            return Canned(200, json.loads(json.dumps(self.assets[same[-1]])))
+        new_id = str(uuid.uuid4())
+        asset = asset_item(new_id, body["title"], owner_id, kept.get("metadata", {}),
+                           description=kept.get("description", ""),
+                           alias=kept.get("alias", ""),
+                           record_type=kept.get("record_type", "dataset"),
+                           tags=kept.get("tags", []), updated_at=self._next_stamp())
+        asset["created_at"] = asset["record_created_at"] = asset["updated_at"]
+        self.assets[new_id] = asset
+        self.placement[new_id] = collection_id
+        self.edges[new_id] = []
+        return Canned(201, json.loads(json.dumps(asset)))
+
+    def _patch_asset(self, asset_id: str, body: dict[str, Any]) -> Canned:
+        kept = self._checked_fields(body)
+        if isinstance(kept, Canned):
+            return kept
+        asset = self.assets[asset_id]
+        asset.update(kept)
+        asset["updated_at"] = self._next_stamp()
+        return Canned(200, json.loads(json.dumps(asset)))
+
+    def _merge_metadata(self, asset_id: str, body: dict[str, Any]) -> Canned:
+        asset = self.assets[asset_id]
+        if not isinstance(body.get("metadata"), dict):
+            return Canned(400, {"metadata": ["metadata must be a JSON object."]})
+        mode = body.get("mode", "merge")
+        if mode == "replace":
+            stamp = body.get("expected_updated_at")
+            if stamp is None:
+                return Canned(400, {"expected_updated_at": [
+                    "This field is required in replace mode."]})
+            if _instant(stamp) is None or _instant(stamp) != _instant(asset["updated_at"]):
+                return Canned(409, {"detail": STALE_STAMP})
+        kept = self._checked_fields({"metadata": body["metadata"]})
+        if isinstance(kept, Canned):
+            return kept
+        if mode == "replace":
+            asset["metadata"] = kept["metadata"]
+        else:
+            # Documented default: a shallow merge of the top-level keys.
+            asset["metadata"] = {**asset["metadata"], **kept["metadata"]}
+        asset["updated_at"] = self._next_stamp()
+        return Canned(200, json.loads(json.dumps(asset)))
+
+    def _folder_tree(self, parent_id: str, body: dict[str, Any]) -> Canned:
+        parent = self.collections.get(parent_id)
+        if parent is None:
+            return Canned(404, {"detail": "Not found."})
+        paths = body.get("paths")
+        if not isinstance(paths, list) or not paths:
+            return Canned(400, {"paths": ["This list may not be empty."]})
+        items, created_count, reused_count = [], 0, 0
+        for path in paths:
+            if not isinstance(path, str) or not path:
+                return Canned(400, {"paths": ["Not a valid string."]})
+            segments = path.split("/")
+            if any(s in (".", "..") for s in segments):
+                return Canned(400, {"paths": [
+                    'Folder paths may not contain "." or ".." segments.']})
+            if any(len(s) > 255 for s in segments):
+                return Canned(400, {"paths": ["Each folder name may contain at most 255 characters."]})
+            current = parent_id
+            for depth in range(1, len(segments) + 1):
+                title = segments[depth - 1]
+                found = [c for c in self.collections.values()
+                         if c.get("parent_id") == current and c.get("title") == title]
+                if found:
+                    child, created = found[0]["id"], False
+                else:
+                    child, created = str(uuid.uuid4()), True
+                    self._add_collection_held(child, title, parent["owner_project_id"], current)
+                prefix = "/".join(segments[:depth])
+                if not any(i["path"] == prefix for i in items):
+                    items.append({"path": prefix, "collection_id": child, "created": created})
+                    created_count += created
+                    reused_count += not created
+                current = child
+        return Canned(200, {"items": items, "created_count": created_count,
+                            "reused_count": reused_count})
+
+    def _add_collection_held(self, collection_id: str, title: str, project_id: str,
+                             parent_id: str | None) -> None:
+        parent = self.collections.get(parent_id) if parent_id else None
+        self.collections[collection_id] = {
+            "id": collection_id, "title": title, "description": "", "alias": "", "tags": [],
+            "parent_id": parent_id,
+            "parent_ids": ([*parent.get("parent_ids", []), parent_id] if parent else []),
+            "owner_user_id": None, "owner_project_id": project_id,
+            "owner_organization_id": None,
+            "owner_project_name": self.projects.get(project_id, {}).get("name"),
+            "is_root": False, "created_at": self._next_stamp(), "updated_at": self._next_stamp(),
+        }
+
+    def _new_collection(self, body: dict[str, Any]) -> Canned:
+        # Measured: a plain create is not a find-or-create; eight at once made eight.
+        if not body.get("title"):
+            return Canned(400, {"title": ["This field is required."]})
+        project_id = body.get("owner_id")
+        new_id = str(uuid.uuid4())
+        self._add_collection_held(new_id, body["title"], project_id, body.get("parent_id"))
+        return Canned(201, dict(self.collections[new_id]))
 
     @staticmethod
     def _item(store: dict[str, dict[str, Any]], key: str) -> Canned:
@@ -621,7 +1184,34 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(length) if length else b""
 
+    def _refuse_oversize(self) -> bool:
+        """Answer a body above ``BODY_LIMIT`` as measured, unread; True when it was."""
+        announced = self.headers.get("Content-Length") or ""
+        if not (announced.strip().isdigit() and int(announced) > BODY_LIMIT):
+            return False
+        split = urlsplit(self.path)
+        with self.owner._lock:
+            self.owner.received.append(Received(
+                method=self.command, target=self.path, path=split.path,
+                query=parse_qs(split.query, keep_blank_values=True),
+                headers=list(self.headers.items()), body=b"", at=time.monotonic(),
+                wall=time.time(), oversize=True))
+        self.close_connection = True
+        try:
+            self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(TOO_LARGE_PAGE)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(TOO_LARGE_PAGE)
+            self.wfile.flush()
+        except OSError:
+            pass
+        return True
+
     def _handle(self) -> None:
+        if self._refuse_oversize():
+            return
         split = urlsplit(self.path)
         req = Received(
             method=self.command,
@@ -825,6 +1415,39 @@ class SilentServer:
             for conn in self._held:
                 conn.close()
             self._held.clear()
+
+
+def kadi_records(server: DataeraiServer, record_id: int = 7) -> None:
+    """Make ``server`` answer Kadi's record paths, so ``KadiCatalog.upsert`` goes through.
+
+    Every request under ``/api/v1/`` is answered 200 with one record whose
+    ``_actions`` and ``_links`` point back at the server, which is how
+    kadi-apy finds where to edit a record. This stands for no behaviour of
+    Kadi's beyond letting an upsert send all its requests, so that the requests
+    two deposits send can be compared; it judges nothing.
+    """
+    base = f"{server.url}/api/v1/records/{record_id}"
+
+    def _answer(req: Received) -> Canned | None:
+        if not req.path.startswith("/api/v1/"):
+            return None
+        identifier = req.path.rsplit("/", 1)[-1] if "/identifier/" in req.path else "record"
+        return Canned(200, {
+            "id": record_id, "identifier": identifier, "title": "", "type": None,
+            "extras": [], "tags": [],
+            "_links": {"self": base},
+            "_actions": {"edit": base, "delete": base, "link_record": f"{base}/records",
+                         "new_upload": f"{base}/uploads"},
+        })
+
+    server.respond(_answer)
+
+
+def size_problems(req: Received) -> list[str]:
+    """What is wrong with one request by AC-0001-62: a body above ``BODY_LIMIT``."""
+    if req.body_size > BODY_LIMIT:
+        return [f"the body is {req.body_size} bytes, above {BODY_LIMIT}"]
+    return []
 
 
 def shape_problems(req: Received, token: str) -> list[str]:

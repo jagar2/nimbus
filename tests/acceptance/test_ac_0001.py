@@ -21,8 +21,10 @@ import logging
 import math
 import re
 import subprocess
+import threading
 import time
 import tomllib
+import uuid
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,12 +32,19 @@ from pathlib import Path
 import pytest
 
 from .dataerai_server import (
+    BODY_LIMIT,
     Canned,
     DataeraiServer,
     Received,
+    asset_item,
+    asset_page,
     is_dataerai_path,
+    is_lookup,
+    is_lookup_of,
+    kadi_records,
     route_problems,
     shape_problems,
+    size_problems,
 )
 from .outside import (
     COLLECTION_C,
@@ -2647,3 +2656,700 @@ def test_ac_0001_83_an_id_goes_into_a_path_only_when_it_is_a_uuid(
         assert not [r.path for r in dataerai.requests() if "//" in r.path], targets
     else:
         assert not [r.path for r in dataerai.requests() if str(bad) in r.path], targets
+
+
+# === S-0001-3: a record is created where it belongs and read back ===============
+#
+# The server keeps assets and makes collections as ``dataerai_server`` says,
+# from the two live measurements of 2026-12-08. ``CatalogRecord`` gains
+# ``sample_id`` and ``experiment`` in this story (AC-0001-84), so a record is
+# built inside each test, never at a module's top.
+
+SAMPLE_S = "fkf-tio2-20260808-01"
+SAMPLE_S2 = "fkf-tio2-20260808-02"
+#: ``I`` of AC-0001-17.
+IDENT = f"{SAMPLE_S}-run-1"
+#: The three leaves of AC-0001-17's record.
+LEAVES_17 = {
+    "entry.instrument.name": {"value": "Themis", "term_iri": "https://example.org/n"},
+    "optics.defocus": {"value": 1.5e-07, "unit": "m", "term_iri": "https://example.org/d"},
+    "optics.absent": {"value": None},
+}
+TAGS_17 = ["nimbus", "electron-microscopy"]
+#: ``A``, where a test puts the asset of ``I`` itself.
+ASSET_A = "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b"
+#: The child of ``S`` under ``C``, where a test makes it itself.
+CHILD_S = "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d"
+FOLDER_TREE_C = f"/api/collections/{COLLECTION_C}/folder-tree/"
+
+
+def _dataerai_backend(server: DataeraiServer, catalog_env):
+    """The backend, configured for ``server``."""
+    catalog_env(dataerai_env(server.url))
+    from nimbus.catalog import CatalogConfig, DataeraiCatalog
+
+    return DataeraiCatalog(CatalogConfig.from_env())
+
+
+def _record_17(identifier: str = IDENT, sample_id: str | None = SAMPLE_S, **changes):
+    """AC-0001-17's record, with ``changes``."""
+    from nimbus.catalog import CatalogRecord
+
+    fields = {"identifier": identifier, "title": "T", "record_type": "experiment",
+              "extras": json.loads(json.dumps(LEAVES_17)), "tags": list(TAGS_17),
+              "sample_id": sample_id}
+    fields.update(changes)
+    return CatalogRecord(**fields)
+
+
+def _nested(extras: dict) -> dict:
+    """Extras nested by their dots, as the conventions keep them in the metadata."""
+    document: dict = {}
+    for key, value in extras.items():
+        *parents, leaf = key.split(".")
+        place = document
+        for part in parents:
+            place = place.setdefault(part, {})
+        place[leaf] = value
+    return document
+
+
+def _nimbus_metadata(identifier: str, extras: dict, title: str = "T",
+                     record_type: str = "experiment", tags=TAGS_17) -> dict:
+    """The metadata nimbus keeps for a record, by the conventions' table."""
+    return {**_nested(extras), "nimbus_identifier": identifier,
+            "nimbus_record": {"title": title, "record_type": record_type,
+                              "keys": sorted(extras), "tags": list(tags)}}
+
+
+def _with_child_of_s(server: DataeraiServer) -> None:
+    """``P``, ``C`` and the child of ``S`` under ``C``, at ``CHILD_S``."""
+    _microscopy_server(server)
+    server.add_collection(CHILD_S, SAMPLE_S, PROJECT_P, parent_id=COLLECTION_C)
+
+
+def _writes(requests: list[Received]) -> list[str]:
+    return [f"{r.method} {r.path}" for r in requests if r.method != "GET"]
+
+
+def _request_problems(server: DataeraiServer) -> dict[str, list[str]]:
+    """What AC-0001-08, AC-0001-62 and AC-0001-69 find wrong with each request received."""
+    problems = {}
+    for n, r in enumerate(server.requests()):
+        found = shape_problems(r, TOKEN) + route_problems(r) + size_problems(r)
+        if found:
+            problems[f"{n} {r.method} {r.target[:120]}"] = found
+    return problems
+
+
+# --- AC-0001-17 ---------------------------------------------------------------
+
+
+def test_ac_0001_17_a_new_record_becomes_one_asset_in_its_samples_collection(
+        dataerai, catalog_env):
+    """The lookup, the folder-tree call, one create with no ID of nimbus's, the lookup again.
+
+    The server answers the create with an ID of its own choosing and keeps
+    no ``collection_id`` in the asset (first live report, items 3.1 and
+    3.5c); the folder-tree call is as measured (second live report,
+    transcript items B.3a and B.3b).
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17()
+
+    assert backend.upsert(record) == IDENT
+
+    received = dataerai.requests()
+    lookups = [n for n, r in enumerate(received) if is_lookup_of(r, IDENT, PROJECT_P)]
+    trees = [n for n, r in enumerate(received) if (r.method, r.path) == ("POST", FOLDER_TREE_C)]
+    creates = [n for n, r in enumerate(received) if (r.method, r.path) == ("POST", "/api/assets/")]
+    assert _writes(received) == [f"POST {FOLDER_TREE_C}", "POST /api/assets/"], _writes(received)
+    assert len(trees) == 1 and len(creates) == 1, [f"{r.method} {r.target}" for r in received]
+    assert lookups and lookups[0] < trees[0] < creates[0] < lookups[-1], (
+        lookups, trees, creates, [f"{r.method} {r.target}" for r in received])
+    assert received[trees[0]].json() == {"paths": [SAMPLE_S]}
+
+    children = [c for c in dataerai.children_of(COLLECTION_C) if c["title"] == SAMPLE_S]
+    assert len(children) == 1, dataerai.children_of(COLLECTION_C)
+    child = children[0]["id"]
+
+    body = received[creates[0]].json()
+    assert isinstance(body, dict), received[creates[0]].body[:300]
+    assert "client_asset_id" not in body, body
+    assert body.get("title") == IDENT and body.get("alias") == IDENT, body
+    assert body.get("description") == "T", body
+    assert body.get("record_type") == "experiment", body
+    assert sorted(body.get("tags") or []) == sorted(TAGS_17), body
+    assert (body.get("owner_type"), body.get("owner_id")) == ("project", PROJECT_P), body
+    assert body.get("collection_id") == child, (body.get("collection_id"), child)
+    metadata = body.get("metadata") or {}
+    assert metadata.get("nimbus_identifier") == IDENT, metadata
+    nimbus_record = metadata.get("nimbus_record") or {}
+    assert nimbus_record.get("title") == "T", nimbus_record
+    assert nimbus_record.get("record_type") == "experiment", nimbus_record
+    assert sorted(nimbus_record.get("keys") or []) == sorted(LEAVES_17), nimbus_record
+    assert metadata.get("entry", {}).get("instrument", {}).get("name") == LEAVES_17[
+        "entry.instrument.name"], metadata
+    assert metadata.get("optics", {}).get("defocus") == LEAVES_17["optics.defocus"], metadata
+    assert metadata.get("optics", {}).get("absent") == {"value": None}, metadata
+
+    held = dataerai.assets_titled(IDENT)
+    assert len(held) == 1, held
+    assert dataerai.collection_of(held[0]) == child
+    assert not _request_problems(dataerai), _request_problems(dataerai)
+
+
+# --- AC-0001-19 ---------------------------------------------------------------
+
+
+def test_ac_0001_19_a_round_trip_keeps_every_key_unit_and_concept_iri(dataerai, catalog_env):
+    """The contract suite's record, upserted and read back by ``get``, with ``get`` only reading."""
+    from nimbus.catalog import record_from_tree
+    from tests.test_catalog_contract import SAMPLE, _tree
+
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = record_from_tree(_tree(), sample_id=SAMPLE, run_id="run-1")
+    identifier = record.identifier
+
+    assert backend.upsert(record) == identifier
+    held = dataerai.assets_titled(identifier)
+    assert len(held) == 1, held
+    before = len(dataerai.requests())
+
+    got = backend.get(identifier)
+
+    assert got is not None
+    assert (got.identifier, got.title, got.record_type) == (
+        identifier, record.title, record.record_type)
+    written = json.loads(json.dumps(record.extras))
+    missing = sorted(set(written) - set(got.extras))
+    assert not missing, missing
+    differ = {k: (v, got.extras[k]) for k, v in written.items() if got.extras[k] != v}
+    assert not differ, differ
+    assert not [k for k in got.extras if k.startswith("nimbus_")], sorted(got.extras)
+    assert set(record.tags) <= set(got.tags), (record.tags, got.tags)
+    read = dataerai.requests()[before:]
+    assert {r.method for r in read} == {"GET"}, [f"{r.method} {r.target}" for r in read]
+    assert {r.path for r in read} == {"/api/assets/", f"/api/assets/{held[0]}/relationships/"}, [
+        r.target for r in read]
+    assert all(is_lookup_of(r, identifier, PROJECT_P) for r in read if r.path == "/api/assets/")
+
+
+# --- AC-0001-20 ---------------------------------------------------------------
+
+#: What ``get`` is called with, and whether only the lookup (True) or nothing (False) is sent.
+NATIVE_IDS_20 = {
+    "int-1": (1, False),
+    "int-0": (0, False),
+    "none": (None, False),
+    "uuid-object-of-a": (uuid.UUID(ASSET_A), False),
+    "text-of-a": (ASSET_A, True),
+    "text-1": ("1", True),
+    "upper": ("UPPER", False),
+    "51-characters": ("a" * 51, False),
+    "a-space-b": ("a b", False),
+    "no-such-record": ("no-such-record-20260101-99", True),
+}
+
+
+def test_ac_0001_20_nothing_resolves_by_a_native_id(dataerai, catalog_env):
+    """Each of the criterion's values gives ``None``; none reaches ``/api/assets/A/``."""
+    _with_child_of_s(dataerai)
+    dataerai.add_asset(IDENT, PROJECT_P, CHILD_S, _nimbus_metadata(IDENT, LEAVES_17),
+                       asset_id=ASSET_A, description="T", record_type="experiment",
+                       tags=TAGS_17)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    wrong = {}
+    for name, (value, looked_up) in NATIVE_IDS_20.items():
+        before = len(dataerai.requests())
+        try:
+            got = backend.get(value)
+        except Exception as exc:  # noqa: BLE001 - reported by case
+            wrong[name] = f"raised {_exception_text(exc)[:300]}"
+            continue
+        sent = dataerai.requests()[before:]
+        if got is not None:
+            wrong[name] = f"returned {got!r}"
+        elif not looked_up and sent:
+            wrong[name] = f"sent {[r.target for r in sent]}"
+        elif looked_up and not (sent and all(is_lookup_of(r, value, PROJECT_P) for r in sent)):
+            wrong[name] = f"sent {[f'{r.method} {r.target}' for r in sent]}, not only the lookup"
+    assert not wrong, wrong
+    assert not [r.target for r in dataerai.requests()
+                if r.path.startswith(f"/api/assets/{ASSET_A}/")]
+
+
+# --- AC-0001-21 ---------------------------------------------------------------
+
+OTHER_ASSET = "6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c"
+OTHER_PROJECT = "0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02"
+
+
+def _asset_21(asset_id: str = ASSET_A, title: str = IDENT, owner: str = PROJECT_P,
+              identifier: str | None = IDENT) -> dict:
+    metadata = _nimbus_metadata(IDENT, LEAVES_17)
+    if identifier is None:
+        metadata.pop("nimbus_identifier")
+    else:
+        metadata["nimbus_identifier"] = identifier
+    return asset_item(asset_id, title, owner, metadata, description="T",
+                      record_type="experiment", tags=TAGS_17)
+
+
+#: Each wrong answer to the lookup, and what the message must say it met.
+WRONG_LOOKUPS_21 = {
+    "401": (lambda: Canned(401, {"detail": "Authentication credentials were not provided."},
+                           {"WWW-Authenticate": 'Bearer realm="api"'}),
+            r"401|token|authenticat|credential|sign"),
+    "403": (lambda: Canned(403, {"detail": "Token does not have the required scope."}),
+            r"403|scope|permission|forbidden|not allowed|may not"),
+    "404-json": (lambda: Canned(404, {"detail": "Not found."}), r"404|not found"),
+    "404-html": (lambda: Canned(404, b"<!DOCTYPE html><html><body><h1>Not Found</h1></body>"
+                                b"</html>", {"Content-Type": "text/html; charset=utf-8"}),
+                 r"404|not JSON|HTML|not routed|route"),
+    "500-json": (lambda: Canned(500, {"detail": "A server error occurred."}), r"500"),
+    "500-text": (lambda: Canned(500, b"Internal Server Error",
+                                {"Content-Type": "text/plain; charset=utf-8"}), r"500"),
+    "200-html": (lambda: Canned(200, b"<!DOCTYPE html><html><body>Sign in</body></html>",
+                                {"Content-Type": "text/html; charset=utf-8"}),
+                 r"not (valid )?JSON|HTML"),
+    "200-object": (lambda: asset_page({"results": [_asset_21()]}),  # type: ignore[arg-type]
+                   r"array|\blist\b|shape|document"),
+    "title-not-i": (lambda: asset_page([_asset_21(title=f"{SAMPLE_S}-run-9")]),
+                    r"title"),
+    "id-not-uuid": (lambda: asset_page([_asset_21(asset_id="12345")]), r"UUID|\bid\b|\bID\b"),
+    "owner-not-p": (lambda: asset_page([_asset_21(owner=OTHER_PROJECT)]),
+                    r"owner|another project|other project"),
+    "nimbus-identifier-other": (lambda: asset_page([_asset_21(identifier=f"{SAMPLE_S}-run-9")]),
+                                r"nimbus_identifier"),
+    "two-assets": (lambda: asset_page([_asset_21(), _asset_21(asset_id=OTHER_ASSET)]),
+                   r"two|several|more than one|2 assets|both"),
+    "has-more": (lambda: asset_page([_asset_21()], more=True, cursor="ct1:b2Zmc2V0OjEwMA=="),
+                 r"more|page|cursor|listing|incomplete|several"),
+}
+
+
+@pytest.mark.parametrize("case", list(WRONG_LOOKUPS_21))
+def test_ac_0001_21_a_lookup_that_is_not_what_was_asked_is_not_believed(
+        case, dataerai, catalog_env):
+    """Each of the fourteen answers to the lookup makes ``get`` raise, saying which it met.
+
+    The well-formed answers are pages of the asset listing as measured: the
+    whole asset, and ``X-Page-Limit`` and ``X-Has-More`` always (first live
+    report, items 1 and 11). The 404 with HTML is the measured answer to a
+    path no route matches (item 6).
+    """
+    make, says = WRONG_LOOKUPS_21[case]
+    _with_child_of_s(dataerai)
+    dataerai.respond(lambda r: make() if is_lookup(r) else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    with pytest.raises(Exception) as raised:
+        backend.get(IDENT)
+
+    message = str(raised.value)
+    assert [r for r in dataerai.requests() if is_lookup_of(r, IDENT, PROJECT_P)], (
+        "the lookup of I was not sent: " + str([r.target for r in dataerai.requests()]))
+    assert re.search(says, message, re.I), f"{type(raised.value).__name__}: {message}"
+    if case == "two-assets":
+        assert IDENT in message and ASSET_A in message and OTHER_ASSET in message, message
+
+
+@pytest.mark.parametrize("case", ["none", "one-of-nimbus", "one-made-by-hand"])
+def test_ac_0001_21_a_lookup_that_is_what_was_asked_is_believed(case, dataerai, catalog_env):
+    """``[]`` gives ``None``; one asset titled ``I``, with or without ``nimbus_identifier``, the record."""
+    _with_child_of_s(dataerai)
+    if case != "none":
+        metadata = _nimbus_metadata(IDENT, LEAVES_17)
+        if case == "one-made-by-hand":
+            metadata = {"note": "made in the web app"}
+        dataerai.add_asset(IDENT, PROJECT_P, CHILD_S, metadata, asset_id=ASSET_A,
+                           description="T", record_type="experiment", tags=TAGS_17)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    got = backend.get(IDENT)
+
+    assert [r for r in dataerai.requests() if is_lookup_of(r, IDENT, PROJECT_P)], [
+        r.target for r in dataerai.requests()]
+    if case == "none":
+        assert got is None
+    else:
+        assert got is not None and got.identifier == IDENT, got
+
+
+# --- AC-0001-22 ---------------------------------------------------------------
+
+#: Each record the conventions cannot carry: the changes to AC-0001-17's, and texts that name it.
+UNCARRIABLE_22 = {
+    "identifier-upper-case": ({"identifier": "Fkf-tio2-20260808-01-run-1"},
+                              ["Fkf-tio2-20260808-01-run-1"]),
+    "identifier-space": ({"identifier": "fkf-tio2-20260808-01 run-1"},
+                         ["fkf-tio2-20260808-01 run-1"]),
+    "identifier-51-characters": ({"identifier": "f" * 51}, ["f" * 51]),
+    "sample-id-not-valid": ({"sample_id": "FKF TiO2 sample"}, ["FKF TiO2 sample"]),
+    "key-a..b": ({"extras": {"a..b": {"value": 1}}}, ["a..b"]),
+    "key-.a": ({"extras": {".a": {"value": 1}}}, [".a"]),
+    "key-a.": ({"extras": {"a.": {"value": 1}}}, ["a."]),
+    "keys-a-and-a.b": ({"extras": {"a": {"value": 1}, "a.b": {"value": 2}}}, ["a.b", "'a'"]),
+    "key-part-__proto__": ({"extras": {"x.__proto__": {"value": 1}}}, ["__proto__"]),
+    "value-holds-__proto__": ({"extras": {"x.y": {"value": {"inner": {"__proto__": 1}}}}},
+                              ["__proto__", "x.y"]),
+    "key-first-part-nimbus_": ({"extras": {"nimbus_payloads.x": {"value": 1}}},
+                               ["nimbus_payloads"]),
+    "key-holds-u0000": ({"extras": {"a\x00b": {"value": 1}}}, ["a\\x00b", "U+0000"]),
+    "key-holds-lone-surrogate": ({"extras": {"a\ud800": {"value": 1}}}, ["a\\ud800", "surrogate"]),
+    "deep-key-holds-u0000": ({"extras": {"x.y": {"value": {"k\x00": 1}}}},
+                             ["k\\x00", "x.y", "U+0000"]),
+    "deep-key-holds-lone-surrogate": ({"extras": {"x.y": {"value": {"k\udc00": 1}}}},
+                                      ["k\\udc00", "x.y", "surrogate"]),
+    "value-nan": ({"extras": {"x.y": {"value": float("nan")}}}, ["x.y"]),
+    "value-infinity": ({"extras": {"x.y": {"value": float("inf")}}}, ["x.y"]),
+    "value-minus-infinity": ({"extras": {"x.y": {"value": float("-inf")}}}, ["x.y"]),
+    "value-bytes": ({"extras": {"x.y": {"value": b"\x00\x01"}}}, ["x.y"]),
+}
+
+
+@pytest.mark.parametrize("case", list(UNCARRIABLE_22))
+def test_ac_0001_22_a_record_the_conventions_cannot_carry_is_refused_before_sending(
+        case, dataerai, catalog_env):
+    """``upsert`` raises ``ValueError`` naming the identifier or the key, and sends nothing."""
+    changes, names = UNCARRIABLE_22[case]
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(**changes)
+
+    with pytest.raises(ValueError) as raised:
+        backend.upsert(record)
+
+    message = str(raised.value)
+    identifier = changes.get("identifier", IDENT)
+    assert identifier in message or any(n in message for n in names), message
+    assert dataerai.requests() == [], [f"{r.method} {r.target}" for r in dataerai.requests()]
+
+
+# --- AC-0001-23 ---------------------------------------------------------------
+
+OTHER_TITLE = f"{SAMPLE_S}-run-9"
+#: What ``POST /api/assets/`` answers, by case.
+WRONG_CREATES_23 = {
+    "a-201-another-title": lambda: Canned(201, asset_item(ASSET_A, OTHER_TITLE, PROJECT_P)),
+    "a-200-another-title": lambda: Canned(200, asset_item(ASSET_A, OTHER_TITLE, PROJECT_P)),
+    "b-201-html": lambda: Canned(201, b"<!DOCTYPE html><html><body>Created</body></html>",
+                                 {"Content-Type": "text/html; charset=utf-8"}),
+    "c-201-id-not-uuid": lambda: Canned(201, asset_item("12345", IDENT, PROJECT_P)),
+}
+ANOTHER_ASSET = re.compile(r"another|other|different|not the one|instead|wrong", re.I)
+
+
+@pytest.mark.parametrize("case", list(WRONG_CREATES_23))
+def test_ac_0001_23_the_asset_a_create_returns_must_be_the_one_asked_for(
+        case, dataerai, catalog_env):
+    """A create answered with another asset, with HTML, or with an ID not a UUID fails, and stops.
+
+    (a) is answered both 201 and 200: the measured instance answers 200,
+    writing nothing, where it already holds an asset of that title, owner and
+    collection (first live report, item 3.5c), and either way the asset must
+    be the one asked for.
+    """
+    _microscopy_server(dataerai)
+    make = WRONG_CREATES_23[case]
+    dataerai.respond(lambda r: make() if (r.method, r.path) == ("POST", "/api/assets/") else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17()
+
+    with pytest.raises(Exception) as raised:
+        backend.upsert(record)
+
+    received = dataerai.requests()
+    assert _writes(received) == [f"POST {FOLDER_TREE_C}", "POST /api/assets/"], _writes(received)
+    if case.startswith("a-"):
+        message = str(raised.value)
+        assert ANOTHER_ASSET.search(message), message
+        assert IDENT in message and OTHER_TITLE in message, message
+
+
+# --- AC-0001-62 ---------------------------------------------------------------
+
+DIGITS = re.compile(r"\d[\d,_   ]*\d|\d")
+
+
+def _numbers(text: str) -> set[int]:
+    return {int(re.sub(r"\D", "", n)) for n in DIGITS.findall(text)}
+
+
+@pytest.mark.parametrize("case", ["3000000-no-asset", "3000000-asset-held", "2000000"])
+def test_ac_0001_62_a_body_the_instance_would_not_take_is_refused_before_it_is_sent(
+        case, dataerai, catalog_env):
+    """A body above 2621440 bytes is refused, naming the limit and its size; one below goes.
+
+    The server answers a body above 2621440 bytes as measured: 400 with an
+    HTML page, before reading it, closing the connection (first live report,
+    item 10; second live report, section C, "Body limit").
+    """
+    _with_child_of_s(dataerai)
+    length = 2_000_000 if case == "2000000" else 3_000_000
+    extras = {**LEAVES_17, "entry.notes": {"value": "n" * length}}
+    if case == "3000000-asset-held":
+        dataerai.add_asset(IDENT, PROJECT_P, CHILD_S, _nimbus_metadata(IDENT, LEAVES_17),
+                           asset_id=ASSET_A, description="T", record_type="experiment",
+                           tags=TAGS_17)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(extras=extras)
+
+    if case == "2000000":
+        assert backend.upsert(record) == IDENT
+        assert "POST /api/assets/" in _writes(dataerai.requests()), _writes(dataerai.requests())
+    else:
+        with pytest.raises(ValueError) as raised:
+            backend.upsert(record)
+        message = str(raised.value)
+        numbers = _numbers(message)
+        assert BODY_LIMIT in numbers, message
+        assert [n for n in numbers if n > BODY_LIMIT], message
+        assert _writes(dataerai.requests()) == [], _writes(dataerai.requests())
+    assert not [r.target for r in dataerai.requests() if size_problems(r)]
+
+
+# --- AC-0001-63 ---------------------------------------------------------------
+
+PAGE_FILLER = "Wv"
+PAGE_63 = ("<!DOCTYPE html><html><head><title>Bad Request\x1b[31m\x07</title></head><body><p>"
+           + PAGE_FILLER * 150_000 + "</p></body></html>")
+#: Each 400 the measurement met: its body, the instance's text, and the field it names.
+REFUSALS_63 = {
+    "field-list": ({"title": ["This field may not be blank."]},
+                   "This field may not be blank.", "title"),
+    "field-string": ({"collection_id": "Collection not found."},
+                     "Collection not found.", "collection_id"),
+    "index-nested": ({"file_hashes": {"0": {"sha256": [
+        "This value does not match the required pattern."]}}},
+        "This value does not match the required pattern.", "file_hashes"),
+    "detail": ({"detail": "JSON parse error - Expecting value"},
+               "JSON parse error - Expecting value", None),
+    "non-field-errors": ({"non_field_errors": [
+        "Invalid data. Expected a dictionary, but got list."]},
+        "Invalid data. Expected a dictionary, but got list.", None),
+    "html-page": (PAGE_63.encode("utf-8"), None, None),
+}
+NOT_JSON = re.compile(r"not (valid )?JSON|non-JSON|isn't JSON|no JSON|HTML", re.I)
+
+
+@pytest.mark.parametrize("case", list(REFUSALS_63))
+def test_ac_0001_63_a_refusal_is_reported_in_the_instances_words(case, dataerai, catalog_env):
+    """A 400 to the create, in each measured shape, is reported with its text, cut and clean.
+
+    The shapes are those of the first live report, item 10, and items 2 and
+    9 of it for ``collection_id`` and ``file_hashes``.
+    """
+    body, text, field_name = REFUSALS_63[case]
+    _microscopy_server(dataerai)
+    headers = {"Content-Type": "text/html; charset=utf-8"} if isinstance(body, bytes) else {}
+    dataerai.respond(lambda r: Canned(400, body, headers)
+                     if (r.method, r.path) == ("POST", "/api/assets/") else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17()
+
+    with pytest.raises(Exception) as raised:
+        backend.upsert(record)
+
+    message = str(raised.value)
+    assert len(dataerai.requests_to("POST", "/api/assets/")) == 1, _writes(dataerai.requests())
+    assert "400" in message, message
+    if text is not None:
+        assert text in message, message
+    if field_name is not None:
+        assert field_name in message, message
+    if case == "html-page":
+        assert NOT_JSON.search(message), message[:600]
+        runs = re.findall(f"(?:{PAGE_FILLER})+", message)
+        assert max((len(r) for r in runs), default=0) <= 300, len(message)
+    assert not CONTROL.search(message), repr(message[:600])
+
+
+# --- AC-0001-84 ---------------------------------------------------------------
+
+
+def test_ac_0001_84_the_seam_carries_a_records_sample_and_experiment():
+    """``record_from_tree`` sets both fields; a record built without them has both ``None``."""
+    from nimbus.catalog import CatalogRecord, record_from_tree
+    from tests.test_catalog_contract import _tree
+
+    built = record_from_tree(_tree(), sample_id=SAMPLE_S, run_id="run-1", experiment="eds_map")
+    bare = CatalogRecord(identifier=IDENT, title="T", record_type="experiment")
+
+    assert (built.sample_id, built.experiment) == (SAMPLE_S, "eds_map")
+    assert (bare.sample_id, bare.experiment) == (None, None)
+
+
+def test_ac_0001_84_record_py_imports_no_backend_and_names_no_dataerai():
+    """``catalog/record.py`` imports no backend and does not mention Dataerai."""
+    import ast
+
+    path = REPO / "src" / "nimbus" / "catalog" / "record.py"
+    text = path.read_text(encoding="utf-8")
+    imported = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ImportFrom):
+            imported.append("." * node.level + (node.module or ""))
+            imported.extend(a.name for a in node.names)
+        elif isinstance(node, ast.Import):
+            imported.extend(a.name for a in node.names)
+    backends = [m for m in imported
+                if re.search(r"backend|kadi|dataerai|memory", m, re.I)]
+    assert not backends, backends
+    assert "dataerai" not in text.lower()
+
+
+def test_ac_0001_84_a_kadi_deposit_sends_the_same_requests_with_or_without_the_fields(
+        dataerai, catalog_env):
+    """Two Kadi deposits of one record, with the two fields set and with them ``None``.
+
+    The server answers Kadi's record paths through ``kadi_records`` so the
+    upsert sends every request it would; the two lists of requests, method,
+    target, headers and body, are compared byte for byte.
+    """
+    from nimbus.catalog import CatalogConfig, KadiCatalog
+
+    kadi_records(dataerai)
+    catalog_env({HOST_VAR: dataerai.url, PAT_VAR: TOKEN})
+    sent = []
+    for fields in ({"sample_id": SAMPLE_S, "experiment": "eds_map"},
+                   {"sample_id": None, "experiment": None}):
+        before = len(dataerai.requests())
+        record = _record_17(**fields)
+        assert KadiCatalog(CatalogConfig.from_env()).upsert(record) == IDENT
+        sent.append([(r.method, r.target, r.headers, r.body)
+                     for r in dataerai.requests()[before:]])
+
+    assert sent[0], "the Kadi deposit sent nothing"
+    assert all(target.startswith("/api/v1/") for _, target, _, _ in sent[0]), sent[0]
+    assert sent[0] == sent[1]
+
+
+# --- AC-0001-85 ---------------------------------------------------------------
+
+NO_SAMPLE_IDENT = "lab-calibration-20260808-run-1"
+
+
+def test_ac_0001_85_each_samples_records_go_in_one_child_collection(
+        dataerai, second_server, catalog_env):
+    """Four records, twice, then two backends at once: one child a sample, made by folder-tree.
+
+    The folder-tree call is an atomic find-or-create and a plain
+    ``POST /api/collections/`` is not (second live report, section B; items
+    B.3a, B.3b and B.4). For the two backends at once, the server holds each
+    folder-tree call until both have arrived, or 5 s have passed.
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    records = [_record_17(f"{SAMPLE_S}-run-1", SAMPLE_S), _record_17(f"{SAMPLE_S}-run-2", SAMPLE_S),
+               _record_17(f"{SAMPLE_S2}-run-1", SAMPLE_S2), _record_17(NO_SAMPLE_IDENT, None)]
+
+    for record in records:
+        assert backend.upsert(record) == record.identifier
+    first_round = len(dataerai.requests())
+    for record in records:
+        assert backend.upsert(record) == record.identifier
+
+    children = dataerai.children_of(COLLECTION_C)
+    of_s = [c["id"] for c in children if c["title"] == SAMPLE_S]
+    of_s2 = [c["id"] for c in children if c["title"] == SAMPLE_S2]
+    assert len(of_s) == 1 and len(of_s2) == 1, children
+    places = {r.identifier: [dataerai.collection_of(a) for a in dataerai.assets_titled(r.identifier)]
+              for r in records}
+    assert places == {f"{SAMPLE_S}-run-1": of_s, f"{SAMPLE_S}-run-2": of_s,
+                      f"{SAMPLE_S2}-run-1": of_s2, NO_SAMPLE_IDENT: [COLLECTION_C]}, places
+    received = dataerai.requests()
+    trees = [r for r in received if r.method == "POST" and r.path.endswith("/folder-tree/")]
+    assert trees and all(r.path == FOLDER_TREE_C for r in trees), [r.path for r in trees]
+    assert all(r.json() in ({"paths": [SAMPLE_S]}, {"paths": [SAMPLE_S2]}) for r in trees), [
+        r.body[:200] for r in trees]
+    assert not dataerai.requests_to("POST", "/api/collections/")
+    assert not [r for r in received[first_round:] if r.path.endswith("/folder-tree/")], (
+        "the second round placed an asset that exists again")
+
+    # Two backends at once, the server holding no child of S yet.
+    _microscopy_server(second_server)
+    arrived = threading.Barrier(2, timeout=5)
+    held = []
+
+    def _together(req: Received):
+        if req.method == "POST" and req.path.endswith("/folder-tree/") and len(held) < 2:
+            held.append(req)
+            try:
+                arrived.wait()
+            except threading.BrokenBarrierError:
+                pass
+        return None
+
+    second_server.respond(_together)
+    catalog_env(dataerai_env(second_server.url))
+    from nimbus.catalog import CatalogConfig, DataeraiCatalog
+
+    pair = [DataeraiCatalog(CatalogConfig.from_env()) for _ in range(2)]
+    concurrent = [_record_17(f"{SAMPLE_S}-run-3", SAMPLE_S), _record_17(f"{SAMPLE_S}-run-4", SAMPLE_S)]
+    results = run_all({r.identifier: (lambda b=b, r=r: b.upsert(r))
+                       for b, r in zip(pair, concurrent)})
+
+    assert results == {r.identifier: r.identifier for r in concurrent}, results
+    children = [c["id"] for c in second_server.children_of(COLLECTION_C) if c["title"] == SAMPLE_S]
+    assert len(children) == 1, second_server.children_of(COLLECTION_C)
+    for record in concurrent:
+        assert [second_server.collection_of(a) for a in
+                second_server.assets_titled(record.identifier)] == children
+    assert not second_server.requests_to("POST", "/api/collections/")
+    trees = [r for r in second_server.requests() if r.path.endswith("/folder-tree/")]
+    assert trees and all(r.path == FOLDER_TREE_C and r.json() == {"paths": [SAMPLE_S]}
+                         for r in trees), [(r.path, r.body[:200]) for r in trees]
+
+
+# --- AC-0001-86 ---------------------------------------------------------------
+
+#: What the folder-tree call answers, by case.
+REFUSED_PLACES_86 = {
+    "403-scope": Canned(403, {"detail": "Token does not have the required scope."}),
+    "403-permission": Canned(403, {"detail": "You do not have permission to perform this action."}),
+    "404": Canned(404, {"detail": "Not found."}),
+    "200-no-item-for-the-path": Canned(200, {"items": [
+        {"path": "fkf-tio2-20260808-99", "collection_id": CHILD_S, "created": True}],
+        "created_count": 1, "reused_count": 0}),
+    "200-collection-id-not-uuid": Canned(200, {"items": [
+        {"path": SAMPLE_S, "collection_id": "12345", "created": True}],
+        "created_count": 1, "reused_count": 0}),
+}
+MAY_NOT = re.compile(r"may not|not allowed|cannot|can't|not permitted|permission|refused", re.I)
+
+
+@pytest.mark.parametrize("case", list(REFUSED_PLACES_86))
+def test_ac_0001_86_a_token_that_may_not_make_a_collection_is_told_so(
+        case, dataerai, catalog_env):
+    """The folder-tree call refused or answered wrongly: the upsert fails, and puts the run nowhere.
+
+    The 403 for a read-only token is measured (second live report, item
+    B.3g), as is the 404 for a parent not seen (item B.3k); the 403 with
+    Dataerai's permission text stands for a token whose user may not add to
+    the parent (section B, "Permissions").
+    """
+    _microscopy_server(dataerai)
+    canned = REFUSED_PLACES_86[case]
+    dataerai.respond(lambda r: canned if (r.method, r.path) == ("POST", FOLDER_TREE_C) else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17()
+
+    with pytest.raises(Exception) as raised:
+        backend.upsert(record)
+
+    message = str(raised.value)
+    assert dataerai.requests_to("POST", FOLDER_TREE_C), _writes(dataerai.requests())
+    assert not dataerai.requests_to("POST", "/api/assets/"), _writes(dataerai.requests())
+    assert not dataerai.requests_to("POST", "/api/collections/"), _writes(dataerai.requests())
+    if case.startswith("403"):
+        assert COLLECTION_VAR in message, message
+        assert MAY_NOT.search(message) and re.search("collection", message, re.I), message
+        assert canned.body["detail"] in message, message
+    elif case == "404":
+        assert COLLECTION_VAR in message, message
+        assert re.search(r"not found|not visible|cannot see|can't see", message, re.I), message
