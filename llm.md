@@ -76,7 +76,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
 | `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
-| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/dataerai_daemon.py` (a large file through Dataerai's daemon), `backends/memory.py`, `config.py` |
+| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/dataerai_daemon.py` (a large file through Dataerai's daemon), `backends/dataerai_check.py` (the probes of `nimbus check-catalog --write`, through the backend's own requests), `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
 | `processing/` | Image analysis used to *decide where to point the beam* — particle finding, tilt stacks. Never used to acquire |
@@ -355,7 +355,10 @@ attributes are JSON and numpy dtypes do not survive the round trip.
 inconvenient — e.g. that `add_metadata(force=True)` replaces a flat metadatum
 and silently does *not* replace a nested one. Green tests against a wrong
 double are worse than no tests. `tools/check_catalog.py` exists to settle what
-a double cannot, against a live instance.
+a double cannot, against a live instance: for Dataerai, `--write` runs nine
+numbered probes (`catalog/backends/dataerai_check.py`) of what the backend
+and its double assume, each OK or FAILED with what came back, and moves what
+it made to Trash unless `--keep`.
 
 **Contract suites over shared protocols.** `tests/test_catalog_contract.py`
 runs every backend through the same behavioural requirements — idempotency,

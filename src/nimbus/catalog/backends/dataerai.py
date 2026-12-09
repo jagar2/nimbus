@@ -77,7 +77,10 @@ record where it belongs, of the type the rule gives it; writing it again,
 with its links; uploading and referencing a payload, and clearing an upload
 left provably dead; uploading a large file through Dataerai's daemon;
 reading it back; and linking records and reading their links.** It passes the
-contract suite (``tests/test_catalog_contract.py``).
+contract suite (``tests/test_catalog_contract.py``). ``dataerai_check.py``
+tries these same requests against a real instance for ``nimbus check-catalog
+--write``, so what a person checks before trusting the backend is the
+backend's own code.
 ``deposit_run`` refuses a Dataerai deposit before it starts, and never falls
 back to Kadi.
 """
@@ -114,6 +117,7 @@ from .dataerai_http import (
     StorageFailed,
     encode_body,
     refuse_large_body,
+    refused_for_the_account,
 )
 from .dataerai_record import (
     CARRIED_KEYS,
@@ -935,23 +939,38 @@ class DataeraiCatalog:
         """
         if record.sample_id is None:
             return self._collection
-        sample = record.sample_id
+        return self._child_collection(record.sample_id, f"the sample {record.sample_id!r}")
+
+    def _child_collection(self, title: str, whose: str) -> str:
+        """The ID of the child of the parent collection titled ``title``, found or made; see ``_place_of``.
+
+        ``whose`` names what the collection is for, in a message. A 403 for
+        the token's scope, or for terms its user has not accepted, says so
+        and not that the user lacks a right on the parent, which would send
+        a person to the wrong setting (``refused_for_the_account``).
+        """
         what = f"POST /api/collections/{self._collection}/folder-tree/"
         failure: DataeraiError | None = None
         try:
             answer = self._send("POST", f"/api/collections/{self._collection}/folder-tree/",
-                                body={"paths": [sample]})
+                                body={"paths": [title]})
         except DataeraiError as exc:
             if exc.status != 403:
                 raise
-            failure = DataeraiError(
-                f"the token may not add a collection under the parent collection "
-                f"{self._collection} ({DATAERAI_COLLECTION_ENV_VAR}), where the "
-                f"collection of the sample {sample!r} would go: {self.host} answered "
-                f"403." + (f" It said: {exc.detail}" if exc.detail else "")
-                + " Give the token's user the right to add collections and records "
-                f"there, or name another parent in {DATAERAI_COLLECTION_ENV_VAR}. "
-                "Nothing was written.", status=403, detail=exc.detail)
+            where = (f"under the parent collection {self._collection} "
+                     f"({DATAERAI_COLLECTION_ENV_VAR}), where the collection of {whose} "
+                     "would go")
+            if refused_for_the_account(exc):
+                failure = DataeraiError(
+                    f"the token may not add a collection {where}: {exc} Nothing was "
+                    "written.", status=403, detail=exc.detail, code=exc.code)
+            else:
+                failure = DataeraiError(
+                    f"the token's user may not add a collection {where}: {self.host} "
+                    "answered 403." + (f" It said: {exc.detail}" if exc.detail else "")
+                    + " Give the token's user the right to add collections and records "
+                    f"there, or name another parent in {DATAERAI_COLLECTION_ENV_VAR}. "
+                    "Nothing was written.", status=403, detail=exc.detail, code=exc.code)
         if failure is not None:
             raise failure
         if answer.status == 404:
@@ -965,11 +984,11 @@ class DataeraiCatalog:
         items = body.get("items") if isinstance(body, dict) else None
         if not isinstance(items, list):
             raise _not_documented(self.host, what, "no list of items")
-        mine = [i for i in items if isinstance(i, dict) and i.get("path") == sample]
+        mine = [i for i in items if isinstance(i, dict) and i.get("path") == title]
         if len(mine) != 1:
             raise _not_documented(
                 self.host, what, f"{'no item' if not mine else 'more than one item'} "
-                f"for the path {sample!r} asked for")
+                f"for the path {title!r} asked for")
         collection = mine[0].get("collection_id")
         if not isinstance(collection, str) or not _UUID_RE.fullmatch(collection):
             raise _not_documented(self.host, what, "a collection_id that is not a UUID")
@@ -1653,8 +1672,14 @@ class DataeraiCatalog:
 
     # --- uploading a payload ------------------------------------------------------
 
-    def _upload(self, identifier: str, path: str) -> None:
+    def _upload(self, identifier: str, path: str, *, daemon_only: bool = False) -> None:
         """Upload the file at ``path`` to the record's content by a presigned ``PUT``, and record it.
+
+        ``daemon_only`` is the first-contact check's (``dataerai_check``): the
+        file goes through Dataerai's daemon whatever its size, and where the
+        daemon cannot be used the upload fails, saying why, rather than going
+        by ``PUT``. It is how the check shows that the way a large file will
+        go works, with a file small enough to cost nothing.
 
         REQ-0001's "How an upload goes", in its steps:
 
@@ -1734,8 +1759,9 @@ class DataeraiCatalog:
                                      uploaded=False)
                 return
             base = current["id"] if available else None
-        if size >= self._config.daemon_min_bytes and self._through_daemon(
-                identifier, asset_id, current if available else None, entries, entry):
+        if (daemon_only or size >= self._config.daemon_min_bytes) and self._through_daemon(
+                identifier, asset_id, current if available else None, entries, entry,
+                required=daemon_only):
             return
         with self._http.operation():
             if base is not None:
@@ -1770,7 +1796,8 @@ class DataeraiCatalog:
     # --- uploading through Dataerai's daemon ----------------------------------------
 
     def _through_daemon(self, identifier: str, asset_id: str, current: dict[str, Any] | None,
-                        entries: list[dict[str, Any]], entry: dict[str, Any]) -> bool:
+                        entries: list[dict[str, Any]], entry: dict[str, Any], *,
+                        required: bool = False) -> bool:
         """Upload the file of ``entry`` through Dataerai's daemon, and record it; ``False`` where the daemon is not used.
 
         REQ-0001's "Through the daemon" (D10, Q18 to Q20). Measured, a
@@ -1794,7 +1821,9 @@ class DataeraiCatalog:
 
         Where the daemon is not used, a warning says why, and ``False``
         sends the file by presigned ``PUT``, whatever its size; without the
-        ``dataerai`` extra there is nothing to warn of.
+        ``dataerai`` extra there is nothing to warn of. With ``required``
+        (the first-contact check) it raises instead, saying why, and nothing
+        of the file is sent.
 
         **Once the daemon is asked to upload, the file is never sent
         another way**: a refusal, a stall or a daemon that stops answering
@@ -1810,6 +1839,10 @@ class DataeraiCatalog:
         name = entry["filename"]
 
         def not_used(why: str) -> bool:
+            if required:
+                raise DataeraiError(
+                    f"{name!r} of {identifier!r} did not go through Dataerai's daemon: {why}. "
+                    "Nothing of it was sent.")
             warnings.warn(shown(
                 f"{name!r} of {identifier!r}, {entry['size_bytes']} bytes, is at or above "
                 f"{DATAERAI_DAEMON_MIN_BYTES_ENV_VAR} and did not go through Dataerai's daemon: "
@@ -1819,7 +1852,11 @@ class DataeraiCatalog:
 
         reached = dataerai_daemon.reach(self._config.host, lambda: self.instance().me().id)
         if reached.daemon is None:
-            return False if reached.why_not is None else not_used(reached.why_not)
+            if reached.why_not is None and not required:
+                return False
+            return not_used(reached.why_not or (
+                f"the dataerai extra is not installed (pip install 'nimbus[dataerai]'), "
+                f"which brings {dataerai_daemon.DAEMON_DISTRIBUTION} and Dataerai's SDK"))
         daemon = reached.daemon
         failure: DataeraiError | None = None
         try:
@@ -2171,12 +2208,21 @@ class DataeraiCatalog:
                 f"({QUOTA_CODE}); an administrator must free or grant quota. Nothing of "
                 f"{identifier!r} was uploaded.", status=exc.status, detail=exc.detail,
                 code=exc.code)
-        if exc.status == 403:
+        if exc.status == 403 and not refused_for_the_account(exc):
             return DataeraiError(
                 f"{exc} The token's user may not upload content to {identifier!r}: the "
                 "collection role that lets a user make records does not let them upload "
                 "to one; an administrator must grant it. Nothing was uploaded.",
                 status=exc.status, detail=exc.detail, code=exc.code)
+        if exc.status == 400 and "allocation" in (exc.detail or "").lower():
+            # Read in Dataerai's code, not measured: content is stored on the
+            # repository its owner's default allocation names, and a project
+            # without one is refused at the declaration.
+            return DataeraiError(
+                f"{exc} The project has no allocation on a repository to store "
+                f"{name!r} in; an administrator of the instance must give the project "
+                "an allocation. Nothing was uploaded.", status=exc.status,
+                detail=exc.detail, code=exc.code)
         return exc
 
     def _complete(self, identifier: str, transfer_id: str, name: str) -> bool:

@@ -102,7 +102,22 @@ each sample's runs go in a collection of the sample's name under it, made at
 that sample's first deposit, and `--places` counts those rather than listing
 them once the parent is set. `nimbus check-catalog` then signs in, reads the
 project and the parent, and prints their names: where deposits will land, and
-where the token came from. It sends only reads.
+where the token came from. It sends only reads, and says whether large files
+will go through Dataerai's daemon from this PC.
+
+**Checking a real instance before trusting it.** `nimbus check-catalog
+--write` then tries what nimbus assumes of the instance, in a collection
+`nimbus-selfcheck` it makes under the parent and leaves there: two records
+titled `nimbus-selfcheck-<UTC time>` and that with `-b`, written, locked,
+linked, given two small files and, with the extra installed, one more through
+the daemon. Each assumption is printed numbered, OK or FAILED with what the
+instance sent back, and the last lines say whether every one held. The two
+records are then moved to Dataerai's Trash, where they hold their quota until
+they are deleted from it; `--keep` leaves them, named, to look at. A token
+with the read scope only, a user who has not accepted the instance's terms, a
+user who may not add a collection or upload, a project with no storage
+allocation and a storage this PC cannot reach are each said with who must do
+what.
 
 **Signing in without a token in the environment.** Install the extra
 (`pip install 'nimbus[dataerai]'`, which brings Dataerai's SDK and its

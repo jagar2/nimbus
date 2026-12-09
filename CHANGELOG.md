@@ -237,8 +237,32 @@
   daemon names, available, with each file at its size, and the files are
   unchanged on disk; then every file's entry, with the `blake3:` checksum the
   content lists, is written by one write under the metadata lock.
+- **A real Dataerai instance can be checked before the backend is trusted.**
+  `nimbus check-catalog --write` runs, once the reads hold, nine numbered
+  probes of what the backend and its test double assume, through the
+  backend's own requests: a create lands once in the collection asked for and
+  a repeat writes nothing; the child collection is made once; the metadata
+  lock holds and a replace replaces; values, nulls and texts come back
+  unchanged and only what was measured is altered; a relation reads back
+  once by its name; two small files upload verified and the first is not
+  sent again; tags read back, and which record type runs will be written
+  with; and, with the `dataerai` extra, a small file through the daemon.
+  Each is printed OK or FAILED with what the instance sent back, a failed
+  one does not stop the next where it need not, and the last lines say
+  whether every assumption held. The records it made, and only those, go to
+  Trash, said with their quota; `--keep` leaves them, named. The read-only
+  check says whether large files will go through the daemon from this PC. A
+  token with the read scope only, terms not accepted, a missing right to add
+  a collection or to upload, a project with no storage allocation and a
+  storage this PC cannot reach are each said with who must do what.
 
 ### Fixed
+
+- **A Dataerai refusal for the token or its user is said for what it is.** A
+  403 for a token's scope or for terms the user has not accepted was told as
+  a missing right on the parent collection, or to upload; it now says the
+  token needs read and write, or that the user must accept the terms in the
+  web app.
 
 - **A refused run is not a run.** A run refused because another client holds
   the run lock (`InstrumentBusyError`), before any step was written, is no

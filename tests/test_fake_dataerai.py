@@ -131,3 +131,65 @@ def test_the_contract_suites_record_holds_nothing_dataerai_alters():
     """AC-0001-92: no JSON text, no float of 1e16 or more, no −0.0, no U+0000 or lone surrogate."""
     unfit = _unfit(_record().extras)
     assert unfit == [], f"{SUITE_DOES_NOT_FIT}: {unfit}"
+
+
+def _client(double):
+    """``send(method, path, body)`` to ``double`` as a client signed in with its token: status and JSON."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    split = urlsplit(double.url)
+
+    def send(method, path, body=None):
+        conn = http.client.HTTPConnection(split.hostname, split.port, timeout=10)
+        try:
+            conn.request(method, path, body=None if body is None else json.dumps(body),
+                         headers={"Authorization": f"Bearer {TOKEN}",
+                                  "Content-Type": "application/json"})
+            answer = conn.getresponse()
+            raw = answer.read()
+            return answer.status, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    return send
+
+
+def test_an_asset_moved_to_trash_is_gone_from_every_read_and_its_edges_with_it():
+    """Measured (first live report, items 7.1 to 7.2d and 8.9): what ``check-catalog --write`` cleans up with."""
+    backend = contract_backend()
+    send = _client(shared_double())
+    place = {"owner_type": "project", "owner_id": backend.project,
+             "collection_id": backend.collection}
+    _, a = send("POST", "/api/assets/", {"title": "trash-a", **place})
+    _, b = send("POST", "/api/assets/", {"title": "trash-b", **place})
+    assert send("POST", f"/api/assets/{a['id']}/relationships/",
+                {"to_asset_id": b["id"], "type": "parent"})[0] == 201
+    assert send("DELETE", f"/api/assets/{b['id']}/") == (204, None)
+    for method, body in (("GET", None), ("PATCH", {"tags": ["x"]}), ("DELETE", None)):
+        assert send(method, f"/api/assets/{b['id']}/", body)[0] == 404
+    assert send("GET", f"/api/assets/?title=trash-b&owner_type=project"
+                       f"&owner_id={backend.project}") == (200, [])
+    assert send("GET", f"/api/assets/{a['id']}/relationships/") == (200, [])
+    assert send("POST", f"/api/assets/{a['id']}/relationships/",
+                {"to_asset_id": b["id"], "type": "parent"}) == (
+        404, {"detail": "to_asset_id not found."})
+    status, again = send("POST", "/api/assets/", {"title": "trash-b", **place})
+    assert status == 201 and again["id"] != b["id"], "a title in Trash is free again (7.8)"
+
+
+def test_a_listing_by_collection_holds_its_direct_members_only():
+    """Measured (second live report, section A): an asset of a child collection is not listed."""
+    backend = contract_backend()
+    double = shared_double()
+    send = _client(double)
+    _, tree = send("POST", f"/api/collections/{backend.collection}/folder-tree/",
+                   {"paths": ["child"]})
+    child = tree["items"][0]["collection_id"]
+    owner = {"owner_type": "project", "owner_id": backend.project}
+    send("POST", "/api/assets/", {"title": "in-parent", **owner,
+                                  "collection_id": backend.collection})
+    send("POST", "/api/assets/", {"title": "in-child", **owner, "collection_id": child})
+    by = f"/api/assets/?owner_type=project&owner_id={backend.project}&collection_id="
+    assert [a["title"] for a in send("GET", by + backend.collection)[1]] == ["in-parent"]
+    assert [a["title"] for a in send("GET", by + child)[1]] == ["in-child"]

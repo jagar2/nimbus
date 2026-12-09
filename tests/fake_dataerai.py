@@ -254,10 +254,16 @@ class _Handler(BaseHTTPRequestHandler):
 #
 # * **The asset listing** ``GET /api/assets/`` filters by ``owner_type`` and
 #   ``owner_id`` across the whole project and by ``title``, exactly and
-#   case-sensitively, and is always paged: ``X-Page-Limit`` (``limit`` held
+#   case-sensitively, and by ``collection_id`` to the collection's direct
+#   members, an asset of a child collection not among them; it is always paged: ``X-Page-Limit`` (``limit`` held
 #   to 1..100), ``X-Has-More``, and ``X-Next-Cursor`` only while there is
 #   more. Each item is the whole asset with its metadata. *Measured* (first,
-#   items 1 and 11; second, section A).
+#   items 1 and 11; second, section A, the lookups of direct members).
+# * ``DELETE /api/assets/<id>/`` answers 204 and puts the asset in Trash:
+#   from then on a read, a write or another ``DELETE`` of it is 404, no
+#   listing holds it, an edge to or from it is left out of the other asset's
+#   relationships, and a new edge to it is 404 ``to_asset_id not found.``.
+#   *Measured* (first, items 7.1 to 7.2d and 8.9). Nothing restores it here.
 # * **A create** ``POST /api/assets/`` answers 201 with a new asset at an ID
 #   of the double's choosing, and 200, writing nothing, with the asset it
 #   holds of that title, owner and collection. A missing title, owner type or
@@ -312,10 +318,11 @@ class _Handler(BaseHTTPRequestHandler):
 #   ``{"filename", "put_url"}`` on the storage. ``.../complete/`` answers 200
 #   ``completed``, the version ``available`` and each ``sha256:`` file marked
 #   verified, where the storage holds each declared file with its size and
-#   checksum, and 200 ``failed`` otherwise; once ended, 409 ``Transfer already
+#   checksum, and 200 ``failed`` otherwise; a ``sha256:`` file the version
+#   carried from its base is marked verified again with the rest; once ended, 409 ``Transfer already
 #   <status>.``. ``.../abort/`` answers 204 and fails the transfer and its
 #   version. A completed upload moves the asset's ``updated_at``. *Measured*
-#   (first, item 9; second, section C).
+#   (first, items 9 and 9.9f to 9.9j; second, section C).
 # * ``FakeStorage`` takes a ``PUT`` with no token and keeps the length and
 #   SHA-256 of what it received; 200 with an ``ETag``. *Measured* (first,
 #   item 9.3).
@@ -323,7 +330,7 @@ class _Handler(BaseHTTPRequestHandler):
 #   origin server with a clock does (RFC 9110, 6.6.1); the measured
 #   transcripts did not log it.
 #
-# Nothing else is modelled: no Trash, no other user, no daemon.
+# Nothing else is modelled: no restore from Trash, no other user, no daemon.
 
 
 #: Dataerai's record types as its API documents them (``RecordTypeEnum``).
@@ -476,6 +483,8 @@ class KeepingDataerai(FakeDataerai):
         #: The double's clock, seconds since the epoch; ``None`` is the machine's.
         self.clock: float | None = None
         self.assets: dict[str, dict[str, Any]] = {}
+        #: asset id -> the asset, for those in Trash.
+        self.trashed: dict[str, dict[str, Any]] = {}
         #: asset id -> the collection it lies in (the answer does not say).
         self.placed: dict[str, str] = {}
         #: edge id -> {"id", "from", "to", "type"}.
@@ -567,6 +576,9 @@ class KeepingDataerai(FakeDataerai):
                 return Scripted(200, self._view(asset))
             if req.method == "PATCH":
                 return self._patch(asset, body)
+            if req.method == "DELETE":
+                self.trashed[asset["id"]] = self.assets.pop(asset["id"])
+                return Scripted(204, b"", {"Content-Type": "text/plain"})
             return Scripted(405, {"detail": f'Method "{req.method}" not allowed.'})
         if rest == ["merge-metadata"] and req.method == "POST":
             return self._merge(asset, body)
@@ -584,6 +596,8 @@ class KeepingDataerai(FakeDataerai):
                      and a["owner_type"] == (query.get("owner_type") or ["project"])[0]]
         if "title" in query:
             items = [a for a in items if a["title"] in query["title"]]
+        if "collection_id" in query:
+            items = [a for a in items if self.placed.get(a["id"]) == query["collection_id"][0]]
         limit = max(1, min(100, int((query.get("limit") or ["100"])[0])))
         start = int(base64.urlsafe_b64decode((query.get("cursor") or [""])[0]).decode() or 0)
         page = items[start:start + limit]
@@ -690,7 +704,9 @@ class KeepingDataerai(FakeDataerai):
 
     def _relationships(self, req: Seen, asset: dict[str, Any], body: Any) -> Scripted:
         if req.method == "GET":
-            mine = sorted(self.edges.values(), key=lambda e: e["id"])
+            mine = sorted((e for e in self.edges.values()
+                           if e["from"] in self.assets and e["to"] in self.assets),
+                          key=lambda e: e["id"])
             listed = ([self._edge_view(e, True) for e in mine if e["from"] == asset["id"]]
                       + [self._edge_view(e, False) for e in mine if e["to"] == asset["id"]])
             headers = {"X-Truncated": "true"} if len(listed) > EDGES_LISTED else {}
@@ -703,6 +719,8 @@ class KeepingDataerai(FakeDataerai):
         if not isinstance(kind, str) or not kind.strip() or len(kind.strip()) > 255:
             return Scripted(400, {"type": ["Ensure this field is valid."]})
         target = body.get("to_asset_id")
+        if target in self.trashed:
+            return Scripted(404, {"detail": "to_asset_id not found."})
         if target not in self.assets:
             return Scripted(404, {"detail": "Not found."})
         kind = kind.strip()
@@ -730,6 +748,8 @@ class KeepingDataerai(FakeDataerai):
         versions = self.contents.get(asset_id, [])
         current = (next((c for c in reversed(versions) if c["status"] == "available"), None)
                    or next((c for c in reversed(versions) if c["status"] == "uploading"), None))
+        if asset_id not in self.assets:
+            return
         self.assets[asset_id]["current_content"] = (
             None if current is None else json.loads(json.dumps(current)))
 
@@ -822,11 +842,11 @@ class KeepingDataerai(FakeDataerai):
             if good:
                 verified = datetime.now(timezone.utc).isoformat()
                 for entry in content["files"]:
-                    if (entry["filename"] in self.declared.get(content["id"], [])
-                            and str(entry.get("checksum", "")).startswith("sha256:")):
+                    if str(entry.get("checksum", "")).startswith("sha256:"):
                         entry["checksum_verified_at"] = verified
                         entry["checksum_verification"] = "repository_agent"
-                self.assets[transfer["asset"]]["updated_at"] = self._stamp()
+                if transfer["asset"] in self.assets:
+                    self.assets[transfer["asset"]]["updated_at"] = self._stamp()
         self._refresh(transfer["asset"])
         return Scripted(200, {"id": transfer["id"], "status": transfer["status"]})
 

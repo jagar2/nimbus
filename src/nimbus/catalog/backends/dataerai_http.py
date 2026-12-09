@@ -3,8 +3,8 @@
 Dataerai is reached through its documented REST API, and every request goes
 through here. Dataerai's SDK is used for two things only, each in a module of
 its own and only where its optional extra is installed: finding a stored
-sign-in (``dataerai_signin``) and, in a later version, uploading a large file
-through its daemon. A control PC needs neither to deposit a run, so the HTTP
+sign-in (``dataerai_signin``) and uploading a large file through its daemon
+(``dataerai_daemon``). A control PC needs neither to deposit a run, so the HTTP
 is ``http.client``, and everything a library would do by default is decided
 here instead, on purpose:
 
@@ -127,6 +127,41 @@ from .dataerai_signin import bearer_token
 
 #: Tries of one request, the first included.
 MAX_ATTEMPTS = 4
+
+#: The ``code`` of Dataerai's refusal of every request but ``/api/me/`` from a
+#: user who has not accepted the instance's current terms, answered 403 with
+#: ``{"code": "terms_acceptance_required", "pending": [...]}``. Read in
+#: Dataerai's code (first live report of 2026-12-08), not measured: the
+#: measured instance had no terms to accept.
+TERMS_CODE = "terms_acceptance_required"
+
+#: What a refusal for that code adds: only a person can accept, and in a browser.
+TERMS_ADVICE = (" The token's user has not accepted the instance's terms: they must sign in "
+                "to Dataerai's web app in a browser and accept them; nimbus cannot.")
+
+#: What Dataerai's 403 says of a token made without the scope a request needs.
+#: Measured: a token with the read scope only is answered 403 ``{"detail":
+#: "Token does not have the required scope."}`` on every write (first live
+#: report of 2026-12-08, item 2).
+SCOPE_TEXT = "does not have the required scope"
+
+#: What a refusal for want of scope adds.
+SCOPE_ADVICE = (" The token was made without the scope this request needs: a token that "
+                "deposits needs read and write.")
+
+
+def refused_for_the_account(exc: BaseException) -> bool:
+    """Whether ``exc`` is a 403 about the token or its user, not about the object asked for.
+
+    The token's scope, or terms its user has not accepted: every write is
+    refused alike, and saying that the user may not write to this place
+    would send a person to the wrong setting.
+    """
+    if getattr(exc, "status", None) != 403:
+        return False
+    detail = getattr(exc, "detail", None)
+    return (getattr(exc, "code", None) == TERMS_CODE
+            or (isinstance(detail, str) and SCOPE_TEXT in detail.lower()))
 
 #: Statuses worth another try: the instance said it is busy or a gateway
 #: between failed. Anything else is an answer, and repeating it changes nothing.
@@ -800,12 +835,16 @@ class DataeraiHttp:
             return Answer(status, headers, parsed, len(raw), repeated)
         if not 200 <= status < 300:
             detail = _detail_of(raw, token)
+            code = _code_of(raw)
             not_json = detail is None and raw.strip() and not _parsed_error(raw)[0]
             raise DataeraiError(
                 f"{self.host} answered {status} to {what}."
                 + (f" It said: {detail}" if detail else "")
-                + (" Its body was not JSON, so nimbus shows none of it." if not_json else ""),
-                status=status, detail=detail, fields=_fields_of(raw), code=_code_of(raw),
+                + (" Its body was not JSON, so nimbus shows none of it." if not_json else "")
+                + (TERMS_ADVICE if status == 403 and code == TERMS_CODE else "")
+                + (SCOPE_ADVICE if status == 403 and detail and SCOPE_TEXT in detail.lower()
+                   else ""),
+                status=status, detail=detail, fields=_fields_of(raw), code=code,
             )
         if not raw and status == 204:
             return Answer(status, headers, None, 0, repeated)
@@ -1135,7 +1174,9 @@ class DataeraiHttp:
                     raise StorageFailed(
                         f"could not upload to the storage at {where} after "
                         f"{MAX_ATTEMPTS} tries: {unanswered}. The storage the "
-                        "instance names may not be reachable from this PC.")
+                        "instance names could not be reached from this PC: an "
+                        "administrator of the instance must give its storage an "
+                        "endpoint a client can reach (REPO_AGENT_PUBLIC_ENDPOINT).")
                 self._sleep(self._backoff(attempt))
                 continue
             assert outcome is not None

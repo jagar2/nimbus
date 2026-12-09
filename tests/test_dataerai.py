@@ -936,11 +936,15 @@ def test_the_check_names_a_missing_token_and_sends_nothing(fake, monkeypatch, ca
 
 
 @pytest.mark.parametrize("flag", ["--write", "--keep"])
-def test_the_writing_probes_are_refused_until_they_are_built(fake, monkeypatch, capsys, flag):
+def test_the_writing_probes_are_not_run_while_a_read_does_not_hold(fake, monkeypatch, capsys,
+                                                                     flag):
+    """A collection of another project is where the probes would write: nothing is written there."""
+    fake.add_collection(COLLECTION, "TEM runs", "22222222-2222-4222-8222-222222222222")
     _env(monkeypatch, fake.url)
-    code, out = _check(capsys, flag)
-    assert code == 2 and "--write" in out
-    assert fake.seen == []
+    code, out = _check(capsys, "--write", flag)
+    assert code == 1
+    assert "probes that write were not run" in out
+    assert {s.method for s in fake.seen} == {"GET"}
 
 
 def test_places_lists_projects_and_the_projects_collections(fake, monkeypatch, capsys):
@@ -3221,3 +3225,346 @@ def test_a_created_at_with_no_offset_or_none_is_not_read(value):
     from nimbus.catalog.backends.dataerai import _stamp
 
     assert _stamp(value) is None
+
+
+# --- nimbus check-catalog --write (S-0001-7) ------------------------------------------
+#
+# Against ``KeepingDataerai`` in a place of its own: the probes are the
+# backend's own requests, so an instance that behaves as measured holds every
+# assumption, and one that departs from a measurement in one way fails the
+# finding about it and names what came back. The ``dataerai`` extra is not
+# importable in these tests, so finding 9 (the daemon) is not run.
+
+import re  # noqa: E402
+
+from nimbus.catalog.backends import dataerai_check  # noqa: E402
+from nimbus.catalog.backends.dataerai_check import FirstContact  # noqa: E402
+
+from .fake_dataerai import DSS_6870_RECORD_TYPES  # noqa: E402
+
+WHEN = datetime(2026, 12, 9, 10, 11, 12, tzinfo=timezone.utc)
+FIRST = "nimbus-selfcheck-20261209t101112"
+
+
+def _write_place(keeping, monkeypatch):
+    """The environment of a check in a fresh project and parent collection on ``keeping``."""
+    project, parent = keeping.new_place()
+    _env(monkeypatch, keeping.url, NIMBUS_CATALOG_DATAERAI_PROJECT=project,
+         NIMBUS_CATALOG_DATAERAI_COLLECTION=parent)
+    return project, parent
+
+
+def _contact(keeping, tmp_path):
+    """A ``FirstContact`` at ``WHEN`` against a fresh place on ``keeping``, and its parent collection."""
+    project, parent = keeping.new_place()
+    config = CatalogConfig(host=keeping.url, backend="dataerai", dataerai_project=project,
+                           dataerai_collection=parent, timeout_s=5.0)
+    backend = DataeraiCatalog(config, http=DataeraiHttp(config, token_for=lambda host: TOKEN))
+    return FirstContact(backend, now=WHEN, workdir=str(tmp_path)), parent
+
+
+def _numbered(out):
+    """Each finding of the writing probes by its number, from the last finding 1 on: its block."""
+    lines = out.splitlines()
+    start = max(i for i, line in enumerate(lines) if re.match(r"\s*\[1\]", line))
+    blocks: dict[int, str] = {}
+    current = None
+    for line in lines[start:]:
+        heading = re.match(r"\s*\[(\d+)\]", line)
+        if heading:
+            current = int(heading.group(1))
+            blocks[current] = line
+        elif current is not None and line.startswith((" ", "\t")) and line.strip():
+            blocks[current] += "\n" + line
+        else:
+            current = None
+    return blocks
+
+
+def test_an_instance_that_behaves_as_measured_holds_every_assumption(
+        keeping, monkeypatch, capsys):
+    """AC-0001-47: each of findings 1 to 8 OK, the records to Trash, the collection kept."""
+    project, parent = _write_place(keeping, monkeypatch)
+    code, out = _check(capsys, "--write")
+    assert code == 0, out
+    found = _numbered(out)
+    assert sorted(found) == list(range(1, 9)), out
+    assert all("OK" in block and "FAILED" not in block for block in found.values()), out
+    assert "Every assumption held" in "\n".join(out.splitlines()[-6:])
+    assert "not installed" in out and "daemon" in out
+    assert "Trash" in out and "quota" in out
+    ours = [i for i, a in keeping.trashed.items() if a["owner_id"] == project]
+    assert len(ours) == 2 and not [a for a in keeping.assets.values()
+                                   if a["owner_id"] == project]
+    deleted = {s.path for s in keeping.seen if s.method == "DELETE"}
+    assert deleted == {f"{ASSETS}{i}/" for i in ours}
+    children = [c for c in keeping.collections.values() if c.get("parent_id") == parent]
+    assert [c["title"] for c in children] == [dataerai_check.PROBE_COLLECTION]
+
+
+def test_with_keep_the_records_are_left_and_named(keeping, monkeypatch, capsys):
+    project, _ = _write_place(keeping, monkeypatch)
+    code, out = _check(capsys, "--write", "--keep")
+    assert code == 0, out
+    titles = sorted(a["title"] for a in keeping.assets.values() if a["owner_id"] == project)
+    assert len(titles) == 2 and titles[1] == titles[0] + "-b"
+    assert all(title in out for title in titles)
+    assert not [s for s in keeping.seen if s.method == "DELETE"]
+
+
+def test_the_clean_up_moves_only_what_the_check_made(keeping, tmp_path):
+    """An asset of the project that the check did not make is never sent a DELETE."""
+    contact, parent = _contact(keeping, tmp_path)
+    keeping.storage = None  # no upload is needed here
+    findings = list(contact.findings(daemon=False))
+    assert findings[0].held, findings[0]
+    stranger = next(iter(keeping.assets))
+    keeping.assets[stranger]["title"] = "a person's own record"
+    contact.made.pop(stranger)
+    lines = contact.clean_up(keep=False)
+    assert stranger in keeping.assets
+    assert all(i in keeping.trashed for i in contact.made)
+    assert "Trash" in lines[0] and "left under the parent" in lines[-1]
+
+
+def test_the_files_the_check_writes_are_removed_from_this_pc(keeping, tmp_path):
+    contact, _ = _contact(keeping, tmp_path)
+    list(contact.findings(daemon=False))
+    assert list(tmp_path.iterdir())
+    contact.clean_up(keep=True)
+    assert list(tmp_path.iterdir()) == []
+
+
+class _MakesTwice(KeepingDataerai):
+    """An instance whose create is not idempotent: a repeat makes a second asset."""
+
+    def _create(self, body):
+        answer = super()._create(body)
+        if answer.status == 200 and isinstance(body, dict):
+            title = body["title"]
+            for held in self.assets.values():
+                if held["title"] == title:
+                    held["title"] = title + "~"
+            answer = super()._create(body)
+            for held in self.assets.values():
+                if held["title"] == title + "~":
+                    held["title"] = title
+        return answer
+
+
+def test_a_repeated_create_that_makes_a_second_asset_is_named(tmp_path):
+    """AC-0001-48 (b): the second asset's ID is in the finding, and both are cleaned up."""
+    storage = FakeStorage().start()
+    with _MakesTwice(storage=storage) as server:
+        contact, _ = _contact(server, tmp_path)
+        first = next(contact.findings(daemon=False))
+        assert not first.held
+        ours = [i for i, a in server.assets.items() if a["title"] == FIRST]
+        assert len(ours) == 2
+        said = first.verdict + " ".join(first.details)
+        assert all(i in said for i in ours)
+        contact.clean_up(keep=False)
+        assert not [a for a in server.assets.values() if a["title"] == FIRST]
+    storage.stop()
+
+
+class _NoLock(KeepingDataerai):
+    """An instance whose ``merge-metadata`` ignores ``expected_updated_at``."""
+
+    def _merge(self, asset, body):
+        if isinstance(body, dict) and "expected_updated_at" in body:
+            body = dict(body, expected_updated_at=asset["updated_at"])
+        return super()._merge(asset, body)
+
+
+def test_a_lock_that_does_not_hold_fails_finding_3_and_no_other(tmp_path):
+    storage = FakeStorage().start()
+    with _NoLock(storage=storage) as server:
+        contact, _ = _contact(server, tmp_path)
+        found = {f.number: f for f in contact.findings(daemon=False)}
+        assert not found[3].held and "409" in found[3].verdict
+        assert "the lock does not hold" in found[3].verdict
+        assert all(f.held for n, f in found.items() if n != 3), found
+        contact.clean_up(keep=False)
+    storage.stop()
+
+
+class _Merging(KeepingDataerai):
+    """An instance whose replace merges into what is held instead of replacing it."""
+
+    def _merge(self, asset, body):
+        answer = super()._merge(asset, body)
+        if answer.status == 200:
+            asset["metadata"]["lock"]["dropped"] = {"value": "goes at the first replace"}
+            answer = Scripted(200, self._view(asset))
+        return answer
+
+
+def test_a_replace_that_merges_is_named_by_the_key_it_kept(tmp_path):
+    storage = FakeStorage().start()
+    with _Merging(storage=storage) as server:
+        contact, _ = _contact(server, tmp_path)
+        found = {f.number: f for f in contact.findings(daemon=False)}
+        assert not found[3].held
+        assert "metadata.lock.dropped" in found[3].verdict and "merged" in found[3].verdict
+    storage.stop()
+
+
+class _Bracketed(KeepingDataerai):
+    """An instance that parses a text in brackets that is not JSON as a list of its words."""
+
+    def _create(self, body):
+        answer = super()._create(body)
+        for held in self.assets.values():
+            value = held["metadata"].get("altered", {}).get("bracketed")
+            if value is not None:
+                value["value"] = ["see", "note", "4"]
+        return answer
+
+
+def test_a_value_altered_beyond_what_was_measured_is_shown_sent_and_back(tmp_path):
+    storage = FakeStorage().start()
+    with _Bracketed(storage=storage) as server:
+        contact, _ = _contact(server, tmp_path)
+        found = {f.number: f for f in contact.findings(daemon=False)}
+        assert not found[5].held
+        assert "[see note 4]" in found[5].verdict and '["see", "note", "4"]' in found[5].verdict
+        assert found[4].held
+    storage.stop()
+
+
+def test_record_types_the_instance_has_are_written_by_the_technique(keeping, tmp_path):
+    keeping.record_types |= DSS_6870_RECORD_TYPES
+    contact, _ = _contact(keeping, tmp_path)
+    found = {f.number: f for f in contact.findings(daemon=False)}
+    assert found[8].held and "has the nine" in found[8].verdict
+
+
+def test_record_types_the_instance_lacks_are_said_with_the_type_written(keeping, tmp_path):
+    contact, _ = _contact(keeping, tmp_path)
+    found = {f.number: f for f in contact.findings(daemon=False)}
+    assert found[8].held and "does not have" in found[8].verdict
+    assert repr(dataerai_check.FALLBACK_TYPE) in found[8].verdict
+
+
+def test_some_of_the_nine_types_and_not_others_fails_finding_8(keeping, tmp_path):
+    keeping.record_types |= {"experiment", "eels"}
+    contact, _ = _contact(keeping, tmp_path)
+    found = {f.number: f for f in contact.findings(daemon=False)}
+    assert not found[8].held and "some of the nine" in found[8].verdict
+
+
+SCOPE_403 = Scripted(403, {"detail": "Token does not have the required scope."})
+
+
+def test_a_read_only_token_stops_the_writes_at_the_first_and_says_what_token_is_needed(
+        keeping, monkeypatch, capsys):
+    """AC-0001-67 (a): one write is refused, nothing more is sent, nothing is left to clean up."""
+    _, parent = _write_place(keeping, monkeypatch)
+    keeping.script("POST", f"/api/collections/{parent}/folder-tree/", SCOPE_403)
+    code, out = _check(capsys, "--write")
+    assert code == 1
+    found = _numbered(out)
+    assert "may read" in found[1] and "read and write" in found[1] and PAT in found[1]
+    assert all("not tried" in found[n] for n in range(2, 9)), out
+    writes = [s for s in keeping.seen if s.method != "GET"]
+    assert [(s.method, s.path) for s in writes] == [
+        ("POST", f"/api/collections/{parent}/folder-tree/")]
+    assert "nothing to clean up" in out
+    assert "did NOT hold" in "\n".join(out.splitlines()[-6:])
+
+
+def test_a_user_who_may_not_add_a_collection_is_told_which_right_to_ask_for(keeping, tmp_path):
+    """AC-0001-67 (e): a 403 not about the token is the user's right on the parent collection."""
+    contact, parent = _contact(keeping, tmp_path)
+    keeping.script("POST", f"/api/collections/{parent}/folder-tree/",
+                   Scripted(403, {"detail": "You do not have permission to perform this action."}))
+    first = next(contact.findings(daemon=False))
+    assert not first.held
+    assert "may not add a collection" in first.verdict and parent in first.verdict
+    assert "answered 403" in first.verdict and "required scope" not in first.verdict
+
+
+def test_a_user_who_may_write_records_and_not_upload_is_told_so(keeping, tmp_path):
+    """AC-0001-67 (f): the upload's 403 names the right, and the probes before it held."""
+    contact, _ = _contact(keeping, tmp_path)
+    keeping.script("POST", "/api/transfers/",
+                   Scripted(403, {"detail": "You do not have permission to perform this action."}))
+    found = {f.number: f for f in contact.findings(daemon=False)}
+    assert all(found[n].held for n in range(1, 7))
+    assert not found[7].held
+    assert "may write records" in found[7].verdict and "may not upload" in found[7].verdict
+    assert found[8].held
+
+
+def test_a_finding_that_fails_on_an_answer_not_documented_does_not_stop_the_next(keeping, tmp_path):
+    contact, _ = _contact(keeping, tmp_path)
+    found = []
+    for finding in contact.findings(daemon=False):
+        if finding.number == 5:
+            keeping.script("GET", f"{ASSETS}{contact._first}/relationships/",
+                           Scripted(200, {"_count": "many"}))
+        found.append(finding)
+    by = {f.number: f for f in found}
+    assert not by[6].held and by[7].held
+
+
+def test_the_daemon_probe_without_the_extra_fails_and_names_it(keeping, tmp_path):
+    """Q16: finding 9 asks for the daemon whatever the size; with no extra, nothing is sent."""
+    contact, _ = _contact(keeping, tmp_path)
+    found = {f.number: f for f in contact.findings(daemon=True)}
+    assert not found[9].held
+    assert "did not go through Dataerai's daemon" in found[9].verdict
+    assert "nimbus[dataerai]" in found[9].verdict
+
+
+# --- refusals about the token or its user --------------------------------------------
+
+
+def test_a_refusal_for_the_token_or_its_user_is_told_from_one_for_the_object():
+    from nimbus.catalog.backends.dataerai_http import refused_for_the_account
+
+    assert refused_for_the_account(DataeraiError(
+        "x", status=403, detail="Token does not have the required scope."))
+    assert refused_for_the_account(DataeraiError(
+        "x", status=403, code="terms_acceptance_required"))
+    assert not refused_for_the_account(DataeraiError(
+        "x", status=403, detail="You do not have permission to perform this action."))
+    assert not refused_for_the_account(DataeraiError(
+        "x", status=400, detail="Token does not have the required scope."))
+    assert not refused_for_the_account(ValueError("x"))
+
+
+def test_terms_not_accepted_are_said_with_what_the_user_must_do(fake, token):
+    """AC-0001-67 (b): read in Dataerai's code, not measured; the user accepts them in a browser."""
+    fake.script("GET", "/api/me/", Scripted(403, {"code": "terms_acceptance_required",
+                                                 "pending": []}))
+    http = _http(fake.url)
+    with pytest.raises(DataeraiError) as excinfo:
+        with http.operation():
+            http.request("GET", "/api/me/")
+    assert "accepted the instance's terms" in str(excinfo.value)
+    assert "web app" in str(excinfo.value)
+
+
+def test_a_missing_allocation_is_said_with_who_can_give_one(keeping, tmp_path):
+    """AC-0001-67 (c): a 400 naming the allocation at the declaration."""
+    backend, asset = _kept_backend(keeping)
+    keeping.script("POST", f"{ASSETS}{asset}/content/",
+                   Scripted(400, {"detail": "No default allocation for this project."}))
+    with pytest.raises(DataeraiError, match="administrator of the instance must give the "
+                                            "project an allocation"):
+        backend.attach(IDENT, _preview(tmp_path))
+
+
+def test_a_file_carried_into_a_new_version_is_listed_verified_as_measured(keeping, tmp_path):
+    """First live report, 9.9f to 9.9j: only the new file was declared, and both came back verified."""
+    backend, asset = _kept_backend(keeping)
+    first = tmp_path / "acquisition.nxs"
+    first.write_bytes(b"\x89HDF\r\n" * 4)
+    backend.attach(IDENT, str(first))
+    backend.attach(IDENT, _preview(tmp_path))
+    current = keeping.assets[asset]["current_content"]
+    assert sorted(f["filename"] for f in current["files"]) == ["acquisition.nxs", "preview.png"]
+    assert all(f["checksum"].startswith("sha256:") and f["checksum_verified_at"]
+               for f in current["files"])

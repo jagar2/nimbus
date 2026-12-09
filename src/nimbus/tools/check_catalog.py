@@ -4,17 +4,33 @@ For Dataerai (``NIMBUS_CATALOG_BACKEND=dataerai``)::
 
     nimbus check-catalog --places         # the projects and collections a token sees
     nimbus check-catalog                  # where deposits will land; reads only
+    nimbus check-catalog --write          # every assumption, on two records of its own
+    nimbus check-catalog --write --keep   # the same, leaving the two records
 
-The Dataerai check reads and never writes: it signs in, with the token of
-``NIMBUS_CATALOG_PAT`` or else Dataerai's stored sign-in for the host, and says
-which; reads the configured project and parent collection by their UUIDs; and
-prints their names, so a person sees where deposits will land before the first
-one is made: each sample's runs in a collection of the sample's name under the
-parent, made at that sample's first deposit. Each fault is named by the
-variable, or the command, that fixes it. ``--places`` lists what the token can
-see, and works before the project and the collection are set, because it is
-how a person finds them; it tells a parent from a sample's collection. The
-probes that write are not built for Dataerai in this version.
+Without ``--write`` the Dataerai check reads and never writes: it signs in,
+with the token of ``NIMBUS_CATALOG_PAT`` or else Dataerai's stored sign-in for
+the host, and says which; reads the configured project and parent collection
+by their UUIDs; and prints their names, so a person sees where deposits will
+land before the first one is made: each sample's runs in a collection of the
+sample's name under the parent, made at that sample's first deposit. It also
+says which way a large file will go from this control PC: through Dataerai's
+daemon, from the size ``NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES`` names,
+where the ``dataerai`` extra is installed and its daemon is signed in to this
+host as the token's user; otherwise by one upload, whatever its size. Each
+fault is named by the variable, or the command, that fixes it. ``--places``
+lists what the token can see, and works before the project and the collection
+are set, because it is how a person finds them; it tells a parent from a
+sample's collection.
+
+``--write`` then tries, against the instance itself, each assumption the
+backend and its test double rest on, on two records it makes in a collection
+``nimbus-selfcheck`` under the parent, and prints a numbered finding for each,
+``OK`` or ``FAILED`` with what was sent and what came back
+(``catalog/backends/dataerai_check.py`` says what each tries, and why). Only
+``--write`` shows whether the token may write and upload. At its end the two
+records are moved to Dataerai's Trash, where they hold their quota until
+deleted there, and the collection is left for the next check; ``--keep``
+leaves the records too.
 
 For Kadi4Mat, the backend when ``NIMBUS_CATALOG_BACKEND`` is unset:
 
@@ -111,18 +127,21 @@ def main(argv: list[str] | None = None) -> int:
         "behaves the way KadiCatalog assumes. For Dataerai "
         "(NIMBUS_CATALOG_BACKEND=dataerai): that the token is accepted, "
         "whether it came from NIMBUS_CATALOG_PAT or Dataerai's stored "
-        "sign-in, and where deposits will land: each sample's runs in a "
-        "collection of its name under the parent collection; reads only."
+        "sign-in, where deposits will land (each sample's runs in a "
+        "collection of its name under the parent collection) and which way "
+        "a large file will go; reads only, unless --write."
     )
     parser.add_argument(
         "--write",
         action="store_true",
-        help="run the probes that need to create a record (leaves one behind)",
+        help="run the probes that need to create a record. Kadi: leaves one "
+        "behind. Dataerai: two records in a collection nimbus-selfcheck under "
+        "the parent, moved to Dataerai's Trash at the end",
     )
     parser.add_argument(
         "--keep",
         action="store_true",
-        help="do not delete the probe record at the end",
+        help="with --write, do not delete the probe records at the end",
     )
     parser.add_argument(
         "--places",
@@ -366,7 +385,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     token, which may change between steps, is never held by the check.
     """
     from ..catalog.backends.dataerai import DataeraiInstance
-    from ..catalog.backends.dataerai_http import DataeraiError
+    from ..catalog.backends.dataerai_http import DataeraiError, refused_for_the_account
     from ..catalog.backends.dataerai_signin import (
         FROM_VARIABLE,
         SIGN_IN_COMMAND,
@@ -381,15 +400,6 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         CatalogConfigError,
         shown,
     )
-
-    if args.write or args.keep:
-        _say(
-            "The probes that write (--write) are not built for Dataerai in this "
-            "version of nimbus, and nothing was sent. Run nimbus check-catalog "
-            "without --write to check the instance and see where deposits will "
-            "land."
-        )
-        return 2
 
     _say(f"catalog: {shown(config.host, 200)} (Dataerai)")
     if not args.places:
@@ -419,6 +429,10 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
                 f"set a token in {PAT_ENV_VAR}."
             )
         if getattr(exc, "status", None) == 403:
+            if refused_for_the_account(exc):
+                # The token's scope or its user's terms, not this object:
+                # the message says which, and what to do.
+                return str(exc)
             return (
                 f"the instance refused {what} (403): "
                 f"{getattr(exc, 'detail', None) or 'it gave no reason'}"
@@ -498,21 +512,108 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             _detail("under it, made at that sample's first deposit; a record with")
             _detail("no sample goes in the parent itself.")
 
-    _say("\n" + "=" * 62)
     if failures:
+        _say("\n" + "=" * 62)
         _say(f"{failures} check(s) did NOT hold. Nothing was written; fix the "
              "variable named above and run nimbus check-catalog again.")
+        if args.write:
+            _say("The probes that write were not run: what is above must hold first.")
         return 1
+
+    daemon = _dataerai_uploads(config, instance)
+
+    _say("\n" + "=" * 62)
     _say(
         f"Deposits will land at {shown(config.host, 200)}, in project "
         f"{shown(project.name, 120)} ({shown(project.id, 40)}): each sample's runs "
         f"in a collection of its name under the parent collection "
         f"{shown(collection.name, 120)} ({shown(collection.id, 40)})."
     )
-    _say(
-        "Only reads were sent. The probes that write were not run: "
-        "nimbus check-catalog --write is not built for Dataerai in this version."
-    )
+    if not args.write:
+        _say(
+            "Only reads were sent. The probes that write were not run: "
+            "nimbus check-catalog --write runs them. It makes two records, "
+            f"{PROBE_PREFIX}-<time>, in a collection {PROBE_PREFIX} under the parent, "
+            "and moves the records to Dataerai's Trash at its end."
+        )
+        return 0
+    return _dataerai_write(config, keep=args.keep, daemon=daemon)
+
+
+def _dataerai_uploads(config: Any, instance: Any) -> bool:
+    """Say how a large file will go from this control PC; whether Dataerai's daemon can be used.
+
+    Asks the daemon whom it is signed in as, as an upload would
+    (``dataerai_daemon.reach``), and starts no upload. Without the
+    ``dataerai`` extra every file goes by one presigned ``PUT``, whatever its
+    size, which the storage may refuse for its size (Q18); with it, a file at
+    or above the threshold goes through the daemon where it is signed in to
+    this host as the token's user, and otherwise by ``PUT``, with a warning.
+    Neither is a fault of the instance, so neither fails the read-only check;
+    ``--write`` tries the daemon where the extra is installed.
+    """
+    from ..catalog.backends import dataerai_daemon
+    from ..catalog.config import DATAERAI_DAEMON_MIN_BYTES_ENV_VAR
+
+    threshold = config.daemon_min_bytes
+    reached = dataerai_daemon.reach(config.host, lambda: instance.me().id)
+    _say("\nLarge files from this control PC:")
+    if reached.daemon is None and reached.why_not is None:
+        _detail("The dataerai extra is not installed (pip install 'nimbus[dataerai]'), so")
+        _detail("Dataerai's daemon is not used: every file will go by a single upload")
+        _detail("(one presigned PUT), whatever its size. The storage may refuse a file")
+        _detail("for its size; the extra allows larger files, through the daemon.")
+        return False
+    if reached.daemon is None:
+        _detail(f"Dataerai's daemon will not be used: {reached.why_not}.")
+        _detail("Every file will go by a single upload (one presigned PUT), whatever")
+        _detail("its size, and each large one with a warning saying why.")
+        return True
+    reached.daemon.close()
+    _detail(f"Files at or above {threshold} bytes ({DATAERAI_DAEMON_MIN_BYTES_ENV_VAR})")
+    _detail("will go through Dataerai's daemon, which is signed in to this host as")
+    _detail("the token's user; smaller ones by a single upload (one presigned PUT).")
+    return True
+
+
+def _dataerai_write(config: Any, *, keep: bool, daemon: bool) -> int:
+    """``--write``: each assumption tried on two records of the check's own, then cleaned up.
+
+    The findings are numbered 1 to 8, and 9 where the ``dataerai`` extra is
+    installed (``dataerai_check``); each says ``OK``, or ``FAILED`` with
+    what was sent and what came back. Every probe is tried, whatever failed
+    before it, unless a refusal every write would meet stopped them; the
+    clean-up is tried in any case. 0 when every finding held, 1 otherwise.
+    """
+    from ..catalog.backends.dataerai import DataeraiCatalog
+    from ..catalog.backends.dataerai_check import PROBE_COLLECTION, FirstContact
+
+    probe = FirstContact(DataeraiCatalog(config))
+    _say(f"\nThe probes that write, on two records, {probe.identifier} and {probe.other},")
+    _say(f"in a collection {PROBE_COLLECTION} under the parent collection:")
+    failures = 0
+    try:
+        for finding in probe.findings(daemon=daemon):
+            verdict = ("OK — " if finding.held else "FAILED — ") + finding.verdict
+            _report(str(finding.number), finding.question, verdict)
+            for line in finding.details:
+                _detail(line)
+            failures += 0 if finding.held else 1
+        if not daemon:
+            _say("\nThe dataerai extra is not installed, so Dataerai's daemon was not tried.")
+    finally:
+        _say()
+        for line in probe.clean_up(keep=keep):
+            _say(line)
+
+    _say("\n" + "=" * 62)
+    if failures:
+        _say(f"{failures} assumption(s) did NOT hold. Send this output back before "
+             "depositing anything real: a deposit built on a wrong assumption looks "
+             "correct and is not.")
+        return 1
+    _say("Every assumption held. This instance behaves as nimbus's Dataerai backend "
+         "and its test double assume.")
     return 0
 
 
