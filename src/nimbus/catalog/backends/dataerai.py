@@ -33,13 +33,23 @@ type and tags then go by one ``PATCH``, which Dataerai does not lock
 (measured), and are last-write-wins. A reference to a payload held
 elsewhere is written into the metadata the same way.
 
+**One identifier stays one asset.** Dataerai's own same-title upsert holds
+inside one collection; nimbus adds the lookup before every create and the
+lookup again after every create answered 201, so two creates of one
+identifier in two collections are each refused and named, never chosen
+between, and nothing is deleted. An asset in Trash is not looked for, and
+its identifier is deposited afresh (D7). An asset a person made with an
+identifier for its title is found and may be linked, and is never written
+to (Q21).
+
 **Built so far: choosing, configuring and reaching the instance; creating a
 record where it belongs, of the type the rule gives it; writing it again;
-referencing a payload; and reading it back.** Linking, reading links and
-uploading a payload are not built in this version. Each of
-those asks for the token first, so a missing one is named before anything
-else, and then refuses, sending nothing; ``deposit_run`` refuses a Dataerai
-deposit before it starts. Neither ever falls back to Kadi.
+referencing a payload; reading it back; and linking records and reading
+their links.** Uploading a payload is not built in this version, and an
+upsert does not yet make the record's own links: the first looks the record
+up, refuses it as any attach would, and then says so, writing nothing; the
+second warns. ``deposit_run`` refuses a Dataerai deposit before it starts.
+Neither ever falls back to Kadi.
 """
 
 from __future__ import annotations
@@ -132,6 +142,16 @@ MAX_METADATA_WRITES = 3
 #: to the microsecond with its offset, 32 characters (measured).
 MAX_STAMP_CHARS = 64
 
+#: The longest relation a link carries. Measured: a relationship's ``type``
+#: of 255 characters is taken and one of 256 refused (first live report of
+#: 2026-12-08, item 8).
+MAX_RELATION_CHARS = 255
+
+#: Where the instance cuts a listing of relationships. Measured: of 517
+#: edges it listed exactly 500, with ``X-Truncated: true``, outgoing edges
+#: first, and no paging (first live report of 2026-12-08, item 8).
+EDGES_CUT_AT = 500
+
 #: What a file is read in, to hash it.
 _HASH_CHUNK_BYTES = 1024 * 1024
 
@@ -180,6 +200,54 @@ class ListingCut(DataeraiError):
                  detail: str | None = None):
         super().__init__(message, status=status, detail=detail)
         self.places = places
+
+
+class NotOneRecord(DataeraiError):
+    """The lookup of an identifier found an asset it cannot take as that record, and says why.
+
+    Raised where the asset titled with the identifier names another record
+    in its ``nimbus_identifier``, and, as ``SeveralAssets``, where several
+    assets hold the title. Each is a person's to put right in Dataerai, and
+    nimbus chooses nothing in their place. It is a class of its own so that
+    ``relations`` can tell an edge whose target is not one record (which it
+    leaves out, and warns of) from an instance that answered wrongly (which
+    fails the call).
+    """
+
+    def __init__(self, message: str, *, identifier: str, ids: list[str]):
+        super().__init__(message)
+        self.identifier = identifier
+        self.ids = ids
+
+
+class SeveralAssets(NotOneRecord):
+    """Several assets of the project are titled with one identifier (D7). ``ids`` are theirs, sorted.
+
+    ``more`` is true where the lookup said further pages follow, so that
+    ``ids`` is not all of them.
+    """
+
+    def __init__(self, message: str, *, identifier: str, ids: list[str], more: bool):
+        super().__init__(message, identifier=identifier, ids=ids)
+        self.more = more
+
+
+@dataclass(frozen=True)
+class Edge:
+    """One relationship of an asset, as the instance lists it, held to its documented shape.
+
+    ``kind`` is the relationship's ``type`` as it is listed, which is the
+    relation's text verbatim (D11). ``other`` is the UUID, lower case, of the
+    asset at its other end, and ``title`` that asset's title where it is
+    text, cut to ``MAX_NAME_CHARS``; a title is only a name, and is believed
+    as a record's identifier only once the lookup proves it.
+    """
+
+    edge_id: str
+    kind: str
+    outgoing: bool
+    other: str
+    title: str | None
 
 
 class DataeraiInstance:
@@ -490,11 +558,11 @@ class DataeraiCatalog:
         bearer_token(self._config.host)
         return NotImplementedError(
             f"{operation} in Dataerai is not built in this version of nimbus; "
-            f"nothing was sent to {shown(self._config.host, 200)}. This version chooses, "
-            "configures and checks the instance (nimbus check-catalog), creates, "
-            "writes again and reads records and references a payload held "
-            "elsewhere, and the run's archive stays on disk for a later nimbus "
-            "deposit."
+            f"nothing was written to {shown(self._config.host, 200)}. This version "
+            "chooses, configures and checks the instance (nimbus check-catalog), "
+            "creates, writes again and reads records, links them and reads their "
+            "links, and references a payload held elsewhere, and the run's archive "
+            "stays on disk for a later nimbus deposit."
         )
 
     # --- records ------------------------------------------------------------
@@ -555,8 +623,8 @@ class DataeraiCatalog:
             warnings.warn(
                 f"deposited {record.identifier!r} but did not link it to "
                 + ", ".join(f"{target!r} ({relation!r})" for relation, target in record.links[:10])
-                + ": linking records in Dataerai is not built in this version of nimbus. "
-                "Deposit it again once it is.",
+                + ": an upsert does not yet make a record's links in Dataerai in this "
+                "version of nimbus. Make them with link, or deposit it again once it does.",
                 RuntimeWarning, stacklevel=2,
             )
         return record.identifier
@@ -568,7 +636,12 @@ class DataeraiCatalog:
         with nothing sent: an ``int``, a ``UUID`` object, a text in upper
         case. A text that is (a UUID in lower case is) is looked for as a
         title, and so never reaches an asset by its ID. ``get`` sends only
-        ``GET`` requests: the lookup, and the asset's relationships.
+        ``GET`` requests: the lookup, the asset's relationships, and the
+        lookup of each target they name (``_links_of``).
+
+        An asset a person made by hand with the identifier for its title,
+        with no ``nimbus_identifier``, is read as it stands (Q21): found,
+        never written to.
         """
         if not is_catalog_identifier(identifier):
             return None
@@ -634,14 +707,10 @@ class DataeraiCatalog:
                     "in a listing asked for by that title")
             found.setdefault(asset["id"], asset)
         if more or len(found) > 1:
-            ids = ", ".join(sorted(found)[:10])
-            many = f"more than {LOOKUP_LIMIT}" if more else str(len(found))
-            raise DataeraiError(
-                f"several assets of the project are titled {identifier!r} ({many}: "
-                f"{ids}{', ...' if more or len(found) > 10 else ''}"
-                f"{'; the listing says more pages follow' if more else ''}). nimbus "
-                "never chooses between them: a person must rename or remove all but "
-                "one in Dataerai. Nothing was written.")
+            ids = sorted(found)
+            raise SeveralAssets(
+                _several(identifier, ids, more) + " Nothing was written.",
+                identifier=identifier, ids=ids, more=more)
         if not found:
             return None
         asset = next(iter(found.values()))
@@ -649,11 +718,12 @@ class DataeraiCatalog:
         if not isinstance(metadata, dict):
             raise _not_documented(self.host, what, "an asset whose metadata is not a JSON object")
         if nimbus_wrote(metadata) and metadata[IDENTIFIER_KEY] != identifier:
-            raise DataeraiError(
+            raise NotOneRecord(
                 f"the asset {asset['id']} titled {identifier!r} names another record "
                 f"in its {IDENTIFIER_KEY}: its title was changed, or the metadata "
                 "was. nimbus will neither read it as this record nor write to it; "
-                "a person must put it right in Dataerai.")
+                "a person must put it right in Dataerai.",
+                identifier=identifier, ids=[asset["id"]])
         return asset
 
     def _asset_item(self, item: Any, what: str) -> dict[str, Any]:
@@ -672,17 +742,23 @@ class DataeraiCatalog:
             raise _not_documented(self.host, what, "an asset whose title is not text")
         return dict(item, id=item["id"].lower())
 
-    def _links_of(self, identifier: str, asset_id: str) -> list[tuple[str, str]]:
-        """The record's links, read from the asset's relationships.
+    def _edges(self, identifier: str, asset_id: str) -> tuple[list[Edge], bool]:
+        """The asset's relationships as listed, each held to its shape, and whether the listing is cut.
 
-        **Reading links is not built in this version**: the listing is
-        read and held to its shape, and a warning says how many outgoing
-        relationships were not read, so a record is never reported as having
-        no provenance without saying so. ``link`` and ``relations`` come
-        with it.
+        ``GET /api/assets/<id>/relationships/`` answers one bare array of
+        edges, outgoing and incoming, and pages nothing: measured, it lists
+        at most ``EDGES_CUT_AT``, outgoing edges first, and says it cut the
+        rest only by ``X-Truncated: true`` (first live report of 2026-12-08,
+        item 8). An edge whose other end is in Trash is not listed (same
+        item). **Believed only whole and of that shape**: a list of at most
+        ``MAX_ITEMS``; ``X-Truncated`` once, and ``true`` or ``false`` where
+        it is given; each edge an object with a UUID for its ID and for its
+        other end, a direction of the two, and a type of text no longer than
+        ``MAX_RELATION_CHARS``. An edge listed twice is kept once.
         """
-        what = f"GET /api/assets/{asset_id}/relationships/ for {identifier!r}"
-        answer = self._send("GET", f"/api/assets/{asset_id}/relationships/")
+        path = f"/api/assets/{asset_id}/relationships/"
+        what = f"GET {path} for {identifier!r}"
+        answer = self._send("GET", path)
         if answer.status == 404:
             raise DataeraiError(
                 f"{self.host} listed the asset {asset_id} of {identifier!r} and then "
@@ -690,16 +766,103 @@ class DataeraiCatalog:
                 "invisible meanwhile. Try again.", status=404)
         if not isinstance(answer.body, list):
             raise _not_documented(self.host, what, "not a list")
-        outgoing = sum(1 for edge in answer.body
-                       if isinstance(edge, dict) and edge.get("direction") == "outgoing")
-        if outgoing:
+        if len(answer.body) > MAX_ITEMS:
+            raise _not_documented(
+                self.host, what, f"a listing of {len(answer.body)} edges, more than the "
+                f"{MAX_ITEMS} nimbus reads of one listing")
+        if "x-truncated" in answer.repeated:
+            raise _not_documented(self.host, what, "the header X-Truncated more than once")
+        cut = answer.header("X-Truncated")
+        if cut not in (None, "true", "false"):
+            raise _not_documented(self.host, what, "an X-Truncated that is neither true nor false")
+        edges: list[Edge] = []
+        seen: set[str] = set()
+        for item in answer.body:
+            edge = self._edge(item, what)
+            if edge.edge_id + (">" if edge.outgoing else "<") not in seen:
+                seen.add(edge.edge_id + (">" if edge.outgoing else "<"))
+                edges.append(edge)
+        return edges, cut == "true"
+
+    def _edge(self, item: Any, what: str) -> Edge:
+        """One listed relationship as an ``Edge``, or a failure naming what is not documented."""
+        other = item.get("related_asset") if isinstance(item, dict) else None
+        if not isinstance(other, dict):
+            raise _not_documented(self.host, what, "an edge with no related asset")
+        edge_id, other_id = item.get("id"), other.get("id")
+        if not (isinstance(edge_id, str) and _UUID_RE.fullmatch(edge_id)
+                and isinstance(other_id, str) and _UUID_RE.fullmatch(other_id)):
+            raise _not_documented(self.host, what, "an edge whose ID, or its asset's, is not a UUID")
+        direction = item.get("direction")
+        if direction not in ("outgoing", "incoming"):
+            raise _not_documented(self.host, what, "an edge neither outgoing nor incoming")
+        kind = item.get("type")
+        if not isinstance(kind, str) or len(kind) > MAX_RELATION_CHARS:
+            raise _not_documented(
+                self.host, what, f"an edge whose type is not text of at most "
+                f"{MAX_RELATION_CHARS} characters")
+        title = other.get("title")
+        return Edge(edge_id=edge_id.lower(), kind=kind, outgoing=direction == "outgoing",
+                    other=other_id.lower(),
+                    title=title[:MAX_NAME_CHARS] if isinstance(title, str) else None)
+
+    def _links_of(self, identifier: str, asset_id: str) -> list[tuple[str, str]]:
+        """The record's links: its outgoing edges whose target the lookup proves a record, as ``(relation, target)``.
+
+        **A target is believed only when the lookup proves it**: the asset
+        at the edge's other end is titled with an identifier by nimbus's
+        policy, and the lookup of that identifier gives that one asset. An
+        edge to an asset that is no record (a title that is no identifier),
+        to one the lookup does not give (another project's), or to an
+        identifier several assets hold, is left out, and a warning says how
+        many were: a target is never given as Dataerai's ID, which would
+        name nothing in nimbus. Each target is looked up once. A pair listed
+        twice is given once.
+
+        **A cut listing is never read as a whole one** (D9). Where the
+        instance says it cut the listing and every edge it listed is
+        outgoing, outgoing edges may lie past the cut, which no request can
+        read; the edges listed are returned, and a warning says so. Where
+        an incoming edge was listed the cut fell among the incoming edges,
+        which are listed after every outgoing one (measured), and nothing
+        outgoing was lost.
+        """
+        edges, cut = self._edges(identifier, asset_id)
+        outgoing = [edge for edge in edges if edge.outgoing]
+        proved: dict[str, str | None] = {}
+        links: list[tuple[str, str]] = []
+        unproved = 0
+        for edge in outgoing:
+            title = edge.title
+            if title is not None and is_catalog_identifier(title) and title not in proved:
+                found: dict[str, Any] | None = None
+                try:
+                    found = self._lookup(title)
+                except NotOneRecord:
+                    found = None
+                proved[title] = found["id"] if found is not None else None
+            if title is None or proved.get(title) != edge.other:
+                unproved += 1
+                continue
+            if (edge.kind, title) not in links:
+                links.append((edge.kind, title))
+        if unproved:
             warnings.warn(
-                f"{identifier!r} has {outgoing} outgoing relationship(s) in Dataerai that "
-                "were not read: reading a record's links is not built in this version "
-                "of nimbus, so the record returned lists none.",
+                f"{unproved} outgoing relationship(s) of {identifier!r} in Dataerai point "
+                "at assets that are not single records of this project (no identifier "
+                "for a title, another project's asset, or an identifier several assets "
+                "hold), and are not returned as its links.",
                 RuntimeWarning, stacklevel=3,
             )
-        return []
+        if cut and len(outgoing) == len(edges):
+            warnings.warn(
+                f"the relationships of {identifier!r} were listed cut by {self.host}, "
+                f"at {len(edges)} edges (Dataerai lists at most {EDGES_CUT_AT}, outgoing "
+                "first, with no paging), all of them outgoing: outgoing edges beyond the "
+                "cut cannot be read, and the links returned may not be all of them.",
+                RuntimeWarning, stacklevel=3,
+            )
+        return links
 
     def _create_body(self, record: CatalogRecord, sent: dict[str, Any],
                      collection_id: str) -> dict[str, Any]:
@@ -802,10 +965,40 @@ class DataeraiCatalog:
                 f"{self.host} does not hold what was sent for {identifier!r}: the asset "
                 f"{asset['id']} it made differs in "
                 + ", ".join(self._http.shown(p, 120) for p in differ) + ".")
-        again = self._lookup(identifier)
-        if again is None or again["id"] != asset["id"]:
+        self._found_alone(identifier, asset["id"])
+
+    def _found_alone(self, identifier: str, made: str) -> None:
+        """The lookup again, after a create answered 201: the asset ``made`` must be the one it finds.
+
+        **What keeps one identifier one asset across collections.**
+        Dataerai's same-title upsert holds inside one collection only
+        (measured: eight creates at once in one collection gave one asset,
+        and it does not look in any other; second live report of 2026-12-08,
+        section A), so two control PCs that create one identifier at once in
+        two collections each get a 201. Each then finds two here, and each
+        fails and says so, naming both. **Nothing is deleted**: nimbus cannot
+        tell which a person means to keep, and deleting is not nimbus's to do
+        (REQ-0001, "Writes"). Nothing more is written to the new asset, its
+        links included; a person removes or renames one, and a deposit made
+        then finds the one left.
+        """
+        failure: SeveralAssets | None = None
+        try:
+            again = self._lookup(identifier)
+        except SeveralAssets as exc:
+            failure = SeveralAssets(
+                f"{self.host} made the asset {made} for {identifier!r}, and the lookup "
+                "made after it finds several: "
+                + _several(identifier, exc.ids, exc.more)
+                + " Another control PC, or a person, made one of this identifier in "
+                "another collection at the same moment. nimbus deleted nothing and "
+                "wrote nothing more; deposit again once one is left.",
+                identifier=identifier, ids=exc.ids, more=exc.more)
+        if failure is not None:
+            raise failure
+        if again is None or again["id"] != made:
             raise DataeraiError(
-                f"{self.host} made the asset {asset['id']} for {identifier!r}, and the "
+                f"{self.host} made the asset {made} for {identifier!r}, and the "
                 "lookup made after it "
                 + ("does not find it" if again is None else f"finds another, {again['id']}")
                 + ". It is not what the API documents. Nothing more was written.")
@@ -1190,10 +1383,108 @@ class DataeraiCatalog:
     # --- links and payloads ----------------------------------------------------------
 
     def link(self, source: str, target: str, relation: str) -> None:
-        raise self._not_built("Linking records")
+        """Make ``source`` point at ``target`` by an outgoing relationship whose type is ``relation``.
+
+        The relation is written verbatim (D11). It is refused before
+        anything is sent where Dataerai would refuse it or read it as
+        another (measured, first live report of 2026-12-08, item 8): empty,
+        over ``MAX_RELATION_CHARS``, with white space at either end (the
+        instance trims a type before it compares one), or holding a
+        character it cannot store; and so is a link of a record to itself,
+        which it refuses.
+
+        **Both ends are found by the lookup**, so each must be one record
+        of the project: several assets of either are refused before
+        anything is written (D7). Either end may be an asset a person made
+        by hand (Q21): a link writes to neither asset, only an edge between
+        them. **One edge is one edge**: an edge of this relation already
+        listed is not sent again, and a 409, which Dataerai gives to an
+        identical edge (measured), is the edge already there, as it is for
+        a create whose answer was lost and was sent again. A listing cut
+        before the edge would be is no matter, for the same reason.
+        """
+        who = f"{source!r} to {target!r}"
+        for name in (source, target):
+            if not is_catalog_identifier(name):
+                raise ValueError(shown(
+                    f"cannot link {who}: {name!r} is not an identifier by nimbus's "
+                    "policy. Nothing was sent.", 2000))
+        if not isinstance(relation, str) or not relation.strip():
+            raise ValueError(f"cannot link {who}: the relation is empty. Nothing was sent.")
+        if relation != relation.strip() or len(relation) > MAX_RELATION_CHARS:
+            raise ValueError(shown(
+                f"cannot link {who} as {relation!r}: a relation has no white space at "
+                f"either end and is at most {MAX_RELATION_CHARS} characters, which "
+                "Dataerai takes as written. Nothing was sent.", 2000))
+        bad = unstorable(relation)
+        if bad:
+            raise ValueError(shown(
+                f"cannot link {who}: the relation holds {bad}, which Dataerai does not "
+                "store. Nothing was sent.", 2000))
+        if source == target:
+            raise ValueError(f"cannot link {who}: a record is not linked to itself. "
+                             "Nothing was sent.")
+        with self._http.operation():
+            ends: list[str] = []
+            for name in (source, target):
+                asset = self._lookup(name)
+                if asset is None:
+                    raise ValueError(
+                        f"cannot link {who}: there is no record {name!r} in {self.host}. "
+                        "A link does not create the record it names. Nothing was written.")
+                ends.append(asset["id"])
+            source_id, target_id = ends
+            edges, _ = self._edges(source, source_id)
+            if any(edge.outgoing and edge.other == target_id and edge.kind.strip() == relation
+                   for edge in edges):
+                return
+            self._relate(who, source_id, target_id, relation)
+
+    def _relate(self, who: str, source_id: str, target_id: str, relation: str) -> None:
+        """``POST /api/assets/<source>/relationships/``: the edge, believed only as the one asked for."""
+        path = f"/api/assets/{source_id}/relationships/"
+        what = f"POST {path} for the link of {who}"
+        answer: Answer | None = None
+        try:
+            answer = self._send("POST", path, body={"to_asset_id": target_id, "type": relation})
+        except DataeraiError as exc:
+            if exc.status != 409:
+                raise
+        if answer is None:
+            # Measured: 409 "An identical relationship already exists." The
+            # edge is there, which is what was asked for.
+            return
+        if answer.status == 404:
+            raise ValueError(
+                f"cannot link {who}: {self.host} answered 404 to {what}, one end having "
+                "gone to Trash, or out of this token's sight, since it was found. "
+                "Nothing was written.")
+        body = answer.body
+        other = body.get("related_asset") if isinstance(body, dict) else None
+        if not (answer.status in (200, 201) and isinstance(other, dict)
+                and isinstance(other.get("id"), str) and other["id"].lower() == target_id
+                and body.get("direction") == "outgoing" and body.get("type") == relation):
+            raise _not_documented(
+                self.host, what, "not the outgoing edge asked for, of that type to that asset")
 
     def relations(self, identifier: str) -> list[tuple[str, str]]:
-        raise self._not_built("Reading a record's links")
+        """The record's outgoing links as ``(relation, target)``, each target a record's identifier.
+
+        ``[]`` with nothing sent for what is not an identifier by nimbus's
+        policy, as ``get`` gives ``None``; ``[]`` where the lookup finds no
+        record. Several assets of the identifier are refused (D7). Each
+        target is believed only when the lookup proves it, and a cut
+        listing is said to be cut (``_links_of``). Incoming edges are not
+        returned: ``relations`` is the read path of ``link``, which writes
+        outgoing ones.
+        """
+        if not is_catalog_identifier(identifier):
+            return []
+        with self._http.operation():
+            asset = self._lookup(identifier)
+            if asset is None:
+                return []
+            return self._links_of(identifier, asset["id"])
 
     def attach(self, identifier: str, path: str, *, external: bool = False) -> None:
         """Reference a payload held elsewhere in the record's metadata. Uploading is not built yet.
@@ -1215,9 +1506,14 @@ class DataeraiCatalog:
         nothing; one whose bytes changed has its entry replaced. The record
         must exist and be nimbus's (Q21): an attachment does not create the
         record it names.
+
+        **Uploading** (``external=False``) is not built in this version. The
+        record is looked up all the same, and refused as any attach refuses
+        it, so that several assets of one identifier, or an asset a person
+        made by hand, are named as what stands in the way; where the record
+        is nimbus's, the call then says uploading is not built. Nothing is
+        written either way.
         """
-        if not external:
-            raise self._not_built("Uploading a payload")
         if not is_catalog_identifier(identifier):
             raise ValueError(shown(
                 f"cannot attach to {identifier!r}: it is not an identifier by nimbus's "
@@ -1225,6 +1521,16 @@ class DataeraiCatalog:
         if not isinstance(path, str) or not path.strip():
             raise ValueError(f"cannot attach to {identifier!r}: the reference is not a "
                              "path or an address. Nothing was sent.")
+        if not external:
+            with self._http.operation():
+                asset = self._lookup(identifier)
+                if asset is None:
+                    raise ValueError(
+                        f"cannot attach to {identifier!r}: no such record in {self.host}. "
+                        "An attachment does not create the record it names. Nothing was "
+                        "written.")
+                self._refuse_unowned(identifier, asset)
+            raise self._not_built("Uploading a payload")
         bad = unstorable(path)
         if bad:
             raise ValueError(shown(
@@ -1263,6 +1569,22 @@ class DataeraiCatalog:
                     f"cannot attach to {identifier!r}: no such record in {self.host}. An "
                     "attachment does not create the record it names. Nothing was written.")
             self._write_metadata(identifier, asset, composed)
+
+
+def _several(identifier: str, ids: list[str], more: bool) -> str:
+    """What a person is told of several assets of one identifier: how many, their IDs, what to do.
+
+    Ten IDs at most are named; a lookup that said more pages follow is
+    named as more than a page. **nimbus never chooses between them** (D7):
+    which is the record is a person's to say, by renaming or removing the
+    others.
+    """
+    many = f"more than {LOOKUP_LIMIT}" if more else str(len(ids))
+    return (f"several assets of the project are titled {identifier!r} ({many}: "
+            f"{', '.join(ids[:10])}{', ...' if more or len(ids) > 10 else ''}"
+            f"{'; the listing says more pages follow' if more else ''}). nimbus "
+            "never chooses between them: a person must rename or remove all but "
+            "one in Dataerai.")
 
 
 def _whole(sent: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:

@@ -847,21 +847,23 @@ def test_the_backend_refuses_a_kadi_configuration():
         DataeraiCatalog(CatalogConfig(host="https://kadi.invalid"))
 
 
-@pytest.mark.parametrize("call", [
-    lambda b: b.link("a", "b", "parent"),
-    lambda b: b.relations("a"),
-    lambda b: b.attach("a", "/nowhere"),
-])
-def test_an_operation_not_yet_built_names_the_token_first_and_sends_nothing(
-        fake, monkeypatch, call):
+def test_an_upload_names_the_token_first_and_then_says_it_is_not_built_having_written_nothing(
+        fake, monkeypatch):
+    """Uploading is not built: the record is looked up and refused as any attach would, and no more."""
+    fake.script("GET", "/api/assets/", Scripted(
+        200, [{"id": "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b", "title": "fkf-tio2-20260808-01-run-1",
+               "owner_type": "project", "owner_id": PROJECT,
+               "metadata": {"nimbus_identifier": "fkf-tio2-20260808-01-run-1"}}],
+        {"X-Has-More": "false"}))
     backend = DataeraiCatalog(_config(fake.url))
     monkeypatch.delenv(PAT, raising=False)
     with pytest.raises(RuntimeError, match=PAT):
-        call(backend)
-    monkeypatch.setenv(PAT, TOKEN)
-    with pytest.raises(NotImplementedError, match="not built"):
-        call(backend)
+        backend.attach("fkf-tio2-20260808-01-run-1", "/nowhere")
     assert fake.seen == []
+    monkeypatch.setenv(PAT, TOKEN)
+    with pytest.raises(NotImplementedError, match="not built.*nothing was written"):
+        backend.attach("fkf-tio2-20260808-01-run-1", "/nowhere")
+    assert [s.method for s in fake.seen] == ["GET"]
 
 
 def test_backend_for_builds_the_backend_the_configuration_names():
@@ -1108,8 +1110,17 @@ def test_a_host_holding_the_token_is_not_shown(fake, monkeypatch, capsys):
     monkeypatch.setenv(PAT, token)
     config = _config(f"https://{token}.example.org")
     assert token not in repr(config)
-    with pytest.raises(NotImplementedError) as excinfo:
-        DataeraiCatalog(config).relations("fkf-tio2-20260808-01-run-1")
+
+    def unreachable(*args, **kwargs):
+        raise OSError(f"cannot reach {token}.example.org")
+
+    # The host is never looked up: the exchange fails here, as an unreachable
+    # one would, and the failure names the host.
+    monkeypatch.setattr(DataeraiHttp, "_exchange", unreachable)
+    http = DataeraiHttp(config, sleep=lambda seconds: None)
+    with pytest.raises(DataeraiError) as excinfo:
+        DataeraiCatalog(config, http).relations("fkf-tio2-20260808-01-run-1")
+    assert "could not reach" in str(excinfo.value)
     assert token not in str(excinfo.value)
     assert token not in DataeraiHttp(config).host
 
@@ -1874,6 +1885,8 @@ IDENT = "fkf-tio2-20260808-01-run-1"
 SAMPLE_ID = "fkf-tio2-20260808-01"
 ASSET = "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b"
 CHILD = "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d"
+#: A second asset: of another record, or a second of one identifier.
+OTHER = "6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c"
 ASSETS = "/api/assets/"
 TREE = f"/api/collections/{COLLECTION}/folder-tree/"
 
@@ -2039,14 +2052,14 @@ def test_an_asset_that_names_another_record_is_neither_read_nor_written(fake, to
     assert {m for m, _ in _sent(fake)} == {"GET"}
 
 
-def test_get_reads_the_record_and_its_relationships_and_says_what_it_did_not_read(fake, token):
-    """Reading links is not built yet: an outgoing edge is warned of, never silently dropped."""
+def test_get_reads_the_record_and_its_links_and_says_what_it_could_not_believe(fake, token):
+    """An outgoing edge to an asset that is no record is warned of, never dropped unsaid."""
     fake.script("GET", ASSETS, _asset_page(_asset()))
     fake.script("GET", f"/api/assets/{ASSET}/relationships/", Scripted(200, [
         {"id": CHILD, "type": "parent", "direction": "outgoing",
-         "related_asset": {"id": ASSET, "title": "x", "alias": "x"}},
+         "related_asset": {"id": OTHER, "title": "TiO2 lamella", "alias": "x"}},
         {"id": CHILD, "type": "parent", "direction": "incoming",
-         "related_asset": {"id": ASSET, "title": "y", "alias": "y"}}]))
+         "related_asset": {"id": OTHER, "title": "y", "alias": "y"}}]))
     with pytest.warns(RuntimeWarning, match="1 outgoing relationship"):
         got = DataeraiCatalog(_config(fake.url)).get(IDENT)
     assert (got.title, got.extras, got.links) == ("T", _record().extras, [])
@@ -2538,3 +2551,264 @@ def test_get_lists_the_references_as_external_and_not_as_extras(fake, token):
     got = DataeraiCatalog(_config(fake.url)).get(IDENT)
     assert got.external == [{"uri": "s3://bucket/a.nxs"}]
     assert not [k for k in got.extras if k.startswith("nimbus_")]
+
+
+# --- one identifier stays one asset; links ---------------------------------------------
+
+
+J = "fkf-tio2-20260808-01-run-2"
+RELS = f"/api/assets/{ASSET}/relationships/"
+
+
+def _edge(other=OTHER, title=J, kind="parent", direction="outgoing", edge_id=CHILD):
+    """An edge as the instance lists it (first live report of 2026-12-08, item 8)."""
+    return {"id": edge_id, "type": kind, "direction": direction,
+            "related_asset": {"id": other, "title": title, "alias": title},
+            "analysis_mode": None, "qualifier_note": ""}
+
+
+def _of_j(**fields):
+    return _asset(_record(identifier=J), id=OTHER, **fields)
+
+
+def test_several_assets_found_after_a_create_are_named_and_nothing_is_said_unwritten(fake, token):
+    """The create was written: the failure says so, names both, and deleted nothing."""
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(_asset(), _asset(id=OTHER)))
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, _asset()))
+    with pytest.raises(DataeraiError) as excinfo:
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    said = str(excinfo.value)
+    assert IDENT in said and ASSET in said and OTHER in said, said
+    assert "made the asset" in said and "deleted nothing" in said, said
+    assert "Nothing was written" not in said, said
+    assert _sent(fake)[-1] == ("GET", ASSETS) and len(fake.seen) == 4
+
+
+def test_a_link_finds_both_ends_reads_the_edges_and_posts_the_one_edge(fake, token):
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, Scripted(201, _edge()))
+    DataeraiCatalog(_config(fake.url)).link(IDENT, J, "parent")
+    assert _sent(fake) == [("GET", ASSETS), ("GET", ASSETS), ("GET", RELS), ("POST", RELS)]
+    assert [s.query["title"] for s in fake.seen[:2]] == [[IDENT], [J]]
+    assert json.loads(fake.seen[3].body) == {"to_asset_id": OTHER, "type": "parent"}
+
+
+@pytest.mark.parametrize("listed, posted", [
+    ([_edge()], None),
+    ([_edge(), _edge()], None),
+    ([], Scripted(409, {"detail": "An identical relationship already exists."})),
+    ([_edge(kind="Parent")], Scripted(409, {"detail": "An identical relationship already exists."})),
+])
+def test_an_edge_already_there_is_one_edge(fake, token, listed, posted):
+    """Listed already, nothing is sent; a 409 is the edge already there, as measured."""
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, listed))
+    if posted is not None:
+        fake.script("POST", RELS, posted)
+    DataeraiCatalog(_config(fake.url)).link(IDENT, J, "parent")
+    assert [s.method for s in fake.seen].count("POST") == (0 if posted is None else 1)
+
+
+@pytest.mark.parametrize("source, target, relation, says", [
+    (IDENT, J, "", "empty"),
+    (IDENT, J, "   ", "empty"),
+    (IDENT, J, " parent", "white space"),
+    (IDENT, J, "x" * 256, "255"),
+    (IDENT, J, "pa\x00rent", "U\\+0000"),
+    (IDENT, J, None, "empty"),
+    (IDENT, IDENT, "parent", "itself"),
+    ("Not An Identifier", J, "parent", "not an identifier"),
+    (IDENT, 1, "parent", "not an identifier"),
+])
+def test_a_link_that_cannot_be_made_is_refused_before_anything_is_sent(
+        fake, token, source, target, relation, says):
+    with pytest.raises(ValueError, match=says) as excinfo:
+        DataeraiCatalog(_config(fake.url)).link(source, target, relation)
+    assert repr(source) in str(excinfo.value)
+    assert fake.seen == []
+
+
+def test_a_relation_of_255_characters_and_any_text_is_sent_verbatim(fake, token):
+    """Measured: 255 characters, spaces inside, a slash and an emoji are each taken as written."""
+    relation = "derived from / " + "\N{MICROSCOPE}" + "x" * 239
+    assert len(relation) == 255
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, Scripted(201, _edge(kind=relation)))
+    DataeraiCatalog(_config(fake.url)).link(IDENT, J, relation)
+    assert json.loads(fake.seen[-1].body)["type"] == relation
+
+
+@pytest.mark.parametrize("lookups", [
+    [_asset_page(), _asset_page(_of_j())],
+    [_asset_page(_asset()), _asset_page()],
+])
+def test_a_link_to_or_from_no_record_names_both_and_writes_nothing(fake, token, lookups):
+    fake.script("GET", ASSETS, *lookups)
+    with pytest.raises(ValueError, match="no record") as excinfo:
+        DataeraiCatalog(_config(fake.url)).link(IDENT, J, "parent")
+    assert IDENT in str(excinfo.value) and J in str(excinfo.value)
+    assert {m for m, _ in _sent(fake)} == {"GET"}
+
+
+def test_a_link_whose_end_went_to_trash_meanwhile_is_a_value_error(fake, token):
+    """Measured: a trashed or unseen target is 404 ``to_asset_id not found.``"""
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, Scripted(404, {"detail": "to_asset_id not found."}))
+    with pytest.raises(ValueError, match="404") as excinfo:
+        DataeraiCatalog(_config(fake.url)).link(IDENT, J, "parent")
+    assert IDENT in str(excinfo.value) and J in str(excinfo.value)
+
+
+@pytest.mark.parametrize("answer", [
+    Scripted(201, _edge(other=ASSET)),
+    Scripted(201, _edge(kind="child")),
+    Scripted(201, _edge(direction="incoming")),
+    Scripted(201, {"id": CHILD}),
+    Scripted(201, []),
+])
+def test_an_edge_answered_is_believed_only_as_the_one_asked_for(fake, token, answer):
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, answer)
+    with pytest.raises(DataeraiError, match="not what the API documents"):
+        DataeraiCatalog(_config(fake.url)).link(IDENT, J, "parent")
+
+
+@pytest.mark.parametrize("call, lookups", [
+    (lambda b: b.link(IDENT, J, "parent"), []),
+    (lambda b: b.link(J, IDENT, "parent"), [_asset_page(_of_j())]),
+    (lambda b: b.relations(IDENT), []),
+    (lambda b: b.attach(IDENT, "/nowhere"), []),
+    (lambda b: b.attach(IDENT, "s3://bucket/a.nxs", external=True), []),
+])
+@pytest.mark.filterwarnings("ignore:the payload:RuntimeWarning")
+def test_every_operation_refuses_several_assets_of_one_identifier_and_writes_nothing(
+        fake, token, call, lookups):
+    """D7: never chosen between; the failure names the identifier and both assets."""
+    from nimbus.catalog.backends.dataerai import SeveralAssets
+
+    fake.script("GET", ASSETS, *lookups, _asset_page(_asset(), _asset(id=OTHER)))
+    with pytest.raises(SeveralAssets) as excinfo:
+        call(DataeraiCatalog(_config(fake.url)))
+    said = str(excinfo.value)
+    assert IDENT in said and ASSET in said and OTHER in said and "rename or remove" in said
+    assert {m for m, _ in _sent(fake)} == {"GET"}
+
+
+def test_a_link_to_an_asset_a_person_made_writes_only_the_edge(fake, token):
+    """Q21: found and linkable; neither asset is written to."""
+    fake.script("GET", ASSETS, _asset_page(_of_j()),
+                _asset_page(_asset(metadata={"note": "keep"}, description="by hand")))
+    fake.script("GET", f"/api/assets/{OTHER}/relationships/", Scripted(200, []))
+    fake.script("POST", f"/api/assets/{OTHER}/relationships/",
+                Scripted(201, _edge(other=ASSET, title=IDENT)))
+    DataeraiCatalog(_config(fake.url)).link(J, IDENT, "parent")
+    assert [(m, p) for m, p in _sent(fake) if m != "GET"] == [
+        ("POST", f"/api/assets/{OTHER}/relationships/")]
+
+
+@pytest.mark.parametrize("value", [1, None, ASSET, "a b", "x" * 51])
+def test_relations_of_what_is_not_an_identifier_are_none_and_nothing_is_sent(fake, token, value):
+    """A UUID in lower case is an identifier by the policy, looked for as a title, never as an ID."""
+    fake.script("GET", ASSETS, _asset_page())
+    got = DataeraiCatalog(_config(fake.url)).relations(value)
+    assert got == []
+    assert _sent(fake) == ([("GET", ASSETS)] if value == ASSET else [])
+
+
+def test_relations_of_no_record_are_none(fake, token):
+    fake.script("GET", ASSETS, _asset_page())
+    assert DataeraiCatalog(_config(fake.url)).relations(IDENT) == []
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_relations_give_each_target_the_lookup_proves_once_and_warn_of_the_rest(fake, token):
+    third = "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e"
+    fake.script("GET", ASSETS,
+                _asset_page(_asset()),          # the record itself
+                _asset_page(_of_j()),           # J: proved
+                _asset_page(),                  # fkf-tio2-20260808-01-run-4: no such record
+                _asset_page(_asset(_record(identifier="fkf-tio2-20260808-01-run-5"), id=third),
+                            _asset(_record(identifier="fkf-tio2-20260808-01-run-5"),
+                                   id="2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f")))
+    fake.script("GET", RELS, Scripted(200, [
+        _edge(),
+        _edge(edge_id="3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a"),   # the same pair, another edge
+        _edge(kind="derived-from", edge_id="4e5f6a7b-8c9d-4e0f-9a1b-2c3d4e5f6a7b"),
+        _edge(other=third, title="TiO2 lamella — nice name",
+              edge_id="5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c"),
+        _edge(other=third, title="fkf-tio2-20260808-01-run-4",
+              edge_id="6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c9d"),
+        _edge(other=third, title="fkf-tio2-20260808-01-run-5",
+              edge_id="7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e"),
+        _edge(title=IDENT, direction="incoming", edge_id="8c9d0e1f-2a3b-4c4d-9e5f-6a7b8c9d0e1f"),
+    ]))
+    with pytest.warns(RuntimeWarning, match="3 outgoing relationship") as caught:
+        got = DataeraiCatalog(_config(fake.url)).relations(IDENT)
+    assert got == [("parent", J), ("derived-from", J)]
+    assert not [w for w in caught if "cut" in str(w.message)]
+    assert [s.query.get("title") for s in fake.seen if s.path == ASSETS] == [
+        [IDENT], [J], ["fkf-tio2-20260808-01-run-4"], ["fkf-tio2-20260808-01-run-5"]]
+
+
+@pytest.mark.parametrize("listed, warns", [
+    ([_edge()], True),
+    ([_edge(), _edge(direction="incoming", edge_id=OTHER)], False),
+])
+def test_a_cut_listing_is_said_to_be_cut_where_outgoing_edges_may_lie_past_it(
+        fake, token, listed, warns):
+    """D9; measured: at most 500 edges, outgoing first, ``X-Truncated: true``, no paging.
+
+    Where an incoming edge is listed the cut fell among the incoming ones,
+    and nothing outgoing was lost: no warning.
+    """
+    import warnings
+
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, listed, {"X-Truncated": "true"}))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = DataeraiCatalog(_config(fake.url)).relations(IDENT)
+    assert got == [("parent", J)]
+    cut = [w for w in caught if "cut" in str(w.message) and IDENT in str(w.message)]
+    assert len(cut) == (1 if warns else 0), [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("answer", [
+    Scripted(200, {"items": []}),
+    Scripted(200, [_edge(direction="sideways")]),
+    Scripted(200, [_edge(other="not-a-uuid")]),
+    Scripted(200, [{**_edge(), "type": None}]),
+    Scripted(200, [_edge(kind="x" * 256)]),
+    Scripted(200, [{**_edge(), "related_asset": None}]),
+    Scripted(200, [_edge()], {"X-Truncated": "maybe"}),
+])
+def test_a_listing_of_edges_is_believed_only_of_its_documented_shape(fake, token, answer):
+    fake.script("GET", ASSETS, _asset_page(_asset()))
+    fake.script("GET", RELS, answer)
+    with pytest.raises(DataeraiError, match="not what the API documents"):
+        DataeraiCatalog(_config(fake.url)).relations(IDENT)
+
+
+def test_an_asset_a_person_made_is_read_and_never_written_by_upsert_or_attach(fake, token, tmp_path):
+    """Q21: the upsert and both attaches refuse it, naming it, having sent only the lookup."""
+    payload = tmp_path / "a.bin"
+    payload.write_bytes(b"bytes")
+    hand = _asset(metadata={"note": "keep"}, description="by hand", tags=["mine"],
+                  record_type="sample")
+    fake.script("GET", ASSETS, _asset_page(hand))
+    fake.script("GET", RELS, Scripted(200, []))
+    backend = DataeraiCatalog(_config(fake.url))
+    got = backend.get(IDENT)
+    assert (got.title, got.tags, got.extras) == ("by hand", ["mine"], {"note": "keep"})
+    for call in (lambda: backend.upsert(_record()),
+                 lambda: backend.attach(IDENT, str(payload)),
+                 lambda: backend.attach(IDENT, str(payload), external=True)):
+        with pytest.raises(ValueError, match="not written by nimbus.*will not write") as excinfo:
+            call()
+        assert IDENT in str(excinfo.value) and ASSET in str(excinfo.value)
+    assert {m for m, _ in _sent(fake)} == {"GET"}

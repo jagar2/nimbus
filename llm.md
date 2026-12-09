@@ -182,6 +182,12 @@ metadata under Dataerai's lock (`merge-metadata`, replace mode, the
 `updated_at` it read sent back verbatim; a 409 is read again, three writes at
 most) and the description, type and tags by one unlocked `PATCH` after it:
 never the metadata in a `PATCH`, which would overwrite a person's edit unseen.
+The lookup is made again after every create answered 201, because Dataerai's
+own same-title create holds inside one collection only; an asset with no
+`nimbus_identifier` (made by a person) is found and linkable and never
+written to. A link is an outgoing relationship whose type is the relation
+verbatim, and `relations` believes a target only when the lookup of its
+title gives that asset.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.

@@ -147,7 +147,27 @@
   record's metadata, under the same lock, with its size and SHA-256 where it is
   a file here and with a warning where it is not; a reference held already is
   not written again, and `get` lists the references as the record's
-  `external`. Uploading a payload and links are not built yet.
+  `external`. Uploading a payload and links were not built then.
+- **One identifier stays one Dataerai asset, and an asset a person made is
+  never written to.** Two control PCs that deposit one record at once end
+  with one asset where both create it in one collection, as Dataerai's own
+  same-title create holds there; where they create it in two collections the
+  lookup made after every create finds both, and each fails naming the
+  identifier and both assets, deleting nothing. Every operation refuses an
+  identifier several assets hold, naming them and saying a person must rename
+  or remove all but one, and writes nothing. An asset in Trash is not looked
+  for, and its identifier is deposited afresh. A create whose answer was lost
+  is sent again and answered with the asset made, which is written nothing
+  more. An asset a person made with a record's identifier for its title is
+  read by `get` and may be linked to and from; `upsert` and `attach` refuse
+  it, naming it. `link` makes one outgoing relationship whose type is the
+  relation, verbatim, between the assets the lookup finds, and never a second
+  (an edge listed already is not sent; a 409 is the edge already there).
+  `relations` and `get` read a record's outgoing links, each target believed
+  only when the lookup of its title gives that asset, with a warning for the
+  edges that are not, and for a listing Dataerai cut where outgoing edges may
+  lie past the cut. Uploading a payload is not built yet, and an upsert does
+  not yet make the record's own links; it warns.
 
 ### Fixed
 
