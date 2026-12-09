@@ -126,26 +126,70 @@ class RunOnDisk:
     manifest: dict[str, Any] = field(default_factory=dict)
 
 
-def make_run(root: Path, sample_id: str = "fkf-tio2-20260808-01") -> RunOnDisk:
-    """A completed run made by ``run_single_frame`` with ``MockMicroscope``.
+def acquire(root: Path, sample_id: str = "fkf-tio2-20260808-01",
+            run_id: str | None = None) -> tuple[RunOnDisk, Any, list[Any]]:
+    """``run_single_frame`` with ``MockMicroscope``, as a person calls it, in this process.
 
-    Call with no catalogue in the environment: a run deposits itself when it
-    finishes.
+    The run, what ``run_single_frame`` returned, and every warning raised while
+    it ran. A catalogue configured in the environment is deposited into, as a
+    finished run deposits itself; nothing here judges the run.
     """
+    import warnings
+
     import numpy as np
 
     from nimbus.experiments.single_frame import run_single_frame
     from nimbus.microscopes.mock import MockMicroscope
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = run_single_frame(
+            MockMicroscope(rng=np.random.default_rng(0)), sample_id=sample_id,
+            shape=(16, 16), dwell=1e-5, data_root=root, run_id=run_id,
+        )
+    directory = Path(result.directory)
+    manifest = read_manifest(directory)
+    return (RunOnDisk(directory, manifest.get("sample_id", sample_id),
+                      manifest.get("run_id", run_id or ""), manifest),
+            result, list(caught))
+
+
+def make_run(root: Path, sample_id: str = "fkf-tio2-20260808-01",
+             run_id: str | None = None) -> RunOnDisk:
+    """A completed run made by ``run_single_frame`` with ``MockMicroscope``.
+
+    Call with no catalogue in the environment: a run deposits itself when it
+    finishes. ``run_id``, where given, is the run's own, so its identifier is
+    known before it is made.
+    """
+    run, _, _ = acquire(root, sample_id, run_id)
+    assert run.manifest.get("complete") is True, run.manifest
+    return run
+
+
+def read_manifest(directory: Path) -> dict[str, Any]:
+    """The manifest of a run directory, as JSON."""
     from nimbus.runs.storage import MANIFEST_NAME
 
-    result = run_single_frame(
-        MockMicroscope(rng=np.random.default_rng(0)), sample_id=sample_id,
-        shape=(16, 16), dwell=1e-5, data_root=root,
-    )
-    directory = Path(result.directory)
-    manifest = json.loads((directory / MANIFEST_NAME).read_text(encoding="utf-8"))
-    assert manifest.get("complete") is True, manifest
-    return RunOnDisk(directory, manifest["sample_id"], manifest["run_id"], manifest)
+    return json.loads((Path(directory) / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+
+def edit_manifest(directory: Path, change: Any) -> dict[str, Any]:
+    """Change a run's manifest as a person editing the file would; the manifest afterwards."""
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    manifest = read_manifest(directory)
+    change(manifest)
+    (Path(directory) / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2),
+                                                  encoding="utf-8")
+    return manifest
+
+
+def closed_port() -> int:
+    """A loopback port nothing listens on, as far as can be told: bound, then let go."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def copy_run(template: RunOnDisk, root: Path) -> RunOnDisk:

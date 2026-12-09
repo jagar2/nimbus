@@ -7435,3 +7435,496 @@ def test_ac_0001_99_the_check_shows_how_this_control_pc_signs_in_and_which_way_a
             server.stop()
             storage.stop()
     assert wrong == {}, _report(wrong)
+
+
+# === S-0001-8: a run deposits itself ============================================
+#
+# A run is made by ``run_single_frame`` with ``MockMicroscope`` (the
+# requirement's "a run on disk"), with a run ID the test chooses so that its
+# identifier, ``make_identifier(sample, run)``, is known before it is made.
+# ``nimbus deposit`` runs in a child that reaches the loopback only and cannot
+# import ``dataerai``, so every file goes by presigned ``PUT`` (Q18); a run
+# made in this process deposits itself with ``dataerai`` unimportable too. The
+# server and the storage store what they are sent, as ``dataerai_server``
+# says: the lookup across the project and the create (first live report,
+# items 3 and 11; second live report, section A), the folder-tree call
+# (second live report, section B), the metadata lock (section C) and the
+# upload by presigned ``PUT`` (first live report, item 9).
+
+from .outside import acquire, closed_port, edit_manifest, make_run, read_manifest  # noqa: E402
+
+SAMPLE_S3 = "fkf-tio2-20260808-03"
+SAMPLE_S4 = "fkf-tio2-20260808-04"
+DEPOSIT_S = 120
+
+
+def _identifier(sample_id: str, run_id: str) -> str:
+    from nimbus.catalog import make_identifier
+
+    return make_identifier(sample_id, run_id)
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for piece in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(piece)
+    return digest.hexdigest()
+
+
+def _deposit(directory: Path, variables: dict[str, str], home: Path
+             ) -> subprocess.CompletedProcess[str]:
+    """``nimbus deposit <directory>`` as a person runs it, ``dataerai`` not importable."""
+    return run_offline(["deposit", str(directory)], variables, home, blocked=("dataerai",),
+                       timeout=DEPOSIT_S)
+
+
+def _said(done: subprocess.CompletedProcess[str]) -> str:
+    return f"exit {done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}"
+
+
+def _the_asset(server: DataeraiServer, identifier: str) -> str:
+    held = server.assets_titled(identifier)
+    assert len(held) == 1, (identifier, held, _writes(server.requests()))
+    return held[0]
+
+
+def _child_of(server: DataeraiServer, sample_id: str) -> str:
+    children = [c["id"] for c in server.children_of(COLLECTION_C) if c["title"] == sample_id]
+    assert len(children) == 1, (sample_id, server.children_of(COLLECTION_C))
+    return children[0]
+
+
+def _listed_files(server: DataeraiServer, asset: str) -> dict[str, dict]:
+    """The files the asset's current content lists, by name."""
+    current = server.current_content(asset) or {}
+    return {f.get("filename"): f for f in current.get("files", []) if isinstance(f, dict)}
+
+
+def _stored(server: DataeraiServer, asset: str) -> dict:
+    with server._lock:
+        return json.loads(json.dumps(server.assets[asset]["metadata"]))
+
+
+def _run_ids(tag: str, n: int) -> list[str]:
+    return [f"run-20261209T1000{k:02d}-{tag}{k:02d}" for k in range(n)]
+
+
+# --- AC-0001-50 ---------------------------------------------------------------
+
+
+def _deposit_50(server: DataeraiServer, root: Path, home: Path):
+    """A run of ``S`` on disk, deposited by ``nimbus deposit``; the run, ``I`` and what it said."""
+    _microscopy_server(server)
+    run = make_run(root, SAMPLE_S, _run_ids("a5", 1)[0])
+    identifier = _identifier(SAMPLE_S, run.run_id)
+    done = _deposit(run.directory, dataerai_env(server.url), home)
+    return run, identifier, done
+
+
+def test_ac_0001_50_nimbus_deposit_puts_a_run_into_dataerai(dataerai, storage, tmp_path):
+    """One asset in the child of ``S``, its two files listed with their SHA-256, the manifest updated.
+
+    The requests nimbus sends are also held to AC-0001-08, AC-0001-62 and
+    AC-0001-69, which S-0001-11 says hold for every later story's requests.
+    """
+    run, identifier, done = _deposit_50(dataerai, tmp_path / "data", tmp_path / "home")
+
+    assert done.returncode == 0, _said(done)
+    assert f"deposited as {identifier}" in done.stdout, _said(done)
+    asset = _the_asset(dataerai, identifier)
+    assert dataerai.collection_of(asset) == _child_of(dataerai, SAMPLE_S)
+    shas = {name: _sha256_of(run.directory / name) for name in (ACQ, PREVIEW)}
+    listed = _listed_files(dataerai, asset)
+    assert {name: (listed.get(name) or {}).get("checksum") for name in shas} == {
+        name: f"sha256:{sha}" for name, sha in shas.items()}, listed
+    payloads = _stored(dataerai, asset).get("nimbus_payloads")
+    assert isinstance(payloads, list), payloads
+    assert sorted((p.get("filename"), p.get("sha256")) for p in payloads
+                  if isinstance(p, dict)) == sorted(shas.items()), payloads
+    assert read_manifest(run.directory).get("deposit") == {"identifier": identifier,
+                                                           "error": None}
+    strays = [f"{r.method} {r.target}" for r in dataerai.requests() if not is_dataerai_path(r.path)]
+    assert strays == [], strays
+    assert _request_problems(dataerai) == {}
+
+
+# --- AC-0001-51 ---------------------------------------------------------------
+
+
+def test_ac_0001_51_depositing_again_changes_nothing_that_did_not_change(
+        dataerai, storage, tmp_path):
+    """After AC-0001-50's deposit, a second one sends only ``GET`` and nothing to the storage."""
+    run, identifier, first = _deposit_50(dataerai, tmp_path / "data", tmp_path / "home")
+    assert first.returncode == 0, ("AC-0001-50's deposit did not go through", _said(first))
+    server_before, storage_before = len(dataerai.requests()), len(storage.requests())
+
+    again = _deposit(run.directory, dataerai_env(dataerai.url), tmp_path / "home")
+
+    assert again.returncode == 0, _said(again)
+    assert len(dataerai.assets_titled(identifier)) == 1, dataerai.assets_titled(identifier)
+    sent = dataerai.requests()[server_before:]
+    assert sent, "the second deposit sent nothing at all, not even the lookup"
+    assert [f"{r.method} {r.path}" for r in sent if r.method != "GET"] == []
+    assert [f"{r.method} {r.target}" for r in storage.requests()[storage_before:]] == []
+
+
+# --- AC-0001-52 ---------------------------------------------------------------
+
+
+def test_ac_0001_52_a_finished_run_deposits_itself(
+        dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """``run_single_frame`` with Dataerai configured: the asset holds the archive; the manifest says so."""
+    _microscopy_server(dataerai)
+    catalog_env(dataerai_env(dataerai.url))
+    run_id = _run_ids("a2", 1)[0]
+
+    run, _, _ = acquire(tmp_path / "data", SAMPLE_S, run_id)
+
+    identifier = _identifier(SAMPLE_S, run_id)
+    asset = _the_asset(dataerai, identifier)
+    listed = _listed_files(dataerai, asset)
+    assert (listed.get(ACQ) or {}).get("checksum") == f"sha256:{_sha256_of(run.directory / ACQ)}", \
+        listed
+    deposit = read_manifest(run.directory).get("deposit") or {}
+    assert deposit.get("identifier") == identifier, deposit
+    assert "error" in deposit and deposit["error"] is None, deposit
+
+
+# --- AC-0001-53 ---------------------------------------------------------------
+
+#: A refusal of the storage, as an S3 store words one.
+STORAGE_REFUSAL_53 = (b'<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code>'
+                      b"<Message>Access Denied</Message></Error>")
+CASES_53 = ["nothing-listens", "every-request-500", "every-request-401", "never-answers",
+            "storage-refuses", "folder-tree-403", "lookup-lists-two", "project-unset"]
+
+
+def _two_of_each_title(req: Received) -> Canned | None:
+    """The lookup answered with two assets of the title asked for, both written by nimbus."""
+    if not is_lookup(req):
+        return None
+    title = (req.query.get("title") or [""])[0]
+    return asset_page([asset_item(str(uuid.uuid4()), title, PROJECT_P,
+                                  {"nimbus_identifier": title}) for _ in range(2)])
+
+
+def _fault_53(case: str, server: DataeraiServer, storage, silent) -> dict[str, str]:
+    """Put the fault in place; the variables "configured for Dataerai" become, with it."""
+    host = server.url
+    changes: dict[str, str | None] = {}
+    if case == "nothing-listens":
+        host = f"http://127.0.0.1:{closed_port()}"
+    elif case == "every-request-500":
+        server.respond(lambda r: Canned(500, b"<h1>Server Error (500)</h1>",
+                                        {"Content-Type": "text/html; charset=utf-8"}))
+    elif case == "every-request-401":
+        server.respond(lambda r: Canned(401, {"detail": "Authentication credentials were not provided."},
+                                        {"WWW-Authenticate": 'Bearer realm="api"'}))
+    elif case == "never-answers":
+        host = silent.url
+        changes[TIMEOUT_VAR] = "1"
+    elif case == "storage-refuses":
+        storage.respond(lambda r: Canned(403, STORAGE_REFUSAL_53,
+                                         {"Content-Type": "application/xml"})
+                        if r.method == "PUT" else None)
+    elif case == "folder-tree-403":
+        server.respond(lambda r: Canned(403, {"detail": "You do not have permission to perform "
+                                                        "this action."})
+                       if (r.method, r.path) == ("POST", FOLDER_TREE_C) else None)
+    elif case == "lookup-lists-two":
+        server.respond(_two_of_each_title)
+    elif case == "project-unset":
+        changes[PROJECT_VAR] = None
+    return dataerai_env(host, **changes)
+
+
+@pytest.mark.parametrize("case", CASES_53)
+def test_ac_0001_53_a_failure_of_the_catalogue_never_costs_an_acquisition(
+        case, dataerai, storage, silent, catalog_env, no_dataerai, run_on_disk, tmp_path):
+    """The run is kept and says it was not deposited; ``nimbus deposit`` fails, then redoes it.
+
+    The 401 is as measured (first live report, item 2), and so is the 403 of
+    a token whose user may not add to the parent (second live report,
+    section B, "Permissions"). Every request answered 500, a server that
+    never answers, a storage that refuses and a lookup that lists two assets
+    of one identifier stand for an instance that is down, hung, or holds
+    what a person restored from Trash (second live report, section A). With
+    the fault removed the host is the server, which then stores what it is
+    sent.
+    """
+    _microscopy_server(dataerai)
+    faulty = _fault_53(case, dataerai, storage, silent)
+    catalog_env(faulty)
+    run_id = _run_ids("c5", 1)[0]
+    identifier = _identifier(SAMPLE_S, run_id)
+
+    run, result, caught = acquire(tmp_path / "data", SAMPLE_S, run_id)
+
+    assert result is not None
+    assert sorted(p.name for p in run.directory.iterdir()) == sorted(
+        p.name for p in run_on_disk.directory.iterdir()), "the run is not as one with no catalogue"
+    archive = run.directory / ACQ
+    assert archive.exists()
+    manifest = read_manifest(run.directory)
+    assert manifest.get("complete") is True, manifest
+    deposit = manifest.get("deposit") or {}
+    assert "identifier" in deposit and deposit["identifier"] is None, deposit
+    assert isinstance(deposit.get("error"), str) and deposit["error"].strip(), deposit
+    told = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert [t for t in told if "nimbus deposit" in t and str(run.directory) in t], told
+
+    sha_before = _sha256_of(archive)
+    failed = _deposit(run.directory, faulty, tmp_path / "home")
+    assert _sha256_of(archive) == sha_before
+    assert failed.returncode == 1, _said(failed)
+    assert "FAILED:" in failed.stdout, _said(failed)
+
+    dataerai.respond(None)
+    storage.respond(None)
+    fixed = _deposit(run.directory, dataerai_env(dataerai.url, **(
+        {TIMEOUT_VAR: "1"} if case == "never-answers" else {})), tmp_path / "home")
+    assert fixed.returncode == 0, _said(fixed)
+    assert (read_manifest(run.directory).get("deposit") or {}) == {"identifier": identifier,
+                                                                   "error": None}
+
+
+# --- AC-0001-54 ---------------------------------------------------------------
+
+CASES_54 = ["a-writes-answered-400-repeating-the-authorization",
+            "b-transfer-credentials-and-a-storage-403-repeating-the-url",
+            "c-token-as-the-content-type"]
+
+
+def _files_text(root: Path) -> dict[str, str]:
+    """Every file under ``root``, as text: what nimbus wrote there, the archive among them."""
+    return {str(p): p.read_bytes().decode("latin-1") for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("case", CASES_54)
+def test_ac_0001_54_the_token_and_the_storages_secrets_reach_no_file_and_no_output_of_a_deposit(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path, caplog, capsys):
+    """Judged as AC-0001-74: the token and every run of 12 of it, in any case, shown nowhere.
+
+    The token is AC-0001-74's, with capital letters. (a) and (c) stand for a
+    hostile instance, or something in front of one: the measured instance
+    gives a token back nowhere. (b): the transfer's answer holds
+    ``credentials`` as measured (first live report, item 9, transcript item
+    9.2), here AC-0001-66's three texts and signature; the storage's 403
+    repeats the URL it was asked, as an S3 store's ``Resource`` does.
+    Shown is what ``run_single_frame`` printed, logged and warned in this
+    process, what ``nimbus deposit`` printed, logged (at ``DEBUG``) and
+    warned in its child, and every file under the data root and the child's
+    home.
+    """
+    _microscopy_server(dataerai)
+    dataerai.accept_token(TOKEN_74)
+    secrets = {"token": TOKEN_74}
+    if case.startswith("a-"):
+        dataerai.respond(lambda r: Canned(400, {"detail": "Refused for "
+                                                + ", ".join(r.header_values("Authorization"))})
+                         if r.method != "GET" else None)
+    elif case.startswith("b-"):
+        dataerai.credentials = dict(CREDENTIALS_66)
+        dataerai.signature = SIGNATURE_66
+        storage.respond(lambda r: Canned(403, (
+            "<Error><Code>AccessDenied</Code><Message>Request has expired</Message>"
+            f"<Resource>{r.target}</Resource></Error>").encode(),
+            {"Content-Type": "application/xml"}) if r.method == "PUT" else None)
+        secrets.update(CREDENTIALS_66)
+        secrets["signature"] = SIGNATURE_66
+    else:
+        dataerai.decorate(_header_decorator("Content-Type", TOKEN_74))
+    variables = dataerai_env(dataerai.url, **{PAT_VAR: TOKEN_74})
+    catalog_env(variables)
+    caplog.set_level(logging.DEBUG)
+    capsys.readouterr()
+
+    run, _, caught = acquire(tmp_path / "data", SAMPLE_S, _run_ids("d5", 1)[0])
+    out = capsys.readouterr()
+    shown = run_showing([["deposit", str(run.directory)]], variables, tmp_path / "home")
+
+    places = {"output": out.out, "error output": out.err,
+              "warnings": "\n".join(str(w.message) for w in caught),
+              "log": "\n".join(f"{rec.getMessage()}\n{rec.exc_text or ''}"
+                               for rec in caplog.records),
+              "child's output": shown.stdout, "child's error output": shown.stderr,
+              **_files_text(tmp_path / "data"), **_files_text(tmp_path / "home")}
+    found = {f"{name} in {where}": shows_secret(text, secret)[:2]
+             for name, secret in secrets.items() for where, text in places.items()
+             if shows_secret(text, secret)}
+    assert found == {}, found
+    urls = [f"{r.method} {r.target[:120]}" for r in [*dataerai.requests(), *storage.requests()]
+            if shows_secret(r.target, TOKEN_74)]
+    assert urls == [], urls
+    assert dataerai.requests(), "nothing reached the server, so nothing was given back"
+
+
+# --- AC-0001-55 ---------------------------------------------------------------
+
+
+def _names_the_archive(r: Received) -> bool:
+    return ACQ in r.target or ACQ.encode() in r.body
+
+
+def test_ac_0001_55_a_payload_is_referenced_for_its_size_only_where_a_site_set_a_threshold(
+        dataerai, storage, tmp_path):
+    """Unset, both files are uploaded; set to the archive's size ``A``, the archive is referenced.
+
+    The archive is referenced by an entry of ``nimbus_external_payloads``, as
+    the conventions' table says; the preview, smaller than ``A``, is uploaded.
+    """
+    _microscopy_server(dataerai)
+    first, second = (make_run(tmp_path / "data", SAMPLE_S, run_id)
+                     for run_id in _run_ids("e5", 2))
+    archive = second.directory / ACQ
+    size_a = archive.stat().st_size
+    assert (second.directory / PREVIEW).stat().st_size < size_a
+
+    unset = _deposit(first.directory, dataerai_env(dataerai.url), tmp_path / "home")
+    assert unset.returncode == 0, _said(unset)
+    asset = _the_asset(dataerai, _identifier(SAMPLE_S, first.run_id))
+    assert set(_listed_files(dataerai, asset)) >= {ACQ, PREVIEW}, _listed_files(dataerai, asset)
+    assert not _stored(dataerai, asset).get("nimbus_external_payloads"), _stored(dataerai, asset)
+
+    server_before, storage_before = len(dataerai.requests()), len(storage.requests())
+    at_a = _deposit(second.directory, dataerai_env(dataerai.url, **{MAX_BYTES_VAR: str(size_a)}),
+                    tmp_path / "home")
+    assert at_a.returncode == 0, _said(at_a)
+    asset = _the_asset(dataerai, _identifier(SAMPLE_S, second.run_id))
+    naming = [f"{r.method} {r.target}" for r in dataerai.requests()[server_before:]
+              if (r.path.startswith(_content_path(asset)) or r.path.startswith("/api/transfers/"))
+              and _names_the_archive(r)]
+    naming += [f"storage {r.method} {r.target}" for r in storage.requests()[storage_before:]
+               if _names_the_archive(r)]
+    assert naming == [], naming
+    referenced = _stored(dataerai, asset).get("nimbus_external_payloads")
+    assert isinstance(referenced, list) and len(referenced) == 1, referenced
+    entry = referenced[0]
+    assert os.path.realpath(str(entry.get("uri"))) == os.path.realpath(archive), entry
+    assert entry.get("size_bytes") == size_a, entry
+    assert entry.get("sha256") == _sha256_of(archive), entry
+    listed = _listed_files(dataerai, asset)
+    assert (listed.get(PREVIEW) or {}).get("checksum") == \
+        f"sha256:{_sha256_of(second.directory / PREVIEW)}", listed
+    assert ACQ not in listed, listed
+
+
+# --- AC-0001-100 --------------------------------------------------------------
+
+#: The record type each of AC-0001-100's runs is written with, by the rule.
+TYPES_100 = ["stem_imaging", "stem_imaging", "stem_imaging", "eds", "experiment"]
+
+
+def _runs_100(root: Path) -> list:
+    """Two runs of ``S`` and one of ``S2``; one whose manifest names ``eds_map``; one naming none.
+
+    The last two are of samples of their own, so that ``S`` holds its two
+    runs only. The last stands for "a run with no experiment given": its
+    manifest names none, and ``deposit_run`` is given none.
+    """
+    samples = [SAMPLE_S, SAMPLE_S, SAMPLE_S2, SAMPLE_S3, SAMPLE_S4]
+    runs = [make_run(root, sample, run_id) for sample, run_id in zip(samples, _run_ids("f1", 5))]
+    edit_manifest(runs[3].directory, lambda m: m.update(experiment="eds_map"))
+    edit_manifest(runs[4].directory, lambda m: m.pop("experiment", None))
+    return runs
+
+
+def test_ac_0001_100_a_run_lands_in_its_samples_collection_with_its_techniques_type(
+        dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """One child of ``C`` a sample; each asset of the type the rule gives; ``get`` gives ``experiment``.
+
+    The server knows the nine record types of DSS-6870 besides the
+    documented ones (Q16's recommendation; the instance measured did not
+    have them).
+    """
+    _microscopy_server(dataerai)
+    runs = _runs_100(tmp_path / "data")
+    identifiers = [_identifier(r.sample_id, r.run_id) for r in runs]
+
+    said = [_deposit(r.directory, dataerai_env(dataerai.url), tmp_path / "home") for r in runs[:4]]
+    assert [d.returncode for d in said] == [0] * 4, [_said(d) for d in said]
+    catalog_env(dataerai_env(dataerai.url))
+    from nimbus.runs.storage import deposit_run
+
+    last = runs[4]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        outcome = deposit_run(last.directory, sample_id=last.sample_id, run_id=last.run_id)
+    assert outcome == {"identifier": identifiers[4], "error": None}, outcome
+
+    assets = [_the_asset(dataerai, i) for i in identifiers]
+    child_s, child_s2 = _child_of(dataerai, SAMPLE_S), _child_of(dataerai, SAMPLE_S2)
+    in_s = {a for a, place in dataerai.placement.items()
+            if place == child_s and a not in dataerai.trashed}
+    in_s2 = {a for a, place in dataerai.placement.items()
+             if place == child_s2 and a not in dataerai.trashed}
+    assert (in_s, in_s2) == ({assets[0], assets[1]}, {assets[2]})
+    assert [dataerai.assets[a]["record_type"] for a in assets] == TYPES_100
+    backend = _dataerai_backend(dataerai, catalog_env)
+    assert [getattr(backend.get(i), "record_type", None) for i in identifiers] == \
+        ["experiment"] * 5
+
+
+def _base_source(root: Path) -> Path:
+    """The ``src`` folder of ``agents/base``, written under ``root``."""
+    archive = subprocess.run(["git", "archive", CONTRACT_BASE_REF, "src"], cwd=REPO,
+                             capture_output=True, check=True, timeout=60).stdout
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(root, filter="data")
+    return root / "src"
+
+
+def _kadi_deposit(directory: Path, home: Path, source: Path | None) -> list[tuple]:
+    """``nimbus deposit`` with Kadi configured, from ``source`` (``None``: this checkout); what it sent.
+
+    Each deposit has a server of its own that answers Kadi's record paths
+    (``kadi_records``); what is compared is each request's method, target,
+    body and headers but ``Host``, which names the server's port.
+    """
+    server = DataeraiServer(TOKEN).start()
+    try:
+        kadi_records(server)
+        env = subprocess_env({HOST_VAR: server.url, PAT_VAR: TOKEN}, home)
+        if source is not None:
+            env["PYTHONPATH"] = str(source)
+        home.mkdir(parents=True, exist_ok=True)
+        subprocess.run([PYTHON, "-m", "nimbus.tools", "deposit", str(directory)], env=env,
+                       cwd=str(home), capture_output=True, timeout=DEPOSIT_S)
+        return [(r.method, r.target, r.body, [(k, v) for k, v in r.headers if k.lower() != "host"])
+                for r in server.requests()]
+    finally:
+        server.stop()
+
+
+def test_ac_0001_100_a_kadi_deposit_of_the_same_runs_sends_what_it_sent_on_the_base(tmp_path):
+    """Each run directory of AC-0001-100, deposited with Kadi by ``agents/base`` and by this checkout.
+
+    ``agents/base``'s ``src`` is written to the test's folder and put first
+    on the child's import path. Each deposit is made from a copy of the run
+    directory of its own, so neither sees what the other wrote in the
+    manifest.
+    """
+    import shutil
+
+    runs = _runs_100(tmp_path / "data")
+    source = _base_source(tmp_path / "base")
+    jobs = {}
+    for n, run in enumerate(runs):
+        for which, src in (("base", source), ("this", None)):
+            copy = tmp_path / which / str(n) / run.directory.name
+            shutil.copytree(run.directory, copy)
+            jobs[f"{n} {which}"] = (lambda c=copy, h=tmp_path / f"home-{which}-{n}", s=src:
+                                    _kadi_deposit(c, h, s))
+    sent = run_all(jobs, workers=8)
+
+    errors = {k: v for k, v in sent.items() if isinstance(v, BaseException)}
+    assert errors == {}, errors
+    for n in range(len(runs)):
+        base, this = sent[f"{n} base"], sent[f"{n} this"]
+        assert base, f"the base's Kadi deposit of run {n} sent nothing"
+        assert all(target.startswith("/api/v1/") for _, target, _, _ in base), base
+        assert this == base, (n, [(m, t) for m, t, _, _ in this], [(m, t) for m, t, _, _ in base])
