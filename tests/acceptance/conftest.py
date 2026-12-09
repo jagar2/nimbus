@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from .dataerai_server import DataeraiServer, SilentServer
+from .dataerai_server import DataeraiServer, SilentServer, StorageServer
 from .stand_in_sdk import StandInSdk, forget_dataerai_modules, install
 from .outside import (
     PROXY_VARS,
@@ -54,6 +54,17 @@ def catalog_env(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[str, str]], N
 def dataerai() -> Iterator[DataeraiServer]:
     """The server, on a free loopback port, knowing the token."""
     server = DataeraiServer(TOKEN).start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+@pytest.fixture
+def storage(dataerai: DataeraiServer) -> Iterator[StorageServer]:
+    """The storage a transfer's address points at, on its own free port, known to ``dataerai``."""
+    server = StorageServer().start()
+    dataerai.storage = server
     try:
         yield server
     finally:

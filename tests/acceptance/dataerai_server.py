@@ -156,11 +156,63 @@ byte, as slowly as a criterion says (``Canned.script``, with ``dribble`` and
 ``SlowHandshakeServer`` gives its side of a TLS handshake one byte at a time.
 None of this is Dataerai's documented behaviour: each stands for what the
 requirement says the instance, or something in front of it, may do.
+
+For S-0001-6 (an upload by presigned ``PUT``) the server keeps each asset's
+content versions and the transfers made for them, and ``StorageServer`` stands
+for the object store a transfer's address points at. Each behaviour, and where
+it comes from (first live report, item 9, with transcript items 9.0 to 9.13;
+second live report, sections C and E):
+
+* ``POST /api/assets/{id}/content/`` declares a version: 201 with it, status
+  ``uploading``, its ``files`` as declared (an entry keeps ``checksum`` only
+  where it was declared: item 9, "DIFFERS (AC-0001-39)"). With
+  ``base_content_id`` the version also holds the base's files, a file of the
+  same name replaced (9.6a, 9.9f; the replacing is documented, not measured);
+  a base that is not the current ``available`` version, or any version
+  pending, is 409 (9.9l, 9.9m; second report, E). ``files`` missing, empty or
+  an entry with no ``filename`` is 400 (9.1a to 9.1d).
+* ``GET /api/assets/{id}/content/`` lists the versions that did not fail,
+  newest first, as a bare array (9.5b, 9.9k; failed ones are absent: item 9,
+  "Failed versions are absent"); ``GET .../content/{cid}/`` answers any
+  version, a failed one too (9.8e); ``DELETE .../content/{cid}/`` removes it,
+  204 (second report, E).
+* The asset's ``current_content`` is the newest ``available`` version, or,
+  where none is, the newest ``uploading`` one (second report, E), or ``null``
+  (9.12i). ``pin_current`` overrides this for a test.
+* ``POST /api/transfers/`` with ``content_id``, ``type``, ``files``,
+  ``file_hashes`` and ``supported_protocols`` ``["s3-presigned"]`` answers
+  201 with ``transfer_id``, ``credentials`` (``access_key_id``,
+  ``secret_access_key``, ``session_token`` and the rest: 9.2), ``endpoint``,
+  ``prefix`` and ``files`` of ``{"filename", "put_url"}``, the address on the
+  storage (9.2). A ``sha256`` that is not 64 hex digits, a ``path`` not in the
+  version and a ``size`` other than the version's are 400 (9.2b to 9.2e); an
+  unknown content is 404 (9.2g); a version no longer ``uploading`` 409 (9.5e).
+  With ``already_present_sha256`` holding a file's hash, its entry is
+  ``{"filename", "already_present": true}`` with no address: documented
+  (``TransferInitiateFile``) and read in Dataerai's code, never measured,
+  since the measured instance had the skip off (9.7b).
+* ``POST /api/transfers/{t}/complete/`` checks each file of the declaration
+  against what the storage holds at its address: its size, and the
+  ``sha256:`` checksum where the entry has one (9.8i, 9.10d; the
+  ``file_hashes`` are not compared: 9.8p). Answered 200 either way: with the
+  transfer ``completed``, the version ``available`` and the asset's
+  ``updated_at`` moved (second report, C, "content uploads" move it); or with
+  the transfer ``failed`` and the version ``failed``, which is how a refusal
+  was measured (9.8c, 9.10d). Again after either, 409 ``Transfer already
+  <status>.`` (9.4b, 9.8l). ``refuse_completion`` makes every completion a
+  refusal. ``.../abort/`` answers 204 and fails the transfer and its version
+  (9.12l to 9.12n); ``.../cancel/`` 200 ``canceled`` (9.12d).
+
+``StorageServer`` takes a ``PUT`` to any path with no token, reads its body as
+it comes without keeping it (so a test of memory counts none of it), and
+keeps the length and SHA-256 of what it received; it answers 200 with an
+``ETag`` (9.3). ``respond`` lets a test make it answer otherwise.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import re
@@ -213,6 +265,10 @@ class Received:
     #: answer of raw bytes or a script is given its ``Canned.status`` all the
     #: same, which says nothing of what reached the client.
     status: int | None = None
+    #: For a body the storage read as it came and did not keep (``StorageServer``):
+    #: its length in bytes and its SHA-256 in lower-case hex. ``body`` is then empty.
+    body_length: int | None = None
+    body_sha256: str | None = None
 
     def header_values(self, name: str) -> list[str]:
         return [v for k, v in self.headers if k.lower() == name.lower()]
@@ -524,6 +580,37 @@ DSS_6870_RECORD_TYPES = frozenset((
 DUPLICATE_EDGE = "An identical relationship already exists."
 STALE_STAMP ="Record changed since review. Reload it and review your metadata again."
 
+#: The allocation and bucket of the measured instance's addresses (9.2), as this server names them.
+ALLOCATION = "d8f592f6-f49c-4cdf-9958-c5db062177c9"
+BUCKET = "nimbus-acceptance"
+#: The storage credentials a transfer's answer carries unless a test chooses others.
+DEFAULT_CREDENTIALS = {
+    "access_key_id": "NIMBUSACCEPTKEY0000001",
+    "secret_access_key": "nimbus-acceptance-secret-access-key-0000000001",
+    "session_token": "nimbus-acceptance-session-token-0000000000000000000001",
+}
+#: The signature an address's query carries unless a test chooses another.
+DEFAULT_SIGNATURE = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+#: What the address's own ``X-Amz-Credential`` and ``X-Amz-Security-Token`` hold:
+#: texts of the URL's, not the three of ``credentials`` (see AC-0001-66's test).
+URL_ACCESS_KEY = "NIMBUSURLKEY000000002"
+URL_SESSION_TOKEN = "nimbus-url-session-token-0002"
+_SHA256_HEX = re.compile(r"[0-9A-Fa-f]{64}")
+
+
+def quota_refusal(incoming: int) -> dict[str, Any]:
+    """The body of a 409 for a write the allocation has no room for (first live report, 9.13a).
+
+    Its shape and ``code`` are as measured; the words of ``detail`` are this server's.
+    """
+    return {"detail": "Storage quota exceeded: the write needs more bytes than are left.",
+            "code": "ERR_QUOTA_EXCEEDED",
+            "quota": {"resource": "bytes", "scope": "allocation",
+                      "selected_allocation_id": ALLOCATION,
+                      "blocking_allocation_id": ALLOCATION, "limit": 10737418240,
+                      "used": 10737418000, "reserved": 0, "remaining": 240,
+                      "incoming": incoming}}
+
 
 class _ServerError(Exception):
     """A write the measured instance answers 500 (U+0000, a lone surrogate)."""
@@ -719,6 +806,28 @@ class DataeraiServer:
         self.edges: dict[str, list[dict[str, Any]]] = {}
         #: The record types ``POST`` and ``PATCH`` take.
         self.record_types: set[str] = set(DOCUMENTED_RECORD_TYPES | DSS_6870_RECORD_TYPES)
+        #: asset id -> its content versions, oldest first.
+        self.contents: dict[str, list[dict[str, Any]]] = {}
+        #: content id -> the names of the files its own declaration named.
+        self._declared: dict[str, list[str]] = {}
+        #: asset id -> the content a test made current whatever its status.
+        self._pinned: dict[str, str] = {}
+        #: transfer id -> the transfer, as this server keeps it.
+        self.transfers: dict[str, dict[str, Any]] = {}
+        #: The object store a transfer's address points at; set by the test.
+        self.storage: "StorageServer | None" = None
+        #: The storage credentials a transfer's answer carries.
+        self.credentials: dict[str, str] = dict(DEFAULT_CREDENTIALS)
+        #: The signature in each address's query.
+        self.signature = DEFAULT_SIGNATURE
+        #: Given a file's name and the address this server made for it, the
+        #: address the transfer's answer gives instead.
+        self.put_url_rewrite: Callable[[str, str], str] | None = None
+        #: Hashes (lower-case hex) the instance already holds, so a transfer
+        #: marks such a file ``already_present`` (the skip read in code).
+        self.already_present_sha256: set[str] = set()
+        #: When true, every completion is refused, as measured: 200, ``failed``.
+        self.refuse_completion = False
         self._stamp = datetime(2026, 12, 8, 11, 30, 0, tzinfo=_STAMP_ZONE)
         self.received: list[Received] = []
         self.connections = 0
@@ -833,6 +942,299 @@ class DataeraiServer:
         with self._lock:
             assert asset_id in self.assets, asset_id
             self.trashed.add(asset_id)
+
+    # --- content versions and transfers (S-0001-6) ------------------------------
+
+    def add_content(self, asset_id: str, files: list[dict[str, Any]], *,
+                    status: str = "available", content_id: str | None = None) -> str:
+        """A content version of a held asset, as if uploaded earlier, newest of its versions; its ID.
+
+        ``files`` are the entries as the version lists them. The asset's
+        ``updated_at`` is left as it is.
+        """
+        with self._lock:
+            content = self._new_content_held(asset_id, json.loads(json.dumps(files)), status,
+                                             content_id)
+            self._declared[content["id"]] = [f.get("filename") for f in files]
+            self._refresh_current(asset_id)
+            return content["id"]
+
+    def contents_of(self, asset_id: str) -> list[dict[str, Any]]:
+        """The asset's content versions as the server keeps them, oldest first."""
+        with self._lock:
+            return json.loads(json.dumps(self.contents.get(asset_id, [])))
+
+    def alter_content(self, asset_id: str, content_id: str,
+                      change: Callable[[dict[str, Any]], None]) -> None:
+        """Change a held content version in place, as the instance might report it."""
+        with self._lock:
+            change(self._content_held(asset_id, content_id))
+            self._refresh_current(asset_id)
+
+    def pin_current(self, asset_id: str, content_id: str | None) -> None:
+        """Make ``content_id`` the asset's ``current_content`` whatever its status; ``None`` undoes it."""
+        with self._lock:
+            if content_id is None:
+                self._pinned.pop(asset_id, None)
+            else:
+                self._pinned[asset_id] = content_id
+            self._refresh_current(asset_id)
+
+    def current_content(self, asset_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return json.loads(json.dumps(self.assets[asset_id].get("current_content")))
+
+    def _content_held(self, asset_id: str, content_id: str) -> dict[str, Any]:
+        for content in self.contents.get(asset_id, []):
+            if content["id"] == content_id:
+                return content
+        raise KeyError(content_id)
+
+    def _new_content_held(self, asset_id: str, files: list[dict[str, Any]], status: str,
+                          content_id: str | None = None) -> dict[str, Any]:
+        new_id = content_id or str(uuid.uuid4())
+        stamp = self._next_stamp()
+        content = {
+            "id": new_id, "asset_id": asset_id, "allocation_id": ALLOCATION,
+            "storage_path": f"{ALLOCATION}/{asset_id}/{new_id}/",
+            "size_bytes": sum(f["size"] for f in files if isinstance(f.get("size"), int)),
+            "files": files, "file_count": len(files), "status": status,
+            "fixity_status": "baselined" if status == "available" else None,
+            "source": "native", "version_action": "new_version",
+            "created_at": stamp, "updated_at": stamp,
+        }
+        self.contents.setdefault(asset_id, []).append(content)
+        return content
+
+    def _refresh_current(self, asset_id: str) -> None:
+        """Set the asset's ``current_content`` as measured, or as a test pinned it."""
+        versions = self.contents.get(asset_id, [])
+        pinned = self._pinned.get(asset_id)
+        current = next((c for c in versions if c["id"] == pinned), None) if pinned else None
+        if current is None:
+            current = next((c for c in reversed(versions) if c["status"] == "available"),
+                           None) or next((c for c in reversed(versions)
+                                          if c["status"] == "uploading"), None)
+        if asset_id in self.assets:
+            self.assets[asset_id]["current_content"] = (
+                None if current is None else json.loads(json.dumps(current)))
+
+    def _content_routes(self, req: Received, asset_id: str, parts: list[str]) -> Canned:
+        method = req.method
+        if len(parts) == 5:
+            try:
+                content = self._content_held(asset_id, parts[4])
+            except KeyError:
+                return Canned(404, {"detail": "Not found."})
+            if method == "GET":
+                return Canned(200, json.loads(json.dumps(content)))
+            if method == "DELETE":
+                self.contents[asset_id].remove(content)
+                self._refresh_current(asset_id)
+                return Canned(204, b"", {"Content-Type": "text/plain"})
+            return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+        if method == "GET":
+            listed = [c for c in reversed(self.contents.get(asset_id, []))
+                      if c["status"] != "failed"]
+            return Canned(200, json.loads(json.dumps(listed)))
+        if method != "POST":
+            return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+        body = _json_body(req)
+        if isinstance(body, Canned):
+            return body
+        files = body.get("files")
+        if files is None:
+            return Canned(400, {"files": ["This field is required."]})
+        if not isinstance(files, list) or not files:
+            return Canned(400, {"files": ["The list of files may not be empty."]})
+        for entry in files:
+            if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str) \
+                    or not entry["filename"]:
+                return Canned(400, {"files": ["Each file needs a filename."]})
+            if any(part in ("", ".", "..") for part in entry["filename"].split("/")):
+                return Canned(400, {"files": ["A filename may not hold empty or relative parts."]})
+        declared = [{k: v for k, v in e.items() if k in ("filename", "size", "checksum")}
+                    for e in files]
+        versions = self.contents.get(asset_id, [])
+        base_id = body.get("base_content_id")
+        carried: list[dict[str, Any]] = []
+        if base_id is not None:
+            available = [c for c in versions if c["status"] == "available"]
+            current = available[-1] if available else None
+            pending = [c for c in versions if c["status"] == "uploading"]
+            if current is None or current["id"] != base_id or pending:
+                return Canned(409, {"detail": "The base is not the current content, "
+                                              "or a version is still pending."})
+            names = {e["filename"] for e in declared}
+            carried = [{k: v for k, v in f.items() if k in ("filename", "size", "checksum")}
+                       for f in current["files"] if f.get("filename") not in names]
+        content = self._new_content_held(asset_id, carried + declared, "uploading")
+        self._declared[content["id"]] = [e["filename"] for e in declared]
+        self._refresh_current(asset_id)
+        return Canned(201, json.loads(json.dumps(content)))
+
+    def _content_by_id(self, content_id: Any) -> dict[str, Any] | None:
+        for versions in self.contents.values():
+            for content in versions:
+                if content["id"] == content_id:
+                    return content
+        return None
+
+    def _put_url(self, content: dict[str, Any], filename: str) -> str:
+        from urllib.parse import quote
+
+        base = self.storage.url if self.storage is not None else "http://127.0.0.1:9"
+        query = "&".join([
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            f"X-Amz-Credential={URL_ACCESS_KEY}%2F20261208%2Fus-east-1%2Fs3%2Faws4_request",
+            "X-Amz-Date=20261208T173413Z", "X-Amz-Expires=3539",
+            "X-Amz-SignedHeaders=host",
+            f"X-Amz-Security-Token={quote(URL_SESSION_TOKEN, safe='')}",
+            f"X-Amz-Signature={self.signature}",
+        ])
+        made = f"{base}/{BUCKET}/{content['storage_path']}{quote(filename)}?{query}"
+        return self.put_url_rewrite(filename, made) if self.put_url_rewrite else made
+
+    def _transfer_view(self, transfer: dict[str, Any]) -> dict[str, Any]:
+        return {"id": transfer["id"], "asset_content_id": transfer["content_id"],
+                "type": "upload", "status": transfer["status"], "origin": "user",
+                "bytes_transferred": 0, "total_bytes": transfer["total_bytes"],
+                "available_actions": ["cancel"] if transfer["status"] == "pending" else [],
+                "created_at": transfer["created_at"], "updated_at": self._next_stamp()}
+
+    def _transfer_routes(self, req: Received, parts: list[str]) -> Canned:
+        method = req.method
+        if len(parts) == 2:
+            if method == "GET":
+                return Canned(200, [self._transfer_view(t) for t in self.transfers.values()])
+            if method != "POST":
+                return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+            body = _json_body(req)
+            return body if isinstance(body, Canned) else self._new_transfer(body)
+        transfer = self.transfers.get(parts[2])
+        if transfer is None:
+            return Canned(404, {"detail": "Not found."})
+        if len(parts) == 3:
+            if method == "GET":
+                return Canned(200, self._transfer_view(transfer))
+            return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+        if method != "POST":
+            return Canned(405, {"detail": f'Method "{method}" not allowed.'})
+        action = parts[3]
+        if action not in ("complete", "abort", "cancel"):
+            return Canned(404, {"detail": "Not found."})
+        body = _json_body(req) if req.body else {}
+        if isinstance(body, Canned):
+            return body
+        if transfer["status"] != "pending":
+            return Canned(409, {"detail": f"Transfer already {transfer['status']}."})
+        content = self._content_by_id(transfer["content_id"])
+        asset_id = transfer["asset_id"]
+        if action in ("abort", "cancel"):
+            transfer["status"] = "failed" if action == "abort" else "canceled"
+            if content is not None and content["status"] == "uploading":
+                content["status"] = "failed"
+            self._refresh_current(asset_id)
+            if action == "abort":
+                return Canned(204, b"", {"Content-Type": "text/plain"})
+            return Canned(200, self._transfer_view(transfer))
+        good = content is not None and not self.refuse_completion \
+            and self._all_received(transfer, content)
+        if good:
+            transfer["status"] = "completed"
+            content["status"] = "available"
+            content["fixity_status"] = "baselined"
+            verified = datetime.now(timezone.utc).isoformat()
+            for entry in content["files"]:
+                if str(entry.get("checksum", "")).startswith("sha256:") \
+                        and entry.get("filename") in self._declared.get(content["id"], []):
+                    entry["checksum_verified_at"] = verified
+                    entry["checksum_verification"] = "repository_agent"
+            if asset_id in self.assets:
+                self.assets[asset_id]["updated_at"] = self._next_stamp()
+        else:
+            transfer["status"] = "failed"
+            if content is not None:
+                content["status"] = "failed"
+        if content is not None:
+            content["updated_at"] = self._next_stamp()
+        self._refresh_current(asset_id)
+        return Canned(200, self._transfer_view(transfer))
+
+    def _all_received(self, transfer: dict[str, Any], content: dict[str, Any]) -> bool:
+        """Whether the storage holds each file the version's declaration named, as it lists it."""
+        by_name = {f.get("filename"): f for f in content["files"]}
+        for name in self._declared.get(content["id"], []):
+            if name in transfer["present"]:
+                continue
+            entry = by_name.get(name) or {}
+            held = (self.storage.object_at(f"/{BUCKET}/{content['storage_path']}{name}")
+                    if self.storage is not None else None)
+            if held is None or held[0] != entry.get("size"):
+                return False
+            checksum = str(entry.get("checksum") or "")
+            if checksum.startswith("sha256:") and checksum[7:].lower() != held[1]:
+                return False
+        return True
+
+    def _new_transfer(self, body: dict[str, Any]) -> Canned:
+        missing = {name: ["This field is required."] for name in ("content_id", "type")
+                   if name not in body}
+        if missing:
+            return Canned(400, missing)
+        content = self._content_by_id(body["content_id"])
+        if content is None:
+            return Canned(404, {"content_id": "Not found."})
+        if content["status"] != "uploading":
+            return Canned(409, {"detail": "This content is no longer being uploaded; "
+                                          "declare a new version."})
+        by_name = {f.get("filename"): f for f in content["files"]}
+        names = body.get("files", self._declared.get(content["id"], []))
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return Canned(400, {"files": ["Each file is named by a string."]})
+        hashes = body.get("file_hashes") or []
+        sha_of: dict[str, str] = {}
+        for n, entry in enumerate(hashes if isinstance(hashes, list) else []):
+            if not isinstance(entry, dict) or "path" not in entry:
+                return Canned(400, {"file_hashes": {str(n): {"path": ["This field is required."]}}})
+            if not isinstance(entry.get("sha256"), str) or not _SHA256_HEX.fullmatch(entry["sha256"]):
+                return Canned(400, {"file_hashes": {str(n): {"sha256": ["Not 64 hex digits."]}}})
+            if entry["path"] not in by_name:
+                return Canned(400, {"file_hashes": f"No such file in the version: {entry['path']!r}."})
+            if entry.get("size") != by_name[entry["path"]].get("size"):
+                return Canned(400, {"file_hashes": f"The size of {entry['path']!r} is not "
+                                                   "the version's."})
+            sha_of[entry["path"]] = entry["sha256"].lower()
+        presigned = "s3-presigned" in (body.get("supported_protocols") or [])
+        transfer_id = str(uuid.uuid4())
+        present: set[str] = set()
+        answered = []
+        for name in names:
+            if name not in by_name:
+                return Canned(400, {"files": [f"No such file in the version: {name!r}."]})
+            if sha_of.get(name) in self.already_present_sha256:
+                present.add(name)
+                answered.append({"filename": name, "already_present": True})
+            elif presigned:
+                answered.append({"filename": name, "put_url": self._put_url(content, name)})
+            else:
+                answered.append({"filename": name})
+        stamp = self._next_stamp()
+        self.transfers[transfer_id] = {
+            "id": transfer_id, "content_id": content["id"], "asset_id": content["asset_id"],
+            "status": "pending", "files": list(names), "present": present,
+            "total_bytes": content["size_bytes"], "created_at": stamp,
+            "answered": json.loads(json.dumps(answered)),
+        }
+        return Canned(201, {
+            "transfer_id": transfer_id,
+            "credentials": {"type": "s3", **self.credentials, "region": "us-east-1",
+                            "bucket": BUCKET, "managed_by": "platform"},
+            "endpoint": self.storage.url if self.storage is not None else "",
+            "prefix": content["storage_path"], "files": answered,
+            "expires_at": "2026-12-09T17:34:13Z", "restore_generation": 0,
+            "issued_at": datetime.now(timezone.utc).isoformat(),
+        })
 
     def _next_stamp(self) -> str:
         """A new ``updated_at``, later than every earlier one, to the microsecond."""
@@ -968,7 +1370,7 @@ class DataeraiServer:
             return Canned(401, {"detail": "Authentication credentials were not provided."},
                           {"WWW-Authenticate": 'Bearer realm="api"'})
         parts = [p for p in req.path.split("/") if p]
-        if (parts[:2] == ["api", "assets"]
+        if (parts[:2] in (["api", "assets"], ["api", "transfers"])
                 or (len(parts) == 4 and parts[:2] == ["api", "collections"]
                     and parts[3] == "folder-tree")
                 or (parts == ["api", "collections"] and req.method == "POST")):
@@ -1010,6 +1412,8 @@ class DataeraiServer:
 
     def _assets_and_places(self, req: Received, parts: list[str]) -> Canned:
         method = req.method
+        if parts[:2] == ["api", "transfers"]:
+            return self._transfer_routes(req, parts)
         if parts[:2] == ["api", "collections"]:
             if method != "POST":
                 return Canned(405, {"detail": f'Method "{method}" not allowed.'})
@@ -1042,6 +1446,8 @@ class DataeraiServer:
         if parts[3] == "relationships" and len(parts) == 4 and method == "POST":
             body = _json_body(req)
             return body if isinstance(body, Canned) else self._relate(asset_id, body)
+        if parts[3] == "content":
+            return self._content_routes(req, asset_id, parts)
         if parts[3] == "merge-metadata" and len(parts) == 4:
             if method != "POST":
                 return Canned(405, {"detail": f'Method "{method}" not allowed.'})
@@ -1591,6 +1997,132 @@ class SilentServer:
             for conn in self._held:
                 conn.close()
             self._held.clear()
+
+
+class StorageServer:
+    """The object store a transfer's address points at, on a free loopback port.
+
+    It takes a ``PUT`` to any path, with no token, and reads the body as it
+    comes, 64 KiB at a time, keeping its length and SHA-256 and not its bytes;
+    it answers 200 with an ``ETag``, as the measured store did (first live
+    report, 9.3). Every request is kept, its body empty and its
+    ``body_length`` and ``body_sha256`` set. ``respond(fn)`` lets ``fn`` answer
+    a request, after its body is read, instead; what it answers is not
+    stored. Any other method is answered 405.
+    """
+
+    def __init__(self) -> None:
+        self.received: list[Received] = []
+        #: path -> (length, sha256) of what a ``PUT`` answered 2xx stored there.
+        self.objects: dict[str, tuple[int, str]] = {}
+        self._responder: Responder | None = None
+        self._lock = threading.Lock()
+        self._httpd: ThreadingHTTPServer | None = None
+
+    @property
+    def port(self) -> int:
+        assert self._httpd is not None
+        return self._httpd.server_address[1]
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def respond(self, responder: Responder | None) -> None:
+        self._responder = responder
+
+    def requests(self) -> list[Received]:
+        with self._lock:
+            return list(self.received)
+
+    def object_at(self, path: str) -> tuple[int, str] | None:
+        with self._lock:
+            return self.objects.get(path)
+
+    def start(self) -> "StorageServer":
+        storage = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def _stream_body(self) -> tuple[int, str]:
+                digest, length = hashlib.sha256(), 0
+                if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                    while True:
+                        size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                        if size == 0:
+                            self.rfile.readline()
+                            break
+                        while size:
+                            piece = self.rfile.read(min(size, 65536))
+                            if not piece:
+                                break
+                            digest.update(piece)
+                            length += len(piece)
+                            size -= len(piece)
+                        self.rfile.readline()
+                else:
+                    left = int(self.headers.get("Content-Length") or 0)
+                    while left:
+                        piece = self.rfile.read(min(left, 65536))
+                        if not piece:
+                            break
+                        digest.update(piece)
+                        length += len(piece)
+                        left -= len(piece)
+                return length, digest.hexdigest()
+
+            def _handle(self) -> None:
+                split = urlsplit(self.path)
+                arrived, wall = time.monotonic(), time.time()
+                length, sha = self._stream_body()
+                req = Received(method=self.command, target=self.path, path=split.path,
+                               query=parse_qs(split.query, keep_blank_values=True),
+                               headers=list(self.headers.items()), body=b"", at=arrived,
+                               wall=wall, body_length=length, body_sha256=sha)
+                with storage._lock:
+                    storage.received.append(req)
+                canned = storage._responder(req) if storage._responder is not None else None
+                if canned is None:
+                    if self.command != "PUT":
+                        canned = Canned(405, b"", {"Content-Type": "application/xml"})
+                    else:
+                        with storage._lock:
+                            storage.objects[split.path] = (length, sha)
+                        canned = Canned(200, b"", {"ETag": f'"{sha[:32]}"',
+                                                   "Content-Type": "application/xml"})
+                req.status = canned.status
+                payload = canned.body if isinstance(canned.body, bytes) else (
+                    b"" if canned.body is None else json.dumps(canned.body).encode())
+                self.send_response(canned.status)
+                for name, value in canned.headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_PATCH = _handle
+
+        class Httpd(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                pass
+
+        self._httpd = Httpd(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05},
+                         daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
 
 
 def kadi_records(server: DataeraiServer, record_id: int = 7) -> None:

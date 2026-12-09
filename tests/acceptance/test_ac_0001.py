@@ -4983,3 +4983,704 @@ def test_ac_0001_83_an_id_goes_into_a_path_only_when_it_is_a_uuid_link(
         assert not [p for p in paths if "//" in p], paths
     else:
         assert not [p for p in paths if str(bad) in p], paths
+
+
+# === S-0001-6: a payload can be uploaded by presigned PUT, and is recorded =======
+#
+# In this story no file goes through the daemon: every test here makes
+# ``dataerai`` unimportable (``no_dataerai``). The server keeps content
+# versions and transfers, and ``storage`` stands for the object store a
+# transfer's address points at, as ``dataerai_server`` says, from the first
+# live report's item 9 and the second's sections C and E.
+
+import os  # noqa: E402 - kept beside the tests that use it
+import random  # noqa: E402
+import tracemalloc  # noqa: E402
+from urllib.parse import urlsplit  # noqa: E402
+
+from .dataerai_server import BUCKET, StorageServer, quota_refusal  # noqa: E402
+from .outside import shows_secret  # noqa: E402
+
+ACQ = "acquisition.nxs"
+PREVIEW = "preview.png"
+#: ``N`` of AC-0001-37 and the criteria that build on it: no power of two.
+N_ACQ = 70001
+N_PREVIEW = 528
+
+
+def _seeded_file(path: Path, size: int, seed: int = 6) -> str:
+    """A file of ``size`` bytes from a seeded generator, written 1 MiB at a time; its SHA-256 hex."""
+    rng = random.Random(seed)
+    digest = hashlib.sha256()
+    with open(path, "wb") as handle:
+        left = size
+        while left:
+            piece = rng.randbytes(min(left, 1 << 20))
+            handle.write(piece)
+            digest.update(piece)
+            left -= len(piece)
+    return digest.hexdigest()
+
+
+def _content_path(asset: str) -> str:
+    return f"/api/assets/{asset}/content/"
+
+
+def _is_complete(r: Received) -> bool:
+    return (r.method == "POST" and r.path.startswith("/api/transfers/")
+            and r.path.endswith("/complete/"))
+
+
+def _is_abort(r: Received) -> bool:
+    return (r.method == "POST" and r.path.startswith("/api/transfers/")
+            and r.path.endswith("/abort/"))
+
+
+def _is_new_transfer(r: Received) -> bool:
+    return r.method == "POST" and r.path == "/api/transfers/"
+
+
+def _is_verifying_read(r: Received, asset: str) -> bool:
+    """Step 5 of AC-0001-37: a ``GET`` of the asset or of a path under its content."""
+    return r.method == "GET" and (r.path == _asset_path(asset)
+                                  or r.path.startswith(_content_path(asset)))
+
+
+def _timeline(server: DataeraiServer, storage: StorageServer, server_since: int = 0,
+              storage_since: int = 0) -> list[tuple[str, Received]]:
+    """What reached the server and the storage, by the order it arrived in."""
+    both = [(r.at, "dataerai", r) for r in server.requests()[server_since:]]
+    both += [(r.at, "storage", r) for r in storage.requests()[storage_since:]]
+    return [(where, r) for _, where, r in sorted(both, key=lambda item: item[0])]
+
+
+def _step(where: str, r: Received, asset: str) -> str:
+    """A request's place among AC-0001-37's steps, or what else it is."""
+    if where == "storage":
+        return "PUT" if r.method == "PUT" else f"storage {r.method}"
+    if r.method == "POST" and r.path == _content_path(asset):
+        return "content"
+    if _is_new_transfer(r):
+        return "transfer"
+    if _is_complete(r):
+        return "complete"
+    if _is_abort(r):
+        return "abort"
+    if r.method == "POST" and r.path == _merge_path(asset):
+        return "merge-metadata"
+    return f"{r.method} {r.path}"
+
+
+def _writes_and_puts(server: DataeraiServer, storage: StorageServer, asset: str,
+                     server_since: int = 0, storage_since: int = 0) -> list[str]:
+    """Every write to the server and every request to the storage, as ``_step`` names them."""
+    return [_step(where, r, asset)
+            for where, r in _timeline(server, storage, server_since, storage_since)
+            if where == "storage" or r.method != "GET"]
+
+
+def _upload_asset(server: DataeraiServer, catalog_env):
+    """The asset of ``I`` as nimbus wrote it, with no content, and the backend."""
+    asset = _nimbus_asset_of_i(server)
+    return asset, _dataerai_backend(server, catalog_env)
+
+
+def _transfer_of(server: DataeraiServer, n: int = 0) -> dict:
+    """The ``n``-th transfer the server made, as it keeps it."""
+    made = list(server.transfers.values())
+    assert len(made) > n, ("no transfer was made", _writes(server.requests()))
+    return made[n]
+
+
+def _put_target(transfer: dict, filename: str) -> str:
+    """The path and query of the address the transfer gave for ``filename``."""
+    entry = next(f for f in transfer["answered"] if f["filename"] == filename)
+    split = urlsplit(entry["put_url"])
+    return f"{split.path}?{split.query}"
+
+
+def _payload_entries(server: DataeraiServer, asset: str) -> list:
+    held = server.assets[asset]["metadata"].get("nimbus_payloads")
+    return list(held) if isinstance(held, list) else []
+
+
+def _no_base(body: dict) -> bool:
+    return body.get("base_content_id") is None
+
+
+# --- AC-0001-37 ---------------------------------------------------------------
+
+
+def test_ac_0001_37_a_file_is_uploaded_through_a_transfer_with_its_size_and_sha256(
+        dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """Declared, a transfer, one ``PUT`` to the address with no token, completed, read back.
+
+    The transfer's answer is as measured (first live report, transcript items
+    9.2 and 9.3): ``files`` of ``{"filename", "put_url"}``, the address on the
+    storage, which takes a ``PUT`` with no ``Authorization``.
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    sha = _seeded_file(path, N_ACQ)
+
+    backend.attach(IDENT, str(path))
+
+    steps = _writes_and_puts(dataerai, storage, asset)
+    assert steps[:4] == ["content", "transfer", "PUT", "complete"], steps
+    assert "PUT" not in steps[4:], steps
+
+    declared = dataerai.requests_to("POST", _content_path(asset))[0].json()
+    assert declared["files"] == [{"filename": ACQ, "size": N_ACQ, "checksum": f"sha256:{sha}"}], \
+        declared
+    assert _no_base(declared), declared
+
+    transfer = _transfer_of(dataerai)
+    content_id = dataerai.contents_of(asset)[0]["id"]
+    asked = [r for r in dataerai.requests() if _is_new_transfer(r)][0].json()
+    assert asked["content_id"] == content_id, asked
+    assert asked["type"] == "upload", asked
+    assert asked["files"] == [ACQ], asked
+    assert asked["supported_protocols"] == ["s3-presigned"], asked
+    assert asked["file_hashes"] == [{"path": ACQ, "size": N_ACQ, "sha256": sha}], asked
+
+    put = storage.requests()[0]
+    assert put.method == "PUT" and put.target == _put_target(transfer, ACQ), put.target
+    assert (put.body_length, put.body_sha256) == (N_ACQ, sha)
+    assert put.header_values("Content-Length") == [str(N_ACQ)], put.headers
+    assert not put.header_values("Authorization"), put.headers
+    assert not put.header_values("Cookie"), put.headers
+
+    completes = [r for r in dataerai.requests() if _is_complete(r)]
+    assert [r.path for r in completes] == [f"/api/transfers/{transfer['id']}/complete/"]
+    assert completes[0].json() == {}, completes[0].body
+    assert [r for r in dataerai.requests()
+            if _is_verifying_read(r, asset) and r.at > completes[0].at], \
+        "nothing of the asset or its content was read after the completion"
+    assert _request_problems(dataerai) == {}
+
+
+# --- AC-0001-38 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["a-current-available", "b-no-content", "c-only-version-failed"])
+def test_ac_0001_38_a_second_file_keeps_the_first(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """``base_content_id`` is the current available version, and only then.
+
+    That the new version holds the base's files is measured (first live
+    report, transcript items 9.9f to 9.9j); a failed version is no base
+    (9.12i, ``current_content`` null).
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    held = [{"filename": ACQ, "size": 1024, "checksum": "sha256:" + "ab" * 32}]
+    base = None
+    if case == "a-current-available":
+        base = dataerai.add_content(asset, held, status="available")
+    elif case == "c-only-version-failed":
+        dataerai.add_content(asset, held, status="failed")
+    path = tmp_path / PREVIEW
+    sha = _seeded_file(path, N_PREVIEW, seed=38)
+
+    backend.attach(IDENT, str(path))
+
+    declared = [r.json() for r in dataerai.requests_to("POST", _content_path(asset))]
+    assert len(declared) == 1, declared
+    if base is not None:
+        assert declared[0].get("base_content_id") == base, declared
+        assert declared[0]["files"] == [
+            {"filename": PREVIEW, "size": N_PREVIEW, "checksum": f"sha256:{sha}"}], declared
+        current = dataerai.current_content(asset)
+        assert current is not None and current["status"] == "available", current
+        assert sorted(f["filename"] for f in current["files"]) == sorted([ACQ, PREVIEW]), current
+    else:
+        assert _no_base(declared[0]), declared
+
+
+# --- AC-0001-39 ---------------------------------------------------------------
+
+CASES_39 = ["a-unchanged", "b-size-differs", "c-checksum-differs", "d-no-checksum",
+            "e-no-payload-entry"]
+
+
+@pytest.mark.parametrize("case", CASES_39)
+def test_ac_0001_39_an_unchanged_file_is_not_uploaded_again(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """Only ``GET`` where nothing changed; an upload on a base where anything did.
+
+    The current version's entry carries ``checksum`` because nimbus declared
+    one (first live report, item 9, "DIFFERS (AC-0001-39)"; transcript item 9.9e).
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    sha = _seeded_file(path, N_ACQ)
+    entry = {"filename": ACQ, "size": N_ACQ, "checksum": f"sha256:{sha}"}
+    if case == "b-size-differs":
+        entry["size"] = N_ACQ + 1
+    elif case == "c-checksum-differs":
+        entry["checksum"] = "sha256:" + hashlib.sha256(b"another file").hexdigest()
+    elif case == "d-no-checksum":
+        del entry["checksum"]
+    base = dataerai.add_content(asset, [entry], status="available")
+    if case != "e-no-payload-entry":
+        recorded = {"filename": ACQ, "size_bytes": N_ACQ, "sha256": sha,
+                    "checksum": f"sha256:{sha}", "source": str(path.absolute())}
+        dataerai.edit_asset(asset, lambda a: a["metadata"].__setitem__("nimbus_payloads",
+                                                                       [recorded]))
+    server_since, storage_since = len(dataerai.requests()), len(storage.requests())
+
+    backend.attach(IDENT, str(path))
+
+    steps = _writes_and_puts(dataerai, storage, asset, server_since, storage_since)
+    if case == "a-unchanged":
+        assert steps == [], steps
+    elif case == "e-no-payload-entry":
+        assert steps == ["merge-metadata"], steps
+        assert [e.get("sha256") for e in _payload_entries(dataerai, asset)
+                if isinstance(e, dict) and e.get("filename") == ACQ] == [sha], \
+            _payload_entries(dataerai, asset)
+    else:
+        assert steps[:4] == ["content", "transfer", "PUT", "complete"], steps
+        assert steps.count("PUT") == 1, steps
+        declared = dataerai.requests_to("POST", _content_path(asset))[-1].json()
+        assert declared.get("base_content_id") == base, declared
+        assert declared["files"] == [
+            {"filename": ACQ, "size": N_ACQ, "checksum": f"sha256:{sha}"}], declared
+
+
+# --- AC-0001-40 ---------------------------------------------------------------
+
+
+def test_ac_0001_40_a_file_the_instance_already_holds_is_not_sent(
+        dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """The transfer marks the file ``already_present`` with no address: no ``PUT``, completed.
+
+    Read in Dataerai's code and documented (``TransferInitiateFile``), never
+    measured: the measured instance had the skip off (first live report,
+    item 9, "Dedup (AC-0001-40)"; transcript item 9.7b). The server marks a
+    file so when its declared SHA-256 is one it holds.
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    sha = _seeded_file(path, N_ACQ)
+    dataerai.already_present_sha256 = {sha}
+
+    backend.attach(IDENT, str(path))
+
+    assert storage.requests() == [], [r.target for r in storage.requests()]
+    transfer = _transfer_of(dataerai)
+    assert transfer["answered"] == [{"filename": ACQ, "already_present": True}], transfer
+    assert [r.path for r in dataerai.requests() if _is_complete(r)] == [
+        f"/api/transfers/{transfer['id']}/complete/"]
+    assert transfer["status"] == "completed", transfer
+
+
+# --- AC-0001-41 ---------------------------------------------------------------
+
+NO_SUCH_RECORD = re.compile(r"no (such )?(record|asset)|not found|does not exist|doesn't exist"
+                            r"|no .*record", re.I)
+
+
+def test_ac_0001_41_an_attachment_does_not_create_the_record_it_names(
+        dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """Both kinds of attach raise ``ValueError`` for a record the instance does not hold; nothing is written."""
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    _seeded_file(path, 4096)
+
+    for external in (False, True):
+        with pytest.raises(ValueError) as raised:
+            backend.attach(IDENT, str(path), external=external)
+        assert NO_SUCH_RECORD.search(str(raised.value)), (external, str(raised.value))
+
+    assert _writes(dataerai.requests()) == [], _writes(dataerai.requests())
+    assert storage.requests() == []
+    assert backend.get(IDENT) is None
+    assert dataerai.assets_titled(IDENT) == []
+
+
+# --- AC-0001-42 ---------------------------------------------------------------
+
+#: The host of AC-0001-42's case (a), in TEST-NET-1: never a real host.
+UNTRUSTED_HOST = "192.0.2.1"
+
+
+@pytest.mark.parametrize("case", ["a-another-host", "b-not-a-url", "c-storage-redirects"])
+def test_ac_0001_42_the_storages_address_is_untrusted_and_never_sees_the_token(
+        case, dataerai, storage, second_server, catalog_env, no_dataerai, guard, tmp_path):
+    """It raises; no byte of the file leaves for a bad address; a redirect is not followed; aborted.
+
+    In (a) no connection to ``192.0.2.1`` is even tried: an address on plain
+    ``http://`` to a host that is not the loopback is not accepted (the
+    requirement's "Trust"), so no byte of the file can reach it. The guard
+    would refuse such a connection anyway; the test holds that none was tried.
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    _seeded_file(path, N_ACQ)
+    if case == "a-another-host":
+        dataerai.put_url_rewrite = lambda name, made: (
+            f"http://{UNTRUSTED_HOST}/" + made.split("/", 3)[3])
+    elif case == "b-not-a-url":
+        dataerai.put_url_rewrite = lambda name, made: "an address the storage forgot to give"
+    else:
+        storage.respond(lambda r: Canned(307, b"", {
+            "Location": f"{second_server.url}/{BUCKET}/moved/{ACQ}"}) if r.method == "PUT" else None)
+
+    with pytest.raises(Exception):
+        backend.attach(IDENT, str(path))
+
+    if case == "c-storage-redirects":
+        assert second_server.requests() == [], [r.target for r in second_server.requests()]
+    else:
+        assert storage.requests() == [], [r.target for r in storage.requests()]
+        assert not [a for a in guard.attempts if a[0] == UNTRUSTED_HOST], guard.attempts
+        assert {port for _, port in guard.attempts} <= {dataerai.port}, guard.attempts
+    transfer = _transfer_of(dataerai)
+    assert [r.path for r in dataerai.requests() if _is_abort(r)] == [
+        f"/api/transfers/{transfer['id']}/abort/"], _writes(dataerai.requests())
+    for elsewhere in (storage, second_server):
+        for r in elsewhere.requests():
+            carried = [f"{k}: {v}" for k, v in r.headers if TOKEN in k or TOKEN in v]
+            assert not carried and TOKEN not in r.target and TOKEN.encode() not in r.body, \
+                (r.method, r.target, carried)
+            assert not r.header_values("Authorization"), r.headers
+
+
+# --- AC-0001-43 ---------------------------------------------------------------
+
+#: What an S3-like store says of an object above its largest single ``PUT``.
+TOO_LARGE_XML = (b'<?xml version="1.0" encoding="UTF-8"?><Error><Code>EntityTooLarge</Code>'
+                 b"<Message>The object is larger than the largest single upload allowed."
+                 b"</Message></Error>")
+CASES_43 = ["put-403", "put-500", "put-400-too-large", "content-409-quota",
+            "complete-200-failed", "complete-409-quota"]
+
+
+@pytest.mark.parametrize("case", CASES_43)
+def test_ac_0001_43_a_failed_upload_is_reported_for_what_it_is_and_leaves_nothing_unfinished(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """It raises naming the status; an abort where the ``PUT`` failed; no version left ``uploading``.
+
+    The 409 with ``ERR_QUOTA_EXCEEDED`` to a declaration is measured (first
+    live report, transcript item 9.13a); to a completion it is read in code
+    only, and the server then leaves the transfer pending and its version
+    ``uploading``, which is what a client must clear. A refused completion is
+    a 200 whose transfer is ``failed``, with the version ``failed`` (items
+    9.8c and 9.10d).
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    _seeded_file(path, N_ACQ)
+    metadata_before = json.loads(json.dumps(dataerai.assets[asset]["metadata"]))
+    if case.startswith("put-"):
+        status, body = {"put-403": (403, b"<Error><Code>AccessDenied</Code></Error>"),
+                        "put-500": (500, b"<Error><Code>InternalError</Code></Error>"),
+                        "put-400-too-large": (400, TOO_LARGE_XML)}[case]
+        storage.respond(lambda r: Canned(status, body, {"Content-Type": "application/xml"})
+                        if r.method == "PUT" else None)
+    elif case == "content-409-quota":
+        dataerai.respond(lambda r: Canned(409, quota_refusal(N_ACQ))
+                         if r.method == "POST" and r.path == _content_path(asset) else None)
+    elif case == "complete-409-quota":
+        dataerai.respond(lambda r: Canned(409, quota_refusal(N_ACQ)) if _is_complete(r) else None)
+    else:
+        dataerai.refuse_completion = True
+
+    with pytest.raises(Exception) as raised:
+        backend.attach(IDENT, str(path))
+    said = str(raised.value)
+
+    if case == "complete-200-failed":
+        assert re.search(r"refus|reject|did not accept|declin", said, re.I) \
+            and re.search(r"complet", said, re.I), said
+    else:
+        named = {"put-403": "403", "put-500": "500", "put-400-too-large": "400",
+                 "content-409-quota": "409", "complete-409-quota": "409"}[case]
+        assert re.search(rf"(?<!\d){named}(?!\d)", said), said
+    if case == "put-400-too-large":
+        assert re.search(r"too large|size|larger|big", said, re.I), said
+        assert re.search(r"\bdataerai\b.*\bextra\b|\bextra\b.*\bdataerai\b|nimbus\[dataerai\]",
+                         said, re.I | re.S), said
+    if case.endswith("quota"):
+        assert re.search(r"quota", said, re.I), said
+
+    steps = _writes_and_puts(dataerai, storage, asset)
+    if case.startswith("put-"):
+        assert "complete" not in steps, steps
+        assert "abort" in steps[steps.index("PUT"):], steps
+    if case.startswith("complete-"):
+        assert steps.count("complete") == 1 and steps.count("PUT") == 1, steps
+        assert "PUT" not in steps[steps.index("complete"):], steps
+    uploading = [c["id"] for c in dataerai.contents_of(asset) if c["status"] == "uploading"]
+    assert uploading == [], (uploading, steps)
+    assert dataerai.assets[asset]["metadata"] == metadata_before
+
+
+# --- AC-0001-44 ---------------------------------------------------------------
+
+LARGE_44 = 134217728
+PEAK_ABOVE_44 = 33554432
+
+
+def test_ac_0001_44_a_large_file_is_streamed(
+        dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """128 MiB uploaded with a traced peak under 32 MiB above the start, its SHA-256 declared.
+
+    The storage reads the body as it comes and keeps none of it, so what is
+    traced is nimbus's and the servers' bookkeeping alone.
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    try:
+        sha = _seeded_file(path, LARGE_44, seed=44)
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            backend.attach(IDENT, str(path))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    finally:
+        path.unlink(missing_ok=True)
+
+    assert peak - before < PEAK_ABOVE_44, f"the traced peak rose {peak - before} bytes"
+    declared = dataerai.requests_to("POST", _content_path(asset))[0].json()
+    assert declared["files"] == [
+        {"filename": ACQ, "size": LARGE_44, "checksum": f"sha256:{sha}"}], declared
+    asked = [r for r in dataerai.requests() if _is_new_transfer(r)][0].json()
+    assert asked["file_hashes"] == [{"path": ACQ, "size": LARGE_44, "sha256": sha}], asked
+    puts = [(r.body_length, r.body_sha256) for r in storage.requests() if r.method == "PUT"]
+    assert puts == [(LARGE_44, sha)], puts
+
+
+# --- AC-0001-65 ---------------------------------------------------------------
+
+CASES_65 = ["a-another-content", "b-uploading", "b-failed", "c-no-checksum",
+            "d-another-checksum", "e-another-size", "f-completion-answer-lost"]
+OTHER_SHA_65 = hashlib.sha256(b"what the instance says it holds instead").hexdigest()
+
+
+def _alter_after_completion(server: DataeraiServer, asset: str, case: str, sha: str):
+    """A ``decorate`` function: after the completion is done, the content shows ``case``."""
+    done: list[str] = []
+
+    def _entry(content: dict) -> dict:
+        return next(f for f in content["files"] if f.get("filename") == ACQ)
+
+    def _decorate(req: Received, canned: Canned) -> Canned:
+        if not _is_complete(req) or canned.status != 200 or done:
+            return canned
+        transfer = server.transfers[req.path.split("/")[3]]
+        content_id = transfer["content_id"]
+        done.append(content_id)
+        if case == "a-another-content":
+            server.add_content(asset, [{"filename": ACQ, "size": N_ACQ,
+                                        "checksum": f"sha256:{sha}"}])
+        elif case == "b-uploading":
+            server.alter_content(asset, content_id, lambda c: c.__setitem__("status", "uploading"))
+        elif case == "b-failed":
+            server.alter_content(asset, content_id, lambda c: c.__setitem__("status", "failed"))
+            server.pin_current(asset, content_id)
+        elif case == "c-no-checksum":
+            server.alter_content(asset, content_id, lambda c: _entry(c).pop("checksum", None))
+        elif case == "d-another-checksum":
+            server.alter_content(asset, content_id, lambda c: _entry(c).__setitem__(
+                "checksum", f"sha256:{OTHER_SHA_65}"))
+        elif case == "e-another-size":
+            server.alter_content(asset, content_id,
+                                 lambda c: _entry(c).__setitem__("size", N_ACQ + 7))
+        elif case == "f-completion-answer-lost":
+            return Canned(raw=b"")
+        return canned
+
+    _decorate.done = done  # type: ignore[attr-defined]
+    return _decorate
+
+
+@pytest.mark.parametrize("case", CASES_65)
+def test_ac_0001_65_an_upload_is_believed_only_when_the_assets_content_shows_it(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """A completion answered ``completed`` is not enough: the current content must show the file.
+
+    The confirmation a client can use is measured (first live report,
+    transcript item 9.5: ``current_content.id``, its status ``available``,
+    the file's entry). In (f) the server completes and closes the connection
+    with no byte; the completion sent again is 409 ``Transfer already
+    completed.`` (item 9.4b).
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    path = tmp_path / ACQ
+    sha = _seeded_file(path, N_ACQ)
+    altering = _alter_after_completion(dataerai, asset, case, sha)
+    dataerai.decorate(altering)
+
+    if case == "f-completion-answer-lost":
+        backend.attach(IDENT, str(path))
+    else:
+        with pytest.raises(Exception) as raised:
+            backend.attach(IDENT, str(path))
+        said = str(raised.value)
+        assert altering.done, ("no completion was answered 200 'completed'", said,
+                               _writes_and_puts(dataerai, storage, asset))
+        declared_id = altering.done[0]
+        if case == "a-another-content":
+            other = dataerai.current_content(asset)["id"]
+            assert declared_id in said and other in said, said
+        elif case.startswith("b-"):
+            assert case[2:] in said and "available" in said, said
+        elif case == "c-no-checksum":
+            assert re.search(r"checksum", said, re.I) and sha in said, said
+        elif case == "d-another-checksum":
+            assert sha in said and OTHER_SHA_65 in said, said
+        else:
+            assert re.search(rf"(?<!\d){N_ACQ}(?!\d)", said) \
+                and re.search(rf"(?<!\d){N_ACQ + 7}(?!\d)", said), said
+        assert not [e for e in _payload_entries(dataerai, asset)
+                    if isinstance(e, dict) and e.get("filename") == ACQ], \
+            _payload_entries(dataerai, asset)
+
+    assert [r.method for r in storage.requests()] == ["PUT"], \
+        _writes_and_puts(dataerai, storage, asset)
+
+
+# --- AC-0001-66 ---------------------------------------------------------------
+
+CREDENTIALS_66 = {
+    "access_key_id": "AKIANIMBUSCHOSEN66KEY",
+    "secret_access_key": "nimbus/Chosen66SecretAccessKey+wJalrXUtnFEMI",
+    "session_token": "IQoJnimbusChosen66SessionTokenFwoGZXIvYXdzEJr//////////",
+}
+SIGNATURE_66 = "6c1f0e9d8b7a69584736251403f2e1d0c9b8a79685746352413f0e1d2c3b4a59"
+
+
+@pytest.mark.parametrize("case", ["a-upload-goes-well", "b-storage-403-repeats-the-url"])
+def test_ac_0001_66_the_storage_credentials_of_a_transfer_are_neither_used_nor_shown(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path, caplog, capsys):
+    """One ``PUT`` to the address and nothing else; the three credentials and the signature nowhere.
+
+    The transfer's answer holds ``credentials`` as measured (first live
+    report, transcript item 9.2). The address's own ``X-Amz-Credential`` and
+    ``X-Amz-Security-Token`` hold other texts than the three chosen here, or
+    the ``PUT`` the criterion asks for would carry them; see the report.
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    dataerai.credentials = dict(CREDENTIALS_66)
+    dataerai.signature = SIGNATURE_66
+    path = tmp_path / ACQ
+    _seeded_file(path, N_ACQ)
+    if case.startswith("b-"):
+        storage.respond(lambda r: Canned(403, (
+            "<Error><Code>AccessDenied</Code><Message>Request has expired</Message>"
+            f"<Resource>{r.target}</Resource></Error>").encode(),
+            {"Content-Type": "application/xml"}) if r.method == "PUT" else None)
+    caplog.set_level(logging.DEBUG)
+    capsys.readouterr()
+
+    raised_text = ""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            backend.attach(IDENT, str(path))
+        except Exception as exc:  # noqa: BLE001 - (b) fails; its text is judged below
+            raised_text = _exception_text(exc)
+    if case.startswith("a-"):
+        assert raised_text == "", raised_text
+
+    transfer = _transfer_of(dataerai)
+    assert [(r.method, r.target) for r in storage.requests()] == [
+        ("PUT", _put_target(transfer, ACQ))]
+    secrets = dict(CREDENTIALS_66)
+    for name, secret in secrets.items():
+        for where, server in (("server", dataerai), ("storage", storage)):
+            for r in server.requests():
+                sent = r.target + "\n" + "\n".join(f"{k}: {v}" for k, v in r.headers)
+                assert secret not in sent and secret.encode() not in r.body, \
+                    (name, where, r.method, r.target)
+    out = capsys.readouterr()
+    shown = "\n".join([raised_text, out.out, out.err,
+                       *(str(w.message) for w in caught),
+                       *(rec.getMessage() for rec in caplog.records)])
+    for name, secret in {**secrets, "signature": SIGNATURE_66}.items():
+        assert not shows_secret(shown, secret), (name, shows_secret(shown, secret))
+
+
+# --- AC-0001-95 ---------------------------------------------------------------
+
+
+def _merge_bodies(server: DataeraiServer, asset: str) -> list[Received]:
+    return server.requests_to("POST", _merge_path(asset))
+
+
+@pytest.mark.parametrize("case", ["two-files", "a-write-between-upload-and-entry"])
+def test_ac_0001_95_every_upload_is_recorded_on_the_record_under_the_lock(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """One ``merge-metadata`` an upload, after it is verified, on the stamp the upload left.
+
+    An upload moves the asset's ``updated_at`` (second live report, section
+    C, "What moves updated_at"); the server moves it when the version becomes
+    available. The test's own write in the second case is made as the first
+    ``merge-metadata`` arrives, so that one is answered 409 (section C).
+    """
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    acq = tmp_path / ACQ
+    sha = _seeded_file(acq, N_ACQ)
+    preview = tmp_path / PREVIEW
+    _seeded_file(preview, N_PREVIEW, seed=95)
+    before = json.loads(json.dumps(dataerai.assets[asset]["metadata"]))
+
+    after_upload: list[str] = []
+    dataerai.decorate(lambda r, canned: (
+        after_upload.append(dataerai.assets[asset]["updated_at"])
+        if _is_complete(r) and canned.status == 200 else None) or canned)
+    after_edit: list[str] = []
+    if case != "two-files":
+        def _write_first(r: Received) -> None:
+            if r.method == "POST" and r.path == _merge_path(asset) and not after_edit:
+                after_edit.append(dataerai.edit_asset(
+                    asset, lambda a: a["metadata"].__setitem__("note_by_a_person", "kept")))
+            return None
+
+        dataerai.respond(_write_first)
+
+    backend.attach(IDENT, str(acq))
+    if case == "two-files":
+        backend.attach(IDENT, str(preview))
+
+    merges = _merge_bodies(dataerai, asset)
+    completes = [r for r in dataerai.requests() if _is_complete(r)]
+    if case == "two-files":
+        assert len(merges) == 2 and len(completes) == 2, _writes(dataerai.requests())
+        expected_stamps = after_upload
+    else:
+        assert len(merges) == 2 and len(completes) == 1, _writes(dataerai.requests())
+        assert [m.status for m in merges] == [409, 200], [m.status for m in merges]
+        expected_stamps = [after_upload[0], after_edit[0]]
+    for merge, complete in zip(merges, completes + completes[-1:]):
+        body = merge.json()
+        assert isinstance(body, dict) and body.get("mode") == "replace", body
+        assert merge.at > complete.at, "a merge-metadata was sent before its completion"
+        assert [r for r in dataerai.requests() if _is_verifying_read(r, asset)
+                and complete.at < r.at < merge.at], "the upload was not verified before its entry"
+    assert [m.json().get("expected_updated_at") for m in merges] == expected_stamps
+
+    held = json.loads(json.dumps(dataerai.assets[asset]["metadata"]))
+    entries = {e.get("filename"): e for e in held.get("nimbus_payloads") or []
+               if isinstance(e, dict)}
+    assert sorted(entries) == sorted([ACQ, PREVIEW] if case == "two-files" else [ACQ]), held
+    listed = next(f for f in dataerai.current_content(asset)["files"] if f["filename"] == ACQ)
+    first = entries[ACQ]
+    assert (first.get("filename"), first.get("size_bytes"), first.get("sha256")) == (
+        ACQ, N_ACQ, sha), first
+    assert first.get("checksum") == listed.get("checksum"), (first, listed)
+    assert first.get("source") in (str(acq.absolute()), str(acq.resolve()),
+                                   os.path.abspath(acq)), first
+    expected_others = dict(before)
+    if case != "two-files":
+        expected_others["note_by_a_person"] = "kept"
+    assert {k: v for k, v in held.items() if k != "nimbus_payloads"} == expected_others
+
+    got = backend.get(IDENT)
+    assert got is not None
+    assert not [k for k in got.extras if k.startswith("nimbus_")], sorted(got.extras)
