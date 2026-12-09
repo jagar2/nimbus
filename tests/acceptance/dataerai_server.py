@@ -70,6 +70,16 @@ Where the answers to hostile or broken behaviour come from:
   proxy in front of one, which is what S-0001-2's criteria test against.
 
 ``SilentServer`` accepts connections and never answers.
+
+For S-0001-11's criteria, which state what nimbus does against an instance
+that is hostile or broken, an answer may also be any bytes at all
+(``Canned.raw``: a status line that is not HTTP, a header that repeats or
+holds what HTTP forbids, an answer cut short), or written by a script, byte by
+byte, as slowly as a criterion says (``Canned.script``, with ``dribble`` and
+``at_once_then``); ``decorate(fn)`` alters every answer after it is chosen.
+``SlowHandshakeServer`` gives its side of a TLS handshake one byte at a time.
+None of this is Dataerai's documented behaviour: each stands for what the
+requirement says the instance, or something in front of it, may do.
 """
 
 from __future__ import annotations
@@ -125,12 +135,118 @@ class Received:
 
 @dataclass
 class Canned:
-    status: int
+    status: int = 200
     body: Any = None
     headers: dict[str, str] = field(default_factory=dict)
     #: If set, the body is this, then filler for ever (up to ``ENDLESS_CAP``
     #: bytes), with no ``Content-Length``; ``body`` is ignored.
     endless: bytes | None = None
+    #: Header lines sent after ``headers`` and ``Content-Length``, as given:
+    #: a name may repeat, and a text is sent as UTF-8, so a name or a value
+    #: may hold what ``send_header`` refuses.
+    extra: list[tuple[str | bytes, str | bytes]] = field(default_factory=list)
+    #: If set, these bytes are the whole answer, status line and all, and the
+    #: connection is closed after them; every other field is ignored.
+    raw: bytes | None = None
+    #: If set, the answer is whatever this writes to the connection; it is
+    #: called with the connection and an event set when the server stops, and
+    #: the connection is closed when it returns. Every other field is ignored.
+    script: Callable[[Any, threading.Event], None] | None = None
+
+
+def project_item(project_id: Any, name: Any, owner_id: Any = None) -> dict[str, Any]:
+    """A project as ``GET /api/projects/`` lists it (schema ``ProjectDetail``).
+
+    ``project_id`` and ``name`` are put in as given, whatever their type, so a
+    test may hand back what the documented API never would.
+    """
+    return {
+        "id": project_id,
+        "name": name,
+        "description": "",
+        "organization_id": None,
+        "owner_id": owner_id or "6a1d0c43-8c55-4c1b-9d4e-0f2a7b9e1c01",
+        "created_at": "2026-12-01T09:00:00Z",
+        "updated_at": "2026-12-01T09:00:00Z",
+        "member_count": 1,
+        "root_collection_id": None,
+        "is_starred": False,
+        "access_scope": "direct",
+    }
+
+
+def dribble(data: bytes, every: float = 0.4, *, first: bytes = b"", then: bytes | None = None,
+            cap: float = 60.0) -> Callable[[Any, threading.Event], None]:
+    """A ``Canned.script`` that writes ``first`` at once, then ``data`` one byte every ``every`` s.
+
+    With ``then``, ``then`` follows, one byte every ``every`` seconds, for ever.
+    It stops when the client goes, when the server stops, or after ``cap``
+    seconds, so a client that waits for ever cannot hold the test.
+    """
+
+    def _script(conn: Any, stopping: threading.Event) -> None:
+        give_up = time.monotonic() + cap
+        if first:
+            conn.sendall(first)
+        sent = 0
+        while not stopping.is_set() and time.monotonic() < give_up:
+            if sent < len(data):
+                byte = data[sent:sent + 1]
+            elif then:
+                byte = then[(sent - len(data)) % len(then):][:1]
+            else:
+                return
+            conn.sendall(byte)
+            sent += 1
+            stopping.wait(every)
+
+    return _script
+
+
+def render(status: int, body: Any = None, headers: list[tuple[Any, Any]] | None = None, *,
+           reason: bytes | str | None = None, version: bytes = b"HTTP/1.1") -> bytes:
+    """A whole answer as bytes, for ``Canned.raw``: status line, headers, body.
+
+    ``body`` is bytes as given, or JSON. ``headers`` are sent in order, a text
+    as UTF-8, so a name or a value may hold what HTTP forbids;
+    ``Content-Type: application/json`` and ``Content-Length`` are added unless
+    ``headers`` name them, and ``Connection: close`` always is.
+    """
+    payload = b"" if body is None else (
+        body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
+    given = [((k if isinstance(k, bytes) else k.encode("utf-8")),
+              (v if isinstance(v, bytes) else v.encode("utf-8"))) for k, v in headers or []]
+    names = {k.lower() for k, _ in given}
+    if b"content-type" not in names:
+        given.insert(0, (b"Content-Type", b"application/json"))
+    if b"content-length" not in names:
+        given.append((b"Content-Length", str(len(payload)).encode()))
+    given.append((b"Connection", b"close"))
+    phrase = {200: b"OK", 301: b"Moved Permanently", 302: b"Found", 400: b"Bad Request",
+              401: b"Unauthorized", 403: b"Forbidden", 404: b"Not Found", 409: b"Conflict",
+              429: b"Too Many Requests", 500: b"Internal Server Error",
+              503: b"Service Unavailable"}.get(status, b"Unknown")
+    if reason is not None:
+        phrase = reason if isinstance(reason, bytes) else reason.encode("utf-8")
+    head = version + b" " + str(status).encode() + b" " + phrase + b"\r\n"
+    head += b"".join(k + b": " + v + b"\r\n" for k, v in given)
+    return head + b"\r\n" + payload
+
+
+def at_once_then(head: bytes, piece: Callable[[int], bytes], every: float = 0.4,
+                 cap: float = 60.0) -> Callable[[Any, threading.Event], None]:
+    """A ``Canned.script`` that writes ``head`` at once, then ``piece(n)`` every ``every`` s."""
+
+    def _script(conn: Any, stopping: threading.Event) -> None:
+        give_up = time.monotonic() + cap
+        conn.sendall(head)
+        n = 0
+        while not stopping.is_set() and time.monotonic() < give_up:
+            stopping.wait(every)
+            conn.sendall(piece(n))
+            n += 1
+
+    return _script
 
 
 #: Where an endless body stops, so a client that reads it all cannot hold the
@@ -236,6 +352,7 @@ class DataeraiServer:
         self.endless_bytes_sent = 0
         self._canned: dict[tuple[str, str], Canned] = {}
         self._responder: Responder | None = None
+        self._decorator: Callable[[Received, Canned], Canned] | None = None
         self._lock = threading.Lock()
         self._stopping = threading.Event()
         self._httpd: ThreadingHTTPServer | None = None
@@ -294,6 +411,10 @@ class DataeraiServer:
     def respond(self, responder: Responder | None) -> None:
         """Let ``responder`` see every request first; ``None`` routes it as usual."""
         self._responder = responder
+
+    def decorate(self, decorator: Callable[[Received, Canned], Canned] | None) -> None:
+        """Let ``decorator`` alter every answer, however it was chosen, before it is sent."""
+        self._decorator = decorator
 
     def answer_in_turn(self, method: str, path: str, *answers: Canned | None) -> None:
         """Answer ``method path`` with each of ``answers`` in turn, the last repeated."""
@@ -379,6 +500,12 @@ class DataeraiServer:
         return [r for r in self.requests() if r.method == method and r.path == path]
 
     def _route(self, req: Received) -> Canned:
+        canned = self._choose(req)
+        if self._decorator is not None:
+            canned = self._decorator(req, canned)
+        return canned
+
+    def _choose(self, req: Received) -> Canned:
         if self._responder is not None:
             given = self._responder(req)
             if given is not None:
@@ -509,6 +636,17 @@ class _Handler(BaseHTTPRequestHandler):
         with self.owner._lock:
             self.owner.received.append(req)
         canned = self.owner._route(req)
+        if canned.raw is not None or canned.script is not None:
+            self.close_connection = True
+            try:
+                if canned.raw is not None:
+                    self.connection.sendall(canned.raw)
+                else:
+                    assert canned.script is not None
+                    canned.script(self.connection, self.owner._stopping)
+            except OSError:
+                pass  # the client went away, which is what a script waits for
+            return
         if canned.endless is not None:
             self._send_endless(canned)
             return
@@ -521,6 +659,10 @@ class _Handler(BaseHTTPRequestHandler):
         for name, value in headers.items():
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(payload)))
+        for name, value in canned.extra:
+            line = (name if isinstance(name, bytes) else name.encode("utf-8")) + b": " + (
+                value if isinstance(value, bytes) else value.encode("utf-8")) + b"\r\n"
+            self._headers_buffer.append(line)  # type: ignore[attr-defined]
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
@@ -549,6 +691,93 @@ class _Handler(BaseHTTPRequestHandler):
             pass
 
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_HEAD = _handle
+
+
+class SlowHandshakeServer:
+    """Speaks TLS on a free loopback port, giving its side of the handshake one byte at a time.
+
+    Each connection is answered by a real TLS server (``ssl_context``), whose
+    bytes are sent one every ``every`` seconds: a client that waits for each
+    byte no longer than its timeout is never refused, and never finishes.
+    """
+
+    def __init__(self, ssl_context: ssl.SSLContext, every: float = 0.4, cap: float = 60.0):
+        self.ssl_context = ssl_context
+        self.every = every
+        self.cap = cap
+        self.connections = 0
+        self.handshakes_done = 0
+        self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._sock: socket.socket | None = None
+
+    @property
+    def port(self) -> int:
+        assert self._sock is not None
+        return self._sock.getsockname()[1]
+
+    @property
+    def url(self) -> str:
+        return f"https://127.0.0.1:{self.port}"
+
+    def start(self) -> "SlowHandshakeServer":
+        self._sock = socket.create_server(("127.0.0.1", 0), backlog=16)
+        threading.Thread(target=self._accept, args=(self._sock,), daemon=True).start()
+        return self
+
+    def _accept(self, sock: socket.socket) -> None:
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            with self._lock:
+                self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls = self.ssl_context.wrap_bio(incoming, outgoing, server_side=True)
+        conn.settimeout(0.05)
+        pending = b""
+        give_up = time.monotonic() + self.cap
+        try:
+            while not self._stopping.is_set() and time.monotonic() < give_up:
+                try:
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    incoming.write(data)
+                except (socket.timeout, BlockingIOError):
+                    pass
+                try:
+                    tls.do_handshake()
+                    with self._lock:
+                        self.handshakes_done += 1
+                    return
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLError:
+                    return
+                pending += outgoing.read()
+                if pending:
+                    conn.sendall(pending[:1])
+                    pending = pending[1:]
+                    self._stopping.wait(self.every)
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._sock.close()
+            self._sock = None
 
 
 class SilentServer:

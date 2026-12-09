@@ -390,3 +390,237 @@ def server_tls_context(cert: Path, key: Path) -> Any:
 
 def interpreter_is_repo_venv() -> bool:
     return Path(sys.executable).resolve() == Path(PYTHON).resolve()
+
+
+# --- many runs at once, memory, and what is shown --------------------------------
+
+
+def run_all(jobs: dict[str, Any], workers: int = 16) -> dict[str, Any]:
+    """Call each of ``jobs`` (a name and a function of nothing) in a pool of threads.
+
+    For cases that each start a child and mostly wait, so a criterion with many
+    cases costs the time of its slowest few and not of all of them. A job that
+    raises gives its exception as its result.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _call(fn: Any) -> Any:
+        try:
+            return fn()
+        except BaseException as exc:  # noqa: BLE001 - reported by the test, by case
+            return exc
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as pool:
+        futures = {name: pool.submit(_call, fn) for name, fn in jobs.items()}
+        return {name: future.result() for name, future in futures.items()}
+
+
+@dataclass
+class Measured:
+    """A child that was run to its end, with what it cost."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    #: Peak resident memory of the child, in bytes (``ru_maxrss`` of ``wait4``).
+    peak_rss: int
+    #: Wall time from start to end, in seconds.
+    took: float
+    #: True when the child was killed for running past its time.
+    timed_out: bool = False
+
+
+def run_measured(args: list[str], variables: dict[str, str], home: Path, *,
+                 timeout: float = 120, address_space: int | None = None,
+                 encoding: str = "utf-8") -> Measured:
+    """``nimbus <args>`` in a child, with its own peak memory and its time measured.
+
+    The peak is that child's alone (``os.wait4``), so children run at once do
+    not mix. With ``address_space``, the child is held to that many bytes of
+    virtual memory (``RLIMIT_AS``); its numerical libraries are then given one
+    thread each, which reserves less address space and changes nothing nimbus
+    does.
+    """
+    import resource
+    import signal
+    import tempfile
+    import threading
+    import time
+
+    home.mkdir(parents=True, exist_ok=True)
+    env = subprocess_env(variables, home)
+    if address_space is not None:
+        for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            env[name] = "1"
+
+    def _limit() -> None:
+        if address_space is not None:
+            resource.setrlimit(resource.RLIMIT_AS, (address_space, address_space))
+
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        started = time.monotonic()
+        proc = subprocess.Popen([PYTHON, "-m", "nimbus.tools", *args], env=env,
+                                cwd=str(home), stdout=out, stderr=err,
+                                preexec_fn=_limit)
+        killed: list[bool] = []
+
+        def _kill() -> None:
+            killed.append(True)
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout, _kill)
+        timer.start()
+        try:
+            _, status, usage = os.wait4(proc.pid, 0)
+        finally:
+            timer.cancel()
+        took = time.monotonic() - started
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        return Measured(proc.returncode, out.read().decode(encoding, "replace"),
+                        err.read().decode(encoding, "replace"), usage.ru_maxrss * 1024,
+                        took, bool(killed))
+
+
+#: Run in a child by ``python -c``: run ``nimbus`` once for each command given,
+#: with every warning shown and every log record written to the error output,
+#: an exception that escapes ``main`` written with the text of all its causes,
+#: and the exit code of each command written, as JSON, to the file named first.
+SHOWING_CHILD = r'''
+import json, logging, sys, traceback, warnings
+
+warnings.simplefilter("always")
+logging.basicConfig(level=logging.DEBUG, stream=sys.stderr,
+                    format="LOG %(levelname)s %(name)s %(message)s")
+from nimbus.tools.__main__ import main
+
+codes = []
+for command in json.loads(sys.argv[2]):
+    print(f"=== nimbus {' '.join(command)}", flush=True)
+    print(f"=== nimbus {' '.join(command)}", file=sys.stderr, flush=True)
+    try:
+        code = main(command)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    except BaseException as exc:
+        seen = exc
+        while seen is not None:
+            print(f"ESCAPED {type(seen).__name__}: {seen!s} {seen!r}", file=sys.stderr)
+            seen = seen.__cause__ or seen.__context__
+        traceback.print_exc()
+        code = "escaped"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    codes.append(code)
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(codes, handle)
+'''
+
+
+@dataclass
+class Shown:
+    """What a run of ``SHOWING_CHILD`` showed."""
+
+    codes: list[Any]
+    stdout: str
+    stderr: str
+    #: The text of every file under the child's home, by its path.
+    files: dict[str, str]
+
+    @property
+    def everything(self) -> str:
+        return "\n".join([self.stdout, self.stderr, *self.files.values()])
+
+
+def run_showing(commands: list[list[str]], variables: dict[str, str], home: Path,
+                timeout: float = 90) -> Shown:
+    """Each of ``commands`` as ``nimbus`` runs it, one after another, in one child.
+
+    The child's home is ``home``, and its working folder; every file there
+    after the run is read, so a file nimbus writes is seen.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    codes_file = home.parent / f"{home.name}-codes.json"
+    result = subprocess.run(
+        [PYTHON, "-c", SHOWING_CHILD, str(codes_file), json.dumps(commands)],
+        env=subprocess_env(variables, home), cwd=str(home),
+        capture_output=True, timeout=timeout,
+    )
+    codes = json.loads(codes_file.read_text(encoding="utf-8")) if codes_file.exists() else [
+        f"child exited {result.returncode}"]
+    files = {}
+    for path in home.rglob("*"):
+        if path.is_file():
+            files[str(path)] = path.read_bytes().decode("utf-8", "replace")
+    return Shown(codes, result.stdout.decode("utf-8", "replace"),
+                 result.stderr.decode("utf-8", "replace"), files)
+
+
+def secret_runs(secret: str, length: int = 12) -> list[str]:
+    """Every run of ``length`` characters of ``secret`` in a row, in lower case."""
+    lowered = secret.lower()
+    if len(lowered) <= length:
+        return [lowered]
+    return sorted({lowered[i:i + length] for i in range(len(lowered) - length + 1)})
+
+
+def shows_secret(text: str, secret: str, length: int = 12) -> list[str]:
+    """The runs of ``secret`` that ``text`` holds, without regard to letter case."""
+    lowered = text.lower()
+    return [run for run in secret_runs(secret, length) if run in lowered]
+
+
+#: Run in a child by ``python -c``: see every connection nimbus tries, allow
+#: only those to the loopback ports named, refuse every other at once, run
+#: ``nimbus`` with the arguments given, and write the exit code and the
+#: addresses tried, as JSON, to the file named first.
+SEEING_CHILD = r'''
+import json, socket, sys
+
+allowed = {int(p) for p in sys.argv[2].split(",") if p}
+attempts = []
+_connect = socket.socket.connect
+
+
+def _seen(sock, address):
+    if isinstance(address, tuple):
+        attempts.append([str(address[0]), int(address[1])])
+        if not (str(address[0]) in ("127.0.0.1", "::1") and int(address[1]) in allowed):
+            raise ConnectionRefusedError(111, "refused by the acceptance test")
+    return _connect(sock, address)
+
+
+socket.socket.connect = _seen
+from nimbus.tools.__main__ import main
+
+try:
+    code = main(sys.argv[3:])
+except SystemExit as exc:
+    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump({"code": code, "attempts": attempts}, handle)
+'''
+
+
+def run_seeing(args: list[str], variables: dict[str, str], home: Path,
+               allowed_ports: tuple[int, ...] = (), timeout: float = 60
+               ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
+    """``nimbus <args>`` in a child that records every connection it tries.
+
+    Only the loopback ports in ``allowed_ports`` are reached; any other
+    address is refused at once, before a packet leaves.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    seen_file = home.parent / f"{home.name}-seen.json"
+    result = subprocess.run(
+        [PYTHON, "-c", SEEING_CHILD, str(seen_file), ",".join(map(str, allowed_ports)), *args],
+        env=subprocess_env(variables, home), cwd=str(home),
+        capture_output=True, text=True, timeout=timeout,
+    )
+    seen = json.loads(seen_file.read_text(encoding="utf-8")) if seen_file.exists() else {
+        "code": None, "attempts": None}
+    return seen, result

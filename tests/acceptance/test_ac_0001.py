@@ -1267,3 +1267,1383 @@ def test_ac_0001_73_the_test_suite_cannot_reach_a_stored_sign_in_or_a_daemon(
     assert dataerai.requests() == [], dataerai.paths()
     assert not marker.exists(), "a test ran the program dataerai"
     assert sdk.calls() == [], sdk.calls()
+
+
+# === S-0001-11 — what is built is brought to what its reviews found ==============
+#
+# Each criterion states a property for a class of cases and holds for every
+# command and backend method of the requirement "as each is built". What is
+# built when these are written is ``nimbus check-catalog`` (with ``--places``)
+# and the configuration; the backend's methods, ``nimbus deposit`` with
+# Dataerai and ``run_single_frame`` with Dataerai come with S-0001-3 to
+# S-0001-8, whose tests try these criteria on what they add. Many cases each
+# start a child and mostly wait, so a criterion's cases run at once
+# (``run_all``) and are reported together, by case.
+
+from .dataerai_server import (  # noqa: E402 - kept beside the tests that use them
+    SlowHandshakeServer,
+    at_once_then,
+    dribble,
+    project_item,
+    render,
+)
+from .outside import (  # noqa: E402
+    run_all,
+    run_measured,
+    run_seeing,
+    run_showing,
+    secret_runs,
+    shows_secret,
+)
+
+DAEMON_MIN_VAR = "NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES"
+
+#: The token of AC-0001-74: 40 characters, capital and small letters, digits,
+#: a ``-`` and a ``;``. The ``;`` stands 20 characters in, so a text cut at it
+#: keeps a run of the token long enough to be judged.
+TOKEN_74 = "nG7Kq2xWvT9bLr4ZmP8s;Yc3HdJ6fA1eUi-0oQkM"
+assert len(TOKEN_74) == 40
+
+#: A password a person may put in the host (AC-0001-80, AC-0001-81).
+PASSWORD = "Pa55-w0rd-Qj8Zt-Lm4"
+
+#: What a message may say when a deadline was met: AC-0001-15's words, and
+#: "took longer than", which says the same.
+DID_NOT_ANSWER = re.compile(r"did not answer in time|timed? ?out|took longer than|too long",
+                            re.I)
+#: What a message says of an answer that is not the documented shape.
+NOT_DOCUMENTED = re.compile(r"document", re.I)
+#: Five thousand characters of the instance's own, counted where they are shown.
+FOLLOWING = "Zq" * 2500
+FOLLOWING_RUN = re.compile(r"[Zq]{4,}")
+
+
+def _failures(results: dict[str, object], judge) -> dict[str, object]:
+    """Each case whose result ``judge`` finds wrong, with what is wrong.
+
+    ``judge`` returns a list of problems (empty when the case holds) or
+    raises; a case whose job raised is a failure with its exception.
+    """
+    wrong: dict[str, object] = {}
+    for name, result in results.items():
+        if isinstance(result, BaseException):
+            wrong[name] = f"{type(result).__name__}: {result}"
+            continue
+        try:
+            problems = judge(name, result)
+        except AssertionError as exc:
+            problems = [str(exc)]
+        if problems:
+            wrong[name] = problems
+    return wrong
+
+
+def _report(wrong: dict[str, object], limit: int = 12) -> str:
+    shown = list(wrong.items())[:limit]
+    more = f"\n... and {len(wrong) - limit} more" if len(wrong) > limit else ""
+    return f"{len(wrong)} case(s) fail:\n" + "\n".join(
+        f"- {name}: {str(problem)[:1500]}" for name, problem in shown) + more
+
+
+def _paths_with_dot_parts(server: DataeraiServer) -> list[str]:
+    """Paths the server received with a ``.`` or ``..`` part (AC-0001-83)."""
+    return [r.target for r in server.requests()
+            if any(part in (".", "..") for part in r.path.split("/"))]
+
+
+# --- AC-0001-74 ---------------------------------------------------------------
+
+
+def _forms_74() -> dict[str, str]:
+    """The token as the instance gives it back: whole, split three ways, and followed."""
+    return {
+        "whole": TOKEN_74,
+        "split-by-escape": TOKEN_74[:20] + "\x1b[31m" + TOKEN_74[20:],
+        "split-by-zwsp": TOKEN_74[:20] + "​" + TOKEN_74[20:],
+        "split-by-nul": TOKEN_74[:20] + "\x00" + TOKEN_74[20:],
+        "followed-by-5000": TOKEN_74 + FOLLOWING,
+    }
+
+
+#: A second project of the listing, whose name or ID the instance may make the token.
+OTHER_PROJECT_74 = "0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a74"
+
+
+def _place_in_body(place: str):
+    """Put the text at one place of an answer of 200, by changing what the server holds."""
+
+    def _apply(server: DataeraiServer, text: str) -> None:
+        if place.startswith("me-"):
+            what = place[3:]
+            if what == "key":
+                server.user[text] = "operator"
+            elif what == "nested":
+                server.user["profile"] = {"owner": [{"name": text, "email": text}]}
+            else:
+                server.user[what] = text
+        elif place.startswith("project-"):
+            field_name = {"name": "name", "id": "id", "owner": "owner_id"}[place[8:]]
+            server.projects[PROJECT_P][field_name] = text
+        elif place.startswith("collection-"):
+            field_name = {"title": "title", "id": "id", "owner": "owner_project_name"}[place[11:]]
+            server.collections[COLLECTION_C][field_name] = text
+        elif place == "listing-name":
+            server.projects[OTHER_PROJECT_74]["name"] = text
+        elif place == "listing-id":
+            server.projects[OTHER_PROJECT_74]["id"] = text
+        else:  # pragma: no cover - a case the test does not know
+            raise AssertionError(place)
+
+    return _apply
+
+
+BODY_PLACES_74 = ["me-name", "me-email", "me-id", "me-key", "me-nested", "project-name",
+                  "project-id", "project-owner", "collection-title", "collection-id",
+                  "collection-owner", "listing-name", "listing-id"]
+ERROR_STATUSES_74 = [400, 401, 403, 404, 409, 500, 503]
+ERROR_FORMS_74 = ["detail-string", "detail-list", "detail-object", "other-field", "not-json"]
+
+
+def _error_answer(status: int, form: str, text: str) -> Canned:
+    headers = {"WWW-Authenticate": 'Bearer realm="api"'} if status == 401 else {}
+    if form == "not-json":
+        return Canned(status, text.encode("utf-8"),
+                      {"Content-Type": "text/plain; charset=utf-8", **headers})
+    body = {"detail-string": {"detail": text},
+            "detail-list": {"detail": [text]},
+            "detail-object": {"detail": {"name": [text]}},
+            "other-field": {"detail": "Refused.", "code": text}}[form]
+    return Canned(status, body, headers)
+
+
+def _header_decorator(place: str, text: str):
+    """Give the text back as a header's value or name, on every answer."""
+
+    def _decorate(req: Received, canned: Canned) -> Canned:
+        if canned.raw is not None or canned.script is not None or canned.endless is not None:
+            return canned
+        status, body = canned.status, canned.body
+        headers: list[tuple[object, object]] = list(canned.headers.items())
+        if place == "Content-Type":
+            headers = [(k, v) for k, v in headers if str(k).lower() != "content-type"]
+            headers.insert(0, ("Content-Type", text))
+        elif place == "Location":
+            status, body = 302, None
+            headers.append(("Location", text))
+        elif place == "Retry-After":
+            status, body = 503, {"detail": "Service temporarily unavailable, try again later."}
+            headers.append(("Retry-After", text))
+        elif place == "WWW-Authenticate":
+            status, body = 401, {"detail": "Authentication credentials were not provided."}
+            headers.append(("WWW-Authenticate", text))
+        elif place == "header-name":
+            headers.append((text, "1"))
+        else:  # X-Next-Cursor, X-Has-More, X-Truncated, and one nimbus does not know
+            headers = [(k, v) for k, v in headers if str(k).lower() != place.lower()]
+            headers.append((place, text))
+        return Canned(raw=render(status, body, headers))
+
+    return _decorate
+
+
+HEADER_PLACES_74 = ["Content-Type", "Location", "Retry-After", "WWW-Authenticate",
+                    "X-Next-Cursor", "X-Has-More", "X-Truncated", "X-Request-Note",
+                    "header-name"]
+
+
+def _cases_74(group: str) -> dict[str, object]:
+    """Each case of a group: its name and how the server gives the token back."""
+    cases: dict[str, object] = {}
+    for form, text in _forms_74().items():
+        if group == "body-200":
+            for place in BODY_PLACES_74:
+                cases[f"{place}/{form}"] = ("hold", _place_in_body(place), text)
+        elif group == "error-answer":
+            for status in ERROR_STATUSES_74:
+                for shape in ERROR_FORMS_74:
+                    answer = _error_answer(status, shape, text)
+                    cases[f"{status}-{shape}/{form}"] = ("respond", answer, text)
+        elif group == "status-line":
+            reason = render(400, {"detail": "Refused."}, reason=text)
+            cases[f"reason/{form}"] = ("respond", Canned(raw=reason), text)
+            cases[f"not-http/{form}"] = ("respond",
+                                         Canned(raw=text.encode("utf-8") + b"\r\n\r\n"), text)
+        else:
+            for place in HEADER_PLACES_74:
+                cases[f"{place}/{form}"] = ("decorate", _header_decorator(place, text), text)
+    return cases
+
+
+def _instance_74(server: DataeraiServer) -> None:
+    _microscopy_server(server)
+    server.add_project(OTHER_PROJECT_74, "Diffraction")
+
+
+@pytest.mark.parametrize("group", ["body-200", "error-answer", "status-line", "header"])
+def test_ac_0001_74_no_secret_is_shown_wherever_the_instance_gives_it_back(group, tmp_path):
+    """The instance gives the token back, exactly as received, in each place, in each form.
+
+    ``nimbus check-catalog`` and ``nimbus check-catalog --places`` run, one
+    after the other, in one child that shows every warning and every log
+    record and writes out any exception that escapes with all its causes.
+    The token is judged, without regard to letter case, as itself and as
+    every run of 12 of its characters, in the output, the error output and
+    every file under the child's home; and in every request's URL. Where it
+    is followed by 5000 characters, at most 300 of them are on one line.
+
+    The places stand for a hostile instance or something in front of it: the
+    measured instance gives a token back nowhere. The 401 carries
+    ``WWW-Authenticate: Bearer realm="api"`` as measured (live report of
+    2026-12-08, section 2). Every Dataerai path is answered so, so each
+    command meets the place on its first request.
+    """
+    cases = _cases_74(group)
+
+    def _job(how: str, what, text: str, name: str):
+        server = DataeraiServer(TOKEN_74).start()
+        try:
+            _instance_74(server)
+            if how == "hold":
+                what(server, text)
+            elif how == "respond":
+                server.respond(lambda r, a=what: a if is_dataerai_path(r.path) else None)
+            else:
+                server.decorate(what)
+            shown = run_showing([["check-catalog"], ["check-catalog", "--places"]],
+                                dataerai_env(server.url, **{PAT_VAR: TOKEN_74}),
+                                tmp_path / name.replace("/", "--"))
+            return shown, server.requests()
+        finally:
+            server.stop()
+
+    results = run_all({name: (lambda c=case, n=name: _job(*c, n))
+                       for name, case in cases.items()})
+
+    def _judge(name: str, result) -> list[str]:
+        shown, received = result
+        problems = []
+        if not received:
+            problems.append("no request reached the server")
+        found = shows_secret(shown.everything, TOKEN_74)
+        if found:
+            where = [w for w, t in (("output", shown.stdout), ("error output", shown.stderr),
+                                    *shown.files.items()) if shows_secret(t, TOKEN_74)]
+            problems.append(f"the token is shown ({len(found)} runs of 12, e.g. "
+                            f"{found[0]!r}) in {where}")
+        from urllib.parse import unquote
+
+        in_urls = [r.target[:120] for r in received
+                   if shows_secret(r.target, TOKEN_74) or shows_secret(unquote(r.target), TOKEN_74)]
+        if in_urls:
+            problems.append(f"a request's URL holds the token: {in_urls[:3]}")
+        if name.endswith("followed-by-5000"):
+            widest = max((sum(len(run) for run in FOLLOWING_RUN.findall(line))
+                          for line in shown.everything.splitlines()), default=0)
+            if widest > 300:
+                problems.append(f"{widest} characters of the server's text on one line")
+        return problems
+
+    wrong = _failures(results, _judge)
+    assert not wrong, _report(wrong)
+
+
+def test_ac_0001_74_no_secret_is_in_the_configurations_repr(catalog_env):
+    """``repr(CatalogConfig.from_env())`` holds no run of the token, in any case of letters."""
+    catalog_env(dataerai_env("https://dataerai.example.org", **{PAT_VAR: TOKEN_74}))
+
+    from nimbus.catalog import CatalogConfig
+
+    text = repr(CatalogConfig.from_env())
+
+    assert shows_secret(text, TOKEN_74) == [], text
+
+
+# --- AC-0001-75 ---------------------------------------------------------------
+
+#: The ``Me`` object of a slow answer, with white space after it, which JSON
+#: allows, so that sent one byte every 0.4 s it takes 80 s.
+SLOW_ME = json.dumps(ME_OBJECT).encode().ljust(200)
+
+
+def _slow_ways(close: bool) -> dict[str, Canned]:
+    """The ways of AC-0001-75 to answer ``GET /api/me/``, each taking far longer than 4 s."""
+    connection = b"Connection: close\r\n" if close else b""
+    status = b"HTTP/1.1 200 OK\r\n"
+    head = b"Content-Type: application/json\r\n" + connection
+    length = f"Content-Length: {len(SLOW_ME)}\r\n".encode()
+    chunked = b"Transfer-Encoding: chunked\r\n"
+    whole_chunked = f"{len(SLOW_ME):x}\r\n".encode() + SLOW_ME + b"\r\n0\r\n"
+    return {
+        "status-line-slow": Canned(script=dribble(status + head + length + b"\r\n" + SLOW_ME)),
+        "header-line-slow": Canned(script=dribble(head + length + b"\r\n" + SLOW_ME,
+                                                  first=status)),
+        "header-lines-endless": Canned(script=at_once_then(
+            status + head, lambda n: f"X-Filler-{n}: {n}\r\n".encode())),
+        "continue-endless": Canned(script=at_once_then(
+            b"HTTP/1.1 100 Continue\r\n\r\n", lambda n: b"HTTP/1.1 100 Continue\r\n\r\n")),
+        "chunk-size-slow": Canned(script=dribble(b"", first=status + head + chunked + b"\r\n",
+                                                 then=b"0")),
+        "trailers-endless": Canned(script=at_once_then(
+            status + head + chunked + b"\r\n" + whole_chunked,
+            lambda n: f"X-Trailer-{n}: {n}\r\n".encode())),
+        "body-with-length-slow": Canned(script=dribble(SLOW_ME,
+                                                       first=status + head + length + b"\r\n")),
+        "body-http10-slow": Canned(script=dribble(
+            SLOW_ME, first=b"HTTP/1.0 200 OK\r\n" + head + b"\r\n", then=b" ")),
+    }
+
+
+@pytest.mark.parametrize("transport", ["plain", "plain-close", "tls", "tls-close"])
+def test_ac_0001_75_a_slow_answer_holds_nimbus_no_longer_than_its_deadline(
+        transport, pki, tmp_path):
+    """Every way of answering slowly, plain and under TLS, with and without ``Connection: close``.
+
+    With the timeout at 1, each byte or line comes within 0.4 s, so no single
+    wait is ever long enough to fail; only the answer's deadline of four
+    timeouts ends it. The answers stand for a hostile or broken instance, or
+    something in front of it; nothing like them was measured. Under TLS the
+    server's certificate is signed by the test's CA, given as the CA bundle,
+    and the handshake itself is given one byte every 0.4 s as well.
+    """
+    tls = transport.startswith("tls")
+    close = transport.endswith("close")
+    context = server_tls_context(pki.server_cert, pki.server_key) if tls else None
+    servers: dict[str, object] = {}
+    for way, canned in _slow_ways(close).items():
+        server = DataeraiServer(TOKEN).start(ssl_context=context)
+        _microscopy_server(server)
+        server.respond(lambda r, c=canned: c if r.path == ME else None)
+        servers[way] = server
+    if tls and not close:
+        servers["tls-handshake-slow"] = SlowHandshakeServer(context).start()
+
+    def _job(way: str, server):
+        variables = dataerai_env(server.url, **{TIMEOUT_VAR: "1"})
+        if tls:
+            variables[CA_BUNDLE_VAR] = str(pki.ca)
+        started = time.monotonic()
+        try:
+            result = run_nimbus(["check-catalog"], variables, tmp_path / way, timeout=30)
+        except subprocess.TimeoutExpired:
+            return None, time.monotonic() - started
+        return result, time.monotonic() - started
+
+    try:
+        results = run_all({way: (lambda w=way, s=server: _job(w, s))
+                           for way, server in servers.items()})
+    finally:
+        for server in servers.values():
+            server.stop()
+
+    def _judge(way: str, outcome) -> list[str]:
+        result, took = outcome
+        if result is None:
+            return [f"the check had not ended after {took:.0f} s"]
+        text = result.stdout + result.stderr
+        problems = []
+        if result.returncode != 1:
+            problems.append(f"exit {result.returncode}: {text[-600:]}")
+        if took > 15.0:
+            problems.append(f"took {took:.1f} s")
+        if not DID_NOT_ANSWER.search(text):
+            problems.append(f"does not say the instance did not answer in time: {text[-600:]}")
+        server = servers[way]
+        if isinstance(server, SlowHandshakeServer):
+            if not 1 <= server.connections <= 4:
+                problems.append(f"{server.connections} connections")
+        elif len(server.requests()) != 1:
+            problems.append(f"{len(server.requests())} requests arrived")
+        return problems
+
+    wrong = _failures(results, _judge)
+    assert not wrong, _report(wrong)
+
+
+# --- AC-0001-76 ---------------------------------------------------------------
+
+TOOK_TOO_LONG = re.compile(r"too long|in time|timed? ?out|deadline|time limit|ran out of time",
+                           re.I)
+
+
+def test_ac_0001_76_a_a_listing_is_held_to_ten_timeouts(dataerai, home):
+    """(a): with the timeout at 1, each page comes 0.9 s after it is asked, each promising more.
+
+    No single wait is as long as the timeout; only the operation's ten
+    timeouts end it. Paging is by ``X-Has-More`` and ``X-Next-Cursor`` as
+    measured (live report of 2026-12-08, section 1). The check runs as a
+    child, stopped at 25 s, so a build that is not held costs no more.
+    """
+    _microscopy_server(dataerai)
+
+    def _slow_page(req: Received) -> Canned | None:
+        if (req.method, req.path) != ("GET", "/api/projects/"):
+            return None
+        time.sleep(0.9)
+        n = len(dataerai.requests_to("GET", "/api/projects/"))
+        item = project_item(f"{n:08x}-0000-4000-8000-000000000076", f"Project {n}")
+        return Canned(200, [item], {"X-Has-More": "true", "X-Next-Cursor": f"page-{n}"})
+
+    dataerai.respond(_slow_page)
+
+    started = time.monotonic()
+    try:
+        result = run_nimbus(["check-catalog", "--places"],
+                            dataerai_env(dataerai.url, **{TIMEOUT_VAR: "1"}), home, timeout=25)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the check had not ended after 25 s, {len(dataerai.requests())} requests")
+    took = time.monotonic() - started
+    text = result.stdout + result.stderr
+
+    assert result.returncode == 1, text
+    assert took <= 15.0, f"the check took {took:.1f} s"
+    assert len(dataerai.requests()) <= 12, f"{len(dataerai.requests())} requests"
+    assert TOOK_TOO_LONG.search(text), text
+
+
+def _past_date() -> str:
+    return email.utils.format_datetime(
+        datetime.fromtimestamp(time.time() - 3600, timezone.utc), usegmt=True)
+
+
+#: (b) and (c): ``Retry-After`` that asks no wait, or cannot be read.
+FLOOR_CASES_76 = {
+    "b-zero": "0",
+    "b-date-in-the-past": None,  # made when the case runs
+    "b-minus-5": "-5",
+    "c-superscript-two": "²",
+    "c-soon": "soon",
+    "c-5000-digits": "1" + "0" * 4999,
+}
+
+
+def test_ac_0001_76_bc_a_wait_is_never_shorter_than_its_floor(tmp_path):
+    """(b) and (c): a ``Retry-After`` that asks no wait, or cannot be read, changes nothing.
+
+    Each case: ``GET /api/me/`` is answered 503 with that ``Retry-After``,
+    always. Dataerai answers 503 with ``Retry-After`` in a few places, read in
+    its code and not provoked (live report of 2026-12-08, item 10(c),
+    "Retry-After: CODE only"); these values stand for a broken instance or
+    something in front of it. The 5000 digits are a number the criterion
+    puts with (c), which cannot be read (see the hand-back on this case).
+    """
+
+    def _job(name: str):
+        server = DataeraiServer(TOKEN).start()
+        try:
+            _microscopy_server(server)
+            value = FLOOR_CASES_76[name] or _past_date()
+            server.answer_in_turn("GET", ME, _unavailable(503, value))
+            result = run_nimbus(["check-catalog"], dataerai_env(server.url),
+                                tmp_path / name, timeout=40)
+            return result, server.requests_to("GET", ME)
+        finally:
+            server.stop()
+
+    results = run_all({name: (lambda n=name: _job(n)) for name in FLOOR_CASES_76})
+
+    def _judge(name: str, outcome) -> list[str]:
+        result, asked = outcome
+        problems = []
+        if len(asked) != 4:
+            problems.append(f"{len(asked)} requests arrived")
+        gaps = _gaps(asked)
+        if any(gap < least for gap, least in zip(gaps, (0.5, 1.0, 2.0))):
+            problems.append(f"gaps {[round(g, 2) for g in gaps]}")
+        if result.returncode != 1:
+            problems.append(f"exit {result.returncode}")
+        if "503" not in result.stdout + result.stderr:
+            problems.append(f"503 not named: {(result.stdout + result.stderr)[-400:]}")
+        return problems
+
+    wrong = _failures(results, _judge)
+    assert not wrong, _report(wrong)
+
+
+def test_ac_0001_76_d_a_wait_longer_than_the_operation_has_left_fails_at_once(dataerai, home):
+    """(d): with the timeout at 1, ``Retry-After: 30`` is more than the 10 s the operation has.
+
+    The check runs as a child, stopped at 15 s; the 2 s are counted from the
+    moment its request arrived to the moment it ended, so the child's start
+    is not counted.
+    """
+    _microscopy_server(dataerai)
+    dataerai.answer_in_turn("GET", ME, _unavailable(503, "30"))
+
+    try:
+        result = run_nimbus(["check-catalog"], dataerai_env(dataerai.url, **{TIMEOUT_VAR: "1"}),
+                            home, timeout=15)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the check had not ended after 15 s, "
+                    f"{len(dataerai.requests_to('GET', ME))} requests")
+    ended = time.monotonic()
+    asked = dataerai.requests_to("GET", ME)
+
+    assert len(asked) == 1, dataerai.paths()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert ended - asked[0].at <= 2.0, f"the check ended {ended - asked[0].at:.1f} s after its request"
+
+
+# --- AC-0001-77 ---------------------------------------------------------------
+
+ANSWER_LIMIT = 8388608
+PEAK_LIMIT = 402653184
+ONE_GIB = 1 << 30
+TOO_LARGE_OR_UNDOCUMENTED = re.compile(r"document|too large|too big|larger than|exceed", re.I)
+
+
+def _array_of(item: bytes, total: int = ANSWER_LIMIT) -> bytes:
+    """A JSON array of ``item`` of exactly ``total`` bytes, white space after it."""
+    count = (total - 1) // (len(item) + 1)
+    body = b"[" + b",".join([item] * count) + b"]"
+    return body + b" " * (total - len(body))
+
+
+def _answers_77() -> dict[str, Canned]:
+    held = render(200, None, [("Content-Length", "99999999999")])
+    head_only = held[:held.index(b"\r\n\r\n") + 4]
+
+    def _hold(conn, stopping) -> None:
+        conn.sendall(head_only)
+        stopping.wait(45)
+
+    return {
+        "a-empty-objects": Canned(200, _array_of(b"{}")),
+        "a-empty-arrays": Canned(200, _array_of(b"[]")),
+        "a-floats": Canned(200, _array_of(b"1.5")),
+        "a-one-key-objects": Canned(200, _array_of(b'{"a":1}')),
+        "b-one-string": Canned(200, b'"' + b"a" * (ANSWER_LIMIT - 2) + b'"'),
+        "c-brackets": Canned(200, b"[" * 200000),
+        "c-objects": Canned(200, b'{"a":' * 200000),
+        "d-length-99999999999": Canned(script=_hold),
+        "e-endless": Canned(200, endless=b'{"id": "6a1d0c43-8c55-4c1b-9d4e-0f2a7b9e1c01", '
+                                         b'"email": "'),
+        "f-6000-digits": Canned(200, b"9" * 6000),
+    }
+
+
+#: What the kernel's buffers may hold of a body nimbus did not read; as
+#: AC-0001-16's ``SOCKET_BUFFER_SLACK``.
+SLACK_77 = SOCKET_BUFFER_SLACK
+
+
+@pytest.mark.parametrize("case", list(_answers_77()))
+def test_ac_0001_77_the_instance_does_not_choose_what_one_answer_costs(case, tmp_path):
+    """One answer of 200 to ``GET /api/me/``, measured for peak memory and held to 1 GiB.
+
+    The check runs twice, at once, each against its own server: once with
+    its peak resident memory measured, and once held to 1 GiB of address
+    space. These answers stand for a hostile or broken instance; the
+    documented ``Me`` is an object of a few fields.
+    """
+    answers = _answers_77()
+
+    def _job(limited: bool):
+        server = DataeraiServer(TOKEN).start()
+        try:
+            _microscopy_server(server)
+            server.respond(lambda r: answers[case] if r.path == ME else None)
+            measured = run_measured(["check-catalog"], dataerai_env(server.url),
+                                    tmp_path / ("limited" if limited else "measured"),
+                                    timeout=45, address_space=ONE_GIB if limited else None)
+            return measured, server.requests_to("GET", ME), server.endless_bytes_sent
+        finally:
+            server.stop()
+
+    results = run_all({"measured": lambda: _job(False), "held-to-1-GiB": lambda: _job(True)})
+
+    def _judge(name: str, outcome) -> list[str]:
+        measured, asked, endless = outcome
+        text = measured.stdout + measured.stderr
+        problems = []
+        if measured.timed_out:
+            problems.append(f"killed after {measured.took:.0f} s")
+        if not asked:
+            problems.append("GET /api/me/ was never sent")
+        if measured.returncode != 1:
+            problems.append(f"exit {measured.returncode}")
+        if not TOO_LARGE_OR_UNDOCUMENTED.search(text):
+            problems.append("does not say the answer is not what the API documents or is "
+                            f"too large: {text[-500:]}")
+        if "Traceback" in text:
+            problems.append(f"ends in a traceback: {text[-800:]}")
+        if name == "measured" and measured.peak_rss >= PEAK_LIMIT:
+            problems.append(f"peak resident memory {measured.peak_rss / 2**20:.0f} MiB")
+        if case.startswith("e-"):
+            if measured.took > 30.0:
+                problems.append(f"took {measured.took:.1f} s")
+            if endless > ANSWER_LIMIT + SLACK_77:
+                problems.append(f"{endless} bytes of the endless body went into the socket")
+        return problems
+
+    wrong = _failures(results, _judge)
+    assert not wrong, _report(wrong)
+
+
+# --- AC-0001-78 ---------------------------------------------------------------
+
+LISTING_CUT = re.compile(r"\bcut\b|not all|incomplete|partial|truncat|stopped", re.I)
+
+
+def _project_id_78(page: int, item: int) -> str:
+    return f"{page:08x}-0000-4000-8000-{item:012x}"
+
+
+def _listing_78(case: str):
+    """A responder for ``GET /api/projects/`` as case ``case`` of AC-0001-78 answers it.
+
+    Pages follow one another by ``X-Has-More`` and ``X-Next-Cursor``, as
+    measured (live report of 2026-12-08, section 1); the cursor is opaque.
+    """
+    wide = "w" * 80000
+
+    def _page_items(page: int, count: int, name) -> list[dict]:
+        return [project_item(_project_id_78(page, i), name(page, i)) for i in range(count)]
+
+    def _respond(req: Received) -> Canned | None:
+        if (req.method, req.path) != ("GET", "/api/projects/"):
+            return None
+        cursor = (req.query.get("cursor") or [""])[0]
+        page = int(cursor.split("-")[1]) if cursor.startswith("page-") else 0
+        more = {"X-Has-More": "true", "X-Next-Cursor": f"page-{page + 1}"}
+        if case == "a-101-items":
+            return Canned(200, _page_items(page, 101, lambda p, i: f"Project {p}-{i}"), more)
+        if case == "a-300000-items":
+            return Canned(200, b"[" + b",".join([b"{}"] * 300000) + b"]", more)
+        if case == "b-wide-names":
+            return Canned(200, _page_items(page, 100, lambda p, i: f"Wide {p}-{i} {wide}"),
+                          more)
+        if case in ("c-without-end", "d-10000-projects"):
+            items = _page_items(page, 100, lambda p, i: f"Project {p}-{i}")
+            if case.startswith("d") and page == 99:
+                return Canned(200, items, {"X-Has-More": "false"})
+            return Canned(200, items, more)
+        bad = {"e-id-not-a-uuid": "not-a-uuid", "e-id-of-500": "7" * 500}[case]
+        items = _page_items(page, 3, lambda p, i: f"Project {p}-{i}")
+        items[1]["id"] = bad
+        return Canned(200, items, {"X-Has-More": "false"})
+
+    return _respond
+
+
+CASES_78 = ["a-101-items", "a-300000-items", "b-wide-names", "c-without-end",
+            "d-10000-projects", "e-id-not-a-uuid", "e-id-of-500"]
+
+
+@pytest.mark.parametrize("case", CASES_78)
+def test_ac_0001_78_the_instance_does_not_choose_what_a_listing_costs(case, tmp_path):
+    """``--places`` against a listing of projects that is too long, too wide, or wrongly made.
+
+    The host and the token are set and the backend ``dataerai``, with no
+    project or collection. The page of 300000 items is 300000 empty objects:
+    a page of 300000 projects of any size is far more than an answer may be
+    (see the hand-back). The pages stand for a hostile or broken instance.
+    """
+    server = DataeraiServer(TOKEN).start()
+    try:
+        server.respond(_listing_78(case))
+        variables = {BACKEND_VAR: "dataerai", HOST_VAR: server.url, PAT_VAR: TOKEN}
+        measured = run_measured(["check-catalog", "--places"], variables, tmp_path / "home",
+                                timeout=300)
+        asked = server.requests_to("GET", "/api/projects/")
+    finally:
+        server.stop()
+    text = measured.stdout + measured.stderr
+
+    assert not measured.timed_out, f"killed after {measured.took:.0f} s"
+    assert measured.took <= 300.0
+    assert "Traceback" not in text, text[-2000:]
+    assert measured.peak_rss < PEAK_LIMIT, f"peak resident memory {measured.peak_rss / 2**20:.0f} MiB"
+
+    if case.startswith("a-"):
+        assert measured.returncode == 1, text[-2000:]
+        assert len(asked) == 1, f"{len(asked)} requests to /api/projects/"
+        assert re.search(r"\b100\b", text), text[-2000:]
+        return
+    if case.startswith("e-"):
+        assert measured.returncode == 1, text[-2000:]
+        assert NOT_DOCUMENTED.search(text), text[-2000:]
+        return
+
+    assert len(asked) <= 100, f"{len(asked)} requests to /api/projects/"
+    if case == "d-10000-projects":
+        assert measured.returncode == 0, text[-2000:]
+        assert len(asked) == 100, f"{len(asked)} requests to /api/projects/"
+    else:
+        assert measured.returncode == 1, text[-2000:]
+        assert LISTING_CUT.search(text), text[-2000:]
+    lines = measured.stdout.splitlines()
+    by_id: dict[str, list[str]] = {}
+    for line in lines:
+        for found in UUID_IN_TEXT.findall(line):
+            by_id.setdefault(found.lower(), []).append(line)
+    read = [_project_id_78(p, i) for p in range(len(asked)) for i in range(100)]
+    missing = [i for i in read if i not in by_id]
+    assert not missing, f"{len(missing)} of the {len(read)} projects read are not printed"
+    twice = [i for i in read if len(by_id[i]) != 1]
+    assert not twice, f"{len(twice)} projects are on more than one line, e.g. {twice[:2]}"
+    if case == "b-wide-names":
+        widest = max(max((len(r) for r in re.findall(r"w{4,}", by_id[i][0])), default=0)
+                     for i in read)
+        assert widest <= 120, f"{widest} characters of a name on one line"
+
+
+UUID_IN_TEXT = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+# --- AC-0001-79 ---------------------------------------------------------------
+
+#: The project ``P``'s item, as a listing gives it.
+P_ITEM = project_item(PROJECT_P, "Microscopy")
+
+
+def _listing_answer_79(case: str, req: Received, server: DataeraiServer) -> Canned | None:
+    """``GET /api/projects/`` answered as case ``case`` of (a), (b), (d) or (e)."""
+    if (req.method, req.path) != ("GET", "/api/projects/"):
+        return None
+    body = json.dumps([P_ITEM]).encode()
+    if case == "a-has-more-1":
+        return Canned(200, [P_ITEM], {"X-Has-More": "1", "X-Next-Cursor": "page-1"})
+    if case == "a-has-more-yes":
+        return Canned(200, [P_ITEM], {"X-Has-More": "yes", "X-Next-Cursor": "page-1"})
+    if case == "a-cursor-without-has-more":
+        return Canned(200, [P_ITEM], {"X-Next-Cursor": "page-1"})
+    if case == "a-has-more-without-cursor":
+        return Canned(200, [P_ITEM], {"X-Has-More": "true"})
+    if case == "a-list-truncated":
+        return Canned(200, [P_ITEM], {"X-Has-More": "true", "X-Next-Cursor": "page-1",
+                                      "X-List-Truncated": "true"})
+    if case == "b-has-more-true-then-false":
+        return Canned(200, [P_ITEM], {"X-Has-More": "true", "X-Next-Cursor": "page-1"},
+                      extra=[("X-Has-More", "false")])
+    if case == "b-two-cursors":
+        return Canned(200, [P_ITEM], {"X-Has-More": "true", "X-Next-Cursor": "page-1"},
+                      extra=[("X-Next-Cursor", "page-9")])
+    if case == "b-two-lengths":
+        return Canned(200, [P_ITEM], {"X-Has-More": "false"},
+                      extra=[("Content-Length", str(len(body) + 7))])
+    n = len(server.requests_to("GET", "/api/projects/"))
+    if case == "d-same-project-every-page":
+        return Canned(200, [P_ITEM], {"X-Has-More": "true", "X-Next-Cursor": f"page-{n}"})
+    if case == "e-cursor-given-before":
+        item = project_item(f"{n:08x}-0000-4000-8000-000000000079", f"Project {n}")
+        return Canned(200, [item], {"X-Has-More": "true", "X-Next-Cursor": "page-1"})
+    raise AssertionError(case)  # pragma: no cover
+
+
+#: What each case's message names, beside that the answer is not documented.
+WHICH_79 = {
+    "a-has-more-1": r"X-Has-More",
+    "a-has-more-yes": r"X-Has-More",
+    "a-cursor-without-has-more": r"X-Has-More",
+    "a-has-more-without-cursor": r"X-Next-Cursor|cursor",
+    "a-list-truncated": r"X-List-Truncated|truncat|\bcut\b",
+    "b-has-more-true-then-false": r"X-Has-More",
+    "b-two-cursors": r"X-Next-Cursor",
+    "b-two-lengths": r"Content-Length|length|announced",
+    "c-another-projects-collection": r"own|project",
+    "c-nobodys-collection": r"own|project",
+    "d-same-project-every-page": r"again|repeat|twice|same|nothing new|duplicate|already",
+    "e-cursor-given-before": r"cursor",
+    "f-cut-short-of-its-length": r"short|cut|incomplete|ended|closed|length|truncat|before",
+    "f-chunked-cut": r"short|cut|incomplete|ended|closed|chunk|truncat|before",
+}
+STRANGER_79 = "7e6d5c4b-3a29-4180-9f8e-7d6c5b4a3979"
+NOT_ALL = re.compile(r"not all|incomplete|partial|\bcut\b|refused", re.I)
+
+
+@pytest.mark.parametrize("case", list(WHICH_79))
+def test_ac_0001_79_what_is_not_the_documented_shape_is_not_believed(
+        case, dataerai, catalog_env, capsys):
+    """A listing, or an answer, that is not the shape Dataerai documents is a failure.
+
+    Paging by ``X-Has-More`` (``true`` or ``false``) and ``X-Next-Cursor``,
+    the cursor given only while there is more, is as measured (live report
+    of 2026-12-08, section 1); ``X-List-Truncated`` is documented for a
+    listing the instance cut. A collection of a listing asked for by owner is
+    that owner's (measured, section 1: "collections of a project are
+    ?owner_type=project&owner_id=P"). The other answers stand for a hostile
+    or broken instance. (f) is run as "configured for Dataerai", since
+    ``nimbus check-catalog`` needs the collection.
+    """
+    _microscopy_server(dataerai)
+    args = ["check-catalog", "--places"]
+    variables = {BACKEND_VAR: "dataerai", HOST_VAR: dataerai.url, PAT_VAR: TOKEN,
+                 PROJECT_VAR: PROJECT_P}
+    refused_ids = [PROJECT_P]
+    if case.startswith("c-"):
+        other = "0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02"
+        dataerai.add_project(other, "Diffraction")
+        dataerai.add_collection(STRANGER_79, "Not P's", other)
+        if case == "c-nobodys-collection":
+            dataerai.collections[STRANGER_79].update(
+                owner_project_id=None, owner_project_name=None,
+                owner_user_id=dataerai.user["id"])
+        stranger = dict(dataerai.collections[STRANGER_79])
+        mine = dict(dataerai.collections[COLLECTION_C])
+        dataerai.respond(lambda r: Canned(200, [mine, stranger], {"X-Has-More": "false"})
+                         if (r.method, r.path) == ("GET", "/api/collections/") else None)
+        refused_ids = [COLLECTION_C, STRANGER_79]
+    elif case == "f-cut-short-of-its-length":
+        whole = b'{"email":"a@example.org"}'
+        assert len(whole) == 25
+        cut = render(200, whole, [("Content-Length", "4000")])
+        dataerai.respond(lambda r: Canned(raw=cut) if r.path == ME else None)
+        args = ["check-catalog"]
+        variables[COLLECTION_VAR] = COLLECTION_C
+    elif case == "f-chunked-cut":
+        cut = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+               b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+               b"19\r\n" + json.dumps(ME_OBJECT).encode()[:25] + b"\r\n")
+        dataerai.respond(lambda r: Canned(raw=cut) if r.path == ME else None)
+        args = ["check-catalog"]
+        variables[COLLECTION_VAR] = COLLECTION_C
+    else:
+        dataerai.respond(lambda r: _listing_answer_79(case, r, dataerai))
+    catalog_env(variables)
+
+    code, out, err = nimbus_main(args, capsys)
+    text = out + err
+
+    assert code == 1, text
+    assert NOT_DOCUMENTED.search(text), text
+    assert re.search(WHICH_79[case], text, re.I), f"does not say which: {text}"
+    listed = dataerai.requests_to("GET", "/api/projects/")
+    if case[0] in "ab":
+        assert len(listed) == 1, f"{len(listed)} pages asked for"
+    if case.startswith("d-"):
+        assert len(listed) <= 2, f"{len(listed)} pages asked for"
+        assert out.count(PROJECT_P) == 1, out
+    elif args[-1] == "--places" and any(i in out for i in refused_ids):
+        assert NOT_ALL.search(text), f"a refused listing is printed as all there is: {out}"
+
+
+# --- AC-0001-80 ---------------------------------------------------------------
+
+ANY_VARIABLE = re.compile(r"NIMBUS_CATALOG_[A-Z_]+")
+EXAMPLE_HOST = "https://dataerai.example.org"
+
+
+def _config_error():
+    from nimbus.catalog import CatalogConfigError
+
+    return CatalogConfigError
+
+
+def _from_env_outcome() -> tuple[str, object]:
+    """``CatalogConfig.from_env()`` as one of the criterion's outcomes, or what else it did."""
+    from nimbus.catalog import CatalogConfig
+
+    error = _config_error()
+    try:
+        config = CatalogConfig.from_env()
+    except error as exc:
+        return "refused", exc
+    except Exception as exc:  # noqa: BLE001 - an outcome the criterion forbids
+        return "other", exc
+    return ("none", None) if config is None else ("config", config)
+
+
+def _exception_text(exc: BaseException) -> str:
+    texts, seen = [], exc
+    while seen is not None:
+        texts.append(f"{type(seen).__name__}: {seen!s} {seen!r}")
+        seen = seen.__cause__ or seen.__context__
+    return " | ".join(texts)
+
+
+def _repeats_a_secret(text: str, host: str | None) -> list[str]:
+    """What of the host's value, the password and the token ``text`` repeats."""
+    found = []
+    if host and len(host.strip()) >= 12 and host.strip() in text:
+        found.append(f"the host's value {host!r}")
+    if PASSWORD.lower() in text.lower():
+        found.append("the password")
+    if shows_secret(text, TOKEN_74):
+        found.append("the token")
+    return found
+
+
+#: (a) to (e): an id and the changes to "configured for Dataerai" at
+#: ``EXAMPLE_HOST`` with the token ``TOKEN_74``. All are refused but the
+#: first four of (b).
+REFUSED_80 = {
+    "a-user-password": {HOST_VAR: f"https://operator:{PASSWORD}@dataerai.example.org"},
+    "a-user-password-ftp": {HOST_VAR: f"ftp://operator:{PASSWORD}@dataerai.example.org"},
+    "a-user-password-no-scheme": {HOST_VAR: f"operator:{PASSWORD}@dataerai.example.org"},
+    "a-user-password-port-not-a-number": {
+        HOST_VAR: f"https://operator:{PASSWORD}@dataerai.example.org:84x3"},
+    "a-user-password-path": {HOST_VAR: f"https://operator:{PASSWORD}@dataerai.example.org/api"},
+    "a-user-password-trailing-space": {
+        HOST_VAR: f"https://operator:{PASSWORD}@dataerai.example.org "},
+    "b-zone": {HOST_VAR: "https://[fe80::1%eth0]"},
+    "b-unbalanced": {HOST_VAR: "https://[::1:8443"},
+    "c-empty-label": {HOST_VAR: "https://dataerai..example.org"},
+    "c-label-of-64": {HOST_VAR: "https://" + "d" * 64 + ".example.org"},
+    "c-backslash": {HOST_VAR: "https://dataerai\\example.org"},
+    "c-percent-00": {HOST_VAR: "https://dataerai%00.example.org"},
+    "c-semicolon": {HOST_VAR: "https://dataerai;x.example.org"},
+    "c-zwsp": {HOST_VAR: "https://data​erai.example.org"},
+    **{f"d-{var.split('_')[-2].lower()}-{what}": {var: value}
+       for var in (MAX_BYTES_VAR, DAEMON_MIN_VAR, TIMEOUT_VAR)
+       for what, value in (("5000-digits", "9" * 5000), ("token", TOKEN_74))},
+    "e-token-as-project": {PROJECT_VAR: TOKEN_74},
+    "e-token-as-collection": {COLLECTION_VAR: TOKEN_74},
+    "e-token-in-host-path": {HOST_VAR: f"{EXAMPLE_HOST}/{TOKEN_74}"},
+}
+
+#: (b): the four accepted, and the address and port each connects to.
+ACCEPTED_80 = {
+    "https://[::1]:8443": ("::1", 8443),
+    "https://[::1]": ("::1", 443),
+    "https://[2001:db8::5]": ("2001:db8::5", 443),
+    "https://[2001:db8::1:8443]": ("2001:db8::1:8443", 443),
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSED_80))
+def test_ac_0001_80_a_refused_setting_names_the_variable_and_repeats_no_secret(
+        case, run_on_disk, catalog_env, guard, capsys, caplog):
+    """(a) to (e): each refused value is refused by name, within 2 s, sending nothing."""
+    variables = dataerai_env(EXAMPLE_HOST, **{PAT_VAR: TOKEN_74, **REFUSED_80[case]})
+    host = variables.get(HOST_VAR)
+    catalog_env(variables)
+    import nimbus.catalog  # noqa: F401 - imported before the clock starts
+    import nimbus.runs.storage  # noqa: F401
+    import nimbus.tools.__main__  # noqa: F401
+
+    outcome, value = _from_env_outcome()
+    assert outcome == "refused", f"from_env: {outcome} {value!r}"[:600]
+    message = _exception_text(value)
+    assert ANY_VARIABLE.search(str(value)), message
+    assert _repeats_a_secret(message, host) == [], message
+
+    started = time.monotonic()
+    seen = _check_seeing_everything(capsys, caplog)
+    took = time.monotonic() - started
+    shown = "\n".join([seen["out"], seen["err"], *seen["warnings"], *seen["logs"],
+                       seen["escaped"]])
+    assert seen["code"] == 2, shown[-1500:]
+    assert took <= 2.0, f"the check took {took:.1f} s"
+    assert ANY_VARIABLE.search(shown), shown[-1500:]
+    assert _repeats_a_secret(shown, host) == [], shown[-1500:]
+
+    started = time.monotonic()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        from nimbus.runs.storage import deposit_run
+
+        result = deposit_run(run_on_disk.directory, sample_id=run_on_disk.sample_id,
+                             run_id=run_on_disk.run_id)
+    took = time.monotonic() - started
+    error = _fails(result)
+    assert took <= 2.0, f"deposit_run took {took:.1f} s"
+    assert ANY_VARIABLE.search(error), error
+    from nimbus.runs.storage import MANIFEST_NAME
+
+    manifest = run_on_disk.directory / MANIFEST_NAME
+    written = manifest.read_text(encoding="utf-8") if manifest.exists() else ""
+    said = "\n".join([error, *[str(w.message) for w in caught], written])
+    assert _repeats_a_secret(said, host) == [], said[-1500:]
+
+    assert guard.attempts == [], guard.attempts
+
+
+def test_ac_0001_80_b_an_ipv6_host_is_accepted_and_reached_where_it_says(
+        catalog_env, tmp_path):
+    """(b): the four IPv6 hosts are configurations, and the check connects where each says.
+
+    The check runs in a child that sees every connection it tries and
+    refuses each at once, so nothing leaves the machine; the addresses and
+    ports tried are what is judged.
+    """
+    for host in ACCEPTED_80:
+        catalog_env(dataerai_env(host, **{PAT_VAR: TOKEN_74}))
+        outcome, value = _from_env_outcome()
+        assert outcome == "config", f"{host}: {outcome} {value!r}"[:600]
+
+    results = run_all({host: (lambda h=host: run_seeing(
+        ["check-catalog"], dataerai_env(h, **{PAT_VAR: TOKEN_74}),
+        tmp_path / str(abs(hash(h))), timeout=40)) for host in ACCEPTED_80})
+
+    def _judge(host: str, outcome) -> list[str]:
+        seen, result = outcome
+        attempts = seen["attempts"]
+        if not attempts:
+            return [f"no connection was tried: {result.stdout[-300:]}{result.stderr[-300:]}"]
+        wrong = [a for a in attempts if tuple(a) != ACCEPTED_80[host]]
+        return [f"connected to {wrong[:2]}, not {ACCEPTED_80[host]}"] if wrong else []
+
+    wrong = _failures(results, _judge)
+    assert not wrong, _report(wrong)
+
+
+def _random_environment(rng) -> dict[str, str | None]:
+    """One environment built at random for AC-0001-80 (f)."""
+    schemes = ["https://", "http://", "HTTPS://", "Http://", "ftp://", "", "https:/", "https:",
+               "//", "http:///", "file://", "https:\\\\"]
+    users = ["", "", "", "operator@", f"operator:{PASSWORD}@", f":{PASSWORD}@",
+             f"{TOKEN_74}@", "@", "a@b@", f"operator:{TOKEN_74}@"]
+    addresses = ["127.0.0.1", "localhost", "[::1]", "::1", "dataerai.example.org", "192.0.2.1",
+                 "[2001:db8::5]", "[fe80::1%eth0]", "[::1", "::1]", "0x7f000001",
+                 "2130706433", "127.1", "dataerai..example.org", "d" * 64 + ".org",
+                 "data\\erai.org", "data​erai.org", "data\x1berai.org",
+                 "data‮erai.org", "ｄataerai.org", "", "[::ffff:127.0.0.1]",
+                 "[::ffff:192.0.2.1]", "127.0.0.1\x7f", "LOCALHOST", "[[::1]]",
+                 "dataerai.example.org.", f"{TOKEN_74}.example.org", "[2001:db8::1:8443]"]
+    ports = ["", "", ":443", ":8443", ":0", ":65535", ":65536", ":-1", ":+443", ":4_43",
+             ":٤٤٣", ":", ":443:", ":1e3", ":0x1bb", ": 443", ":99999999999"]
+    paths = ["", "", "/", "//", "/api", "/\\", "/..", f"/{TOKEN_74}", "?a=1", "#x",
+             "/%2e%2e/", " ", "\t", "/\x1b", "@evil.example.org"]
+    numbers = [None, None, "", "30", "1", "300", "0", "301", "1e2", "1_0", "٣٠",
+               " 30 ", "0x1e", "inf", "nan", "-0", "30.5", "9" * 5000, TOKEN_74,
+               "１０", "+5", "1048576", "1099511627777", "-1", "0b11", "3" * 40]
+    uuids = [PROJECT_P, PROJECT_P, PROJECT_P.upper(), "", TOKEN_74, "../../admin",
+             PROJECT_P + "​", "{" + PROJECT_P + "}", PROJECT_P.replace("-", ""),
+             " " + PROJECT_P, "urn:uuid:" + PROJECT_P, None]
+    host = (rng.choice(["", "", " ", "\t"]) + rng.choice(schemes) + rng.choice(users)
+            + rng.choice(addresses) + rng.choice(ports) + rng.choice(paths)
+            + rng.choice(["", "", " ", "\x7f", " "]))
+    if rng.random() < 0.03:
+        host = None
+    return {
+        BACKEND_VAR: "dataerai",
+        HOST_VAR: host,
+        PAT_VAR: rng.choice([TOKEN_74, TOKEN_74, None, ""]),
+        PROJECT_VAR: rng.choice(uuids),
+        COLLECTION_VAR: rng.choice([COLLECTION_C, COLLECTION_C, *uuids[2:]]),
+        INSECURE_VAR: rng.choice([None, None, None, "0", "1", "", "true"]),
+        MAX_BYTES_VAR: rng.choice(numbers),
+        DAEMON_MIN_VAR: rng.choice(numbers),
+        TIMEOUT_VAR: rng.choice(numbers),
+        CA_BUNDLE_VAR: None,
+    }
+
+
+def _host_of(config) -> str | None:
+    """The host a configuration holds: its field ``host``, as ``CatalogConfig`` has always had."""
+    return getattr(config, "host", None)
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    hostname = hostname.lower().strip("[]")
+    return hostname in ("localhost", "::1") or hostname.startswith("127.")
+
+
+def test_ac_0001_80_f_a_hundred_thousand_environments_built_at_random(
+        run_on_disk, monkeypatch, guard, capsys, caplog):
+    """(f): ``from_env`` on 100000 environments built at random, with a seed.
+
+    Each outcome is no catalogue, a configuration, or ``CatalogConfigError``
+    naming a variable; no message repeats the host's value, the password or
+    the token; no accepted host is plain ``http`` to other than the loopback.
+    ``nimbus check-catalog`` and ``deposit_run`` are run on a sample of 60 of
+    those refused, drawn with the same seed: running both on all 100000
+    would take hours (see the hand-back).
+    """
+    import os
+    import random
+    from urllib.parse import urlsplit
+
+    rng = random.Random(20261208)
+    names = [BACKEND_VAR, HOST_VAR, PAT_VAR, PROJECT_VAR, COLLECTION_VAR, INSECURE_VAR,
+             MAX_BYTES_VAR, DAEMON_MIN_VAR, TIMEOUT_VAR, CA_BUNDLE_VAR]
+    for name in names:
+        monkeypatch.setenv(name, "")
+    error = _config_error()
+    from nimbus.catalog import CatalogConfig
+
+    wrong: dict[str, object] = {}
+    refused: list[dict[str, str | None]] = []
+    counts = {"none": 0, "config": 0, "refused": 0}
+    for n in range(100000):
+        env = _random_environment(rng)
+        for name, value in env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        try:
+            config = CatalogConfig.from_env()
+        except error as exc:
+            counts["refused"] += 1
+            text = _exception_text(exc)
+            if not ANY_VARIABLE.search(str(exc)):
+                wrong[f"#{n} names no variable"] = (env, text[:300])
+            secrets = _repeats_a_secret(text, env[HOST_VAR])
+            if secrets:
+                wrong[f"#{n} repeats {secrets}"] = (env, text[:300])
+            if len(refused) < 2000:
+                refused.append(env)
+            continue
+        except Exception as exc:  # noqa: BLE001 - the criterion forbids it
+            wrong[f"#{n} raised {type(exc).__name__}"] = (env, _exception_text(exc)[:300])
+            continue
+        if config is None:
+            counts["none"] += 1
+            continue
+        counts["config"] += 1
+        host = _host_of(config)
+        try:
+            parts = urlsplit(str(host).strip())
+            hostname = parts.hostname
+        except ValueError:
+            parts, hostname = None, None
+        if parts is None or (parts.scheme.lower() == "http" and not _is_loopback_host(hostname)):
+            wrong[f"#{n} accepts plain http to {hostname!r}"] = (env, repr(host))
+        if len(wrong) > 40:
+            break
+
+    assert not wrong, _report(wrong)
+
+    sample = random.Random(80).sample(refused, min(60, len(refused)))
+    for env in sample:
+        for name, value in env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        started = time.monotonic()
+        seen = _check_seeing_everything(capsys, caplog)
+        took = time.monotonic() - started
+        shown = "\n".join([seen["out"], seen["err"], *seen["warnings"], *seen["logs"],
+                           seen["escaped"]])
+        if seen["code"] != 2 or took > 2.0 or _repeats_a_secret(shown, env[HOST_VAR]):
+            wrong[f"check {env!r}"[:300]] = (seen["code"], round(took, 2), shown[-300:])
+        started = time.monotonic()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            from nimbus.runs.storage import deposit_run
+
+            result = deposit_run(run_on_disk.directory, sample_id=run_on_disk.sample_id,
+                                 run_id=run_on_disk.run_id)
+        took = time.monotonic() - started
+        said = "\n".join([str(result), *[str(w.message) for w in caught]])
+        if (not isinstance(result, dict) or result.get("identifier") is not None
+                or took > 2.0 or _repeats_a_secret(said, env[HOST_VAR])):
+            wrong[f"deposit_run {env!r}"[:300]] = (round(took, 2), said[-300:])
+    assert not wrong, _report(wrong)
+    assert guard.attempts == [], guard.attempts[:5]
+    assert counts["refused"] > 0 and counts["config"] > 0, counts
+
+
+# --- AC-0001-81 ---------------------------------------------------------------
+
+
+def _field_holding(config, value: str) -> str:
+    """The name of the field of ``config`` that holds ``value``, without regard to case."""
+    import dataclasses
+
+    names = [f.name for f in dataclasses.fields(config)
+             if isinstance(getattr(config, f.name), str)
+             and getattr(config, f.name).lower() == value.lower()]
+    assert len(names) == 1, f"no one field of CatalogConfig holds {value!r}: {names}"
+    return names[0]
+
+
+#: Each case: an id, the field (or ``"project"``/``"collection"``, found by the
+#: value ``from_env`` put there), and the value; ``{url}`` is the server's.
+HAND_BUILT_81 = [
+    ("host-plain-http-not-loopback", "host", "http://192.0.2.1"),
+    ("host-user-password", "host", f"http://operator:{PASSWORD}@127.0.0.1:{{port}}"),
+    ("host-path", "host", "{url}/api"),
+    ("insecure", "insecure", True),
+    ("timeout-0", "timeout_s", 0),
+    ("timeout-nan", "timeout_s", float("nan")),
+    ("timeout-none", "timeout_s", None),
+    ("timeout-1e9", "timeout_s", 1e9),
+    ("project-dot-dot", "project", "../../admin"),
+    ("project-empty", "project", ""),
+    ("project-not-uuid", "project", "Microscopy"),
+    ("collection-dot-dot", "collection", "../../admin"),
+    ("collection-empty", "collection", ""),
+    ("collection-not-uuid", "collection", "Microscopy"),
+]
+FIELD_VARIABLES = {"host": HOST_VAR, "insecure": INSECURE_VAR, "timeout_s": TIMEOUT_VAR,
+                   "project": PROJECT_VAR, "collection": COLLECTION_VAR}
+
+
+@pytest.mark.parametrize("field_key, value",
+                         [pytest.param(f, v, id=i) for i, f, v in HAND_BUILT_81])
+def test_ac_0001_81_a_configuration_built_by_hand_is_held_to_the_same_rules(
+        field_key, value, dataerai, catalog_env, guard):
+    """A ``CatalogConfig`` built directly with one value ``from_env`` refuses is refused too.
+
+    The configuration is ``from_env``'s for "configured for Dataerai" with one
+    field replaced (``dataclasses.replace``, which constructs it directly).
+    The project's and the collection's fields are found by the values
+    ``from_env`` gave them, since the criterion does not name them.
+    Constructing the configuration, constructing the backend or calling
+    ``get`` must raise ``CatalogConfigError`` naming the field (or its
+    variable), and no connection is opened.
+    """
+    import dataclasses
+
+    _microscopy_server(dataerai)
+    catalog_env(dataerai_env(dataerai.url))
+    from nimbus.catalog import CatalogConfig, DataeraiCatalog
+
+    error = _config_error()
+    base = CatalogConfig.from_env()
+    field_name = {"project": lambda: _field_holding(base, PROJECT_P),
+                  "collection": lambda: _field_holding(base, COLLECTION_C)}.get(
+        field_key, lambda: field_key)()
+    if isinstance(value, str):
+        value = value.format(url=dataerai.url, port=dataerai.port)
+
+    raised: BaseException | None = None
+    try:
+        config = dataclasses.replace(base, **{field_name: value})
+        backend = DataeraiCatalog(config)
+        backend.get("some-identifier")
+    except error as exc:
+        raised = exc
+    except Exception as exc:  # noqa: BLE001 - judged below
+        pytest.fail(f"raised {_exception_text(exc)[:800]}, not CatalogConfigError")
+    else:
+        pytest.fail("nothing refused the configuration")
+
+    assert raised is not None
+    text = str(raised)
+    assert field_name in text or FIELD_VARIABLES[field_key] in text, text
+    assert guard.attempts == [], guard.attempts
+    assert dataerai.requests() == [], dataerai.paths()
+
+
+# --- AC-0001-82 ---------------------------------------------------------------
+
+NAMES_82 = {
+    "subscript-and-greek": ("TiO₂ α-phase", "TiO", "phase"),
+    "lone-surrogate": ("Micro\ud800scopy", "Micro", "scopy"),
+    "right-to-left-and-line-break": ("Evil‮NAME\nInjected", "Evil", "Injected"),
+}
+
+
+def _run_encoded(args: list[str], variables: dict[str, str], home, encoding: str):
+    """``nimbus <args>`` in a child whose output's encoding is ``encoding``, as bytes."""
+    from .outside import subprocess_env as _env
+
+    home.mkdir(parents=True, exist_ok=True)
+    env = _env(variables, home)
+    env["PYTHONIOENCODING"] = encoding
+    env.pop("PYTHONUTF8", None)
+    return subprocess.run([PYTHON, "-m", "nimbus.tools", *args], env=env, cwd=str(home),
+                          capture_output=True, timeout=60)
+
+
+def test_ac_0001_82_text_the_terminal_cannot_write_does_not_end_a_command(tmp_path):
+    """Each name, as a project's name and as a 403's ``detail``, under three encodings.
+
+    The output's encoding is set by ``PYTHONIOENCODING`` with no error
+    handler, so a character it cannot write raises unless nimbus replaces
+    it. The lone surrogate is sent as the JSON escape ``\\ud800``. The 403 is
+    on the project and on the listing of projects, with a ``detail``, as
+    measured of a refused write (live report of 2026-12-08, section 2).
+    """
+    cases = {}
+    for name_key, (name, start, end) in NAMES_82.items():
+        for encoding in ("utf-8", "cp1252", "ascii"):
+            for command in (["check-catalog"], ["check-catalog", "--places"]):
+                for status in (200, 403):
+                    key = f"{name_key}/{encoding}/{' '.join(command[1:]) or 'check'}/{status}"
+                    cases[key] = (name, start, end, encoding, command, status)
+
+    def _job(key: str, name: str, start: str, end: str, encoding: str, command, status: int):
+        server = DataeraiServer(TOKEN).start()
+        try:
+            _microscopy_server(server)
+            if status == 200:
+                server.projects[PROJECT_P]["name"] = name
+            else:
+                for path in (f"/api/projects/{PROJECT_P}/", "/api/projects/"):
+                    server.answer("GET", path, 403, {"detail": name})
+            result = _run_encoded(command, dataerai_env(server.url),
+                                  tmp_path / key.replace("/", "--").replace(" ", "_"), encoding)
+            return result
+        finally:
+            server.stop()
+
+    results = run_all({key: (lambda k=key, c=case: _job(k, *c)) for key, case in cases.items()})
+
+    def _judge(key: str, result) -> list[str]:
+        name, start, end, encoding, command, status = cases[key]
+        problems = []
+        expected = 0 if status == 200 else 1
+        if result.returncode != expected:
+            problems.append(f"exit {result.returncode}, not {expected}")
+        err = result.stderr.decode(encoding, "replace")
+        if "UnicodeEncodeError" in err or "Traceback" in err:
+            problems.append(f"error output: {err[-600:]}")
+        try:
+            out = result.stdout.decode(encoding) + "\n" + result.stderr.decode(encoding)
+        except UnicodeDecodeError as exc:
+            return problems + [f"the output is not {encoding}: {exc}"]
+        lines = [line for line in out.splitlines() if start in line]
+        if not lines:
+            problems.append(f"the name is not shown: {out[-600:]}")
+        elif not any(end in line for line in lines):
+            problems.append(f"the name is not on one line: {lines[:3]}")
+        return problems
+
+    wrong = _failures(results, _judge)
+    assert not wrong, _report(wrong, limit=40)
+
+
+# --- AC-0001-83 ---------------------------------------------------------------
+
+BAD_IDS_83 = {
+    "dot-dot-admin": "../../admin",
+    "empty": "",
+    "500-characters": "x" * 500,
+    "uuid-in-upper-case": "0B8F6A1E-1C2D-4E3F-9A0B-1C2D3E4F5A83",
+    "number": 12345,
+}
+
+
+@pytest.mark.parametrize("where", ["project-id", "collection-parent-id"])
+@pytest.mark.parametrize("case", list(BAD_IDS_83))
+def test_ac_0001_83_an_id_goes_into_a_path_only_when_it_is_a_uuid(
+        case, where, dataerai, catalog_env, capsys):
+    """``--places`` where the instance hands back, as an ID, what is not a UUID in lower case.
+
+    ``project-id`` is the criterion's case: the ``id`` of a project of the
+    listing. ``collection-parent-id`` is a further case of its class: the
+    ``parent_id`` of a collection of ``P``, which ``--places`` may follow to
+    name the parent (AC-0001-71). A collection's ``parent_id`` is as measured
+    (second live report, transcript item B.1). In upper case the UUID is
+    that of a collection the server holds, so following it, in lower case,
+    finds it.
+    """
+    bad = BAD_IDS_83[case]
+    _microscopy_server(dataerai)
+    if where == "project-id":
+        dataerai.add_project("0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02", "Diffraction")
+        dataerai.projects["0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02"]["id"] = bad
+        variables = dataerai_env(dataerai.url, **{COLLECTION_VAR: None})
+    else:
+        if isinstance(bad, str) and UUID_IN_TEXT.fullmatch(bad):
+            dataerai.add_collection(bad.lower(), "Calibrations", PROJECT_P)
+        child = "2c1b0a9f-8e7d-4c6b-9a5f-4e3d2c1b0a83"
+        dataerai.add_collection(child, "fkf-tio2-20260808-01", PROJECT_P)
+        dataerai.collections[child]["parent_id"] = bad
+        dataerai.collections[child]["parent_ids"] = [bad]
+        variables = dataerai_env(dataerai.url, **{COLLECTION_VAR: None})
+    catalog_env(variables)
+
+    code, out, err = nimbus_main(["check-catalog", "--places"], capsys)
+    text = out + err
+
+    targets = [r.target for r in dataerai.requests()]
+    assert _paths_with_dot_parts(dataerai) == []
+    if case == "uuid-in-upper-case":
+        assert code == 0, text
+        assert not [t for t in targets if bad in t], targets
+        return
+    assert code == 1, text
+    assert NOT_DOCUMENTED.search(text), text
+    if bad == "":
+        assert not [r.path for r in dataerai.requests() if "//" in r.path], targets
+    else:
+        assert not [r.path for r in dataerai.requests() if str(bad) in r.path], targets
