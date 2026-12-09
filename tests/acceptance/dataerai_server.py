@@ -1214,8 +1214,9 @@ class DataeraiServer:
                 # ``blake3:`` as the daemon declares it is verified too (second live
                 # report, transcript D.11e); the stand-in's value cannot be recomputed
                 # here, so it is marked as the repository agent marked the real one.
-                if str(entry.get("checksum", "")).startswith(("sha256:", "blake3:")) \
-                        and entry.get("filename") in self._declared.get(content["id"], []):
+                # A file carried from the base version is verified again with the
+                # declared ones (first live report, items 9.9f to 9.9j).
+                if str(entry.get("checksum", "")).startswith(("sha256:", "blake3:")):
                     entry["checksum_verified_at"] = verified
                     entry["checksum_verification"] = "repository_agent"
             if asset_id in self.assets:

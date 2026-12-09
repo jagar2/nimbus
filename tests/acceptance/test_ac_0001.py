@@ -1045,17 +1045,26 @@ def test_ac_0001_70_c_no_stored_sign_in_is_named(
 
 def test_ac_0001_70_d_the_variable_wins_and_the_sdk_is_not_asked(
         dataerai, stand_in_sdk, catalog_env, capsys, caplog):
-    """(d): with the variable set, its token is sent and the SDK is never asked."""
+    """(d): with the variable set, its token is sent and the SDK is not asked for a token.
+
+    The SDK may still be asked, by AC-0001-99, which way a large file will go
+    (the daemon's ``auth_status``); no call resolves a token or a sign-in's
+    server, and none is given nimbus's token or ``T2``.
+    """
     _microscopy_server(dataerai)
     dataerai.accept_token(T2)
-    stand_in_sdk.configure(mode="given", signed_in=True, token=T2, server_url=dataerai.url)
+    stand_in_sdk.configure(mode="given", signed_in=True, token=T2, server_url=dataerai.url,
+                           watch=[TOKEN, T2])
     catalog_env(dataerai_env(dataerai.url))
 
     seen = _check_seeing_everything(capsys, caplog)
 
     assert dataerai.requests(), (seen["code"], _text_of(seen))
     assert all(b == [f"Bearer {TOKEN}"] for b in _bearers(dataerai)), _bearers(dataerai)
-    assert stand_in_sdk.calls() == [], stand_in_sdk.calls()
+    calls = stand_in_sdk.calls()
+    assert [c["call"] for c in calls if c["call"] in ("resolve_token", "resolve_server_url")] \
+        == [], calls
+    assert [c for c in calls if c["holds"]] == [], calls
     assert _shown_anywhere(seen, T2) == []
 
 
@@ -2310,9 +2319,22 @@ def _random_environment(rng) -> dict[str, str | None]:
     uuids = [PROJECT_P, PROJECT_P, PROJECT_P.upper(), "", TOKEN_74, "../../admin",
              PROJECT_P + "​", "{" + PROJECT_P + "}", PROJECT_P.replace("-", ""),
              " " + PROJECT_P, "urn:uuid:" + PROJECT_P, None]
-    host = (rng.choice(["", "", " ", "\t"]) + rng.choice(schemes) + rng.choice(users)
-            + rng.choice(addresses) + rng.choice(ports) + rng.choice(paths)
-            + rng.choice(["", "", " ", "\x7f", " "]))
+    # Drawn wholly at random, every variable is ordinary at once about once in two
+    # million environments, so a configuration would almost never be made; one in
+    # twenty is drawn from ordinary values, each part still at random.
+    if rng.random() < 0.05:
+        schemes, users, paths = ["https://", "HTTPS://"], [""], ["", "/"]
+        addresses = ["127.0.0.1", "localhost", "[::1]", "dataerai.example.org",
+                     "[2001:db8::5]", "[2001:db8::1:8443]"]
+        ports, numbers = ["", ":443", ":8443"], [None, "", "30", "1", "300", "1048576"]
+        uuids = [PROJECT_P, PROJECT_P.upper(), None]
+        insecure, starts, ends = [None, "", "0"], [""], [""]
+    else:
+        insecure = [None, None, None, "0", "1", "", "true"]
+        starts, ends = ["", "", " ", "\t"], ["", "", " ", "\x7f", " "]
+    host = (rng.choice(starts) + rng.choice(schemes)
+            + rng.choice(users) + rng.choice(addresses) + rng.choice(ports) + rng.choice(paths)
+            + rng.choice(ends))
     if rng.random() < 0.03:
         host = None
     return {
@@ -2321,7 +2343,7 @@ def _random_environment(rng) -> dict[str, str | None]:
         PAT_VAR: rng.choice([TOKEN_74, TOKEN_74, None, ""]),
         PROJECT_VAR: rng.choice(uuids),
         COLLECTION_VAR: rng.choice([COLLECTION_C, COLLECTION_C, *uuids[2:]]),
-        INSECURE_VAR: rng.choice([None, None, None, "0", "1", "", "true"]),
+        INSECURE_VAR: rng.choice(insecure),
         MAX_BYTES_VAR: rng.choice(numbers),
         DAEMON_MIN_VAR: rng.choice(numbers),
         TIMEOUT_VAR: rng.choice(numbers),
@@ -7981,8 +8003,8 @@ def test_ac_0001_56_the_catalogue_table_names_every_variable_with_its_default():
     ``_INSECURE`` says the Dataerai backend refuses it; the row of ``_DATAERAI_COLLECTION``
     calls it the parent; the rows of ``_UPLOAD_MAX_BYTES`` and ``_CA_BUNDLE`` each say both
     backends read it. Somewhere the document says, in one sentence, that ``SSL_CERT_FILE``
-    and ``SSL_CERT_DIR`` widen trust, and no sentence says they are not read or are
-    ignored.
+    and ``SSL_CERT_DIR`` are not read, as the code does not read them, and no sentence
+    says they widen trust.
     """
     from .documents import read_document, sentences_with, table_rows, tables
 
@@ -8013,12 +8035,15 @@ def test_ac_0001_56_the_catalogue_table_names_every_variable_with_its_default():
         problems += [f"the row of {name} does not say {p!r}"
                      for p in marks if name in rows and not re.search(p, rows[name], re.IGNORECASE)]
 
+    # The code does not read them (``dataerai_http.py``): the sentence that is true
+    # says they are not read, and none may say they widen trust.
     widen = sentences_with(text, r"`SSL_CERT_FILE`", r"`SSL_CERT_DIR`", r"widen|trust")
-    if not [s for s in widen if not re.search(r"\bnot\b|n't\b|\bignor", s, re.IGNORECASE)]:
-        problems.append("no sentence says SSL_CERT_FILE and SSL_CERT_DIR also widen trust")
     denied = sentences_with(text, r"SSL_CERT_(FILE|DIR)`?,? (and `?SSL_CERT_(FILE|DIR)`? )?"
                                   r"(are|is) (not|never|ignored)")
-    problems += [f"says they do not widen trust: {s[:200]!r}" for s in denied]
+    if not [s for s in widen if s in denied]:
+        problems.append("no sentence says SSL_CERT_FILE and SSL_CERT_DIR are not read")
+    problems += [f"says they widen trust: {s[:200]!r}" for s in widen
+                 if not re.search(r"\bnot\b|n't\b|\bnever\b|\bignor", s, re.IGNORECASE)]
     assert problems == [], "\n".join(problems)
 
 

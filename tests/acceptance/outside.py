@@ -474,18 +474,52 @@ class Measured:
     timed_out: bool = False
 
 
+#: Run by ``python -I -c`` as the parent of the measured ``nimbus``: started fresh,
+#: so the child it forks inherits this small interpreter's resident memory and
+#: not the test process's. Linux carries the peak resident memory of the image a
+#: process had before ``exec`` into its ``ru_maxrss`` (``exec_mmap`` keeps the old
+#: image's high-water mark), so a child forked straight from a test process that
+#: has grown to 400 MiB is measured at 400 MiB before it has run a line. Arguments:
+#: the file the result is written to, the address-space limit or ``-``, the
+#: seconds after which the child is killed, then the command.
+MEASURING_PARENT = r'''
+import json, os, resource, signal, subprocess, sys, threading
+result, limit, timeout, *command = sys.argv[1:]
+def _limit():
+    if limit != "-":
+        resource.setrlimit(resource.RLIMIT_AS, (int(limit), int(limit)))
+proc = subprocess.Popen(command, preexec_fn=_limit)
+killed = []
+def _kill():
+    killed.append(True)
+    try:
+        os.kill(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+timer = threading.Timer(float(timeout), _kill)
+timer.start()
+try:
+    _, status, usage = os.wait4(proc.pid, 0)
+finally:
+    timer.cancel()
+with open(result, "w") as out:
+    json.dump({"code": os.waitstatus_to_exitcode(status), "maxrss": usage.ru_maxrss,
+               "killed": bool(killed)}, out)
+'''
+
+
 def run_measured(args: list[str], variables: dict[str, str], home: Path, *,
                  timeout: float = 120, address_space: int | None = None,
                  encoding: str = "utf-8") -> Measured:
     """``nimbus <args>`` in a child, with its own peak memory and its time measured.
 
     The peak is that child's alone (``os.wait4``), so children run at once do
-    not mix. With ``address_space``, the child is held to that many bytes of
-    virtual memory (``RLIMIT_AS``); its numerical libraries are then given one
-    thread each, which reserves less address space and changes nothing nimbus
-    does.
+    not mix; the child is forked by a fresh interpreter (``MEASURING_PARENT``),
+    so the peak is not the test process's either. With ``address_space``, the
+    child is held to that many bytes of virtual memory (``RLIMIT_AS``); its
+    numerical libraries are then given one thread each, which reserves less
+    address space and changes nothing nimbus does.
     """
-    import resource
     import signal
     import tempfile
     import threading
@@ -497,37 +531,39 @@ def run_measured(args: list[str], variables: dict[str, str], home: Path, *,
         for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             env[name] = "1"
 
-    def _limit() -> None:
-        if address_space is not None:
-            resource.setrlimit(resource.RLIMIT_AS, (address_space, address_space))
-
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, \
+            tempfile.TemporaryDirectory() as scratch:
+        result = Path(scratch) / "result.json"
+        limit = "-" if address_space is None else str(address_space)
         started = time.monotonic()
-        proc = subprocess.Popen([PYTHON, "-m", "nimbus.tools", *args], env=env,
-                                cwd=str(home), stdout=out, stderr=err,
-                                preexec_fn=_limit)
-        killed: list[bool] = []
+        proc = subprocess.Popen([PYTHON, "-I", "-c", MEASURING_PARENT, str(result), limit,
+                                 str(timeout), PYTHON, "-m", "nimbus.tools", *args],
+                                env=env, cwd=str(home), stdout=out, stderr=err,
+                                start_new_session=True)
 
         def _kill() -> None:
-            killed.append(True)
             try:
-                os.kill(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
 
-        timer = threading.Timer(timeout, _kill)
+        timer = threading.Timer(timeout + 30, _kill)
         timer.start()
         try:
-            _, status, usage = os.wait4(proc.pid, 0)
+            proc.wait()
         finally:
             timer.cancel()
         took = time.monotonic() - started
-        proc.returncode = os.waitstatus_to_exitcode(status)
+        if result.exists():
+            done = json.loads(result.read_text())
+            code, peak, killed = done["code"], done["maxrss"] * 1024, done["killed"]
+        else:
+            code, peak, killed = proc.returncode, 0, True
+        proc.returncode = code
         out.seek(0)
         err.seek(0)
-        return Measured(proc.returncode, out.read().decode(encoding, "replace"),
-                        err.read().decode(encoding, "replace"), usage.ru_maxrss * 1024,
-                        took, bool(killed))
+        return Measured(code, out.read().decode(encoding, "replace"),
+                        err.read().decode(encoding, "replace"), peak, took, killed)
 
 
 #: Run in a child by ``python -c``: run ``nimbus`` once for each command given,
