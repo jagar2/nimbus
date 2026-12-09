@@ -189,7 +189,12 @@ written to. A link is an outgoing relationship whose type is the relation
 verbatim, and `relations` believes a target only when the lookup of its
 title gives that asset. An upsert makes the record's links after writing it;
 a target that is not yet one record of the project warns rather than costing
-the deposit.
+the deposit. `attach` uploads by a presigned `PUT` through one of
+Dataerai's transfers, with none of nimbus's credentials going to the
+storage, and believes the upload only once the asset's current content
+lists the file with the size and `sha256:` checksum declared; it then
+records the file in the metadata's `nimbus_payloads` under the same lock.
+A transfer of its own that fails is aborted at once.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.

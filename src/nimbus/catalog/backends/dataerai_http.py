@@ -72,11 +72,23 @@ here instead, on purpose:
 * **No body is sent over ``MAX_BODY_BYTES``**, the most the instance takes
   (D12); a larger one is refused before anything is sent, naming its size
   and the limit.
+* **A payload goes to the storage the instance names, and nothing else of
+  nimbus's goes with it** (``DataeraiHttp.put_payload``). The address is the
+  instance's answer and is held to the host's rules before a connection is
+  tried (``storage_address``): plain HTTP to this machine only, a server
+  named as a resolver takes it, no user or password, never the token. The
+  ``PUT`` carries no ``Authorization`` and no cookie; it streams the file a
+  piece at a time, hashing what it sends, and cuts the body short where the
+  file is not what was declared. Its answer is read to a bound and shown
+  only as its status and an error document's code, since a storage's error
+  repeats the address, live signature and all. The storage credentials a
+  transfer's answer carries are never read here at all.
 """
 
 from __future__ import annotations
 
 import email.utils
+import hashlib
 import http.client
 import json
 import math
@@ -92,7 +104,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import quote, unquote_plus, urlencode
+from urllib.parse import quote, unquote_plus, urlencode, urlsplit
 
 from ... import __version__
 from ..config import (
@@ -104,6 +116,9 @@ from ..config import (
     PAT_ENV_VAR,
     CatalogConfig,
     CatalogConfigError,
+    _is_ipv6_literal,
+    _is_loopback,
+    _is_server_name,
     dataerai_server,
     holds_secret,
     shown,
@@ -186,10 +201,16 @@ class DataeraiError(RuntimeError):
     (``{"record_type": ["..."]}``, first live report of 2026-12-08, item 10).
     They are for deciding what to do, as whether a write may be sent again
     with another type, and are never shown.
+
+    ``code`` is the refusal's ``code`` where its body gives one as a short
+    word, as Dataerai names a quota it has no room for
+    (``ERR_QUOTA_EXCEEDED``, first live report of 2026-12-08, item 9). Like
+    ``fields`` it is for deciding, and is never shown as it came.
     """
 
     def __init__(self, message: str, *, status: int | None = None,
-                 detail: str | None = None, fields: frozenset[str] = frozenset()):
+                 detail: str | None = None, fields: frozenset[str] = frozenset(),
+                 code: str | None = None):
         # The whole message through shown as well as each part of it: a
         # message is composed in many places, and this is the one every
         # DataeraiError passes.
@@ -197,6 +218,7 @@ class DataeraiError(RuntimeError):
         self.status = status
         self.detail = detail
         self.fields = fields
+        self.code = code
 
 
 class BodyTooLarge(ValueError):
@@ -308,6 +330,21 @@ def _fields_of(raw: bytes) -> frozenset[str]:
         return frozenset()
     return frozenset(key for key in parsed
                      if isinstance(key, str) and len(key) <= _MAX_FIELD_CHARS)
+
+
+#: What a refusal's ``code`` may be to be kept: a word of letters, digits and
+#: underscores, as Dataerai writes its codes (``ERR_QUOTA_EXCEEDED``,
+#: ``statement_timeout``).
+_CODE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def _code_of(raw: bytes) -> str | None:
+    """An error answer's ``code``, where its body is a JSON object that gives one as a short word."""
+    is_json, parsed = _parsed_error(raw)
+    if not is_json or not isinstance(parsed, dict):
+        return None
+    code = parsed.get("code")
+    return code if isinstance(code, str) and _CODE_RE.fullmatch(code) else None
 
 
 #: The most messages gathered from one error answer. What is shown is cut at
@@ -768,7 +805,7 @@ class DataeraiHttp:
                 f"{self.host} answered {status} to {what}."
                 + (f" It said: {detail}" if detail else "")
                 + (" Its body was not JSON, so nimbus shows none of it." if not_json else ""),
-                status=status, detail=detail, fields=_fields_of(raw),
+                status=status, detail=detail, fields=_fields_of(raw), code=_code_of(raw),
             )
         if not raw and status == 204:
             return Answer(status, headers, None, 0, repeated)
@@ -1027,6 +1064,242 @@ class DataeraiHttp:
             raise http.client.IncompleteRead(bytes(body), response.length)
         return bytes(body)
 
+    # --- a payload, to the storage ---------------------------------------------
+
+    def storage_address(self, url: object) -> StorageAddress:
+        """``storage_address`` of ``url``, searched for this operation's token as well as the environment's."""
+        return storage_address(url, token=getattr(self._held, "token", None))
+
+    def put_payload(self, address: StorageAddress, path: str, size: int,
+                    sha256: str) -> None:
+        """Send the file at ``path`` to the storage by one ``PUT`` to ``address``, as the module says.
+
+        ``size`` and ``sha256`` are what was declared for the file, from a
+        read of it made before; the bytes sent are hashed again as they go,
+        and where they are not those (the file was changed meanwhile) the
+        body is cut short, so the storage holds no object that is not what
+        was declared, and ``PayloadChanged`` is raised.
+
+        **Nothing of nimbus's credentials goes there**: no ``Authorization``,
+        no cookie, only what the address itself carries, which is the
+        instance's signature for this one object. The answer is read to
+        ``MAX_STORAGE_ANSWER_BYTES`` at most, and only its status and the
+        code of an error document are kept; nothing of it is shown but those,
+        since a storage's error repeats the address, signature and all.
+
+        **Tried as a request to the instance is**: at most ``MAX_ATTEMPTS``
+        times, on a connection that failed before an answer began and on
+        429, 502, 503 and 504, with the same waits. A ``PUT`` may be sent
+        again: until the transfer is completed it only replaces the object.
+        Every wait for bytes is given one timeout, and the answer, once the
+        body is sent, ``ANSWER_TIMEOUTS``; the body itself is not timed as a
+        whole, since its bytes on their way are not the instance's delay.
+        A redirect is not followed. Raises ``StorageFailed`` otherwise.
+        """
+        where = address.shown
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            last = attempt == MAX_ATTEMPTS
+            failure: Exception | None = None
+            unanswered: str | None = None
+            outcome: tuple[int, dict[str, str], bytes] | None = None
+            try:
+                outcome = self._put_once(address, path, size, sha256)
+            except (PayloadChanged, StorageFailed) as exc:
+                failure = exc
+            except ssl.SSLCertVerificationError as exc:
+                failure = StorageFailed(
+                    f"the certificate of the storage at {where} could not be verified "
+                    f"({shown(exc.verify_message or exc, 120)}). It is trusted as the "
+                    f"instance is, by the system's store or {CA_BUNDLE_ENV_VAR}.")
+            except ssl.SSLError as exc:
+                failure = StorageFailed(
+                    f"a TLS connection to the storage at {where} could not be made "
+                    f"({shown(exc, 120)}).")
+            except _AnswerCut as exc:
+                failure = StorageFailed(
+                    f"the storage at {where} stopped partway through its answer to the "
+                    f"upload ({type(exc.cause).__name__}).")
+            except _OutOfTime:
+                failure = StorageFailed(
+                    f"the storage at {where} took longer than "
+                    f"{self._answer_deadline_s:g} s to answer the upload; nimbus "
+                    "stopped waiting.")
+            except (socket.timeout, TimeoutError):
+                unanswered = f"it did not answer in time ({self._timeout:g} s per wait)"
+            except (OSError, http.client.HTTPException) as exc:
+                unanswered = f"{type(exc).__name__}: {shown(exc, 120)}"
+            if failure is not None:
+                raise failure
+            if unanswered is not None:
+                if last:
+                    raise StorageFailed(
+                        f"could not upload to the storage at {where} after "
+                        f"{MAX_ATTEMPTS} tries: {unanswered}. The storage the "
+                        "instance names may not be reachable from this PC.")
+                self._sleep(self._backoff(attempt))
+                continue
+            assert outcome is not None
+            status, headers, raw = outcome
+            if 200 <= status < 300:
+                return
+            if 300 <= status < 400:
+                raise StorageFailed(
+                    f"the storage at {where} answered the upload with a redirect "
+                    f"({status}). nimbus does not follow one: the address the "
+                    "instance gave is the one place the file may go.", status=status)
+            code = _storage_code(raw, address)
+            if status in RETRY_STATUSES and not last:
+                asked = _retry_after(headers.get("retry-after"), self._clock())
+                if asked is not None and asked > MAX_RETRY_AFTER_S:
+                    raise StorageFailed(
+                        f"the storage at {where} answered {status} to the upload and "
+                        f"asked to be retried after {asked:.0f} s, longer than nimbus "
+                        f"waits ({MAX_RETRY_AFTER_S:.0f} s).", status=status, code=code)
+                floor = BACKOFF_S[min(attempt, len(BACKOFF_S)) - 1]
+                self._sleep(self._backoff(attempt) if asked is None else max(asked, floor))
+                continue
+            raise StorageFailed(
+                f"the storage at {where} answered {status} to the upload"
+                + (f" ({code})" if code else "") + ".",
+                status=status, code=code,
+                too_large=status == 413 or code == "EntityTooLarge")
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    @staticmethod
+    def _send_piece(connection: http.client.HTTPConnection, piece: bytes) -> bool:
+        """Send one piece of a body; ``False`` where the connection was closed under it.
+
+        The storage may answer and close before it has read the whole body,
+        as one refusing it does: what it said is read after, and where it
+        said nothing, the attempt is one that got no answer.
+        """
+        try:
+            connection.send(piece)
+        except OSError:
+            return False
+        return True
+
+    def _storage_connection(self, address: StorageAddress) -> http.client.HTTPConnection:
+        if address.scheme == "https":
+            if self._tls is None:
+                self._tls = self._trust()
+            return http.client.HTTPSConnection(
+                address.hostname, address.port, timeout=self._timeout, context=self._tls)
+        return http.client.HTTPConnection(address.hostname, address.port, timeout=self._timeout)
+
+    def _put_once(self, address: StorageAddress, path: str, size: int,
+                  sha256: str) -> tuple[int, dict[str, str], bytes]:
+        """One connection, one ``PUT`` of the file's bytes, one answer read within its bounds.
+
+        The connection is bounded as ``_exchange`` bounds one, by a watchdog
+        that shuts it down, and so is the answer once the body is sent. A
+        storage that answers before it has read the whole body (as one
+        refusing it may) and closes the connection is read for that answer.
+        """
+        connection = self._storage_connection(address)
+        held: list[socket.socket] = []
+
+        def opened(addr, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None,
+                   *args: Any, **kwargs: Any) -> socket.socket:
+            sock = socket.create_connection(addr, timeout, source_address, *args, **kwargs)
+            held.append(sock.dup())
+            return sock
+
+        connection._create_connection = opened  # type: ignore[attr-defined]
+        expired = threading.Event()
+
+        def cut() -> None:
+            expired.set()
+            for sock in held:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # closed already: nothing is left to wait on
+
+        response: http.client.HTTPResponse | None = None
+        stream = None
+        try:
+            watchdog = _armed(self._timeout, cut)
+            refused: BaseException | None = None
+            try:
+                connection.connect()
+            except Exception as exc:
+                if not expired.is_set():
+                    raise
+                refused = exc
+            finally:
+                watchdog.cancel()
+            if refused is not None or expired.is_set():
+                raise socket.timeout("the connection was not made in time")
+
+            stream = _open_payload(path)
+            connection.putrequest("PUT", address.target, skip_accept_encoding=True)
+            connection.putheader("Content-Length", str(size))
+            connection.putheader("Content-Type", "application/octet-stream")
+            connection.putheader("User-Agent", USER_AGENT)
+            connection.endheaders()
+            # Each piece is sent once the next is read, and the last only
+            # once the whole is known to be the bytes declared: a file
+            # changed since it was hashed leaves the body short of its
+            # length, which the storage does not keep as an object.
+            digest = hashlib.sha256()
+            read = 0
+            held_back = b""
+            stopped = False
+            while True:
+                piece = _read_payload(stream, path)
+                if not piece:
+                    break
+                read += len(piece)
+                if read > size:
+                    break
+                digest.update(piece)
+                if held_back and not self._send_piece(connection, held_back):
+                    stopped = True
+                    break
+                held_back = piece
+            whole = read == size and digest.hexdigest() == sha256
+            if not stopped and whole and held_back:
+                stopped = not self._send_piece(connection, held_back)
+            if not stopped and not whole:
+                raise PayloadChanged(shown(
+                    f"the file {path!r} changed while it was uploaded: {read} bytes "
+                    f"were read of the {size} declared, or they were not the bytes "
+                    "hashed. The upload was cut short; attach it again once the file "
+                    "is still.", 2000))
+
+            watchdog = _armed(self._answer_deadline_s, cut)
+            began = False
+            slow = False
+            cut_short: BaseException | None = None
+            try:
+                response = connection.getresponse()
+                began = True
+                answer_headers = {name.lower(): value for name, value in response.getheaders()}
+                raw = _read_capped(response, MAX_STORAGE_ANSWER_BYTES)
+            except Exception as exc:
+                if expired.is_set():
+                    slow = True
+                elif began and isinstance(exc, (OSError, http.client.HTTPException)):
+                    cut_short = exc
+                else:
+                    raise
+            finally:
+                watchdog.cancel()
+            if slow or expired.is_set():
+                raise _OutOfTime()
+            if cut_short is not None:
+                raise _AnswerCut(cut_short)
+            return response.status, answer_headers, raw
+        finally:
+            if stream is not None:
+                stream.close()
+            if response is not None:
+                response.close()
+            connection.close()
+            for sock in held:
+                sock.close()
+
 
 #: The key under which ``_exchange`` lists the names of headers given more
 #: than once. Not a header name: HTTP names hold no space.
@@ -1055,6 +1328,189 @@ class _AnswerCut(Exception):
     def __init__(self, cause: BaseException):
         super().__init__(type(cause).__name__)
         self.cause = cause
+
+
+#: The longest storage address taken. A presigned address is some hundreds of
+#: characters (measured: its query holds the credential, the session token and
+#: the signature); one far longer is not an address the instance means.
+MAX_STORAGE_ADDRESS_CHARS = 8192
+
+#: What of the storage's answer to a ``PUT`` is read: an object store answers
+#: one with an empty body, or an error document of a few hundred bytes. The
+#: rest of a longer one is left unread, never held.
+MAX_STORAGE_ANSWER_BYTES = 65536
+
+#: The piece of a payload read, hashed and sent at a time. A file is never
+#: held whole: an archive may be gigabytes.
+PAYLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class StorageAddress:
+    """Where one file's bytes go: a storage address the instance gave, held to the rules it must meet.
+
+    ``target`` is the path and query exactly as given, since the query is
+    the signature over them and a byte changed would void it. ``shown`` is
+    the scheme, server and port only, for a message: the path names the
+    object and the query is the signature, and neither is shown.
+    """
+
+    scheme: str
+    hostname: str
+    port: int
+    target: str
+
+    @property
+    def shown(self) -> str:
+        name = f"[{self.hostname}]" if ":" in self.hostname else self.hostname
+        return shown(f"{self.scheme}://{name}:{self.port}", 200)
+
+
+class StorageAddressRefused(ValueError):
+    """The address a transfer gave for a file is not one nimbus sends a file to; it says why, never what."""
+
+
+class StorageFailed(DataeraiError):
+    """The storage did not take a file's bytes. ``too_large`` where it said the file is too large for it.
+
+    A ``DataeraiError``, so a caller handles it as any other refusal; its
+    ``code`` is the error document's ``<Code>``, where it gave one as a
+    word, and is all of the document that is ever shown.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None,
+                 code: str | None = None, too_large: bool = False):
+        super().__init__(message, status=status, code=code)
+        self.too_large = too_large
+
+
+class PayloadChanged(ValueError):
+    """The file is not what was declared for it any more: changed, gone, or unreadable, while it was sent."""
+
+
+def storage_address(url: object, *, token: str | None = None) -> StorageAddress:
+    """The address a transfer gave for a file's ``PUT``, **held to the rules the instance's host is**.
+
+    The instance names the storage, and what it names is untrusted as
+    anything it answers is: a file's bytes are sent there, so an address
+    that would send them in clear to another machine, to a server named
+    otherwise than a resolver takes it, or through a user and password, is
+    refused before a connection is tried (REQ-0001, "Trust" and "Shape").
+    ``https`` is verified as the instance is; plain ``http`` is taken only
+    to this machine. An address that holds the token, or a run of it, is
+    refused too: the token is never sent to the storage, in any form.
+
+    Raises ``StorageAddressRefused`` saying what is wrong, never quoting the
+    address, whose query is a live signature.
+    """
+    if not isinstance(url, str) or not url:
+        raise StorageAddressRefused("it is not text")
+    if len(url) > MAX_STORAGE_ADDRESS_CHARS:
+        raise StorageAddressRefused(f"it is longer than {MAX_STORAGE_ADDRESS_CHARS} characters")
+    if not url.isascii() or not url.isprintable() or " " in url or "\\" in url:
+        raise StorageAddressRefused(
+            "it holds a space, a backslash, or a character that is not printable ASCII")
+    if _holds_token(url, token):
+        raise StorageAddressRefused("it holds the token, which never goes to the storage")
+    parts = None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        parts = None
+    if parts is None:
+        raise StorageAddressRefused("it is not a URL: its server or its port cannot be read")
+    if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname:
+        raise StorageAddressRefused("it is not an http or https URL with a server")
+    if "@" in parts.netloc:
+        raise StorageAddressRefused("it holds a user or password")
+    if parts.fragment or "#" in url:
+        raise StorageAddressRefused("it holds a fragment")
+    if port == 0:
+        raise StorageAddressRefused("its port is 0")
+    if "[" in parts.netloc or "]" in parts.netloc or "%" in parts.hostname:
+        if not _is_ipv6_literal(parts.netloc, parts.hostname):
+            raise StorageAddressRefused("its server is not a name or an address as written")
+    elif not _is_server_name(parts.hostname):
+        raise StorageAddressRefused("its server is not a name or an address as written")
+    if parts.scheme == "http" and not _is_loopback(parts.hostname):
+        raise StorageAddressRefused(
+            "it is plain http to another machine, which would send the file in clear; "
+            "only https is taken there")
+    if not parts.path.startswith("/") or any(
+            part in (".", "..") for part in unquote_plus(parts.path).split("/")):
+        raise StorageAddressRefused("its path is not absolute, or holds a . or .. part")
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    return StorageAddress(
+        scheme=parts.scheme, hostname=parts.hostname,
+        port=port if port is not None else (443 if parts.scheme == "https" else 80),
+        target=target)
+
+
+def _holds_token(url: str, token: str | None) -> bool:
+    """Whether a storage address holds the token whole, as written or percent-decoded, in any case.
+
+    **The token whole, and not every run of ``config.SECRET_RUN_CHARS`` of
+    it** as an address to the instance is searched (``request``). That
+    address is nimbus's own path with the instance's IDs in it, where no run
+    of the token belongs. A storage address is the instance's text whole:
+    a bucket, an allocation, an object's name and a signature, any of which
+    may share twelve characters with a token by chance (a bucket named
+    for the site, a token that begins with it), and refusing it would refuse
+    every upload of that site. The token whole is what the instance could
+    only have put there on purpose or by fault.
+    """
+    secrets = [s for s in (token, os.environ.get(PAT_ENV_VAR)) if s]
+    texts = (url.lower(), unquote_plus(url).lower())
+    return any(secret.lower() in text for secret in secrets for text in texts)
+
+
+def _storage_code(raw: bytes, address: StorageAddress) -> str | None:
+    """The ``<Code>`` of an object store's error document, where it is one word that the address does not hold.
+
+    An S3 error is ``<Error><Code>AccessDenied</Code>...``, and the rest of
+    it may repeat the address, signature and all (measured of AWS, and
+    stood for by AC-0001-66). Only the code is kept; a code that is part of
+    the address is not.
+    """
+    found = re.search(rb"<Code>([A-Za-z]{1,64})</Code>", raw[:MAX_STORAGE_ANSWER_BYTES])
+    if found is None:
+        return None
+    code = found.group(1).decode("ascii")
+    return None if code.lower() in address.target.lower() else code
+
+
+def _open_payload(path: str) -> Any:
+    failure: str | None = None
+    try:
+        return open(path, "rb")
+    except OSError as exc:
+        failure = exc.strerror or type(exc).__name__
+    raise PayloadChanged(shown(
+        f"the file {path!r} could not be opened to upload it ({failure}); it was "
+        "read a moment before. Nothing of it was sent.", 2000))
+
+
+def _read_payload(stream: Any, path: str) -> bytes:
+    failure: str | None = None
+    try:
+        return stream.read(PAYLOAD_CHUNK_BYTES)
+    except OSError as exc:
+        failure = exc.strerror or type(exc).__name__
+    raise PayloadChanged(shown(
+        f"the file {path!r} could not be read while it was uploaded ({failure}). "
+        "The upload was cut short.", 2000))
+
+
+def _read_capped(response: http.client.HTTPResponse, limit: int) -> bytes:
+    """At most ``limit`` bytes of an answer's body; the rest is left unread."""
+    body = bytearray()
+    while len(body) < limit:
+        chunk = response.read1(min(PAYLOAD_CHUNK_BYTES, limit - len(body)))
+        if not chunk:
+            break
+        body += chunk
+    return bytes(body)
 
 
 def _out_of_memory(host: str, what: str) -> DataeraiError:

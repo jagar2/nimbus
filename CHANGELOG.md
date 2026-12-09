@@ -179,6 +179,26 @@
   target that is no identifier, the record itself) refuses the upsert before
   anything is sent. Any other failure while linking fails the upsert, saying
   the record was written and that depositing it again finishes the work.
+- **A payload can be uploaded to a Dataerai record, and is recorded on it.**
+  `attach` hashes the file before anything is sent, declares it on the
+  record's content with its size and `sha256:` checksum and on the current
+  version, so the record's other files are kept, and sends it by one `PUT`
+  to the address the transfer gives. That address is held to the rules the
+  instance's host is (plain HTTP to this machine only, never the token in
+  it), and the `PUT` carries no token and no cookie, streams the file a piece
+  at a time and holds back its last piece until the bytes are known to be
+  the ones declared. The storage credentials a transfer carries are never
+  used or shown, nor is the storage's error document beyond its code. The
+  upload is believed only once the asset's current content is the version
+  declared, available, and lists the file with the size and checksum
+  declared; then its entry in `nimbus_payloads` (name, size, SHA-256, the
+  checksum as listed, the path it was read from) is written under the
+  metadata lock. A file the content lists unchanged is not sent again; a
+  file the instance holds already is not sent at all. A refusal is said for
+  what it is: quota, a completion the instance refused, a file the storage
+  refused for its size; and a transfer of nimbus's own that fails is aborted
+  at once. Clearing an upload another process left unfinished, and uploads
+  through Dataerai's daemon, were not built then.
 
 ### Fixed
 

@@ -50,13 +50,24 @@ does not cost the deposit. ``relations`` believes a target only when the
 lookup of its title gives that asset, and says when Dataerai cut the listing
 where outgoing edges may lie past the cut (D9).
 
+**A payload is uploaded by a presigned ``PUT``, and believed only once the
+asset's content shows it.** The file is hashed before anything is sent,
+declared with its size and SHA-256 on the current version (so its other
+files are kept), sent by one ``PUT`` to the address a transfer gives, with
+none of nimbus's credentials, completed, and then read back: the current
+version must be the one declared, ``available``, listing the file with the
+size and checksum declared. Only then is it recorded in ``nimbus_payloads``,
+under the metadata lock. A file the content lists unchanged is not sent
+again, and a transfer of nimbus's own that fails is aborted at once, so no
+version it made is left unfinished (``_upload``).
+
 **Built so far: choosing, configuring and reaching the instance; creating a
 record where it belongs, of the type the rule gives it; writing it again,
-with its links; referencing a payload; reading it back; and linking records
-and reading their links.** Uploading a payload is not built in this version:
-an attach that would upload looks the record up, refuses it as any attach
-would, and then says so, writing nothing. ``deposit_run`` refuses a Dataerai
-deposit before it starts. Neither ever falls back to Kadi.
+with its links; uploading and referencing a payload; reading it back; and
+linking records and reading their links.** Clearing an unfinished upload
+left by another process, and uploading through Dataerai's daemon, are not
+built in this version. ``deposit_run`` refuses a Dataerai deposit before it
+starts, and never falls back to Kadi.
 """
 
 from __future__ import annotations
@@ -82,6 +93,9 @@ from .dataerai_http import (
     Answer,
     DataeraiError,
     DataeraiHttp,
+    StorageAddress,
+    StorageAddressRefused,
+    StorageFailed,
     encode_body,
     refuse_large_body,
 )
@@ -91,6 +105,7 @@ from .dataerai_record import (
     EXTERNAL_KEY,
     FALLBACK_TYPE,
     IDENTIFIER_KEY,
+    PAYLOADS_KEY,
     UnreadableAsset,
     asset_type,
     checked,
@@ -99,14 +114,16 @@ from .dataerai_record import (
     external_entries,
     nimbus_wrote,
     normalised_tag,
+    payload_entries,
     record_of,
     replaced,
     tags_after,
+    unchanged_checksums,
     unstorable,
+    with_payload,
     with_reference,
     written_tags,
 )
-from .dataerai_signin import bearer_token
 
 #: Items asked for per page of a listing. Dataerai allows 1 to 500.
 PAGE_LIMIT = 100
@@ -558,19 +575,6 @@ class DataeraiCatalog:
     def instance(self) -> DataeraiInstance:
         """Read access to the instance, sharing this backend's connection policy."""
         return DataeraiInstance(self._config, self._http)
-
-    def _not_built(self, operation: str) -> NotImplementedError:
-        # The token first, so a deployment with none is told so before it is
-        # told anything else, exactly as it will be once these are built.
-        bearer_token(self._config.host)
-        return NotImplementedError(
-            f"{operation} in Dataerai is not built in this version of nimbus; "
-            f"nothing was written to {shown(self._config.host, 200)}. This version "
-            "chooses, configures and checks the instance (nimbus check-catalog), "
-            "creates, writes again and reads records, links them and reads their "
-            "links, and references a payload held elsewhere, and the run's archive "
-            "stays on disk for a later nimbus deposit."
-        )
 
     # --- records ------------------------------------------------------------
 
@@ -1550,7 +1554,11 @@ class DataeraiCatalog:
             return self._links_of(identifier, asset["id"])
 
     def attach(self, identifier: str, path: str, *, external: bool = False) -> None:
-        """Reference a payload held elsewhere in the record's metadata. Uploading is not built yet.
+        """Upload the file at ``path`` to the record's content, or reference a payload held elsewhere.
+
+        **Uploading** (``external=False``) is ``_upload``'s: a presigned
+        ``PUT`` through a transfer, believed only once the asset's content
+        shows the file, then recorded in ``nimbus_payloads`` under the lock.
 
         ``external=True`` writes an entry of ``nimbus_external_payloads``:
         ``uri``, the path as it was given, and, where it is a file here,
@@ -1569,13 +1577,6 @@ class DataeraiCatalog:
         nothing; one whose bytes changed has its entry replaced. The record
         must exist and be nimbus's (Q21): an attachment does not create the
         record it names.
-
-        **Uploading** (``external=False``) is not built in this version. The
-        record is looked up all the same, and refused as any attach refuses
-        it, so that several assets of one identifier, or an asset a person
-        made by hand, are named as what stands in the way; where the record
-        is nimbus's, the call then says uploading is not built. Nothing is
-        written either way.
         """
         if not is_catalog_identifier(identifier):
             raise ValueError(shown(
@@ -1585,15 +1586,8 @@ class DataeraiCatalog:
             raise ValueError(f"cannot attach to {identifier!r}: the reference is not a "
                              "path or an address. Nothing was sent.")
         if not external:
-            with self._http.operation():
-                asset = self._lookup(identifier)
-                if asset is None:
-                    raise ValueError(
-                        f"cannot attach to {identifier!r}: no such record in {self.host}. "
-                        "An attachment does not create the record it names. Nothing was "
-                        "written.")
-                self._refuse_unowned(identifier, asset)
-            raise self._not_built("Uploading a payload")
+            self._upload(identifier, path)
+            return
         bad = unstorable(path)
         if bad:
             raise ValueError(shown(
@@ -1632,6 +1626,449 @@ class DataeraiCatalog:
                     f"cannot attach to {identifier!r}: no such record in {self.host}. An "
                     "attachment does not create the record it names. Nothing was written.")
             self._write_metadata(identifier, asset, composed)
+
+    # --- uploading a payload ------------------------------------------------------
+
+    def _upload(self, identifier: str, path: str) -> None:
+        """Upload the file at ``path`` to the record's content by a presigned ``PUT``, and record it.
+
+        REQ-0001's "How an upload goes", in its steps:
+
+        1. **Before anything is sent**, the file is read once and hashed:
+           its name, its size and its SHA-256 are what is declared, and
+           what the bytes sent are held to.
+        2. **The record is found** by the lookup, and must be nimbus's
+           (Q21): an attachment does not create the record it names, and is
+           never made to an asset a person made.
+        3. **An unchanged file is not uploaded again**: where the current
+           version is ``available`` and lists the file with its size and
+           ``sha256:<hex>``, or the checksum its ``nimbus_payloads`` entry
+           ties to that SHA-256, nothing is sent but its entry, where that
+           is not as it should be.
+        4. **Declared** at ``POST /api/assets/<id>/content/`` with its size
+           and ``checksum`` ``sha256:<hex>``, which is what makes the
+           instance check the bytes it receives and list the checksum
+           (measured: a declaration without it is never verified, first
+           live report of 2026-12-08, item 9), and with ``base_content_id``
+           the current version where it is ``available``, which keeps that
+           version's other files (measured, same item).
+        5. **A transfer** at ``POST /api/transfers/``, asking for
+           ``s3-presigned``. Of its answer nimbus keeps the transfer's ID
+           and the file's address; the storage credentials it also carries
+           are never read (REQ-0001, "Uploads"). A file the instance marks
+           ``already_present`` is not sent.
+        6. **One ``PUT``** to that address (``DataeraiHttp.put_payload``),
+           outside the operation's time: the bytes of a payload on their way
+           are not the instance's delay.
+        7. **Completed**, with ``{}``. Measured, a completion the instance
+           refuses is a 200 whose transfer is ``failed``; one answered 409
+           was completed already (its answer lost and sent again) or ended
+           otherwise, and which is for the content to say.
+        8. **Believed only when the asset's content shows it**: its current
+           version is the one declared, ``available``, and lists the file
+           with the size and the checksum declared (``_verify``).
+        9. **Recorded**: the file's entry in ``nimbus_payloads``, written
+           under the metadata lock over the asset as read after the upload,
+           which moved its ``updated_at`` (measured, second live report,
+           section C).
+
+        **A transfer of nimbus's own that fails is aborted at once**, so no
+        version it made is left ``uploading`` to block the next declaration
+        that names a base (``_abort_and_raise``); and nothing is ever sent to
+        an address once its transfer is completed, aborted or failed, since
+        the storage would still take it and overwrite a finished file
+        (measured).
+        """
+        name, source = _payload_name(identifier, path)
+        size, sha = _file_facts(identifier, path)
+        entry = {"filename": name, "size_bytes": size, "sha256": sha, "source": source}
+        with self._http.operation():
+            asset = self._lookup(identifier)
+            if asset is None:
+                raise ValueError(
+                    f"cannot attach to {identifier!r}: no such record in {self.host}. An "
+                    "attachment does not create the record it names. Nothing was written.")
+            self._refuse_unowned(identifier, asset)
+            if "current_content" not in asset:
+                asset = self._read_again(identifier, asset["id"])
+            asset_id = asset["id"]
+            entries = self._payloads_of(identifier, asset)
+            current = self._content_of(identifier, asset)
+            available = current is not None and current["status"] == "available"
+            listed = self._listed_file(identifier, current, name) if available else None
+            if (listed is not None and listed.get("size") == size
+                    and listed.get("checksum") in unchanged_checksums(entries, name, sha)):
+                self._record_payload(identifier, asset, dict(entry, checksum=listed["checksum"]),
+                                     uploaded=False)
+                return
+            content_id = self._declare(identifier, asset_id, name, size, sha,
+                                       current["id"] if available else None)
+            transfer_id, address = self._transfer(identifier, content_id, name, size, sha)
+        if address is not None:
+            failure: Exception | None = None
+            try:
+                self._http.put_payload(address, path, size, sha)
+            except StorageFailed as exc:
+                failure = _storage_refusal(exc, identifier, name)
+            except (DataeraiError, ValueError) as exc:
+                failure = exc
+            if failure is not None:
+                self._abort_and_raise(transfer_id, failure)
+        with self._http.operation():
+            settled = self._complete(identifier, transfer_id, name)
+            held = self._read_again(identifier, asset_id)
+            checksum: str | None = None
+            failure = None
+            try:
+                checksum = self._verify(identifier, held, content_id, name, size, sha)
+            except DataeraiError as exc:
+                failure = exc
+            if failure is not None:
+                if settled:
+                    raise failure
+                self._abort_and_raise(transfer_id, failure)
+            self._record_payload(identifier, held, dict(entry, checksum=checksum), uploaded=True)
+
+    def _payloads_of(self, identifier: str, asset: dict[str, Any]) -> list[dict[str, Any]]:
+        """The asset's ``nimbus_payloads``, or a failure where they are not what nimbus writes."""
+        why = None
+        try:
+            return payload_entries(asset["metadata"])
+        except UnreadableAsset as exc:
+            why = str(exc)
+        raise DataeraiError(
+            f"the asset {asset['id']} of {identifier!r} is {why}. nimbus will not upload "
+            "to it and then write over that; a person must put it right in Dataerai. "
+            "Nothing was written.")
+
+    def _content_of(self, identifier: str, asset: dict[str, Any]) -> dict[str, Any] | None:
+        """The asset's ``current_content``, held to its documented shape, its ID made lower case; ``None`` where it has none.
+
+        Measured, the current content is the newest ``available`` version,
+        or, where there is none, the newest ``uploading`` one, or ``null``
+        (first live report of 2026-12-08, item 9; second, section E).
+        """
+        what = f"the asset {asset['id']} of {identifier!r}"
+        current = asset.get("current_content")
+        if current is None:
+            return None
+        if not (isinstance(current, dict) and isinstance(current.get("id"), str)
+                and _UUID_RE.fullmatch(current["id"])):
+            raise _not_documented(self.host, what, "a current_content that is not a content "
+                                  "version with a UUID for its ID")
+        status = current.get("status")
+        if not isinstance(status, str) or len(status) > MAX_LABEL_CHARS:
+            raise _not_documented(self.host, what, "a current_content whose status is not "
+                                  f"text of at most {MAX_LABEL_CHARS} characters")
+        files = current.get("files")
+        if not (isinstance(files, list) and len(files) <= MAX_ITEMS
+                and all(isinstance(f, dict) for f in files)):
+            raise _not_documented(self.host, what, "a current_content whose files are not a "
+                                  f"list of at most {MAX_ITEMS} objects")
+        return dict(current, id=current["id"].lower())
+
+    def _listed_file(self, identifier: str, content: dict[str, Any] | None,
+                     name: str) -> dict[str, Any] | None:
+        """The entry of ``name`` in a content version's files, or ``None``; one version holds one file of a name."""
+        if content is None:
+            return None
+        mine = [f for f in content["files"] if f.get("filename") == name]
+        if len(mine) > 1:
+            raise _not_documented(
+                self.host, f"the content {content['id']} of {identifier!r}",
+                f"a version that lists {name!r} more than once")
+        return mine[0] if mine else None
+
+    def _declare(self, identifier: str, asset_id: str, name: str, size: int, sha: str,
+                 base: str | None) -> str:
+        """``POST /api/assets/<id>/content/``: a new version holding the file, on ``base`` where there is one. Its ID."""
+        path = f"/api/assets/{asset_id}/content/"
+        what = f"POST {path} for {identifier!r}"
+        body: dict[str, Any] = {
+            "files": [{"filename": name, "size": size, "checksum": f"sha256:{sha}"}]}
+        if base is not None:
+            body["base_content_id"] = base
+        answer: Answer | None = None
+        failure: DataeraiError | None = None
+        try:
+            answer = self._send("POST", path, body=body)
+        except DataeraiError as exc:
+            failure = self._content_refusal(exc, identifier, name)
+        if failure is not None:
+            raise failure
+        assert answer is not None
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} answered 404 to {what}: the asset was moved to Trash, or out "
+                "of this token's sight, since it was found. Nothing was uploaded.", status=404)
+        content = answer.body
+        if not (answer.status in (200, 201) and isinstance(content, dict)
+                and isinstance(content.get("id"), str) and _UUID_RE.fullmatch(content["id"])):
+            raise _not_documented(self.host, what, "not a content version with a UUID for its ID")
+        return content["id"].lower()
+
+    def _transfer(self, identifier: str, content_id: str, name: str, size: int,
+                  sha: str) -> tuple[str, StorageAddress | None]:
+        """``POST /api/transfers/``: the transfer's ID, and the address to ``PUT`` the file to, ``None`` where the instance holds it already.
+
+        Of the answer nothing else is kept: it also carries the storage's
+        credentials (measured), which nimbus does not use, keep or show.
+        The address is held to the rules a storage address must meet before
+        any of the file is read for it; one that fails them, or an answer
+        that gives none, aborts the transfer.
+        """
+        what = f"POST /api/transfers/ for {identifier!r}"
+        answer: Answer | None = None
+        failure: DataeraiError | None = None
+        try:
+            answer = self._send("POST", "/api/transfers/", body={
+                "content_id": content_id, "type": "upload", "files": [name],
+                "file_hashes": [{"path": name, "size": size, "sha256": sha}],
+                "supported_protocols": ["s3-presigned"]})
+        except DataeraiError as exc:
+            failure = self._content_refusal(exc, identifier, name)
+        if failure is not None:
+            raise DataeraiError(
+                f"{failure} The content version {content_id} declared for it is left "
+                "unfinished, with no transfer.", status=failure.status,
+                detail=failure.detail, code=failure.code)
+        assert answer is not None
+        body = answer.body
+        transfer_id = body.get("transfer_id") if isinstance(body, dict) else None
+        if not (answer.status in (200, 201) and isinstance(transfer_id, str)
+                and _UUID_RE.fullmatch(transfer_id)):
+            raise _not_documented(self.host, what, "not a transfer with a UUID for its ID")
+        transfer_id = transfer_id.lower()
+        files = body.get("files")
+        mine = ([f for f in files if isinstance(f, dict) and f.get("filename") == name]
+                if isinstance(files, list) else [])
+        why: str | None = None
+        if len(mine) != 1:
+            why = f"{'no entry' if not mine else 'more than one entry'} for {name!r}"
+        elif mine[0].get("already_present") is True:
+            return transfer_id, None
+        elif not isinstance(mine[0].get("put_url"), str):
+            why = f"no address to PUT {name!r} to"
+        if why is not None:
+            self._abort_and_raise(transfer_id, _not_documented(
+                self.host, what, f"a transfer with {why}"))
+        refused: str | None = None
+        try:
+            return transfer_id, self._http.storage_address(mine[0]["put_url"])
+        except StorageAddressRefused as exc:
+            refused = str(exc)
+        self._abort_and_raise(transfer_id, DataeraiError(
+            f"{self.host} gave an address to upload {name!r} of {identifier!r} to that "
+            f"nimbus does not send a file to: {refused}. Nothing of the file was sent."))
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _content_refusal(self, exc: DataeraiError, identifier: str, name: str) -> DataeraiError:
+        """A refusal of a declaration or a transfer, said for what it is where that is known."""
+        if exc.code == QUOTA_CODE:
+            return DataeraiError(
+                f"{exc} The project's storage quota in Dataerai has no room for {name!r} "
+                f"({QUOTA_CODE}); an administrator must free or grant quota. Nothing of "
+                f"{identifier!r} was uploaded.", status=exc.status, detail=exc.detail,
+                code=exc.code)
+        if exc.status == 403:
+            return DataeraiError(
+                f"{exc} The token's user may not upload content to {identifier!r}: the "
+                "collection role that lets a user make records does not let them upload "
+                "to one; an administrator must grant it. Nothing was uploaded.",
+                status=exc.status, detail=exc.detail, code=exc.code)
+        return exc
+
+    def _complete(self, identifier: str, transfer_id: str, name: str) -> bool:
+        """``POST /api/transfers/<id>/complete/`` with ``{}``. Whether the transfer is settled, completed by this call.
+
+        Returns ``True`` where the instance answered it completed, and
+        ``False`` where it answered 409 other than for quota: completed
+        already, as a completion whose answer was lost and was sent again
+        is (measured, first live report of 2026-12-08, item 9), or ended
+        otherwise; the content then says which. Raises where the instance
+        refused it, as a 200 whose transfer is ``failed`` (measured), and
+        sends nothing more to it; any other failure aborts it.
+        """
+        path = f"/api/transfers/{transfer_id}/complete/"
+        what = f"POST {path} for {identifier!r}"
+        answer: Answer | None = None
+        failure: DataeraiError | None = None
+        try:
+            answer = self._send("POST", path, body={})
+        except DataeraiError as exc:
+            failure = exc
+        if failure is not None:
+            if failure.code == QUOTA_CODE:
+                self._abort_and_raise(transfer_id, DataeraiError(
+                    f"{failure} The project's storage quota in Dataerai has no room for "
+                    f"{name!r} ({QUOTA_CODE}): quota is charged when an upload is "
+                    "completed. An administrator must free or grant quota. The upload is "
+                    "not recorded.", status=failure.status, detail=failure.detail,
+                    code=failure.code))
+            if failure.status == 409:
+                return False
+            self._abort_and_raise(transfer_id, failure)
+        assert answer is not None
+        status = answer.body.get("status") if isinstance(answer.body, dict) else None
+        if answer.status == 200 and status == "completed":
+            return True
+        if answer.status == 200 and status == "failed":
+            raise DataeraiError(
+                f"{self.host} refused the completion of the upload of {name!r} to "
+                f"{identifier!r}: it answered 200 to {what} with the transfer failed, "
+                "which is how it refuses one: the bytes it received are not those "
+                "declared, or none were. Nothing more was sent to that transfer, and "
+                "the upload is not recorded; attach it again.", status=200)
+        self._abort_and_raise(transfer_id, _not_documented(
+            self.host, what, f"{answer.status} with a transfer neither completed nor failed"))
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _verify(self, identifier: str, held: dict[str, Any], content_id: str, name: str,
+                size: int, sha: str) -> str:
+        """The checksum the content lists for the file, **once the asset's content shows the upload**; a failure saying what it shows otherwise.
+
+        A completion answered ``completed`` is the instance's word for the
+        transfer; what holds the record is its current content (measured
+        as ``current_content``, first live report of 2026-12-08, item 9):
+        the version declared, ``available``, listing the file with the size
+        declared and the checksum ``sha256:<hex>``, which the instance
+        checked against the bytes it received.
+        """
+        declared = f"sha256:{sha}"
+        current = self._content_of(identifier, held)
+        shown_ = self._http.shown
+        if current is None:
+            found = f"no current content, where the version {content_id} was declared"
+        elif current["id"] != content_id:
+            found = (f"the version {current['id']} as current, where the version "
+                     f"{content_id} was declared")
+        elif current["status"] != "available":
+            found = (f"the version {content_id} as '{shown_(current['status'], 64)}', "
+                     "where 'available' was expected")
+        else:
+            listed = self._listed_file(identifier, current, name)
+            checksum = listed.get("checksum") if listed is not None else None
+            if listed is None:
+                found = f"no file {name!r} in the version {content_id}"
+            elif listed.get("size") != size:
+                found = (f"{name!r} of '{shown_(str(listed.get('size')), 40)}' bytes, "
+                         f"where {size} were declared")
+            elif not isinstance(checksum, str) or not checksum:
+                found = f"{name!r} with no checksum, where {declared} was declared"
+            elif checksum != declared:
+                found = (f"{name!r} with the checksum '{shown_(checksum, 120)}', where "
+                         f"{declared} was declared")
+            else:
+                return checksum
+        raise DataeraiError(
+            f"the upload of {name!r} to {identifier!r} is not shown by {self.host}: the "
+            f"asset {held['id']}'s content shows {found}. nimbus does not believe the "
+            "upload and records nothing of it; attach it again.")
+
+    def _record_payload(self, identifier: str, asset: dict[str, Any], entry: dict[str, Any],
+                        *, uploaded: bool) -> None:
+        """Write the file's entry in ``nimbus_payloads`` under the lock, over ``asset`` as read; nothing where it is there already.
+
+        Every other key of the metadata stays as the asset holds it: the
+        entry of the file's name is replaced, or added (``with_payload``).
+        Where the upload was made and its entry could not be written, the
+        failure says so: attaching the file again writes the entry and
+        uploads nothing, the content showing the file unchanged.
+        """
+
+        def composed(held: dict[str, Any]) -> dict[str, Any] | None:
+            entries = self._payloads_of(identifier, held)
+            new = with_payload(entries, entry)
+            return None if new is None else dict(held["metadata"], **{PAYLOADS_KEY: new})
+
+        failure: DataeraiError | None = None
+        try:
+            self._write_metadata(identifier, asset, composed)
+        except DataeraiError as exc:
+            if not uploaded:
+                raise
+            failure = DataeraiError(
+                f"{exc} The file {entry['filename']!r} was uploaded to {identifier!r} and "
+                "the content shows it; its entry in the record was not written. Attach it "
+                "again to write it: it is not uploaded twice.",
+                status=exc.status, detail=exc.detail, code=exc.code)
+        if failure is not None:
+            raise failure
+
+    def _abort_and_raise(self, transfer_id: str, failure: Exception) -> None:
+        """Abort the transfer ``transfer_id`` of nimbus's own, which failed in this process, and raise ``failure``.
+
+        ``POST /api/transfers/<id>/abort/`` fails the transfer and its
+        version (measured, first live report of 2026-12-08, item 9), so no
+        version nimbus made is left ``uploading``: one left so blocks every
+        later declaration that names a base (second live report, section
+        E). A 409 is a transfer ended already. Where the abort itself fails,
+        ``failure`` says so as well.
+        """
+        note: str | None = None
+        refused: Exception | None = None
+        try:
+            with self._http.operation():
+                self._send("POST", f"/api/transfers/{transfer_id}/abort/")
+        except RuntimeError as exc:  # a DataeraiError, or no token to be had
+            refused = exc
+        if refused is not None and getattr(refused, "status", None) != 409:
+            note = (f"The transfer {transfer_id} could not be aborted ({refused}); its "
+                    "content version may be left unfinished.")
+        if note is None:
+            raise failure
+        if isinstance(failure, DataeraiError):
+            raise DataeraiError(f"{failure} {note}", status=failure.status,
+                                detail=failure.detail, code=failure.code)
+        raise ValueError(f"{failure} {note}")
+
+
+#: The ``code`` of Dataerai's refusal of a write its quota has no room for
+#: (measured at a declaration, first live report of 2026-12-08, item 9; read
+#: in code at a completion).
+QUOTA_CODE = "ERR_QUOTA_EXCEEDED"
+
+#: The longest file name uploaded. Dataerai's names are those of a file
+#: system's, which allow 255.
+MAX_FILENAME_CHARS = 255
+
+
+def _payload_name(identifier: str, path: str) -> tuple[str, str]:
+    """The file's name, as its content will list it, and its absolute path; or ``ValueError`` before anything is sent.
+
+    The name is the path's last part. It must be one a content version
+    takes (measured: no empty part, no ``.`` or ``..``, first live report
+    of 2026-12-08, item 9), of at most ``MAX_FILENAME_CHARS``, with no
+    character that does not print and none the instance cannot store; and
+    the path must be a file here. The absolute path is what the entry
+    records as ``source``.
+    """
+    if not os.path.isfile(path):
+        raise ValueError(shown(
+            f"cannot attach {path!r} to {identifier!r}: it is not a file here. Nothing "
+            "was sent.", 2000))
+    name = os.path.basename(path)
+    source = os.path.abspath(path)
+    if (not name or name in (".", "..") or len(name) > MAX_FILENAME_CHARS
+            or not name.isprintable() or unstorable(name) or unstorable(source)):
+        raise ValueError(shown(
+            f"cannot attach {path!r} to {identifier!r}: its name is not one Dataerai's "
+            f"content takes as written (1 to {MAX_FILENAME_CHARS} printable characters "
+            "it can store, not . or ..), or its path holds a character Dataerai cannot "
+            "store. Nothing was sent.", 2000))
+    return name, source
+
+
+def _storage_refusal(exc: StorageFailed, identifier: str, name: str) -> DataeraiError:
+    """The storage's refusal of a file, said for what it is: too large, where it said so."""
+    if exc.too_large:
+        return DataeraiError(
+            f"could not upload {name!r} to {identifier!r}: {exc} The storage refused the "
+            "file for its size: one upload is limited by the object store (5 GiB on AWS "
+            "S3). The dataerai extra (pip install nimbus[dataerai]) allows larger files, "
+            "through Dataerai's daemon.", status=exc.status, code=exc.code)
+    return DataeraiError(f"could not upload {name!r} to {identifier!r}: {exc}",
+                         status=exc.status, code=exc.code)
 
 
 def _several(identifier: str, ids: list[str], more: bool) -> str:

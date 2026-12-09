@@ -18,10 +18,13 @@ from nimbus.catalog.backends.dataerai_record import (
     differing_paths,
     document,
     external_entries,
+    payload_entries,
     record_of,
     replaced,
     same_value,
     tags_after,
+    unchanged_checksums,
+    with_payload,
     with_reference,
 )
 from nimbus.metadata.conventions import is_catalog_identifier
@@ -331,4 +334,59 @@ def test_a_record_read_back_lists_its_references_as_external():
     metadata = {**document(_record()), "nimbus_external_payloads": [A, B]}
     got = record_of(IDENT, _asset(metadata), [])
     assert got.external == [A, B]
+    assert not [k for k in got.extras if k.startswith("nimbus_")]
+
+
+# --- payloads uploaded -------------------------------------------------------------
+
+SHA = "ab" * 32
+ACQ = {"filename": "acquisition.nxs", "size_bytes": 3, "sha256": SHA,
+       "checksum": f"sha256:{SHA}", "source": "/data/run-1/acquisition.nxs"}
+PNG = {"filename": "preview.png", "size_bytes": 9, "sha256": "cd" * 32,
+       "checksum": "blake3:" + "ef" * 32, "source": "/data/run-1/preview.png"}
+
+
+def test_an_uploaded_file_is_added_after_those_held():
+    assert with_payload([ACQ], PNG) == [ACQ, PNG]
+
+
+def test_an_entry_held_exactly_is_nothing_to_write():
+    """``None``, so an attach of a file uploaded and recorded already sends no write."""
+    assert with_payload([ACQ, PNG], dict(PNG)) is None
+
+
+def test_an_entry_of_the_same_name_is_replaced_in_place_whatever_differs():
+    """One entry for each name, as the content holds one file of each name; a moved source counts."""
+    moved = dict(ACQ, source="/elsewhere/acquisition.nxs")
+    assert with_payload([ACQ, PNG], moved) == [moved, PNG]
+    rewritten = dict(ACQ, size_bytes=4, sha256="00" * 32, checksum="sha256:" + "00" * 32)
+    assert with_payload([ACQ, PNG], rewritten) == [rewritten, PNG]
+
+
+@pytest.mark.parametrize("held", ["x", {"filename": "a"}, [{"size_bytes": 1}],
+                                  [{"filename": 7}], ["acquisition.nxs"]])
+def test_payloads_not_in_the_shape_nimbus_writes_are_unreadable(held):
+    with pytest.raises(UnreadableAsset, match="nimbus_payloads"):
+        payload_entries({"nimbus_payloads": held})
+
+
+def test_no_payloads_is_an_empty_list_and_what_is_given_is_a_copy():
+    assert payload_entries({}) == []
+    held = {"nimbus_payloads": [dict(ACQ)]}
+    payload_entries(held)[0]["filename"] = "changed"
+    assert held["nimbus_payloads"][0]["filename"] == ACQ["filename"]
+
+
+def test_a_file_is_known_unchanged_by_its_sha256_or_the_checksum_its_entry_ties_to_it():
+    """``sha256:<hex>`` always; a ``blake3:`` checksum only through the entry of that name and SHA-256."""
+    assert unchanged_checksums([], "preview.png", PNG["sha256"]) == {f"sha256:{PNG['sha256']}"}
+    assert unchanged_checksums([ACQ, PNG], "preview.png", PNG["sha256"]) == {
+        f"sha256:{PNG['sha256']}", PNG["checksum"]}
+    assert PNG["checksum"] not in unchanged_checksums([PNG], "preview.png", "00" * 32)
+    assert PNG["checksum"] not in unchanged_checksums([PNG], "other.png", PNG["sha256"])
+
+
+def test_a_record_read_back_has_no_key_of_its_uploads_among_its_extras():
+    metadata = {**document(_record()), "nimbus_payloads": [ACQ, PNG]}
+    got = record_of(IDENT, _asset(metadata), [])
     assert not [k for k in got.extras if k.startswith("nimbus_")]

@@ -847,23 +847,23 @@ def test_the_backend_refuses_a_kadi_configuration():
         DataeraiCatalog(CatalogConfig(host="https://kadi.invalid"))
 
 
-def test_an_upload_names_the_token_first_and_then_says_it_is_not_built_having_written_nothing(
-        fake, monkeypatch):
-    """Uploading is not built: the record is looked up and refused as any attach would, and no more."""
-    fake.script("GET", "/api/assets/", Scripted(
-        200, [{"id": "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b", "title": "fkf-tio2-20260808-01-run-1",
-               "owner_type": "project", "owner_id": PROJECT,
-               "metadata": {"nimbus_identifier": "fkf-tio2-20260808-01-run-1"}}],
-        {"X-Has-More": "false"}))
+def test_an_upload_refuses_a_path_that_is_not_a_file_and_names_a_missing_token_before_sending(
+        fake, monkeypatch, tmp_path):
+    """A file is read and hashed before anything is sent, and the token is asked for at the first request.
+
+    So a path that is no file here is refused with nothing sent, whatever
+    the token; and with a file and no token the variable is named, and
+    nothing is sent either.
+    """
     backend = DataeraiCatalog(_config(fake.url))
     monkeypatch.delenv(PAT, raising=False)
+    with pytest.raises(ValueError, match="not a file here"):
+        backend.attach("fkf-tio2-20260808-01-run-1", str(tmp_path / "nowhere.nxs"))
+    payload = tmp_path / "acquisition.nxs"
+    payload.write_bytes(b"\x89HDF\r\n")
     with pytest.raises(RuntimeError, match=PAT):
-        backend.attach("fkf-tio2-20260808-01-run-1", "/nowhere")
+        backend.attach("fkf-tio2-20260808-01-run-1", str(payload))
     assert fake.seen == []
-    monkeypatch.setenv(PAT, TOKEN)
-    with pytest.raises(NotImplementedError, match="not built.*nothing was written"):
-        backend.attach("fkf-tio2-20260808-01-run-1", "/nowhere")
-    assert [s.method for s in fake.seen] == ["GET"]
 
 
 def test_backend_for_builds_the_backend_the_configuration_names():
@@ -2675,7 +2675,8 @@ def test_an_edge_answered_is_believed_only_as_the_one_asked_for(fake, token, ans
     (lambda b: b.link(IDENT, J, "parent"), []),
     (lambda b: b.link(J, IDENT, "parent"), [_asset_page(_of_j())]),
     (lambda b: b.relations(IDENT), []),
-    (lambda b: b.attach(IDENT, "/nowhere"), []),
+    # An upload reads its file before anything is sent: this module is a file here.
+    (lambda b: b.attach(IDENT, __file__), []),
     (lambda b: b.attach(IDENT, "s3://bucket/a.nxs", external=True), []),
 ])
 @pytest.mark.filterwarnings("ignore:the payload:RuntimeWarning")
@@ -2921,3 +2922,116 @@ def test_an_asset_a_person_made_is_read_and_never_written_by_upsert_or_attach(fa
             call()
         assert IDENT in str(excinfo.value) and ASSET in str(excinfo.value)
     assert {m for m, _ in _sent(fake)} == {"GET"}
+
+
+# --- uploading a payload -------------------------------------------------------------
+#
+# The whole of an upload is tried against the acceptance tests' server and
+# storage; these are the refusals of the instance's own steps, each of which
+# must stop the upload where it stands, saying why, and leave nothing of
+# nimbus's own unfinished that it can end.
+
+CONTENT = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+TRANSFER = "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e"
+CONTENTS = f"/api/assets/{ASSET}/content/"
+TRANSFERS = "/api/transfers/"
+ABORT = f"/api/transfers/{TRANSFER}/abort/"
+
+
+def _payload_file(tmp_path):
+    path = tmp_path / "acquisition.nxs"
+    path.write_bytes(b"\x89HDF\r\n\x1a\n" * 64)
+    return str(path)
+
+
+def _uploadable(fake):
+    fake.script("GET", ASSETS, _asset_page(_asset(current_content=None)))
+
+
+def test_a_declaration_the_token_may_not_make_says_the_user_may_not_upload(fake, token, tmp_path):
+    """Measured: the collection role "Write" makes records and may not upload to one (second report, D)."""
+    _uploadable(fake)
+    fake.script("POST", CONTENTS, Scripted(
+        403, {"detail": "You do not have permission to perform this action."}))
+    with pytest.raises(DataeraiError, match="may not upload content") as excinfo:
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    assert "403" in str(excinfo.value)
+    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS)]
+
+
+def test_a_transfer_refused_says_the_version_declared_is_left_and_aborts_nothing(
+        fake, token, tmp_path):
+    """No transfer was made, so there is none to abort; the version is named for a person."""
+    _uploadable(fake)
+    fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT, "status": "uploading"}))
+    fake.script("POST", TRANSFERS, Scripted(400, {"file_hashes": "Declared size does not match."}))
+    with pytest.raises(DataeraiError, match=f"{CONTENT}.*unfinished"):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS), ("POST", TRANSFERS)]
+
+
+@pytest.mark.parametrize("files", [
+    [],
+    [{"filename": "acquisition.nxs"}],
+    [{"filename": "acquisition.nxs", "put_url": 7}],
+    [{"filename": "acquisition.nxs", "put_url": "http://127.0.0.1:9/a"},
+     {"filename": "acquisition.nxs", "put_url": "http://127.0.0.1:9/b"}],
+])
+def test_a_transfer_that_gives_no_one_address_for_the_file_is_aborted(fake, token, tmp_path, files):
+    _uploadable(fake)
+    fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT}))
+    fake.script("POST", TRANSFERS, Scripted(201, {"transfer_id": TRANSFER, "files": files}))
+    fake.script("POST", ABORT, Scripted(204))
+    with pytest.raises(DataeraiError, match="not what the API documents"):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    assert _sent(fake)[-1] == ("POST", ABORT)
+    assert not [p for _, p in _sent(fake) if p.endswith("/complete/")]
+
+
+@pytest.mark.parametrize("answer, said", [
+    (Scripted(201, {"transfer_id": "../../admin", "files": []}), "not a transfer"),
+    (Scripted(201, {"id": CONTENT}), "not a transfer"),
+])
+def test_a_transfer_whose_id_is_not_a_uuid_is_believed_in_no_path(fake, token, tmp_path, answer, said):
+    _uploadable(fake)
+    fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT}))
+    fake.script("POST", TRANSFERS, answer)
+    with pytest.raises(DataeraiError, match=said):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS), ("POST", TRANSFERS)]
+
+
+def test_an_abort_that_fails_is_named_beside_what_failed(fake, token, tmp_path):
+    _uploadable(fake)
+    fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT}))
+    fake.script("POST", TRANSFERS, Scripted(201, {
+        "transfer_id": TRANSFER, "files": [{"filename": "acquisition.nxs",
+                                            "put_url": "http://192.0.2.1/b/acquisition.nxs"}]}))
+    fake.script("POST", ABORT, Scripted(500, {"detail": "boom"}))
+    with pytest.raises(DataeraiError) as excinfo:
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    said = str(excinfo.value)
+    assert "plain http to another machine" in said
+    assert f"The transfer {TRANSFER} could not be aborted" in said and "192.0.2.1" not in said
+
+
+@pytest.mark.parametrize("payloads", ["x", [{"size_bytes": 1}]])
+def test_an_asset_whose_payloads_are_not_what_nimbus_writes_is_not_uploaded_to(
+        fake, token, tmp_path, payloads):
+    """An upload that could not be recorded afterwards would be one nimbus cannot tell it made."""
+    metadata = dict(document(_record()), nimbus_payloads=payloads)
+    fake.script("GET", ASSETS, _asset_page(_asset(current_content=None, metadata=metadata)))
+    with pytest.raises(DataeraiError, match="nimbus_payloads"):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    assert {m for m, _ in _sent(fake)} == {"GET"}
+
+
+def test_a_file_whose_name_the_content_cannot_take_is_refused_before_anything_is_sent(
+        fake, token, tmp_path):
+    """A name with a character that does not print, and a path that is a folder, not a file."""
+    path = tmp_path / "a\x1bb.nxs"
+    path.write_bytes(b"x")
+    for given in (str(path), str(tmp_path), str(tmp_path / ".")):
+        with pytest.raises(ValueError):
+            DataeraiCatalog(_config(fake.url)).attach(IDENT, given)
+    assert fake.seen == []

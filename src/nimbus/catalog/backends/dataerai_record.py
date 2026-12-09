@@ -21,6 +21,10 @@ its side instead, as REQ-0001 states the conventions:
   each leaf as it is, so the web app shows ``optics.defocus`` as a tree and
   not as a key with dots in it. The keys as written are listed in
   ``nimbus_record.keys``, which is how ``get`` un-nests them.
+* a payload uploaded is a file of the asset's content and an entry of
+  ``nimbus_payloads``: ``filename``, ``size_bytes``, ``sha256``,
+  ``checksum`` as the content lists it, and ``source``, the absolute path
+  its bytes were read from.
 * a payload referenced and not uploaded is an entry of
   ``nimbus_external_payloads``: ``uri``, and ``size_bytes`` and ``sha256``
   where the bytes could be read. A write of the record carries the entries
@@ -63,10 +67,16 @@ OWN_PREFIX = "nimbus_"
 #: when it was written, ``size_bytes`` and ``sha256``.
 EXTERNAL_KEY = "nimbus_external_payloads"
 
+#: The top-level metadata key that lists the payloads uploaded to the asset's
+#: content: each an object with ``filename``, ``size_bytes``, ``sha256``,
+#: ``checksum`` (as the content lists the file) and ``source`` (the absolute
+#: path the bytes were read from).
+PAYLOADS_KEY = "nimbus_payloads"
+
 #: Keys of the backend's own that a later write carries from the asset as it
 #: holds them: what was uploaded or referenced is not part of the record a
 #: run's archive rebuilds, and a write of the record must not drop it.
-CARRIED_KEYS = ("nimbus_payloads", EXTERNAL_KEY)
+CARRIED_KEYS = (PAYLOADS_KEY, EXTERNAL_KEY)
 
 #: The deepest a record's metadata may nest, counting the parts of a dotted
 #: key and the levels of its value. nimbus's own records nest some six
@@ -561,6 +571,57 @@ def with_reference(entries: list[dict[str, Any]],
             return None
         return [*entries[:n], dict(entry), *entries[n + 1:]]
     return [*entries, dict(entry)]
+
+
+def payload_entries(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """The payloads an asset's metadata records as uploaded (``PAYLOADS_KEY``), each a copy; none where it lists none.
+
+    Raises ``UnreadableAsset`` where the key is not what nimbus writes, a
+    list of objects each with a ``filename`` that is text, for the reason
+    ``external_entries`` gives.
+    """
+    entries = metadata.get(PAYLOADS_KEY, [])
+    if not isinstance(entries, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("filename"), str) for e in entries):
+        raise UnreadableAsset(
+            f"an asset whose {PAYLOADS_KEY} is not what nimbus writes: a list of "
+            "objects, each with a filename")
+    return [_json_copy(e) for e in entries]
+
+
+def with_payload(entries: list[dict[str, Any]],
+                 entry: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """``entries`` once ``entry`` records its file, or ``None`` where they record it so already.
+
+    One entry for each file name, as the asset's content holds one file of
+    each name: an entry of that name is replaced where anything in it
+    differs, since the file now listed is the one just uploaded or found
+    unchanged; every other entry is kept as it stands.
+    """
+    for n, held in enumerate(entries):
+        if held.get("filename") != entry["filename"]:
+            continue
+        if held == entry:
+            return None
+        return [*entries[:n], dict(entry), *entries[n + 1:]]
+    return [*entries, dict(entry)]
+
+
+def unchanged_checksums(entries: list[dict[str, Any]], filename: str, sha256: str) -> set[str]:
+    """The checksums by which the content listing ``filename`` shows the file of ``sha256`` is the one held.
+
+    ``sha256:<hex>``, as nimbus declares one, and the ``checksum`` recorded
+    in the entry of that name and that SHA-256, which is how the content
+    listed the file when it was uploaded or found: a file the daemon sent is
+    listed by a ``blake3:`` checksum, which nimbus does not compute, and its
+    entry is what ties that checksum to the bytes nimbus hashed.
+    """
+    found = {f"sha256:{sha256}"}
+    for held in entries:
+        if (held.get("filename") == filename and held.get("sha256") == sha256
+                and isinstance(held.get("checksum"), str) and held["checksum"]):
+            found.add(held["checksum"])
+    return found
 
 
 def record_of(identifier: str, asset: dict[str, Any],
