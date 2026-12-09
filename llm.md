@@ -194,7 +194,12 @@ Dataerai's transfers, with none of nimbus's credentials going to the
 storage, and believes the upload only once the asset's current content
 lists the file with the size and `sha256:` checksum declared; it then
 records the file in the metadata's `nimbus_payloads` under the same lock.
-A transfer of its own that fails is aborted at once.
+A transfer of its own that fails is aborted at once. A version another
+process left `uploading`, which blocks every upload that keeps the record's
+other files, is removed only where it is provably dead: declared with
+`sha256:` on every file, as nimbus declares, and over an hour old by the
+instance's own clock (`Date` against `created_at`), past any upload
+address's life. Any other is left alone and the attach fails, naming it.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.
@@ -346,7 +351,13 @@ a double cannot, against a live instance.
 **Contract suites over shared protocols.** `tests/test_catalog_contract.py`
 runs every backend through the same behavioural requirements — idempotency,
 independence from service-assigned identifiers, links readable after writing —
-because a method signature cannot express any of them.
+because a method signature cannot express any of them. Dataerai runs it over
+HTTP against `KeepingDataerai` in `tests/fake_dataerai.py`, a double that
+keeps what it is sent and alters it as the instance was measured to (JSON
+text to structure, floats of 1e16 and over to integers, −0.0 to 0.0, U+0000
+answered 500); `tests/test_fake_dataerai.py` holds that it does, and that
+the suite's record carries nothing it alters, so the suite's exact
+comparisons still mean something there.
 
 Instrument-dependent behaviour is exercised through `MockMicroscope` and, for
 JEOL, the vendor's offline stubs. When a stub cannot supply a value honestly,

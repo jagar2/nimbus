@@ -199,6 +199,23 @@
   refused for its size; and a transfer of nimbus's own that fails is aborted
   at once. Clearing an upload another process left unfinished, and uploads
   through Dataerai's daemon, were not built then.
+- **An upload left unfinished is cleared only where it is provably dead, and
+  the Dataerai backend passes the contract suite.** Dataerai takes no upload
+  that keeps a record's other files while a version of its content is left
+  `uploading`. Before such an upload `attach` lists the record's versions and
+  removes each that nimbus can show is dead: `uploading`, every file declared
+  with a `sha256:` checksum as nimbus declares one, and created more than an
+  hour before, by the instance's own clock (its `Date` against the version's
+  `created_at`), when no upload's address can still be live. Any other
+  unfinished version is left alone, and the attach fails naming it, its age
+  and, where it will become clearable, when: it may be an upload under way
+  from another control PC or Dataerai's daemon. A version that is
+  `available` is never removed. `DataeraiCatalog` is entered in the contract
+  suite, against a double of Dataerai at the HTTP boundary that keeps what it
+  is sent and alters it as the instance was measured to (JSON text to
+  structure, large floats to integers, −0.0 to 0.0, U+0000 answered 500); a
+  test outside the suite holds that the suite's record carries none of those.
+  Uploads through Dataerai's daemon are not built yet.
 
 ### Fixed
 

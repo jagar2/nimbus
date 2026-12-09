@@ -3035,3 +3035,189 @@ def test_a_file_whose_name_the_content_cannot_take_is_refused_before_anything_is
         with pytest.raises(ValueError):
             DataeraiCatalog(_config(fake.url)).attach(IDENT, given)
     assert fake.seen == []
+
+
+# --- an unfinished upload (S-0001-15) -------------------------------------------------
+#
+# Against ``KeepingDataerai``, which keeps content versions as the instance
+# was measured to (second live report of 2026-12-08, section E): a version
+# left ``uploading`` blocks every declaration that names a base, and
+# ``DELETE .../content/<cid>/`` removes it. Its clock is stopped at a whole
+# second, so an age set up is the age the backend reads from ``Date``.
+
+from datetime import datetime, timezone  # noqa: E402
+
+from .fake_dataerai import PENDING_DETAIL, FakeStorage, KeepingDataerai  # noqa: E402
+
+HELD = [{"filename": "acquisition.nxs", "size": 64,
+         "checksum": "sha256:" + "ab" * 32}]
+OURS = [{"filename": "preview.png", "size": 10, "checksum": "sha256:" + "cd" * 32}]
+THEIRS = [{"filename": "preview.png", "size": 10, "checksum": "blake3:" + "ef" * 32}]
+
+
+@pytest.fixture
+def keeping():
+    storage = FakeStorage().start()
+    with KeepingDataerai(storage=storage) as server:
+        server.clock = float(int(time.time()))
+        yield server
+    storage.stop()
+
+
+def _kept_backend(keeping):
+    """A backend in a place of its own on ``keeping``, the record of ``IDENT`` written, and its asset's ID."""
+    project, parent = keeping.new_place()
+    config = CatalogConfig(host=keeping.url, backend="dataerai", dataerai_project=project,
+                           dataerai_collection=parent, timeout_s=5.0)
+    backend = DataeraiCatalog(config, http=DataeraiHttp(config, token_for=lambda host: TOKEN))
+    with pytest.warns(RuntimeWarning):  # the measured instance lacks the nine types
+        backend.upsert(_record(sample_id=None))
+    asset = next(a["id"] for a in keeping.assets.values() if a["title"] == IDENT)
+    return backend, asset
+
+
+def _preview(tmp_path):
+    path = tmp_path / "preview.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" * 8)
+    return str(path)
+
+
+def _since(keeping, n):
+    return [(s.method, s.path) for s in keeping.seen[n:]]
+
+
+def test_a_version_nimbus_declared_over_an_hour_ago_by_the_instances_clock_is_removed(
+        keeping, tmp_path):
+    """Q20 (a): ``sha256:`` on every file and older than 3600 s is dead, removed, and the upload goes on."""
+    backend, asset = _kept_backend(keeping)
+    base = keeping.add_content(asset, HELD)
+    pending = keeping.add_content(asset, OURS, status="uploading", age_s=3601)
+    before = len(keeping.seen)
+    backend.attach(IDENT, _preview(tmp_path))
+    sent = _since(keeping, before)
+    content = f"{ASSETS}{asset}/content/"
+    assert sent.index(("DELETE", f"{content}{pending}/")) < sent.index(("POST", content))
+    current = keeping.assets[asset]["current_content"]
+    assert current["status"] == "available" and current["id"] != base
+    assert sorted(f["filename"] for f in current["files"]) == ["acquisition.nxs",
+                                                               "preview.png"]
+
+
+def test_the_age_is_the_instances_and_not_this_machines(keeping, tmp_path):
+    """An instance a day ahead of this machine: 3601 s by its own clock is dead all the same."""
+    keeping.clock += 86400
+    backend, asset = _kept_backend(keeping)
+    keeping.add_content(asset, HELD)
+    pending = keeping.add_content(asset, OURS, status="uploading", age_s=3601)
+    backend.attach(IDENT, _preview(tmp_path))
+    assert pending not in {c["id"] for c in keeping.contents[asset]}
+
+
+def test_a_version_younger_than_an_hour_is_left_and_named_with_when_it_can_be_cleared(
+        keeping, tmp_path):
+    """Q20: 3599 s old may be an upload still sending; nothing is removed and nothing declared."""
+    backend, asset = _kept_backend(keeping)
+    keeping.add_content(asset, HELD)
+    pending = keeping.add_content(asset, OURS, status="uploading", age_s=3599)
+    before = len(keeping.seen)
+    with pytest.raises(DataeraiError) as excinfo:
+        backend.attach(IDENT, _preview(tmp_path))
+    said = str(excinfo.value)
+    assert pending in said and "3599 s" in said
+    assert "under way" in said and "interrupted" in said
+    due = datetime.fromtimestamp(keeping.clock + 1, timezone.utc).isoformat()
+    assert f"clears it once it is more than 3600 s old, from {due}" in said
+    assert all(method == "GET" for method, _ in _since(keeping, before))
+    assert len(keeping.contents[asset]) == 2
+
+
+def test_a_version_declared_without_sha256_is_never_removed_however_old(keeping, tmp_path):
+    """Q20: a version not declared as nimbus declares (the daemon's ``blake3:``, or none) is not shown dead."""
+    backend, asset = _kept_backend(keeping)
+    keeping.add_content(asset, HELD)
+    for files in (THEIRS, [{"filename": "preview.png", "size": 10}]):
+        pending = keeping.add_content(asset, files, status="uploading", age_s=86400)
+        before = len(keeping.seen)
+        with pytest.raises(DataeraiError, match="24 h") as excinfo:
+            backend.attach(IDENT, _preview(tmp_path))
+        assert pending in str(excinfo.value) and "86400 s" in str(excinfo.value)
+        assert all(method == "GET" for method, _ in _since(keeping, before))
+        keeping.contents[asset] = [c for c in keeping.contents[asset] if c["id"] != pending]
+
+
+def test_a_version_in_a_state_nimbus_does_not_know_is_never_removed(keeping, tmp_path):
+    """Only ``uploading`` is cleared: another state may be the instance's own work under way."""
+    backend, asset = _kept_backend(keeping)
+    keeping.add_content(asset, HELD)
+    pending = keeping.add_content(asset, OURS, status="processing", age_s=86400)
+    with pytest.raises(DataeraiError, match="a state nimbus does not clear"):
+        backend.attach(IDENT, _preview(tmp_path))
+    assert pending in {c["id"] for c in keeping.contents[asset]}
+
+
+def test_with_no_available_version_the_versions_are_not_listed_and_nothing_is_removed(
+        keeping, tmp_path):
+    """A declaration that names no base is not blocked (measured), so nothing is cleared for it."""
+    backend, asset = _kept_backend(keeping)
+    pending = keeping.add_content(asset, OURS, status="uploading", age_s=86400)
+    before = len(keeping.seen)
+    backend.attach(IDENT, _preview(tmp_path))
+    sent = _since(keeping, before)
+    assert ("GET", f"{ASSETS}{asset}/content/") not in sent
+    assert not [s for s in sent if s[0] == "DELETE"]
+    assert pending in {c["id"] for c in keeping.contents[asset]}
+
+
+def test_a_version_left_unfinished_after_nimbus_looked_is_said_to_be_under_way(
+        keeping, tmp_path):
+    """The 409 of a declaration that names a base, met after the listing, says an upload is under way."""
+    backend, asset = _kept_backend(keeping)
+    keeping.add_content(asset, HELD)
+    keeping.script("POST", f"{ASSETS}{asset}/content/",
+                   Scripted(409, {"detail": PENDING_DETAIL}))
+    with pytest.raises(DataeraiError, match="under way") as excinfo:
+        backend.attach(IDENT, _preview(tmp_path))
+    assert excinfo.value.status == 409
+
+
+@pytest.mark.parametrize("listing, why", [
+    ({"items": []}, "not a list"),
+    ([{"id": "../../admin", "status": "uploading"}], "no UUID"),
+    ([{"id": OTHER, "status": 5}], "status"),
+])
+def test_a_listing_of_versions_is_believed_only_of_its_documented_shape(
+        keeping, tmp_path, listing, why):
+    """A version's ID goes into a DELETE only when it is a UUID; anything else fails, removing nothing."""
+    backend, asset = _kept_backend(keeping)
+    keeping.add_content(asset, HELD)
+    keeping.script("GET", f"{ASSETS}{asset}/content/", Scripted(200, listing))
+    with pytest.raises(DataeraiError, match=why):
+        backend.attach(IDENT, _preview(tmp_path))
+    assert not [s for s in keeping.seen if s.method == "DELETE"]
+
+
+@pytest.mark.parametrize("value", [None, "", "soon", "x" * 65, "Wed, 99 Dec 2026 10:00:00 GMT",
+                                   "Wed, 09 Dec 2026 10:00:00"])
+def test_a_date_the_instance_gives_that_cannot_be_read_gives_no_clock(value):
+    """Without the instance's clock no age can be shown, and nothing is removed."""
+    from nimbus.catalog.backends.dataerai import _http_date
+
+    assert _http_date(value) is None
+
+
+@pytest.mark.parametrize("value, utc", [
+    ("2026-12-08T11:33:58.280427-06:00", datetime(2026, 12, 8, 17, 33, 58, 280427, timezone.utc)),
+    ("2026-12-08T17:33:58Z", datetime(2026, 12, 8, 17, 33, 58, tzinfo=timezone.utc)),
+])
+def test_a_created_at_with_an_offset_is_read(value, utc):
+    """The measured form, with its offset, and the UTC form a later instance may give."""
+    from nimbus.catalog.backends.dataerai import _stamp
+
+    assert _stamp(value) == utc
+
+
+@pytest.mark.parametrize("value", [None, 5, "", "2026-12-08T11:33:58", "yesterday", "9" * 65])
+def test_a_created_at_with_no_offset_or_none_is_not_read(value):
+    from nimbus.catalog.backends.dataerai import _stamp
+
+    assert _stamp(value) is None

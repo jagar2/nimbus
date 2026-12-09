@@ -59,25 +59,33 @@ version must be the one declared, ``available``, listing the file with the
 size and checksum declared. Only then is it recorded in ``nimbus_payloads``,
 under the metadata lock. A file the content lists unchanged is not sent
 again, and a transfer of nimbus's own that fails is aborted at once, so no
-version it made is left unfinished (``_upload``).
+version it made is left unfinished (``_upload``). A version another process
+left ``uploading``, which blocks every upload that keeps the record's other
+files, is removed only where nimbus can show it is dead: declared as nimbus
+declares, and older than an upload's address lives, by the instance's own
+clock (Q20). Any other is left alone, and the attach fails naming it
+(``_clear_dead_versions``).
 
 **Built so far: choosing, configuring and reaching the instance; creating a
 record where it belongs, of the type the rule gives it; writing it again,
-with its links; uploading and referencing a payload; reading it back; and
-linking records and reading their links.** Clearing an unfinished upload
-left by another process, and uploading through Dataerai's daemon, are not
-built in this version. ``deposit_run`` refuses a Dataerai deposit before it
-starts, and never falls back to Kadi.
+with its links; uploading and referencing a payload, and clearing an upload
+left provably dead; reading it back; and linking records and reading their
+links.** It passes the contract suite (``tests/test_catalog_contract.py``).
+Uploading through Dataerai's daemon is not built in this version.
+``deposit_run`` refuses a Dataerai deposit before it starts, and never falls
+back to Kadi.
 """
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import os
 import re
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ...metadata.conventions import is_catalog_identifier
@@ -1645,29 +1653,32 @@ class DataeraiCatalog:
            ``sha256:<hex>``, or the checksum its ``nimbus_payloads`` entry
            ties to that SHA-256, nothing is sent but its entry, where that
            is not as it should be.
-        4. **Declared** at ``POST /api/assets/<id>/content/`` with its size
+        4. **An unfinished version is cleared only where it is provably
+           dead** (``_clear_dead_versions``): before a declaration that
+           names a base, which any version left ``uploading`` blocks.
+        5. **Declared** at ``POST /api/assets/<id>/content/`` with its size
            and ``checksum`` ``sha256:<hex>``, which is what makes the
            instance check the bytes it receives and list the checksum
            (measured: a declaration without it is never verified, first
            live report of 2026-12-08, item 9), and with ``base_content_id``
            the current version where it is ``available``, which keeps that
            version's other files (measured, same item).
-        5. **A transfer** at ``POST /api/transfers/``, asking for
+        6. **A transfer** at ``POST /api/transfers/``, asking for
            ``s3-presigned``. Of its answer nimbus keeps the transfer's ID
            and the file's address; the storage credentials it also carries
            are never read (REQ-0001, "Uploads"). A file the instance marks
            ``already_present`` is not sent.
-        6. **One ``PUT``** to that address (``DataeraiHttp.put_payload``),
+        7. **One ``PUT``** to that address (``DataeraiHttp.put_payload``),
            outside the operation's time: the bytes of a payload on their way
            are not the instance's delay.
-        7. **Completed**, with ``{}``. Measured, a completion the instance
+        8. **Completed**, with ``{}``. Measured, a completion the instance
            refuses is a 200 whose transfer is ``failed``; one answered 409
            was completed already (its answer lost and sent again) or ended
            otherwise, and which is for the content to say.
-        8. **Believed only when the asset's content shows it**: its current
+        9. **Believed only when the asset's content shows it**: its current
            version is the one declared, ``available``, and lists the file
            with the size and the checksum declared (``_verify``).
-        9. **Recorded**: the file's entry in ``nimbus_payloads``, written
+        10. **Recorded**: the file's entry in ``nimbus_payloads``, written
            under the metadata lock over the asset as read after the upload,
            which moved its ``updated_at`` (measured, second live report,
            section C).
@@ -1701,8 +1712,10 @@ class DataeraiCatalog:
                 self._record_payload(identifier, asset, dict(entry, checksum=listed["checksum"]),
                                      uploaded=False)
                 return
-            content_id = self._declare(identifier, asset_id, name, size, sha,
-                                       current["id"] if available else None)
+            base = current["id"] if available else None
+            if base is not None:
+                self._clear_dead_versions(identifier, asset_id, name)
+            content_id = self._declare(identifier, asset_id, name, size, sha, base)
             transfer_id, address = self._transfer(identifier, content_id, name, size, sha)
         if address is not None:
             failure: Exception | None = None
@@ -1779,6 +1792,113 @@ class DataeraiCatalog:
                 f"a version that lists {name!r} more than once")
         return mine[0] if mine else None
 
+    def _clear_dead_versions(self, identifier: str, asset_id: str, name: str) -> None:
+        """Remove each unfinished version of the asset's content that is provably dead; fail, naming the rest.
+
+        Measured: a version left ``uploading`` blocks every declaration that
+        names a base, with 409 ``Base must be the current native content
+        with no pending version.``, and is removed by
+        ``DELETE /api/assets/<id>/content/<cid>/``, 204 (second live report
+        of 2026-12-08, section E; transcript E.1g). A declaration that names
+        no base is not blocked, so this is asked only before one that does.
+        The versions are read from ``GET /api/assets/<id>/content/``, a bare
+        array of every version that did not fail (first live report, items
+        9.5b and 9.9k).
+
+        **Only what nimbus can show is dead is removed** (Q20): a version
+        ``uploading`` whose every file was declared with a ``sha256:``
+        checksum, as nimbus declares and Dataerai's daemon does not, and
+        created more than ``DEAD_AFTER_S`` before the ``Date`` of the
+        answer that listed it. The age is the instance's own: its
+        ``created_at`` against its clock, so a control PC whose clock is
+        wrong by a day clears nothing early and nothing late. An upload's
+        address lives under an hour (measured: ``X-Amz-Expires`` 3539 s,
+        first live report, item 9.2), so no ``PUT`` can still reach a
+        version that old, and no upload of anyone's can complete it.
+
+        **Any other unfinished version is left alone**, and the attach
+        fails, naming each with its age: it may be an upload under way from
+        another control PC or from Dataerai's daemon, and removing it would
+        break that upload. Where the instance gives no ``Date``, or a
+        ``created_at`` nimbus cannot read, the age cannot be shown and
+        nothing is removed. A version ``available`` is never removed.
+        """
+        path = f"/api/assets/{asset_id}/content/"
+        what = f"GET {path} for {identifier!r}"
+        answer = self._send("GET", path)
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} answered 404 to {what}: the asset was moved to Trash, or out "
+                "of this token's sight, since it was found. Nothing was uploaded.", status=404)
+        if not isinstance(answer.body, list) or len(answer.body) > MAX_ITEMS:
+            raise _not_documented(self.host, what, "not a list of at most "
+                                  f"{MAX_ITEMS} content versions")
+        now = _http_date(answer.header("Date"))
+        dead: list[str] = []
+        alive: list[str] = []
+        for item in answer.body:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str)
+                    and _UUID_RE.fullmatch(item["id"])):
+                raise _not_documented(self.host, what, "a content version that has no UUID "
+                                      "for its ID")
+            status = item.get("status")
+            if not isinstance(status, str) or len(status) > MAX_LABEL_CHARS:
+                raise _not_documented(self.host, what, "a content version whose status is "
+                                      f"not text of at most {MAX_LABEL_CHARS} characters")
+            if status in ("available", "failed"):
+                continue
+            version = item["id"].lower()
+            created = _stamp(item.get("created_at"))
+            age = (now - created).total_seconds() if now and created else None
+            files = item.get("files")
+            ours = (isinstance(files, list) and bool(files) and all(
+                isinstance(f, dict) and isinstance(f.get("checksum"), str)
+                and f["checksum"].startswith("sha256:") for f in files))
+            if status == "uploading" and ours and age is not None and age > DEAD_AFTER_S:
+                dead.append(version)
+                continue
+            said = f"the version {version}, '{self._http.shown(status, MAX_LABEL_CHARS)}', "
+            if age is None:
+                said += ("of an age nimbus cannot read: the instance gave no Date it could "
+                         "read, or no created_at")
+            else:
+                said += f"created {_age_text(age)} ago by the instance's clock"
+            if status != "uploading":
+                said += ", in a state nimbus does not clear"
+            elif not ours:
+                said += (", not declared with a sha256: checksum on every file as nimbus "
+                         "declares one (Dataerai's daemon declares otherwise), so nimbus "
+                         "cannot show that it is dead: Dataerai's own sweep removes it "
+                         "after 24 h where the instance runs it, or a person may cancel "
+                         "its transfer or remove it")
+            elif age is not None and created is not None:
+                due = created + timedelta(seconds=DEAD_AFTER_S)
+                said += (f"; nimbus clears it once it is more than {DEAD_AFTER_S} s old, "
+                         f"from {due.astimezone(timezone.utc).isoformat()} by the "
+                         f"instance's clock, in {_age_text(DEAD_AFTER_S - age)}")
+            alive.append(said)
+        if alive:
+            listed = "; ".join(alive[:3]) + (f"; and {len(alive) - 3} more" if len(alive) > 3
+                                              else "")
+            raise DataeraiError(
+                f"cannot upload {name!r} to {identifier!r}: the asset {asset_id} has "
+                f"{len(alive)} unfinished version(s) of its content that nimbus cannot show "
+                f"are dead, and Dataerai takes no upload that keeps the record's other "
+                f"files while one is: {listed}. An upload to this record is under way, from "
+                "another control PC or Dataerai's daemon, or was interrupted and left "
+                "unfinished. nimbus removed nothing and uploaded nothing; attach it again "
+                "once it is finished or cleared.")
+        for version in dead:
+            self._remove_dead_version(identifier, asset_id, version)
+
+    def _remove_dead_version(self, identifier: str, asset_id: str, version: str) -> None:
+        """``DELETE /api/assets/<id>/content/<cid>/`` of one version shown to be dead; a 404 is one gone already."""
+        path = f"/api/assets/{asset_id}/content/{version}/"
+        answer = self._send("DELETE", path)
+        if answer.status not in (200, 204, 404):
+            raise _not_documented(self.host, f"DELETE {path} for {identifier!r}",
+                                  f"{answer.status}, where 204 was expected")
+
     def _declare(self, identifier: str, asset_id: str, name: str, size: int, sha: str,
                  base: str | None) -> str:
         """``POST /api/assets/<id>/content/``: a new version holding the file, on ``base`` where there is one. Its ID."""
@@ -1794,6 +1914,13 @@ class DataeraiCatalog:
             answer = self._send("POST", path, body=body)
         except DataeraiError as exc:
             failure = self._content_refusal(exc, identifier, name)
+            if exc.status == 409 and base is not None and exc.code != QUOTA_CODE:
+                failure = DataeraiError(
+                    f"{exc} A version of the content of {identifier!r} was left unfinished "
+                    "after nimbus looked, or the current version changed: an upload to "
+                    "this record is under way from elsewhere, or was interrupted. Nothing "
+                    f"of {name!r} was uploaded; attach it again.", status=409,
+                    detail=exc.detail, code=exc.code)
         if failure is not None:
             raise failure
         assert answer is not None
@@ -2069,6 +2196,48 @@ def _storage_refusal(exc: StorageFailed, identifier: str, name: str) -> Dataerai
             "through Dataerai's daemon.", status=exc.status, code=exc.code)
     return DataeraiError(f"could not upload {name!r} to {identifier!r}: {exc}",
                          status=exc.status, code=exc.code)
+
+
+#: How old, by the instance's clock, an unfinished version nimbus declared
+#: must be before nimbus clears it: an upload's address lives under an hour
+#: (measured, ``X-Amz-Expires`` 3539 s), so nothing can still be sending to it.
+DEAD_AFTER_S = 3600
+
+#: The longest text of a time nimbus reads from the instance.
+_MAX_TIME_CHARS = 64
+
+
+def _http_date(value: str | None) -> datetime | None:
+    """The instance's clock, from an answer's ``Date``; ``None`` where there is none it can read."""
+    if not isinstance(value, str) or len(value) > _MAX_TIME_CHARS:
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return when if when is not None and when.tzinfo is not None else None
+
+
+def _stamp(value: object) -> datetime | None:
+    """A ``created_at`` the instance gave, with its offset; ``None`` where it is not one."""
+    if not isinstance(value, str) or len(value) > _MAX_TIME_CHARS:
+        return None
+    text = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None
+
+
+def _age_text(seconds: float) -> str:
+    """``seconds`` as a person reads an age: whole seconds, and hours and minutes beside them."""
+    whole = max(0, int(seconds))
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = ([f"{hours} h"] if hours else []) + ([f"{minutes} min"] if minutes else []) \
+        + ([f"{secs} s"] if secs or not (hours or minutes) else [])
+    return f"{whole} s ({' '.join(parts)})" if whole >= 60 else f"{whole} s"
 
 
 def _several(identifier: str, ids: list[str], more: bool) -> str:
