@@ -101,7 +101,7 @@ experiment                                       # experiments/<name>/
         acquisition.nxs  (NeXus/HDF5, NXem)      # the archival record
                     │  optional, last
                     ▼
-        CatalogBackend.upsert() + attach()       # catalog/ → Kadi4Mat or memory
+        CatalogBackend.upsert() + attach()       # catalog/ → Kadi4Mat, Dataerai or memory
 ```
 
 **One tree, two serialisations.** `nxem/tree.py` is a backend-neutral

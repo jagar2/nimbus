@@ -165,9 +165,14 @@ reported as not what the API documents, and at most 300 characters of what
 the instance said are shown, with no control character. A character the
 output cannot write is printed as `?`.
 
-In this version depositing into Dataerai is not built yet: a run with
-`dataerai` chosen is archived as always, and its deposit is recorded as
-refused, never sent to Kadi instead.
+With `dataerai` chosen, a finished run deposits itself into Dataerai, and
+never into Kadi instead: one asset in the collection of its sample under the
+parent, typed by its experiment, with the archive and the preview. A deposit
+that fails is recorded in the run's manifest, costs nothing of the run, and is
+redone with `nimbus deposit <the run directory>`. Where
+`NIMBUS_CATALOG_UPLOAD_MAX_BYTES` is set, a payload at or above it is
+referenced by its absolute path, size and SHA-256 instead of uploaded; a Kadi
+deposit uploads whatever it is set to, as before.
 
 **Installing a new microscope changes none of this** — that is a new client
 subclass (see `microscopes/tfs/themis.py` for the pattern), not configuration.

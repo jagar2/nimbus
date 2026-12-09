@@ -4,6 +4,10 @@
     export NIMBUS_CATALOG_PAT=...
     nimbus deposit /data/nimbus/fkf-c-20260826-01/run-20260826T141500-a1b2c3
 
+or, into Dataerai, with ``NIMBUS_CATALOG_BACKEND=dataerai`` and the project
+and parent collection set as well (``nimbus check-catalog --places`` lists
+them); without ``NIMBUS_CATALOG_PAT`` the token is Dataerai's stored sign-in.
+
 **This is what makes a swallowed deposit failure acceptable.** A run deposits
 itself on completion, and if the catalog is unreachable the acquisition is
 kept and the failure recorded rather than raised — because the archive is
@@ -77,8 +81,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # The experiment the run was made by, as the run itself wrote it, so a
+    # deposit redone weeks later is typed as the run's own deposit was. A
+    # manifest that names none, or names it as anything but text, deposits
+    # with none: a guess would type the record as a technique it may not be.
+    experiment = manifest.get("experiment")
+    if not isinstance(experiment, str) or not experiment:
+        experiment = None
+
     print(f"depositing {run_id} ({sample_id}) from {directory} ...")
-    outcome = deposit_run(directory, sample_id=sample_id, run_id=run_id)
+    outcome = deposit_run(
+        directory, sample_id=sample_id, run_id=run_id, experiment=experiment
+    )
 
     if outcome is None:
         print(

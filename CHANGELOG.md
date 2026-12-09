@@ -30,8 +30,8 @@
   read from the environment, and a URL that would carry the token, as a
   cursor the instance handed back, is not sent. The check
   writes a character its output cannot encode as one it can, rather than
-  stopping. Depositing into Dataerai is not built yet; a run with `dataerai`
-  chosen is archived, and its deposit recorded as refused, never sent to Kadi.
+  stopping. Depositing into Dataerai was not built then; a run with `dataerai`
+  chosen was archived, and its deposit recorded as refused, never sent to Kadi.
 - **The connection to a Dataerai instance holds against one that is hostile
   or broken.** The token is looked for in what an instance answers, or a
   person set, before that text is lowered, cut, decoded, escaped or made
@@ -255,6 +255,19 @@
   token with the read scope only, terms not accepted, a missing right to add
   a collection or to upload, a project with no storage allocation and a
   storage this PC cannot reach are each said with who must do what.
+- **A finished run deposits itself into Dataerai, and `nimbus deposit` redoes
+  it.** With `dataerai` chosen, a run's teardown deposits it as it deposits
+  into Kadi: one asset in the collection of the run's sample under the
+  parent, typed by the experiment that made it, with the archive and the
+  preview uploaded and recorded. `nimbus deposit` passes the experiment its
+  manifest names, so a deposit redone weeks later is typed as the run's own
+  was; one that names none is `experiment`. Depositing again sends only
+  reads where nothing changed. Where `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` is set,
+  a payload at or above it is referenced in the record by its absolute path,
+  size and SHA-256, and not uploaded; unset, every payload is uploaded. A Kadi
+  deposit still uploads whatever is set, as it always has. A failure of the
+  instance, its storage or its configuration is recorded in the manifest and
+  costs nothing of the run.
 
 ### Fixed
 

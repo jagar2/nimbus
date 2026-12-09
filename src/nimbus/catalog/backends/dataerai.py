@@ -81,8 +81,9 @@ contract suite (``tests/test_catalog_contract.py``). ``dataerai_check.py``
 tries these same requests against a real instance for ``nimbus check-catalog
 --write``, so what a person checks before trusting the backend is the
 backend's own code.
-``deposit_run`` refuses a Dataerai deposit before it starts, and never falls
-back to Kadi.
+``deposit_run`` deposits a finished run through it (``runs/storage.py``),
+passing the run's experiment and, where a site set one, referencing a payload
+at or above the size threshold; it never falls back to Kadi.
 """
 
 from __future__ import annotations

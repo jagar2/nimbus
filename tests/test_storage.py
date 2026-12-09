@@ -521,6 +521,9 @@ def test_a_run_deposits_end_to_end_when_a_catalog_is_configured(tmp_path, monkey
     # the concept bindings that make it readable elsewhere.
     record = catalog.records[identifier]
     assert any("term_iri" in v for v in record.extras.values() if isinstance(v, dict))
+    # The experiment travels from the run to its record, which is what lets
+    # Dataerai type it by technique without reading the identifier.
+    assert record.experiment == "single_frame"
 
     directory = next((tmp_path / "fkf-test-20260808-01").iterdir())
     manifest = json.loads((directory / MANIFEST_NAME).read_text())
@@ -669,10 +672,30 @@ def test_a_catalogue_misconfiguration_is_a_failed_deposit_not_an_exception(
     assert any("nimbus deposit" in w for w in warned)
 
 
-def test_a_dataerai_deposit_is_refused_until_it_is_built_and_never_sent_to_kadi(
+def _dataerai_env(monkeypatch, double, project, parent):
+    from .fake_dataerai import TOKEN
+
+    monkeypatch.setenv("NIMBUS_CATALOG_BACKEND", "dataerai")
+    monkeypatch.setenv("NIMBUS_CATALOG_HOST", double.url)
+    monkeypatch.setenv("NIMBUS_CATALOG_PAT", TOKEN)
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_PROJECT", project)
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_COLLECTION", parent)
+
+
+def test_a_dataerai_deposit_lands_in_its_samples_collection_and_never_in_kadi(
         tmp_path, monkeypatch):
-    """Choosing Dataerai must never quietly deposit into Kadi instead."""
+    """Choosing Dataerai deposits into Dataerai, and never quietly into Kadi instead.
+
+    Against ``KeepingDataerai``: one asset of the run's identifier, in the
+    child collection titled with the sample's ID, holding the archive and
+    the preview, each listed with the SHA-256 nimbus declared.
+    """
+    import hashlib
+
+    from nimbus.catalog import make_identifier
     from nimbus.catalog.backends import kadi
+
+    from .fake_dataerai import FakeStorage, KeepingDataerai
 
     directory = _deposit_fixture(tmp_path)
 
@@ -680,15 +703,153 @@ def test_a_dataerai_deposit_is_refused_until_it_is_built_and_never_sent_to_kadi(
         raise AssertionError("a Dataerai deposit reached the Kadi backend")
 
     monkeypatch.setattr(kadi.KadiCatalog, "__init__", _no_kadi)
-    monkeypatch.setenv("NIMBUS_CATALOG_BACKEND", "dataerai")
+    storage = FakeStorage().start()
+    try:
+        with KeepingDataerai(storage=storage) as double:
+            project, parent = double.new_place()
+            _dataerai_env(monkeypatch, double, project, parent)
+
+            outcome, _ = _deposit_quietly(directory)
+
+            identifier = make_identifier("fkf-test-20260808-01", "r")
+            assert outcome == {"identifier": identifier, "error": None}
+            held = [a for a in double.assets.values() if a["title"] == identifier]
+            assert len(held) == 1
+            child = double.collections[double.placed[held[0]["id"]]]
+            assert (child["title"], child["parent_id"]) == ("fkf-test-20260808-01", parent)
+            listed = {f["filename"]: f["checksum"]
+                      for f in double.contents[held[0]["id"]][-1]["files"]}
+            expected = {p.name: "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in (directory / ARCHIVE_NAME, *directory.glob("preview.*"))}
+            assert listed == expected
+    finally:
+        storage.stop()
+
+
+class _Recording:
+    """A backend that keeps what it is asked, to see how ``deposit_run`` calls it."""
+
+    def __init__(self):
+        self.records, self.attached = [], []
+
+    def upsert(self, record):
+        self.records.append(record)
+        return record.identifier
+
+    def attach(self, identifier, path, **kwargs):
+        self.attached.append((Path(path).name, path, kwargs))
+
+
+def _recorded_deposit(tmp_path, monkeypatch, *, backend_name, threshold, experiment=None):
+    """``deposit_run`` with the configuration's backend swapped for ``_Recording``."""
+    import nimbus.catalog
+
+    directory = _deposit_fixture(tmp_path)
+    recording = _Recording()
+    monkeypatch.setattr(nimbus.catalog, "backend_for", lambda config: recording)
     monkeypatch.setenv("NIMBUS_CATALOG_HOST", "http://127.0.0.1:9")
+    monkeypatch.setenv("NIMBUS_CATALOG_BACKEND", backend_name)
     monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_PROJECT", "4d2a9c1e-0b3f-4e6a-8c7d-1e2f3a4b5c6d")
     monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_COLLECTION", "7e6d5c4b-3a2f-4e1d-9c8b-7a6f5e4d3c2b")
+    if threshold is not None:
+        monkeypatch.setenv("NIMBUS_CATALOG_UPLOAD_MAX_BYTES",
+                           str(threshold(directory)))
+    from nimbus.runs.storage import deposit_run
 
-    outcome, _ = _deposit_quietly(directory)
+    # A second call in one test makes its run with the first call's settings
+    # in place, so that run's own deposit reached ``backend_for`` too; only
+    # the call below is the one asked about.
+    recording.records.clear()
+    recording.attached.clear()
+    outcome = deposit_run(directory, sample_id="fkf-test-20260808-01", run_id="r",
+                          experiment=experiment)
+    assert outcome["error"] is None, outcome
+    # A snapshot: the live one is still what ``backend_for`` gives until the
+    # next call replaces it, so a later run in the same test would add to it.
+    taken = _Recording()
+    taken.records, taken.attached = list(recording.records), list(recording.attached)
+    return directory, taken
 
-    assert outcome["identifier"] is None
-    assert "Dataerai is not built" in outcome["error"]
+
+def test_a_dataerai_payload_at_the_threshold_is_referenced_by_its_absolute_path(
+        tmp_path, monkeypatch):
+    """At or above ``NIMBUS_CATALOG_UPLOAD_MAX_BYTES`` a payload is referenced; below it, uploaded.
+
+    The threshold is the archive's own size, so the boundary itself is what
+    is tried: the archive is referenced, the smaller preview is not.
+    """
+    directory, recording = _recorded_deposit(
+        tmp_path, monkeypatch, backend_name="dataerai",
+        threshold=lambda d: (d / ARCHIVE_NAME).stat().st_size)
+
+    by_name = {name: (path, kwargs) for name, path, kwargs in recording.attached}
+    path, kwargs = by_name[ARCHIVE_NAME]
+    assert kwargs == {"external": True}
+    assert Path(path).is_absolute() and Path(path) == (directory / ARCHIVE_NAME).resolve()
+    previews = [kw for name, _, kw in recording.attached if name.startswith("preview.")]
+    assert previews and all(kw == {} for kw in previews)
+
+
+def test_a_dataerai_payload_below_the_threshold_and_with_none_is_uploaded(
+        tmp_path, monkeypatch):
+    """Unset, nothing is referenced (D6): every payload is uploaded."""
+    _, recording = _recorded_deposit(tmp_path, monkeypatch, backend_name="dataerai",
+                                     threshold=None)
+
+    assert recording.attached and all(kw == {} for _, _, kw in recording.attached)
+
+
+def test_a_kadi_deposit_ignores_the_threshold_as_it_always_has(tmp_path, monkeypatch):
+    """A Kadi deployment behaves exactly as before Dataerai: its payloads are uploaded, set or not.
+
+    Kadi reads the variable and never acted on it in a deposit; that it
+    starts to is not this change's to make.
+    """
+    _, recording = _recorded_deposit(tmp_path, monkeypatch, backend_name="kadi",
+                                     threshold=lambda d: 1)
+
+    assert recording.attached and all(kw == {} for _, _, kw in recording.attached)
+
+
+def test_deposit_run_carries_the_experiment_it_is_given_and_none_when_it_is_not(
+        tmp_path, monkeypatch):
+    """The record's ``experiment`` is the caller's word, never a guess."""
+    _, given = _recorded_deposit(tmp_path / "a", monkeypatch, backend_name="dataerai",
+                                 threshold=None, experiment="eds_map")
+    _, absent = _recorded_deposit(tmp_path / "b", monkeypatch, backend_name="dataerai",
+                                  threshold=None)
+
+    assert [r.experiment for r in given.records] == ["eds_map"]
+    assert [r.experiment for r in absent.records] == [None]
+
+
+@pytest.mark.parametrize("named, passed", [
+    ("eds_map", "eds_map"), (None, None), ("", None), (7, None), ("absent", None)])
+def test_the_deposit_command_passes_the_manifests_experiment_and_nothing_else(
+        tmp_path, monkeypatch, named, passed):
+    """``nimbus deposit`` types a redone deposit as the run's own: by the manifest's text, or by none."""
+    import json
+
+    import nimbus.tools.deposit as command
+
+    directory = _deposit_fixture(tmp_path)
+    manifest_path = directory / MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text())
+    if named == "absent":
+        manifest.pop("experiment", None)
+    else:
+        manifest["experiment"] = named
+    manifest_path.write_text(json.dumps(manifest))
+    seen = {}
+
+    def _deposit(directory, **kwargs):
+        seen.update(kwargs)
+        return {"identifier": "x", "error": None}
+
+    monkeypatch.setattr(command, "deposit_run", _deposit)
+
+    assert command.main([str(directory)]) == 0
+    assert seen["experiment"] == passed
 
 
 def test_a_dataerai_deposit_with_no_collection_names_the_variable(tmp_path, monkeypatch):

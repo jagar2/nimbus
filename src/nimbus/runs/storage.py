@@ -360,7 +360,8 @@ def _finish_run(
     # rather than adding a second one for the same acquisition.
     with _teardown_step("depositing into the catalog"):
         archive.deposit = deposit_run(
-            directory, sample_id=sample_id, run_id=archive.run_id
+            directory, sample_id=sample_id, run_id=archive.run_id,
+            experiment=experiment,
         )
 
     # Last, and separately guarded: the manifest is how a run is found without
@@ -380,6 +381,7 @@ def deposit_run(
     *,
     sample_id: str,
     run_id: str,
+    experiment: str | None = None,
     backend: Any = None,
 ) -> dict[str, Any] | None:
     """Deposit a finished run into the catalog. ``None`` when none is configured.
@@ -405,10 +407,27 @@ def deposit_run(
     found before anything is sent and returned as the error, naming the
     variable — never raised into a run's teardown, and never answered by
     sending the run to the other catalogue.
+
+    **The experiment travels with the record.** ``experiment`` is the name
+    the run was made by (the manifest's, for ``nimbus deposit``), and
+    ``None`` where the caller does not know it. Dataerai types a record by
+    it (``stem_imaging`` for ``single_frame``, ``experiment`` for none);
+    Kadi ignores it, so a Kadi deposit sends what it always sent.
+
+    **A size threshold is consulted for Dataerai only.** Where
+    ``NIMBUS_CATALOG_UPLOAD_MAX_BYTES`` is set, a payload at or above it is
+    referenced in the record (its path, size and SHA-256) rather than
+    uploaded; unset, every payload is uploaded (REQ-0001, D6 and Q22). Kadi
+    reads the variable and has never acted on it here, and a Kadi
+    deployment must behave exactly as it did before Dataerai existed, so its
+    deposit is left as it was: that a Kadi site's threshold starts to take
+    effect is a change for that site to ask for, not a side effect of this
+    one. A backend handed in by the caller is given no threshold either:
+    there is no configuration to read one from.
     """
+    threshold = None
     if backend is None:
         from ..catalog import CatalogConfig, CatalogConfigError, backend_for
-        from ..catalog.config import shown
 
         try:
             config = CatalogConfig.from_env()
@@ -418,32 +437,36 @@ def deposit_run(
             return None
         try:
             backend = backend_for(config)
-            if config.backend == "dataerai":
-                # Until depositing into Dataerai is built, it is refused here,
-                # after the configuration was checked whole and before a
-                # record is built or a request sent.
-                raise NotImplementedError(
-                    "depositing a run into Dataerai is not built in this "
-                    "version of nimbus; nothing was sent to "
-                    f"{shown(config.host, 200)}. nimbus check-catalog checks the instance "
-                    "and says where deposits will land."
-                )
         except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
             return _deposit_failed(directory, exc)
+        if config.backend == "dataerai":
+            threshold = config
 
     from ..catalog import record_from_tree
     from ..nxem.package import read_store
 
+    def attach(identifier: str, path: Path) -> None:
+        # Only a payload the threshold sends elsewhere is attached with
+        # ``external``, so a backend that has none (or a caller's double) is
+        # called exactly as before. The reference names the file by its
+        # absolute path: a relative one would mean nothing to whoever reads
+        # the record from another directory, let alone another machine.
+        if threshold is not None and threshold.is_external(path.stat().st_size):
+            backend.attach(identifier, str(path.resolve()), external=True)
+        else:
+            backend.attach(identifier, str(path))
+
     store_path = directory / STORE_NAME
     try:
         record = record_from_tree(
-            read_store(store_path), sample_id=sample_id, run_id=run_id
+            read_store(store_path), sample_id=sample_id, run_id=run_id,
+            experiment=experiment,
         )
         identifier = backend.upsert(record)
 
         archive_path = directory / ARCHIVE_NAME
         if archive_path.exists():
-            backend.attach(identifier, str(archive_path))
+            attach(identifier, archive_path)
 
         # **The preview goes too, and it is not decoration.** A record whose
         # only attachment is an opaque HDF5 is not findable in any sense a
@@ -458,7 +481,7 @@ def deposit_run(
         # take a successful deposit with it.
         for preview_path in sorted(directory.glob(f"{PREVIEW_STEM}.*")):
             try:
-                backend.attach(identifier, str(preview_path))
+                attach(identifier, preview_path)
             except Exception as exc:  # noqa: BLE001 — a preview is not the record
                 warnings.warn(
                     f"deposited {identifier!r} but could not attach "
