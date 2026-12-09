@@ -1954,11 +1954,15 @@ def test_a_record_the_instance_holds_already_is_not_written_again(fake, token):
     assert _sent(fake) == [("GET", ASSETS)]
 
 
-def test_a_record_that_differs_from_its_asset_is_not_written_in_this_version(fake, token):
-    fake.script("GET", ASSETS, _asset_page(_asset(description="old")))
-    with pytest.raises(NotImplementedError, match="description.*not built.*nothing was written"):
-        DataeraiCatalog(_config(fake.url)).upsert(_record())
-    assert _sent(fake) == [("GET", ASSETS)]
+def test_a_record_whose_title_alone_differs_is_written_by_one_patch_and_no_metadata(
+        fake, token):
+    """The description is a field, not the metadata: one ``PATCH`` of it, and nothing locked."""
+    record = _record()
+    fake.script("GET", ASSETS, _asset_page(_asset(record, description="old")))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(record)))
+    assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("PATCH", _patch_path())]
+    assert json.loads(fake.seen[1].body) == {"description": "T"}
 
 
 def test_an_asset_a_person_made_is_never_written_to(fake, token):
@@ -2198,11 +2202,27 @@ def test_the_answer_to_the_patch_must_hold_the_type_written(fake, token, answer,
         DataeraiCatalog(_config(fake.url)).upsert(_record())
 
 
-def test_a_type_that_differs_with_anything_else_is_not_written_in_this_version(fake, token):
+def test_a_type_that_differs_with_another_field_goes_in_the_same_patch(fake, token):
+    record = _record()
     fake.script("GET", ASSETS, _asset_page(_asset(record_type="measurement", description="old")))
-    with pytest.raises(NotImplementedError, match="description, record_type"):
-        DataeraiCatalog(_config(fake.url)).upsert(_record())
-    assert _sent(fake) == [("GET", ASSETS)]
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(record)))
+    assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("PATCH", _patch_path())]
+    assert json.loads(fake.seen[1].body) == {"description": "T", "record_type": "experiment"}
+
+
+def test_the_other_fields_are_written_where_the_asset_keeps_measurement(fake, token):
+    """An instance still without the nine types: the type is left, the description still written."""
+    record = _record(experiment="saed")
+    fake.script("GET", ASSETS, _asset_page(_asset(record, record_type="measurement",
+                                                  description="old")))
+    fake.script("PATCH", _patch_path(), _refused_type("electron_diffraction"),
+                Scripted(200, _asset(record, record_type="measurement")))
+    with pytest.warns(RuntimeWarning, match="keeps the type 'measurement'"):
+        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    patches = [json.loads(s.body) for s in fake.seen if s.method == "PATCH"]
+    assert patches == [{"description": "T", "record_type": "electron_diffraction"},
+                       {"description": "T"}]
 
 
 def test_text_the_instance_cannot_store_is_written_with_ufffd_and_said(fake, token):
@@ -2232,3 +2252,289 @@ def test_a_key_holding_u0000_is_still_refused_and_nothing_is_sent(fake, token):
         DataeraiCatalog(_config(fake.url)).upsert(
             _record(extras={"x": {"value": {"a\x00": "b\x00"}}}))
     assert fake.seen == []
+
+
+# --- a record written again, under the metadata lock -------------------------------------
+
+STAMP = "2026-12-08T11:29:06.683603-06:00"
+LATER = "2026-12-08T11:29:07.000001-06:00"
+MERGE = f"/api/assets/{ASSET}/merge-metadata/"
+STALE = Scripted(409, {"detail": "Record changed since review. Reload it and review your "
+                                 "metadata again."})
+
+
+def _revised():
+    return _record(title="revised", extras={"instrument.name": {"value": "revised"}})
+
+
+def test_a_record_written_again_sends_the_metadata_under_the_lock_then_one_patch(fake, token):
+    """The stamp as read, character for character; the document whole; the fields after it."""
+    old, new = _record(), _revised()
+    fake.script("GET", ASSETS, _asset_page(_asset(old)))
+    fake.script("POST", MERGE, Scripted(200, _asset(old, metadata=document(new))))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(new)))
+
+    assert DataeraiCatalog(_config(fake.url)).upsert(new) == IDENT
+
+    assert _sent(fake) == [("GET", ASSETS), ("POST", MERGE), ("PATCH", _patch_path())]
+    merge = json.loads(fake.seen[1].body)
+    assert merge == {"mode": "replace", "expected_updated_at": STAMP, "metadata": document(new)}
+    assert json.loads(fake.seen[2].body) == {"description": "revised"}
+
+
+def test_the_payload_keys_of_the_asset_are_carried_and_a_persons_key_is_not(fake, token):
+    """The document is the record's; what was uploaded or referenced is the asset's, and stays."""
+    held = _asset(_record())
+    held["metadata"]["nimbus_external_payloads"] = [{"uri": "s3://b/x.nxs"}]
+    held["metadata"]["nimbus_payloads"] = [{"filename": "a.nxs", "size_bytes": 1}]
+    held["metadata"]["note"] = "a person's"
+    expected = {**document(_revised()),
+                "nimbus_external_payloads": [{"uri": "s3://b/x.nxs"}],
+                "nimbus_payloads": [{"filename": "a.nxs", "size_bytes": 1}]}
+    fake.script("GET", ASSETS, _asset_page(held))
+    fake.script("POST", MERGE, Scripted(200, _asset(_record(), metadata=expected)))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(_revised())))
+    DataeraiCatalog(_config(fake.url)).upsert(_revised())
+    assert json.loads(fake.seen[1].body)["metadata"] == expected
+
+
+def test_a_conflict_reads_the_asset_again_and_writes_over_what_it_holds_now(fake, token):
+    """A 409 is news: the asset is read by its ID and the write made with the new stamp."""
+    old, new = _record(), _revised()
+    now = _asset(old, updated_at=LATER)
+    now["metadata"]["nimbus_external_payloads"] = [{"uri": "s3://b/added.nxs"}]
+    fake.script("GET", ASSETS, _asset_page(_asset(old)))
+    fake.script("GET", _patch_path(), Scripted(200, now))
+    fake.script("POST", MERGE, STALE, Scripted(200, _asset(old, metadata={
+        **document(new), "nimbus_external_payloads": [{"uri": "s3://b/added.nxs"}]})))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(new)))
+
+    assert DataeraiCatalog(_config(fake.url)).upsert(new) == IDENT
+
+    assert _sent(fake) == [("GET", ASSETS), ("POST", MERGE), ("GET", _patch_path()),
+                           ("POST", MERGE), ("PATCH", _patch_path())]
+    second = json.loads(fake.seen[3].body)
+    assert second["expected_updated_at"] == LATER
+    assert second["metadata"]["nimbus_external_payloads"] == [{"uri": "s3://b/added.nxs"}]
+
+
+def test_an_asset_that_keeps_changing_fails_after_three_writes_and_patches_nothing(
+        fake, token):
+    fake.script("GET", ASSETS, _asset_page(_asset(_record())))
+    fake.script("GET", _patch_path(), Scripted(200, _asset(_record(), updated_at=LATER)))
+    fake.script("POST", MERGE, STALE)
+    with pytest.raises(DataeraiError, match="keeps changing.*3 writes.*409") as raised:
+        DataeraiCatalog(_config(fake.url)).upsert(_revised())
+    assert raised.value.status == 409
+    assert _sent(fake).count(("POST", MERGE)) == 3
+    assert _sent(fake).count(("GET", _patch_path())) == 2
+    assert ("PATCH", _patch_path()) not in _sent(fake)
+
+
+@pytest.mark.parametrize("now, says", [
+    (Scripted(404, {"detail": "Not found."}), "404.*read again"),
+    (Scripted(200, _asset(_record(), metadata={"note": "by hand"})), "not written by nimbus"),
+    (Scripted(200, _asset(_record(), metadata=document(_record(identifier="other-run")))),
+     "names another record"),
+    (Scripted(200, _asset(_record(), title="renamed")), "another asset"),
+])
+def test_an_asset_read_again_after_a_conflict_is_believed_only_as_the_record(
+        fake, token, now, says):
+    """Read again, it must still be nimbus's asset of this record; else nothing more is written."""
+    fake.script("GET", ASSETS, _asset_page(_asset(_record())))
+    fake.script("GET", _patch_path(), now)
+    fake.script("POST", MERGE, STALE)
+    with pytest.raises((DataeraiError, ValueError), match=says):
+        DataeraiCatalog(_config(fake.url)).upsert(_revised())
+    assert _sent(fake).count(("POST", MERGE)) == 1
+    assert ("PATCH", _patch_path()) not in _sent(fake)
+
+
+@pytest.mark.parametrize("stamp", [None, "", 20261208, "x" * 65, "2026-12-08\n11:29"])
+def test_a_stamp_that_cannot_be_sent_back_as_given_writes_nothing(fake, token, stamp):
+    fake.script("GET", ASSETS, _asset_page(_asset(_record(), updated_at=stamp)))
+    with pytest.raises(DataeraiError, match="updated_at"):
+        DataeraiCatalog(_config(fake.url)).upsert(_revised())
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_a_merge_answered_without_metadata_is_checked_by_one_read(fake, token):
+    """An answer that does not show what was stored is not believed on its word."""
+    altered = document(_revised())
+    altered["instrument"]["name"]["value"] = "other"
+    answer = _asset(_record())
+    del answer["metadata"]
+    fake.script("GET", ASSETS, _asset_page(_asset(_record())))
+    fake.script("POST", MERGE, Scripted(200, answer))
+    fake.script("GET", _patch_path(), Scripted(200, _asset(_record(), metadata=altered)))
+    with pytest.raises(DataeraiError, match="does not hold what was sent.*"
+                       "metadata.instrument.name"):
+        DataeraiCatalog(_config(fake.url)).upsert(_revised())
+    assert _sent(fake).count(("GET", _patch_path())) == 1
+    assert ("PATCH", _patch_path()) not in _sent(fake)
+
+
+@pytest.mark.parametrize("answer, says", [
+    (Scripted(200, _asset(_record(), id="6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c")), "another asset"),
+    (Scripted(200, _asset(_record(), metadata=[])), "metadata is not a JSON object"),
+    (Scripted(404, {"detail": "Not found."}), "404"),
+    (Scripted(202, _asset(_revised())), "202, where 200"),
+])
+def test_the_answer_to_a_merge_must_be_the_asset_holding_what_was_sent(
+        fake, token, answer, says):
+    fake.script("GET", ASSETS, _asset_page(_asset(_record())))
+    fake.script("POST", MERGE, answer)
+    with pytest.raises(DataeraiError, match=says):
+        DataeraiCatalog(_config(fake.url)).upsert(_revised())
+    assert ("PATCH", _patch_path()) not in _sent(fake)
+
+
+def test_a_patch_that_fails_after_the_metadata_says_so_and_a_repeat_finishes(fake, token):
+    new = _revised()
+    fake.script("GET", ASSETS, _asset_page(_asset(_record())))
+    fake.script("POST", MERGE, Scripted(200, _asset(_record(), metadata=document(new))))
+    fake.script("PATCH", _patch_path(), Scripted(500, b"Internal Server Error",
+                                                 {"Content-Type": "text/plain"}))
+    with pytest.raises(DataeraiError, match="500.*metadata of .* was written, and not "
+                       "its description") as raised:
+        DataeraiCatalog(_config(fake.url)).upsert(new)
+    assert raised.value.status == 500
+
+    fake.seen.clear()
+    fake.script("GET", ASSETS, _asset_page(_asset(_record(), metadata=document(new))))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(new)))
+    assert DataeraiCatalog(_config(fake.url)).upsert(new) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("PATCH", _patch_path())]
+
+
+def test_tags_are_patched_whole_keeping_a_persons_and_dropping_what_nimbus_no_longer_writes(
+        fake, token):
+    first = _record(tags=["nimbus", "incomplete", "in  situ"])
+    held = _asset(first, tags=["nimbus", "incomplete", "in situ", "reviewed"])
+    again = _record(tags=["nimbus", "in  situ"])
+    fake.script("GET", ASSETS, _asset_page(held))
+    fake.script("POST", MERGE, Scripted(200, _asset(first, metadata=document(again))))
+    fake.script("PATCH", _patch_path(),
+                Scripted(200, _asset(again, tags=["nimbus", "in situ", "reviewed"])))
+    assert DataeraiCatalog(_config(fake.url)).upsert(again) == IDENT
+    assert json.loads(fake.seen[2].body) == {"tags": ["nimbus", "in situ", "reviewed"]}
+
+
+def test_the_answer_to_the_patch_must_hold_the_tags_sent(fake, token):
+    held = _asset(_record(tags=["nimbus", "old"]))
+    fake.script("GET", ASSETS, _asset_page(held))
+    fake.script("POST", MERGE, Scripted(200, _asset(_record(), metadata=document(_record()))))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(_record(), tags=["other"])))
+    with pytest.raises(DataeraiError, match="differs in tags"):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+
+
+def test_a_create_answered_200_writes_the_record_over_the_asset_it_names(fake, token):
+    """Measured: 200 is an asset of that title in that collection, and nothing was written."""
+    new = _revised()
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(200, _asset(_record())))
+    fake.script("POST", MERGE, Scripted(200, _asset(_record(), metadata=document(new))))
+    fake.script("PATCH", _patch_path(), Scripted(200, _asset(new)))
+    assert DataeraiCatalog(_config(fake.url)).upsert(new) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("POST", TREE), ("POST", ASSETS),
+                           ("POST", MERGE), ("PATCH", _patch_path())]
+
+
+def test_a_create_answered_without_metadata_is_checked_by_one_read(fake, token):
+    altered = document(_record())
+    altered["optics"]["defocus"]["value"] = "1.5e-07"
+    answer = _asset()
+    del answer["metadata"]
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, answer))
+    fake.script("GET", _patch_path(), Scripted(200, _asset(metadata=altered)))
+    with pytest.raises(DataeraiError, match="metadata.optics.defocus"):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert _sent(fake).count(("GET", _patch_path())) == 1
+
+
+# --- a payload referenced, not uploaded -----------------------------------------------------
+
+
+def test_a_local_file_is_referenced_with_its_size_and_checksum_under_the_lock(
+        fake, token, tmp_path):
+    import hashlib
+
+    payload = tmp_path / "archive.nxs"
+    payload.write_bytes(b"x" * 3000)
+    entry = {"uri": str(payload), "size_bytes": 3000,
+             "sha256": hashlib.sha256(b"x" * 3000).hexdigest()}
+    held = _asset(_record())
+    written = {**held["metadata"], "nimbus_external_payloads": [entry]}
+    fake.script("GET", ASSETS, _asset_page(held))
+    fake.script("POST", MERGE, Scripted(200, _asset(_record(), metadata=written)))
+
+    DataeraiCatalog(_config(fake.url)).attach(IDENT, str(payload), external=True)
+
+    assert _sent(fake) == [("GET", ASSETS), ("POST", MERGE)]
+    assert json.loads(fake.seen[1].body) == {"mode": "replace", "expected_updated_at": STAMP,
+                                             "metadata": written}
+
+
+def test_a_reference_already_held_writes_nothing(fake, token):
+    held = _asset(_record())
+    held["metadata"]["nimbus_external_payloads"] = [{"uri": "s3://bucket/a.nxs"}]
+    fake.script("GET", ASSETS, _asset_page(held))
+    with pytest.warns(RuntimeWarning, match="without a size or checksum"):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, "s3://bucket/a.nxs", external=True)
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_a_file_whose_bytes_changed_replaces_its_entry(fake, token, tmp_path):
+    payload = tmp_path / "archive.nxs"
+    payload.write_bytes(b"new bytes")
+    held = _asset(_record())
+    held["metadata"]["nimbus_external_payloads"] = [
+        {"uri": str(payload), "size_bytes": 3, "sha256": "ab" * 32}, {"uri": "s3://b/k"}]
+    fake.script("GET", ASSETS, _asset_page(held))
+    fake.script("POST", MERGE, Scripted(409, {"detail": "x"}))
+    fake.script("GET", _patch_path(), Scripted(404, {"detail": "Not found."}))
+    with pytest.raises(DataeraiError):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, str(payload), external=True)
+    entries = json.loads(fake.seen[1].body)["metadata"]["nimbus_external_payloads"]
+    assert [e["uri"] for e in entries] == [str(payload), "s3://b/k"]
+    assert entries[0]["size_bytes"] == len(b"new bytes")
+
+
+@pytest.mark.parametrize("found, error, says", [
+    (_asset_page(), ValueError, "no such record"),
+    (_asset_page(_asset(metadata={"note": "by hand"})), ValueError, "not written by nimbus"),
+    (_asset_page(_asset(metadata={**document(_record()), "nimbus_external_payloads": "x"})),
+     DataeraiError, "nimbus_external_payloads is not what nimbus writes"),
+])
+def test_a_reference_is_written_only_to_a_record_nimbus_wrote(fake, token, found, error, says):
+    """An attachment does not create the record it names, nor write over what it cannot read."""
+    fake.script("GET", ASSETS, found)
+    with pytest.warns(RuntimeWarning), pytest.raises(error, match=says):
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, "s3://bucket/a.nxs", external=True)
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+@pytest.mark.parametrize("identifier, path, says", [
+    ("Not An Identifier", "s3://b/a", "not an identifier"),
+    (IDENT, "", "not a path"),
+    (IDENT, "s3://b/a\x00b", "U\\+0000"),
+])
+def test_a_reference_that_cannot_be_written_is_refused_before_anything_is_sent(
+        fake, token, identifier, path, says):
+    with pytest.raises(ValueError, match=says):
+        DataeraiCatalog(_config(fake.url)).attach(identifier, path, external=True)
+    assert fake.seen == []
+
+
+def test_get_lists_the_references_as_external_and_not_as_extras(fake, token):
+    held = _asset(_record())
+    held["metadata"]["nimbus_external_payloads"] = [{"uri": "s3://bucket/a.nxs"}]
+    fake.script("GET", ASSETS, _asset_page(held))
+    fake.script("GET", f"/api/assets/{ASSET}/relationships/", Scripted(200, []))
+    got = DataeraiCatalog(_config(fake.url)).get(IDENT)
+    assert got.external == [{"uri": "s3://bucket/a.nxs"}]
+    assert not [k for k in got.extras if k.startswith("nimbus_")]

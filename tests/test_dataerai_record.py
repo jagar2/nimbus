@@ -17,10 +17,12 @@ from nimbus.catalog.backends.dataerai_record import (
     checked,
     differing_paths,
     document,
+    external_entries,
     record_of,
     replaced,
     same_value,
     tags_after,
+    with_reference,
 )
 from nimbus.metadata.conventions import is_catalog_identifier
 
@@ -282,3 +284,51 @@ def test_what_is_not_a_record_is_left_for_checked_to_refuse():
         deep = [deep]
     record = _record(extras={"x": {"value": deep}})
     assert replaced(record) == (record, [])
+
+
+# --- payloads referenced, not uploaded ------------------------------------------------
+
+
+A = {"uri": "s3://b/a.nxs", "size_bytes": 3, "sha256": "ab" * 32}
+B = {"uri": "s3://b/b.nxs"}
+
+
+def test_a_new_reference_is_added_after_those_held():
+    assert with_reference([A], B) == [A, B]
+
+
+def test_a_reference_held_with_the_same_facts_is_nothing_to_write():
+    """``None``, so a repeated attach sends no write at all."""
+    assert with_reference([A, B], dict(A)) is None
+    assert with_reference([A, B], dict(B)) is None
+
+
+def test_a_reference_whose_bytes_changed_replaces_its_entry_in_place():
+    changed = dict(A, size_bytes=4, sha256="cd" * 32)
+    assert with_reference([A, B], changed) == [changed, B]
+
+
+def test_a_reference_found_with_facts_now_unknown_replaces_them_rather_than_keep_stale_ones():
+    """The bytes are not readable from here now: what was recorded of them is no longer known."""
+    assert with_reference([A], {"uri": A["uri"]}) == [{"uri": A["uri"]}]
+
+
+@pytest.mark.parametrize("held", ["x", {"uri": "a"}, [{"size_bytes": 1}], [{"uri": 7}], ["s3://a"]])
+def test_references_not_in_the_shape_nimbus_writes_are_unreadable(held):
+    with pytest.raises(UnreadableAsset, match="nimbus_external_payloads"):
+        external_entries({"nimbus_external_payloads": held})
+
+
+def test_no_references_is_an_empty_list_and_what_is_given_is_a_copy():
+    assert external_entries({}) == []
+    held = {"nimbus_external_payloads": [dict(A)]}
+    got = external_entries(held)
+    got[0]["uri"] = "changed"
+    assert held["nimbus_external_payloads"][0]["uri"] == A["uri"]
+
+
+def test_a_record_read_back_lists_its_references_as_external():
+    metadata = {**document(_record()), "nimbus_external_payloads": [A, B]}
+    got = record_of(IDENT, _asset(metadata), [])
+    assert got.external == [A, B]
+    assert not [k for k in got.extras if k.startswith("nimbus_")]

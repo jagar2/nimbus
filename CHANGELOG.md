@@ -110,7 +110,7 @@
   2621440 bytes the instance takes, is refused before anything is sent. A
   refusal is given in the instance's words with the field it is about, and
   a 404 that is not JSON is a path not routed, not an absent record. Writing
-  a record again where it differs, links and attachments are not built yet.
+  a record again where it differs, links and attachments were not built then.
 - **A Dataerai record has a Dataerai type, and what the instance alters is
   accepted and no more.** The asset's `record_type` comes from Dataerai's
   closed list by a rule: a run of the type `experiment` takes the finest type
@@ -127,6 +127,27 @@
   it. U+0000 and a lone surrogate in a value, which the instance cannot store,
   are written as U+FFFD, with a warning that names where; the archive on disk
   keeps the exact text.
+- **A Dataerai record can be written again, under the metadata lock.** An
+  upsert of a record whose asset differs replaces the asset's metadata whole
+  by Dataerai's `merge-metadata` in its replace mode, sent with the asset's
+  `updated_at` exactly as the instance gave it, so a person's edit made since
+  the asset was read is answered 409: nimbus reads the asset again and writes
+  over what it holds then, three times at most, and otherwise fails, saying
+  the asset keeps changing. Then one `PATCH` writes those of the description,
+  type and tags that differ, and nothing else; these are last-write-wins, as
+  Dataerai holds no lock for them. A key the record no longer has goes, a tag
+  a person added stays, a tag nimbus wrote before and no longer writes goes,
+  and the files uploaded or referenced are kept. An upsert of a record the
+  instance holds already sends no write; one whose `PATCH` failed after the
+  metadata was written says so, and repeating it finishes the work. A create
+  answered 200, an asset of that title the instance held already, is written
+  the same way. What the instance stored is compared with what was sent after
+  every write, and read once where an answer leaves the metadata out.
+  `attach(..., external=True)` references a payload held elsewhere in the
+  record's metadata, under the same lock, with its size and SHA-256 where it is
+  a file here and with a warning where it is not; a reference held already is
+  not written again, and `get` lists the references as the record's
+  `external`. Uploading a payload and links are not built yet.
 
 ### Fixed
 

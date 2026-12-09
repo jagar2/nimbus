@@ -177,7 +177,11 @@ files by sample (Dataerai puts each sample's records in a collection of its
 own) need not parse them out of the identifier. Kadi ignores both.
 Dataerai assigns its own IDs: its backend finds a record by the identifier as
 the asset's title, across the project, and refuses where several assets hold
-one identifier rather than choosing.
+one identifier rather than choosing. It writes a record again with the
+metadata under Dataerai's lock (`merge-metadata`, replace mode, the
+`updated_at` it read sent back verbatim; a 409 is read again, three writes at
+most) and the description, type and tags by one unlocked `PATCH` after it:
+never the metadata in a `PATCH`, which would overwrite a person's edit unseen.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.

@@ -24,13 +24,19 @@ believed only when it is what was asked for, and several assets of one
 identifier are refused, never chosen between (D7). How a record is carried
 by an asset, and read back, is ``dataerai_record``'s.
 
+**The metadata is written under Dataerai's lock, and nothing else is**
+(the developer's decision D14). A record written again replaces the asset's
+metadata whole by ``merge-metadata`` in its replace mode, sent with the
+``updated_at`` that was read, so a person's edit made meanwhile is answered
+409 and read again rather than overwritten unseen; the asset's description,
+type and tags then go by one ``PATCH``, which Dataerai does not lock
+(measured), and are last-write-wins. A reference to a payload held
+elsewhere is written into the metadata the same way.
+
 **Built so far: choosing, configuring and reaching the instance; creating a
-record where it belongs, of the type the rule gives it, and reading it
-back.** ``upsert`` makes a new record's asset in its sample's collection,
-writes nothing where the asset already holds the record, and writes the
-asset's type where that is all that differs; writing a record again where
-anything else differs, linking, reading links and attaching are not built in
-this version. Each of
+record where it belongs, of the type the rule gives it; writing it again;
+referencing a payload; and reading it back.** Linking, reading links and
+uploading a payload are not built in this version. Each of
 those asks for the token first, so a missing one is named before anything
 else, and then refuses, sending nothing; ``deposit_run`` refuses a Dataerai
 deposit before it starts. Neither ever falls back to Kadi.
@@ -38,6 +44,8 @@ deposit before it starts. Neither ever falls back to Kadi.
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import warnings
 from collections.abc import Callable
@@ -63,6 +71,7 @@ from .dataerai_http import (
 from .dataerai_record import (
     CARRIED_KEYS,
     ELECTRON_MICROSCOPY_TYPES,
+    EXTERNAL_KEY,
     FALLBACK_TYPE,
     IDENTIFIER_KEY,
     UnreadableAsset,
@@ -70,10 +79,14 @@ from .dataerai_record import (
     checked,
     differing_paths,
     document,
+    external_entries,
     nimbus_wrote,
+    normalised_tag,
     record_of,
     replaced,
     tags_after,
+    unstorable,
+    with_reference,
     written_tags,
 )
 from .dataerai_signin import bearer_token
@@ -107,6 +120,20 @@ MAX_CURSOR_CHARS = 2048
 
 #: The longest ``access_scope`` kept. Dataerai documents a few short words.
 MAX_LABEL_CHARS = 64
+
+#: The most ``merge-metadata`` writes sent in one operation. Each after the
+#: first follows a 409, which says the asset changed since it was read: a
+#: person editing it, or another control PC writing it. Past this the asset
+#: is changing faster than it can be read and written, and the operation
+#: fails, saying so, rather than go on taking the instance's time.
+MAX_METADATA_WRITES = 3
+
+#: The longest ``updated_at`` sent back. Dataerai's is an ISO 8601 instant
+#: to the microsecond with its offset, 32 characters (measured).
+MAX_STAMP_CHARS = 64
+
+#: What a file is read in, to hash it.
+_HASH_CHUNK_BYTES = 1024 * 1024
 
 #: An ID as Dataerai documents every one: a UUID, 36 characters.
 _UUID_RE = re.compile(
@@ -464,36 +491,36 @@ class DataeraiCatalog:
         return NotImplementedError(
             f"{operation} in Dataerai is not built in this version of nimbus; "
             f"nothing was sent to {shown(self._config.host, 200)}. This version chooses, "
-            "configures and checks the instance (nimbus check-catalog), creates "
-            "and reads records, and the run's archive stays on disk for a "
-            "later nimbus deposit."
+            "configures and checks the instance (nimbus check-catalog), creates, "
+            "writes again and reads records and references a payload held "
+            "elsewhere, and the run's archive stays on disk for a later nimbus "
+            "deposit."
         )
 
     # --- records ------------------------------------------------------------
 
     def upsert(self, record: CatalogRecord) -> str:
-        """Create the record's asset, where it belongs, or find that the instance holds it already.
+        """Create the record's asset where it belongs, or write it again where it differs.
 
         In order, as REQ-0001 states it: the record and the size of the body
         are checked before anything is sent; the lookup; where there is no
         asset, the sample's collection is found or made and one
         ``POST /api/assets/`` carries everything, its answer is compared
-        with what was sent and the lookup is made again. Where there is an
-        asset that already holds the record, nothing is written: an upsert
-        repeated writes nothing.
+        with what was sent and the lookup is made again. **Where there is an
+        asset**, it is written again where it differs, and only there
+        (``_write_again``): the metadata under the lock first, then one
+        ``PATCH`` of the fields that differ. An upsert of a record the
+        instance holds already sends no write at all, so one repeated writes
+        nothing. The asset is never moved: it stays in the collection it was
+        made in, whatever the record's sample now says.
 
         **The asset's type goes by the rule** (``dataerai_record.asset_type``),
         and an instance that has not got the nine types of DSS-6870 takes
         the record as ``measurement``, with a warning (Q16); a later upsert,
-        once it has them, writes the finer type, which is the one difference
-        from what the asset holds that this version writes. **Text the
+        once it has them, writes the finer type. **Text the
         instance cannot store** is written with U+FFFD in its place, with a
-        warning naming where (Q17).
-
-        **Writing a record again, where the asset holds anything else that
-        differs, is not built in this version**: it raises
-        ``NotImplementedError``, having written nothing, and the asset is as
-        it was. An asset nimbus did not write is never written to (Q21).
+        warning naming where (Q17). An asset nimbus did not write is never
+        written to (Q21).
         """
         record, changed = replaced(record)
         checked(record)
@@ -523,7 +550,7 @@ class DataeraiCatalog:
             if asset is None:
                 self._create(record, sent, body)
             else:
-                self._already_held(record, sent, asset)
+                self._write_again(record, sent, asset)
         if record.links:
             warnings.warn(
                 f"deposited {record.identifier!r} but did not link it to "
@@ -759,13 +786,17 @@ class DataeraiCatalog:
         if answer.status == 200:
             # Measured: the instance already held an asset of this title,
             # owner and collection, and wrote nothing (first live report of
-            # 2026-12-08, item 3.5c). It is that asset that is to hold the
-            # record.
-            self._already_held(record, sent, asset)
+            # 2026-12-08, item 3.5c; second, section A). It is that asset
+            # that is to hold the record, and it is written again where it
+            # differs, as one the lookup had found would be.
+            if not isinstance(asset.get("metadata"), dict):
+                asset = self._read_again(identifier, asset["id"])
+            self._write_again(record, sent, asset)
             return
         if answer.status != 201:
             raise _not_documented(self.host, what, f"{answer.status}, where 201 or 200 was expected")
-        differ = self._differences(record, sent, asset, written_type)
+        metadata = self._stored_metadata(identifier, asset, what)
+        differ = self._differences(record, sent, dict(asset, metadata=metadata), written_type)
         if differ:
             raise DataeraiError(
                 f"{self.host} does not hold what was sent for {identifier!r}: the asset "
@@ -818,11 +849,8 @@ class DataeraiCatalog:
             found.append("tags")
         if not isinstance(metadata, dict):
             return [*found, "metadata"]
-        whole = dict(sent)
-        for key in CARRIED_KEYS:
-            if key in metadata:
-                whole[key] = metadata[key]
-        return found + [f"metadata.{path}" for path in differing_paths(metadata, whole)]
+        return found + [f"metadata.{path}"
+                        for path in differing_paths(metadata, _whole(sent, metadata))]
 
     def _typed_write(self, method: str, path: str, body: dict[str, Any],
                      record: CatalogRecord, *,
@@ -865,39 +893,45 @@ class DataeraiCatalog:
             return None, FALLBACK_TYPE
         return self._send(method, path, body=dict(body, record_type=FALLBACK_TYPE)), FALLBACK_TYPE
 
-    def _retype(self, record: CatalogRecord, asset: dict[str, Any], wanted: str) -> None:
-        """Write the asset's type where it is the one thing that differs: one ``PATCH``.
+    # --- writing a record again, under the lock ---------------------------------
 
-        This is how an asset written as ``FALLBACK_TYPE``, by an instance
-        that had not got the nine types, takes the finer type once the
-        instance has them (Q16). ``PATCH`` holds no lock (measured, second
-        live report of 2026-12-08), and the type is last-write-wins, as
-        REQ-0001 states. Where the asset holds the fallback and the instance
-        still refuses the finer type, it is left as it is and a warning says
-        so. What the answer holds must be that asset, of that type.
+    def _write_again(self, record: CatalogRecord, sent: dict[str, Any],
+                     asset: dict[str, Any]) -> None:
+        """Write ``record`` over the asset that holds it, where it differs, and only there.
+
+        REQ-0001's step 4. **The metadata first, under Dataerai's lock**
+        (``_write_metadata``): the record's document, with the keys of the
+        backend's own that a write carries (``CARRIED_KEYS``) taken from the
+        asset as read, so what was uploaded or referenced is kept. Any other
+        key the asset holds goes, a person's among them: the document is the
+        record's, and a second upsert replaces, it does not accumulate. Then
+        **one ``PATCH`` of those of ``alias``, ``description``,
+        ``record_type`` and ``tags`` that differ** (``_write_fields``). The
+        title is never changed: it is what finds the record.
+
+        A failure between the two leaves the new metadata and the old
+        fields; the upsert fails, saying so, and repeating it finishes the
+        work with the ``PATCH`` alone, the metadata then being what it
+        would write. An asset nimbus did not write, or that names another
+        record, is never written to (Q21).
         """
-        what = f"PATCH /api/assets/{asset['id']}/"
-        answer, written = self._typed_write(
-            "PATCH", f"/api/assets/{asset['id']}/", {"record_type": wanted}, record,
-            again=asset.get("record_type") != FALLBACK_TYPE)
-        if answer is None:
-            return
-        held = self._asset_item(answer.body, what)
-        if held["id"] != asset["id"]:
-            raise _not_documented(self.host, what, "another asset than the one written to")
-        if held.get("record_type") != written:
-            raise DataeraiError(
-                f"{self.host} does not hold what was sent for {record.identifier!r}: "
-                f"the asset {asset['id']} differs in record_type after {what}.")
 
-    def _already_held(self, record: CatalogRecord, sent: dict[str, Any],
-                      asset: dict[str, Any]) -> None:
-        """Return where ``asset`` holds the record already, or differs only in its type; else raise.
+        def composed(held: dict[str, Any]) -> dict[str, Any] | None:
+            whole = _whole(sent, held["metadata"])
+            return whole if differing_paths(held["metadata"], whole, limit=1) else None
 
-        Where the type is all that differs, it is written (``_retype``).
-        Otherwise, where anything differs, it raises having written nothing.
+        read, wrote = self._write_metadata(record.identifier, asset, composed)
+        self._write_fields(record, read, wrote)
+
+    def _refuse_unowned(self, identifier: str, asset: dict[str, Any]) -> None:
+        """Raise unless nimbus wrote ``asset`` as the record ``identifier``: nothing is written otherwise.
+
+        An asset with no ``nimbus_identifier`` was made by a person, with the
+        record's title; it is found and may be linked, and replacing its
+        metadata whole, unattended, is the one step that cannot be undone
+        (Q21). One that names another record had its title or its metadata
+        changed by hand, and which of the two is right is a person's to say.
         """
-        identifier = record.identifier
         metadata = asset.get("metadata")
         if not isinstance(metadata, dict) or not nimbus_wrote(metadata):
             raise ValueError(
@@ -910,18 +944,250 @@ class DataeraiCatalog:
                 f"the asset {asset['id']} titled {identifier!r} names another record "
                 f"in its {IDENTIFIER_KEY}. nimbus will not write to it. Nothing was "
                 "written.")
-        wanted = asset_type(record)
-        differ = self._differences(record, sent, asset, wanted)
-        if differ == ["record_type"]:
-            self._retype(record, asset, wanted)
-            return
+
+    def _write_metadata(self, identifier: str, asset: dict[str, Any],
+                        compose: Callable[[dict[str, Any]], dict[str, Any] | None],
+                        ) -> tuple[dict[str, Any], bool]:
+        """Write the document ``compose`` makes of the asset as read, over that document and no other.
+
+        ``POST /api/assets/<id>/merge-metadata/`` in its replace mode, with
+        ``expected_updated_at`` the asset's ``updated_at`` as the instance
+        gave it, character for character (D14). Measured: the instance
+        compares the stamp to the microsecond, answers 409 where the asset
+        was written since it was read, by a person or another process, and
+        400 where no stamp is sent (second live report of 2026-12-08,
+        section C). **A 409 is news, not a failure**: the asset is read
+        again (``_read_again``) and the document made again of what it holds
+        now, so an entry another process added to a key a write carries is
+        kept, and nothing is written over a document nimbus has not read. At
+        most ``MAX_METADATA_WRITES`` are sent; past that it raises, having
+        written nothing.
+
+        ``compose`` returns ``None`` where the asset as read needs no write,
+        and then none is sent. Every asset read must be one nimbus wrote as
+        this record (``_refuse_unowned``), the one read again included.
+        What the instance answers is held to what was sent
+        (``_held_as_sent``).
+
+        Returns the asset as last read, the one whose document the write
+        replaced, and whether a write was made.
+        """
+        asset_id = asset["id"]
+        path = f"/api/assets/{asset_id}/merge-metadata/"
+        what = f"POST {path}"
+        said: str | None = None
+        for attempt in range(1, MAX_METADATA_WRITES + 1):
+            self._refuse_unowned(identifier, asset)
+            doc = compose(asset)
+            if doc is None:
+                return asset, False
+            stamp = self._stamp_of(identifier, asset)
+            answer: Answer | None = None
+            try:
+                answer = self._send("POST", path, body={
+                    "mode": "replace", "expected_updated_at": stamp, "metadata": doc})
+            except DataeraiError as exc:
+                if exc.status != 409:
+                    raise
+                said = exc.detail
+            if answer is not None:
+                self._held_as_sent(identifier, asset_id, answer, doc, what)
+                return asset, True
+            if attempt < MAX_METADATA_WRITES:
+                asset = self._read_again(identifier, asset_id)
+        raise DataeraiError(
+            f"the asset {asset_id} of {identifier!r} keeps changing under nimbus: "
+            f"{MAX_METADATA_WRITES} writes of its metadata were each answered 409 "
+            "by "
+            f"{self.host}, the asset having changed since it was read"
+            + (f" (it said: {said})" if said else "")
+            + ". A person or another process is writing it. Nothing of this record "
+            "was written; deposit again once it is still.",
+            status=409, detail=said)
+
+    def _stamp_of(self, identifier: str, asset: dict[str, Any]) -> str:
+        """The asset's ``updated_at``, to be sent back exactly as the instance gave it.
+
+        Not parsed and not made UTC: the lock compares the instant, and a
+        stamp rewritten by nimbus could differ from the instance's in a way
+        nobody would see until a person's edit was overwritten.
+        """
+        stamp = asset.get("updated_at")
+        if not (isinstance(stamp, str) and stamp and len(stamp) <= MAX_STAMP_CHARS
+                and stamp.isascii() and stamp.isprintable()):
+            raise _not_documented(
+                self.host, f"the asset {asset['id']} of {identifier!r}",
+                f"no updated_at that can be sent back as it was given (up to "
+                f"{MAX_STAMP_CHARS} printable ASCII characters), so its metadata "
+                "cannot be written under the lock. Nothing was written")
+        return stamp
+
+    def _read_again(self, identifier: str, asset_id: str) -> dict[str, Any]:
+        """The asset ``asset_id`` as the instance holds it now: ``GET /api/assets/<id>/``.
+
+        Believed only as the asset of ``identifier`` in the configured
+        project, with metadata, and not naming another record. A 404 means
+        it went to Trash, or out of the token's sight, since it was found.
+        """
+        what = f"GET /api/assets/{asset_id}/ for {identifier!r}"
+        answer = self._send("GET", f"/api/assets/{asset_id}/")
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} answered 404 for the asset {asset_id} of {identifier!r} "
+                "when it was read again: it was moved to Trash, or out of this "
+                "token's sight, meanwhile. Nothing more was written; deposit again.",
+                status=404)
+        held = self._answered_asset(answer.body, identifier, what)
+        if held["id"] != asset_id:
+            raise _not_documented(self.host, what, "another asset than the one asked for")
+        metadata = held.get("metadata")
+        if not isinstance(metadata, dict):
+            raise _not_documented(self.host, what, "an asset whose metadata is not a JSON object")
+        if nimbus_wrote(metadata) and metadata[IDENTIFIER_KEY] != identifier:
+            raise DataeraiError(
+                f"the asset {asset_id} titled {identifier!r} now names another record "
+                f"in its {IDENTIFIER_KEY}. nimbus will not write to it. Nothing more "
+                "was written.")
+        return held
+
+    def _stored_metadata(self, identifier: str, asset: dict[str, Any], what: str) -> dict[str, Any]:
+        """The metadata the instance holds after a write: the answer's, or, where it gave none, read once.
+
+        Measured, an answer to a write is the whole asset, metadata and all
+        (first live report of 2026-12-08, item 3; second, section C). One
+        that leaves the metadata out says nothing of what was stored, and
+        believing the write on its word would be trusting what was never
+        shown: so the asset is read once, and that is what is compared.
+        """
+        if "metadata" not in asset:
+            return self._read_again(identifier, asset["id"])["metadata"]
+        metadata = asset["metadata"]
+        if not isinstance(metadata, dict):
+            raise _not_documented(self.host, what, "an asset whose metadata is not a JSON object")
+        return metadata
+
+    def _held_as_sent(self, identifier: str, asset_id: str, answer: Answer,
+                      doc: dict[str, Any], what: str) -> None:
+        """Raise unless the answer to a ``merge-metadata`` shows the asset holding ``doc``.
+
+        Compared whole, by ``differing_paths``, allowing exactly what the
+        instance was measured to alter; a key of the earlier document still
+        there, a key missing, a value of another type or value, are each
+        named by its dotted path, ten at most.
+        """
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} answered 404 to {what} for {identifier!r}: the asset was "
+                "moved to Trash, or out of this token's sight, since it was read. "
+                "Nothing was written; deposit again.", status=404)
+        if answer.status != 200:
+            raise _not_documented(self.host, what, f"{answer.status}, where 200 was expected")
+        held = self._answered_asset(answer.body, identifier, what)
+        if held["id"] != asset_id:
+            raise _not_documented(self.host, what, "another asset than the one written to")
+        differ = differing_paths(self._stored_metadata(identifier, held, what), doc)
         if differ:
-            raise NotImplementedError(
-                f"{identifier!r} is held by the asset {asset['id']}, which differs from "
-                "this record in "
-                + ", ".join(self._http.shown(p, 120) for p in differ)
-                + ". Writing a record again is not built in this version of nimbus, "
-                "and nothing was written.")
+            raise DataeraiError(
+                f"{self.host} does not hold what was sent for {identifier!r}: after "
+                f"{what} the asset {asset_id} differs in "
+                + ", ".join(self._http.shown(f"metadata.{p}", 120) for p in differ) + ".")
+
+    def _write_fields(self, record: CatalogRecord, asset: dict[str, Any], wrote: bool) -> None:
+        """One ``PATCH`` of those of ``alias``, ``description``, ``record_type`` and ``tags`` that differ.
+
+        ``asset`` is as it was read before the metadata was written, so the
+        tags nimbus wrote last are those its metadata named then. **Tags**
+        are sent whole, since a ``PATCH`` replaces them whole (measured):
+        those of the record, those a person added kept, those nimbus wrote
+        before and no longer writes gone (``tags_after``); a tag the
+        instance normalised is no difference. ``PATCH`` has no lock
+        (measured, second live report of 2026-12-08, section C), so these
+        fields are last-write-wins, as REQ-0001 states; the metadata is never
+        in a ``PATCH``.
+
+        **The type** goes by ``_typed_write``: where the instance has not
+        the nine types of DSS-6870 it is written as ``measurement``, or,
+        where the asset holds that already, left so, the other fields still
+        written. Where ``wrote`` and the ``PATCH`` fails, the failure says
+        the metadata was written and the rest was not.
+        """
+        identifier = record.identifier
+        held_tags = asset.get("tags")
+        if not (isinstance(held_tags, list) and all(isinstance(t, str) for t in held_tags)):
+            raise _not_documented(self.host, f"the asset {asset['id']} of {identifier!r}",
+                                  "tags that are not a list of text")
+        tags = tags_after(held_tags, written_tags(asset["metadata"]), record.tags)
+        wanted = asset_type(record)
+        body: dict[str, Any] = {}
+        for name, value in (("alias", identifier), ("description", record.title),
+                            ("record_type", wanted)):
+            if asset.get(name) != value:
+                body[name] = value
+        if tags != held_tags:
+            body["tags"] = tags
+        if not body:
+            return
+        failure: DataeraiError | None = None
+        try:
+            answer, written = self._patch(record, asset, body)
+        except DataeraiError as exc:
+            if not wrote:
+                raise
+            failure = DataeraiError(
+                f"{exc} The metadata of {identifier!r} was written, and not its "
+                + ", ".join(sorted(body)) + ". Deposit again to finish: the "
+                "metadata is not written twice.",
+                status=exc.status, detail=exc.detail, fields=exc.fields)
+        if failure is not None:
+            raise failure
+        if answer is not None:
+            self._held_fields(identifier, asset["id"], answer, written)
+
+    def _patch(self, record: CatalogRecord, asset: dict[str, Any],
+               body: dict[str, Any]) -> tuple[Answer | None, dict[str, Any]]:
+        """Send the ``PATCH`` of ``body``; the answer, ``None`` where none was sent, and what was written."""
+        path = f"/api/assets/{asset['id']}/"
+        if "record_type" not in body:
+            return self._send("PATCH", path, body=body), body
+        answer, written_type = self._typed_write(
+            "PATCH", path, body, record, again=asset.get("record_type") != FALLBACK_TYPE)
+        if answer is not None:
+            return answer, dict(body, record_type=written_type)
+        rest = {name: value for name, value in body.items() if name != "record_type"}
+        if not rest:
+            return None, {}
+        return self._send("PATCH", path, body=rest), rest
+
+    def _held_fields(self, identifier: str, asset_id: str, answer: Answer,
+                     sent: dict[str, Any]) -> None:
+        """Raise unless the answer to a ``PATCH`` is the asset, holding what was sent.
+
+        Tags are compared as the instance keeps them: white space collapsed,
+        without regard to case (measured).
+        """
+        what = f"PATCH /api/assets/{asset_id}/"
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} answered 404 to {what} for {identifier!r}: the asset was "
+                "moved to Trash, or out of this token's sight, since it was read.",
+                status=404)
+        held = self._asset_item(answer.body, what)
+        if held["id"] != asset_id:
+            raise _not_documented(self.host, what, "another asset than the one written to")
+        differ = [name for name in ("alias", "description", "record_type")
+                  if name in sent and held.get(name) != sent[name]]
+        if "tags" in sent:
+            got = held.get("tags")
+            if not (isinstance(got, list) and all(isinstance(t, str) for t in got)
+                    and {normalised_tag(t).lower() for t in got}
+                    == {normalised_tag(t).lower() for t in sent["tags"] if normalised_tag(t)}):
+                differ.append("tags")
+        if differ:
+            raise DataeraiError(
+                f"{self.host} does not hold what was sent for {identifier!r}: the asset "
+                f"{asset_id} differs in {', '.join(differ)} after {what}.")
+
+    # --- links and payloads ----------------------------------------------------------
 
     def link(self, source: str, target: str, relation: str) -> None:
         raise self._not_built("Linking records")
@@ -930,4 +1196,104 @@ class DataeraiCatalog:
         raise self._not_built("Reading a record's links")
 
     def attach(self, identifier: str, path: str, *, external: bool = False) -> None:
-        raise self._not_built("Attaching a payload")
+        """Reference a payload held elsewhere in the record's metadata. Uploading is not built yet.
+
+        ``external=True`` writes an entry of ``nimbus_external_payloads``:
+        ``uri``, the path as it was given, and, where it is a file here,
+        ``size_bytes`` and ``sha256`` of its bytes. Those are computed here,
+        before anything is sent, rather than trusted from a caller: Dataerai
+        holds none of the bytes, so that checksum is the only thing that can
+        tell later whether the object referenced is still the one recorded.
+        Where the path is not a file here (an ``s3://`` address, say) the
+        entry is the ``uri`` alone and a warning says no size or checksum
+        could be recorded: omitted, never faked. Nothing is fetched, and
+        nothing is sent to a content path, a transfer or any storage.
+
+        **Written under the lock** (``_write_metadata``), into the asset's
+        metadata as it is: every other key stays as it was. An address
+        referenced already, with the same size and checksum, is written
+        nothing; one whose bytes changed has its entry replaced. The record
+        must exist and be nimbus's (Q21): an attachment does not create the
+        record it names.
+        """
+        if not external:
+            raise self._not_built("Uploading a payload")
+        if not is_catalog_identifier(identifier):
+            raise ValueError(shown(
+                f"cannot attach to {identifier!r}: it is not an identifier by nimbus's "
+                "policy. Nothing was sent.", 2000))
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f"cannot attach to {identifier!r}: the reference is not a "
+                             "path or an address. Nothing was sent.")
+        bad = unstorable(path)
+        if bad:
+            raise ValueError(shown(
+                f"cannot attach {path!r} to {identifier!r}: it holds {bad}, which "
+                "Dataerai does not store. Nothing was sent.", 2000))
+        entry: dict[str, Any] = {"uri": path}
+        if os.path.isfile(path):
+            entry["size_bytes"], entry["sha256"] = _file_facts(identifier, path)
+        else:
+            warnings.warn(
+                shown(f"the payload {path!r} referenced by {identifier!r} is not a file "
+                      "here, so its entry carries the address without a size or "
+                      "checksum: none could be recorded, and nothing will be able to "
+                      "verify that object later.", 2000),
+                RuntimeWarning, stacklevel=2,
+            )
+
+        def composed(held: dict[str, Any]) -> dict[str, Any] | None:
+            why = None
+            try:
+                entries = external_entries(held["metadata"])
+            except UnreadableAsset as exc:
+                why = str(exc)
+            if why is not None:
+                raise DataeraiError(
+                    f"the asset {held['id']} of {identifier!r} is {why}. nimbus will not "
+                    "write over it; a person must put it right in Dataerai. Nothing "
+                    "was written.")
+            new = with_reference(entries, entry)
+            return None if new is None else dict(held["metadata"], **{EXTERNAL_KEY: new})
+
+        with self._http.operation():
+            asset = self._lookup(identifier)
+            if asset is None:
+                raise ValueError(
+                    f"cannot attach to {identifier!r}: no such record in {self.host}. An "
+                    "attachment does not create the record it names. Nothing was written.")
+            self._write_metadata(identifier, asset, composed)
+
+
+def _whole(sent: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
+    """The document a write of the record sends: ``sent``, with the keys a write carries taken from ``metadata``."""
+    whole = dict(sent)
+    for key in CARRIED_KEYS:
+        if key in metadata:
+            whole[key] = metadata[key]
+    return whole
+
+
+def _file_facts(identifier: str, path: str) -> tuple[int, str]:
+    """The size and SHA-256 of the file at ``path``, from one read of its bytes.
+
+    The size is of the bytes hashed, not the file's size as listed, so the
+    two describe the same bytes even where the file is being written. A
+    file that is here and cannot be read is refused rather than referenced
+    without them: it would be recorded as unverifiable when it is not.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    failure: str | None = None
+    try:
+        with open(path, "rb") as stream:
+            while chunk := stream.read(_HASH_CHUNK_BYTES):
+                digest.update(chunk)
+                size += len(chunk)
+    except OSError as exc:
+        failure = exc.strerror or type(exc).__name__
+    if failure is not None:
+        raise ValueError(shown(
+            f"cannot attach {path!r} to {identifier!r}: it is a file here and could "
+            f"not be read ({failure}). Nothing was sent.", 2000))
+    return size, digest.hexdigest()

@@ -21,6 +21,11 @@ its side instead, as REQ-0001 states the conventions:
   each leaf as it is, so the web app shows ``optics.defocus`` as a tree and
   not as a key with dots in it. The keys as written are listed in
   ``nimbus_record.keys``, which is how ``get`` un-nests them.
+* a payload referenced and not uploaded is an entry of
+  ``nimbus_external_payloads``: ``uri``, and ``size_bytes`` and ``sha256``
+  where the bytes could be read. A write of the record carries the entries
+  from the asset, since the archive a record is rebuilt from does not hold
+  them.
 
 **Top-level keys that begin ``nimbus_`` are the backend's own**, so an extra
 whose first part begins so is refused rather than let overwrite them.
@@ -53,10 +58,15 @@ RECORD_KEY = "nimbus_record"
 #: What a top-level key of the backend's own begins with.
 OWN_PREFIX = "nimbus_"
 
+#: The top-level metadata key that lists the payloads referenced and not
+#: uploaded: each an object with ``uri`` and, where the bytes could be read
+#: when it was written, ``size_bytes`` and ``sha256``.
+EXTERNAL_KEY = "nimbus_external_payloads"
+
 #: Keys of the backend's own that a later write carries from the asset as it
 #: holds them: what was uploaded or referenced is not part of the record a
 #: run's archive rebuilds, and a write of the record must not drop it.
-CARRIED_KEYS = ("nimbus_payloads", "nimbus_external_payloads")
+CARRIED_KEYS = ("nimbus_payloads", EXTERNAL_KEY)
 
 #: The deepest a record's metadata may nest, counting the parts of a dotted
 #: key and the levels of its value. nimbus's own records nest some six
@@ -117,6 +127,11 @@ class UnreadableAsset(ValueError):
 def _quoted(text: object) -> str:
     """A value of a record, quoted for a message: escaped as Python writes it, then through ``shown``."""
     return shown(repr(text), 120)
+
+
+def unstorable(text: str) -> str | None:
+    """What makes ``text`` one the instance cannot store, named for a message, or ``None``."""
+    return _bad_character(text)
 
 
 def _bad_character(text: str) -> str | None:
@@ -511,13 +526,51 @@ def written_tags(metadata: Any) -> list[str]:
     return []
 
 
+def external_entries(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """The payloads an asset's metadata references (``EXTERNAL_KEY``), each a copy; none where it lists none.
+
+    Raises ``UnreadableAsset`` where the key is not what nimbus writes, a
+    list of objects each with a ``uri`` that is text: a reference whose
+    address cannot be read is not one a reader could follow, and writing
+    over it would lose what a person put there.
+    """
+    entries = metadata.get(EXTERNAL_KEY, [])
+    if not isinstance(entries, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("uri"), str) for e in entries):
+        raise UnreadableAsset(
+            f"an asset whose {EXTERNAL_KEY} is not what nimbus writes: a list of "
+            "objects, each with a uri")
+    return [_json_copy(e) for e in entries]
+
+
+def with_reference(entries: list[dict[str, Any]],
+                   entry: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """``entries`` once ``entry`` is referenced, or ``None`` where they reference it already.
+
+    One entry for each address: a reference to an address listed already
+    replaces that entry where its size or checksum differ, since the bytes
+    there changed and the old ones are no longer what it holds; where they
+    are the same, nothing is to be written, which is what lets an attach be
+    repeated. Every other entry is kept as it stands, a person's among them.
+    """
+    facts = ("uri", "size_bytes", "sha256")
+    for n, held in enumerate(entries):
+        if held.get("uri") != entry["uri"]:
+            continue
+        if all(held.get(k) == entry.get(k) for k in facts):
+            return None
+        return [*entries[:n], dict(entry), *entries[n + 1:]]
+    return [*entries, dict(entry)]
+
+
 def record_of(identifier: str, asset: dict[str, Any],
               links: list[tuple[str, str]]) -> CatalogRecord:
     """The record ``asset`` holds, as it was written where nimbus wrote it.
 
     An asset nimbus wrote gives back its title, type, tags and extras as they
     were written, from ``nimbus_record``; its extras un-nested by the keys
-    listed there, each as the instance holds it. A key a person has since
+    listed there, each as the instance holds it, and its referenced
+    payloads as ``external``. A key a person has since
     removed is not given; a tag a person added is. An asset a person made
     by hand, with no ``nimbus_identifier``, is read as it stands: its
     description as the title, its type and tags, and its top-level metadata
@@ -571,5 +624,6 @@ def record_of(identifier: str, asset: dict[str, Any],
         record_type=kept["record_type"],
         extras=extras,
         links=links,
+        external=external_entries(metadata),
         tags=tags,
     )
