@@ -3773,3 +3773,487 @@ def test_ac_0001_88_a_string_holding_u0000_or_a_lone_surrogate_is_written_with_u
     differ = {k: (got.extras.get(k, "<absent>"), _at(held, k))
               for k in BAD_TEXT_88 if got.extras.get(k, "<absent>") != _at(held, k)}
     assert not differ, differ
+
+
+# === S-0001-4: a record can be written again, under the metadata lock ===========
+#
+# The server keeps assets as ``dataerai_server`` says. What these criteria
+# lean on, all measured: ``merge-metadata`` in replace mode needs
+# ``expected_updated_at`` equal to the asset's ``updated_at`` to the
+# microsecond, answers 409 with the measured text where it is not, and
+# replaces the document whole (second live report, section C); ``PATCH``
+# replaces ``tags`` whole, has no lock and moves ``updated_at`` every time
+# (first live report, item 5; second live report, section C, "PATCH is
+# unlocked"); a create of a title the collection already holds is 200 and
+# writes nothing (first live report, item 3; second live report, section A).
+# A person's edit, or another process's, is ``DataeraiServer.edit_asset``.
+
+import hashlib  # noqa: E402 - kept beside the tests that use it
+
+
+def _merge_path(asset: str) -> str:
+    return f"/api/assets/{asset}/merge-metadata/"
+
+
+def _asset_path(asset: str) -> str:
+    return f"/api/assets/{asset}/"
+
+
+def _patches_carrying_metadata(server: DataeraiServer) -> list[str]:
+    """Every ``PATCH`` whose body holds ``metadata``, which no criterion's may (AC-0001-89)."""
+    found = []
+    for r in server.requests():
+        body = r.json() if r.method == "PATCH" else None
+        if isinstance(body, dict) and "metadata" in body:
+            found.append(f"PATCH {r.path} {r.body[:200]!r}")
+    return found
+
+
+def _nimbus_asset_of_i(server: DataeraiServer, title: str = "T", extras: dict = LEAVES_17) -> str:
+    """The asset of ``I``, as nimbus wrote it, at ``A`` in the child of ``S``."""
+    _with_child_of_s(server)
+    return server.add_asset(IDENT, PROJECT_P, CHILD_S,
+                            _nimbus_metadata(IDENT, json.loads(json.dumps(extras)), title=title),
+                            asset_id=ASSET_A, description=title, record_type="experiment",
+                            tags=list(TAGS_17))
+
+
+def _names_dotted(text: str, key: str) -> bool:
+    """Whether ``text`` names ``key`` by its dotted path, alone, under ``metadata.``, or with a part after it."""
+    return re.search(rf"(?:(?<![\w.])|(?<=metadata\.)){re.escape(key)}(?!\w)", text) is not None
+
+
+# --- AC-0001-24 ---------------------------------------------------------------
+
+
+def test_ac_0001_24_a_second_upsert_replaces_it_does_not_accumulate(dataerai, catalog_env):
+    """The lookup, one ``merge-metadata`` in replace mode, one ``PATCH``; no create, no placing.
+
+    The first upsert is of sample ``S``, so the asset lies in the child of
+    ``S``; the second names no sample, and the asset stays where it is.
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    assert backend.upsert(_record_17(extras={"a.b": {"value": 1}, "a.c": {"value": 2}})) == IDENT
+    held = dataerai.assets_titled(IDENT)
+    assert len(held) == 1, held
+    asset, place = held[0], dataerai.collection_of(held[0])
+    before = len(dataerai.requests())
+
+    revised = _record_17(sample_id=None, title="revised title",
+                         extras={"instrument.name": {"value": "revised"}})
+    assert backend.upsert(revised) == IDENT
+
+    sent = dataerai.requests()[before:]
+    assert sent and is_lookup_of(sent[0], IDENT, PROJECT_P), [f"{r.method} {r.target}" for r in sent]
+    assert _writes(sent) == [f"POST {_merge_path(asset)}", f"PATCH {_asset_path(asset)}"], _writes(sent)
+    merge = dataerai.requests_to("POST", _merge_path(asset))[0].json()
+    assert isinstance(merge, dict) and merge.get("mode") == "replace", merge
+    assert isinstance(merge.get("expected_updated_at"), str) and merge["expected_updated_at"], merge
+    metadata = merge.get("metadata") or {}
+    assert _at(metadata, "instrument.name") == {"value": "revised"}, metadata
+    assert "a" not in metadata, metadata
+    patch = dataerai.requests_to("PATCH", _asset_path(asset))[0].json()
+    assert isinstance(patch, dict) and patch.get("description") == "revised title", patch
+    assert "metadata" not in patch and "title" not in patch, patch
+
+    got = backend.get(IDENT)
+    assert got is not None and got.title == "revised title", got
+    assert set(got.extras) == {"instrument.name"}, sorted(got.extras)
+    assert dataerai.assets_titled(IDENT) == [asset]
+    assert dataerai.collection_of(asset) == place
+    assert not _request_problems(dataerai), _request_problems(dataerai)
+
+
+# --- AC-0001-25 ---------------------------------------------------------------
+
+
+def test_ac_0001_25_repeating_an_upsert_leaves_one_asset_and_writes_nothing_held(
+        dataerai, catalog_env):
+    """Three upserts of one record: one create in all, then only ``GET``s; the asset unchanged."""
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17()
+
+    assert backend.upsert(record) == IDENT
+    after_first = _held_asset(dataerai, IDENT)
+    for n in (2, 3):
+        before = len(dataerai.requests())
+        assert backend.upsert(record) == IDENT
+        sent = dataerai.requests()[before:]
+        assert {r.method for r in sent} == {"GET"}, (n, [f"{r.method} {r.target}" for r in sent])
+
+    assert len(dataerai.requests_to("POST", "/api/assets/")) == 1, _writes(dataerai.requests())
+    assert _held_asset(dataerai, IDENT) == after_first
+    assert not _request_problems(dataerai), _request_problems(dataerai)
+
+
+# --- AC-0001-26 ---------------------------------------------------------------
+
+TAGS_26_FIRST = ["nimbus", "electron-microscopy", "incomplete", "in  situ"]
+TAGS_26_AGAIN = ["nimbus", "electron-microscopy", "in  situ"]
+
+
+def test_ac_0001_26_tags_follow_the_record_and_keep_what_people_added(dataerai, catalog_env):
+    """``in  situ`` is held as ``in situ`` and is no difference; ``reviewed`` stays; ``incomplete`` goes.
+
+    The server collapses white space in a tag and replaces ``tags`` whole on
+    a ``PATCH`` (first live report, item 5). ``reviewed`` is added on the
+    server as a person adds a tag in the web app.
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    assert backend.upsert(_record_17(tags=list(TAGS_26_FIRST))) == IDENT
+    asset = dataerai.assets_titled(IDENT)[0]
+    assert "in situ" in dataerai.assets[asset]["tags"], dataerai.assets[asset]["tags"]
+    dataerai.edit_asset(asset, lambda held: held["tags"].append("reviewed"))
+    before = len(dataerai.requests())
+
+    assert backend.upsert(_record_17(tags=list(TAGS_26_AGAIN))) == IDENT
+
+    patches = [r for r in dataerai.requests()[before:] if r.method == "PATCH"]
+    assert patches, _writes(dataerai.requests()[before:])
+    for p in patches:
+        body = p.json()
+        assert isinstance(body, dict) and "tags" in body and "add_tags" not in body, p.body[:300]
+    assert sorted(dataerai.assets[asset]["tags"]) == sorted(
+        ["nimbus", "electron-microscopy", "in situ", "reviewed"]), dataerai.assets[asset]["tags"]
+    got = backend.get(IDENT)
+    assert got is not None and "in  situ" in got.tags and "reviewed" in got.tags, got
+    assert not _patches_carrying_metadata(dataerai), _patches_carrying_metadata(dataerai)
+
+
+# --- AC-0001-29 ---------------------------------------------------------------
+
+#: The record's extras: AC-0001-17's, and a leaf for each difference the criterion names.
+EXTRAS_29 = {
+    **LEAVES_17,
+    "n.digits": {"value": "7054117"},
+    "n.float": {"value": 2.5e16},
+    "n.text": {"value": " padded "},
+    **{f"m.k{n:02d}": {"value": n} for n in range(1, 13)},
+}
+#: The document the asset held before, for the ``merge-metadata`` path: one key the record drops.
+EARLIER_29 = {**LEAVES_17, "earlier_only.key": {"value": "earlier"}}
+#: The keys each difference touches, by their dotted paths.
+KEYS_29 = {
+    "a-text-as-number": ["n.digits"],
+    "b-earlier-key-kept": ["earlier_only"],
+    "c-keys-missing": [f"m.k{n:02d}" for n in range(1, 13)],
+    "d-float-as-another-integer": ["n.float"],
+    "e-text-not-itself": ["n.text"],
+    "f-no-metadata-then-get": ["n.digits"],
+}
+NOT_HELD = re.compile(r"not hold|doesn't hold|not what was sent|differ|mismatch|not match"
+                      r"|other than (what was )?sent|not (the same|equal)", re.I)
+
+
+def _alter_29(case: str, metadata: dict) -> None:
+    """What the instance stored instead of what was sent, by case; in place, and repeatable."""
+    if case in ("a-text-as-number", "f-no-metadata-then-get"):
+        metadata["n"]["digits"]["value"] = 7054117
+    elif case == "b-earlier-key-kept":
+        metadata["earlier_only"] = {"key": {"value": "earlier"}}
+    elif case == "c-keys-missing":
+        for n in range(1, 13):
+            metadata.get("m", {}).pop(f"k{n:02d}", None)
+    elif case == "d-float-as-another-integer":
+        metadata["n"]["float"]["value"] = 25000000000000100
+    elif case == "e-text-not-itself":
+        metadata["n"]["text"]["value"] = "padded"
+
+
+def _altering_29(server: DataeraiServer, case: str, path: str):
+    """A decorator: the write by ``path`` stores the alteration, and its answer shows it (or, in (f), no metadata)."""
+
+    def _decorate(req: Received, canned: Canned) -> Canned:
+        if path == "create":
+            hit = (req.method, req.path) == ("POST", "/api/assets/") and canned.status in (200, 201)
+        else:
+            hit = (req.method == "POST" and req.path.endswith("/merge-metadata/")
+                   and canned.status == 200)
+        if not hit or not isinstance(canned.body, dict) or "id" not in canned.body:
+            return canned
+        asset = canned.body["id"]
+        server.edit_asset(asset, lambda held: _alter_29(case, held["metadata"]), moves_stamp=False)
+        body = json.loads(json.dumps(server.assets[asset]))
+        if case == "f-no-metadata-then-get":
+            body.pop("metadata", None)
+        return Canned(canned.status, body, dict(canned.headers))
+
+    return _decorate
+
+
+@pytest.mark.parametrize("path", ["create", "merge-metadata"])
+@pytest.mark.parametrize("case", list(KEYS_29))
+def test_ac_0001_29_what_the_instance_stored_is_compared_with_what_was_sent(
+        case, path, dataerai, catalog_env):
+    """Each difference the criterion names, on a create and on a ``merge-metadata``, fails the upsert.
+
+    The answer of a write is the whole asset as stored (first live report,
+    item 3, "201/200 body already shows the expanded form"; second live
+    report, section C, "returns 200 with the full asset"). Here the server
+    stores the difference, so a later ``GET /api/assets/A/`` shows it too. On
+    a create, (b) is a key the record never had, since there is no earlier
+    document; on ``merge-metadata`` it is a key of the document held before.
+    """
+    _microscopy_server(dataerai)
+    if path == "merge-metadata":
+        dataerai.add_asset(IDENT, PROJECT_P, COLLECTION_C, _nimbus_metadata(IDENT, EARLIER_29),
+                           asset_id=ASSET_A, description="T", record_type="experiment",
+                           tags=list(TAGS_17))
+    dataerai.decorate(_altering_29(dataerai, case, "create" if path == "create" else "merge"))
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(sample_id=None, extras=json.loads(json.dumps(EXTRAS_29)))
+
+    with pytest.raises(Exception) as raised:
+        backend.upsert(record)
+
+    message = str(raised.value)
+    writes = _writes(dataerai.requests())
+    expected_write = "POST /api/assets/" if path == "create" else f"POST {_merge_path(ASSET_A)}"
+    assert expected_write in writes, writes
+    assert NOT_HELD.search(message), message
+    named = [k for k in KEYS_29[case] if _names_dotted(message, k)]
+    assert 1 <= len(named) <= 10, (named, message)
+    if case == "f-no-metadata-then-get":
+        asset = dataerai.assets_titled(IDENT)[0]
+        reads = dataerai.requests_to("GET", _asset_path(asset))
+        assert len(reads) == 1, [f"{r.method} {r.target}" for r in dataerai.requests()]
+
+
+#: Values the instance alters in the ways the criterion allows.
+EXTRAS_29_ALLOWED = {
+    **LEAVES_17,
+    "j.list_text": {"value": "[1, 2]"},
+    "j.deep_text": {"value": {"inner": {"deeper": '{"a": "[3, 4]"}'}}},
+    "f.large": {"value": 1e23},
+    "f.minus_zero": {"value": -0.0},
+}
+
+
+def _reordered(value):
+    """``value`` with the keys of every object in reverse order, at every depth."""
+    if isinstance(value, dict):
+        return {k: _reordered(value[k]) for k in reversed(list(value))}
+    if isinstance(value, list):
+        return [_reordered(v) for v in value]
+    return value
+
+
+def test_ac_0001_29_what_the_instance_may_alter_is_no_difference(dataerai, catalog_env):
+    """Key order, JSON text made a structure at any depth, large floats, -0.0, the stamp, a tag.
+
+    The server alters these as measured (first live report, item 4, and
+    transcript item 4.10; item 5 for tags) and, as the measured instance
+    does, does not keep the order of keys (item 3: "key order not
+    preserved"): here it gives every object's keys in reverse.
+    """
+    _microscopy_server(dataerai)
+    dataerai.decorate(lambda req, canned: Canned(canned.status, _reordered(canned.body),
+                                                 dict(canned.headers))
+                      if req.path.startswith("/api/assets/")
+                      and isinstance(canned.body, (dict, list)) else canned)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    tags = [*TAGS_17, "in  situ"]
+
+    assert backend.upsert(_record_17(sample_id=None, tags=tags,
+                                     extras=json.loads(json.dumps(EXTRAS_29_ALLOWED)))) == IDENT
+    again = {**EXTRAS_29_ALLOWED, "j.more_text": {"value": ' {"b": [5]} '}}
+    assert backend.upsert(_record_17(sample_id=None, tags=tags,
+                                     extras=json.loads(json.dumps(again)))) == IDENT
+
+    asset = dataerai.assets_titled(IDENT)[0]
+    assert dataerai.requests_to("POST", _merge_path(asset)), _writes(dataerai.requests())
+
+
+# --- AC-0001-45 ---------------------------------------------------------------
+
+S3_URI = "s3://bucket/archive.nxs"
+NO_SIZE = re.compile(r"size|checksum|sha-?256|hash", re.I)
+
+
+def test_ac_0001_45_a_referenced_payload_is_written_into_the_metadata_under_the_lock(
+        dataerai, catalog_env, guard, tmp_path):
+    """Four references by ``attach(external=True)``: one ``merge-metadata`` for each that changes something.
+
+    Nothing reaches a content or transfer path, and no connection is opened
+    but to the server; the ``s3://`` reference is not fetched.
+    """
+    asset = _nimbus_asset_of_i(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    first = tmp_path / "archive-1.nxs"
+    first.write_bytes(bytes(range(256)) * 16 + b"first")
+    second = tmp_path / "archive-2.nxs"
+    second.write_bytes(b"second archive " * 300)
+    files = {str(p): (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+             for p in (first, second)}
+
+    def metadata() -> dict:
+        return json.loads(json.dumps(dataerai.assets[asset]["metadata"]))
+
+    def others(document: dict) -> dict:
+        return {k: v for k, v in document.items() if k != "nimbus_external_payloads"}
+
+    as_it_was = others(metadata())
+    steps = [(str(first), 1, 1), (str(first), 0, 1), (str(second), 1, 2), (S3_URI, 1, 3)]
+    for given, merges, entries in steps:
+        before = len(dataerai.requests())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            backend.attach(IDENT, given, external=True)
+        sent = dataerai.requests()[before:]
+        assert _writes(sent) == [f"POST {_merge_path(asset)}"] * merges, (given, _writes(sent))
+        for r in sent:
+            if r.method == "POST":
+                body = r.json()
+                assert isinstance(body, dict) and body.get("mode") == "replace", body
+                assert isinstance(body.get("expected_updated_at"), str), body
+        held = metadata()
+        assert len(held.get("nimbus_external_payloads") or []) == entries, (given, held)
+        assert others(held) == as_it_was, (given, others(held))
+        if given == S3_URI:
+            said = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+            assert [w for w in said if NO_SIZE.search(w)], said
+
+    by_uri = {e.get("uri"): e for e in metadata()["nimbus_external_payloads"]}
+    assert set(by_uri) == {str(first), str(second), S3_URI}, by_uri
+    for path, (size, sha) in files.items():
+        assert (by_uri[path].get("size_bytes"), by_uri[path].get("sha256")) == (size, sha), by_uri
+    assert by_uri[S3_URI].get("size_bytes") is None and by_uri[S3_URI].get("sha256") is None, by_uri
+    assert not [r.target for r in dataerai.requests()
+                if "/content/" in r.path or r.path.startswith("/api/transfers/")]
+    assert {port for _, port in guard.attempts} <= {dataerai.port}, guard.attempts
+
+    assert backend.upsert(_record_17()) == IDENT
+    assert {e.get("uri") for e in metadata()["nimbus_external_payloads"]} == set(by_uri)
+    got = backend.get(IDENT)
+    assert got is not None
+    assert sorted(e.get("uri") for e in got.external) == sorted(by_uri), got.external
+    assert not [k for k in got.extras if k.startswith("nimbus_")], sorted(got.extras)
+    assert not _patches_carrying_metadata(dataerai), _patches_carrying_metadata(dataerai)
+
+
+# --- AC-0001-64 ---------------------------------------------------------------
+
+
+def test_ac_0001_64_a_create_answered_200_wrote_nothing_so_a_difference_is_written(
+        dataerai, catalog_env):
+    """The first lookup misses an asset another process just made; the create is 200; nimbus writes on.
+
+    The 200 to a create of a title, owner and collection the instance holds,
+    writing nothing, is measured (first live report, item 3, "200 and
+    nothing written"; second live report, section A, "200 on a hit is a pure
+    read"). Here the server answers it so because it holds the asset.
+    """
+    asset = _nimbus_asset_of_i(dataerai, title="old")
+    missed = [True]
+
+    def _first_lookup_empty(req: Received) -> Canned | None:
+        if is_lookup(req, IDENT) and missed:
+            missed.clear()
+            return asset_page([])
+        return None
+
+    dataerai.respond(_first_lookup_empty)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    assert backend.upsert(_record_17(extras={"a.b": {"value": "b"}})) == IDENT
+
+    writes = [w for w in _writes(dataerai.requests()) if w != f"POST {FOLDER_TREE_C}"]
+    assert writes == ["POST /api/assets/", f"POST {_merge_path(asset)}",
+                      f"PATCH {_asset_path(asset)}"], writes
+    assert dataerai.assets_titled(IDENT) == [asset]
+    got = backend.get(IDENT)
+    assert got is not None and got.title == "T", got
+    assert "a.b" in got.extras, sorted(got.extras)
+    assert not _patches_carrying_metadata(dataerai), _patches_carrying_metadata(dataerai)
+
+
+# --- AC-0001-89 ---------------------------------------------------------------
+
+#: The entry the test adds to ``nimbus_external_payloads`` in (b).
+ADDED_ENTRY_89 = {"uri": "s3://bucket/added-by-a-person.nxs", "size_bytes": 7, "sha256": "ab" * 32}
+CHANGING = re.compile(r"chang|conflict|409|concurren", re.I)
+
+
+@pytest.mark.parametrize("case", ["a-nothing-else-writes", "b-a-write-before-the-first",
+                                  "c-a-write-before-every", "d-patch-answered-500"])
+def test_ac_0001_89_the_metadata_is_written_only_over_the_document_that_was_read(
+        case, dataerai, catalog_env):
+    """The stamp sent as given; a 409 read again and retried, three at most; a failed ``PATCH`` finished later.
+
+    The server gives ``updated_at`` with the offset -06:00, to the
+    microsecond, as the measured instance did (first live report, transcript
+    item 3.1), and answers 409 where the stamp is not the asset's to the
+    microsecond (second live report, section C). The test's writes are made
+    as the request for ``merge-metadata`` arrives, before the server judges
+    it: that is between nimbus's read and its write.
+    """
+    asset = _nimbus_asset_of_i(dataerai)
+    stamp = dataerai.assets[asset]["updated_at"]
+    assert not stamp.endswith(("Z", "+00:00")) and re.search(r"\.\d{6}[+-]", stamp), stamp
+    new_stamps: list[str] = []
+
+    def _a_person_writes(held: dict) -> None:
+        held["metadata"]["person"] = {"note": f"added {len(new_stamps)}"}
+        held["metadata"].setdefault("nimbus_external_payloads", []).append(dict(ADDED_ENTRY_89))
+
+    def _write_before_merge(req: Received) -> Canned | None:
+        if (req.method, req.path) == ("POST", _merge_path(asset)) and (
+                case.startswith("c-") or not new_stamps):
+            new_stamps.append(dataerai.edit_asset(asset, _a_person_writes))
+        return None
+
+    if case.startswith(("b-", "c-")):
+        dataerai.respond(_write_before_merge)
+    if case.startswith("d-"):
+        dataerai.respond(lambda r: Canned(500, b"Internal Server Error",
+                                          {"Content-Type": "text/plain; charset=utf-8"})
+                         if (r.method, r.path) == ("PATCH", _asset_path(asset)) else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(title="revised title", extras={"instrument.name": {"value": "revised"}})
+
+    def _merges() -> list[Received]:
+        return dataerai.requests_to("POST", _merge_path(asset))
+
+    if case.startswith("a-"):
+        assert backend.upsert(record) == IDENT
+        received = dataerai.requests()
+        assert [r.json().get("expected_updated_at") for r in _merges()] == [stamp]
+        order = [f"{r.method} {r.path}" for r in received if r.method != "GET"]
+        assert order == [f"POST {_merge_path(asset)}", f"PATCH {_asset_path(asset)}"], order
+    elif case.startswith("b-"):
+        assert backend.upsert(record) == IDENT
+        merges = _merges()
+        assert [r.json().get("expected_updated_at") for r in merges] == [stamp, new_stamps[0]], [
+            r.body[:200] for r in merges]
+        between = dataerai.requests()[dataerai.requests().index(merges[0]) + 1:
+                                      dataerai.requests().index(merges[1])]
+        assert [r for r in between if r.method == "GET" and r.path.startswith("/api/assets/")], [
+            f"{r.method} {r.target}" for r in between]
+        held = dataerai.assets[asset]["metadata"]
+        assert _at(held, "instrument.name") == {"value": "revised"}, held
+        assert "person" not in held, held
+        assert ADDED_ENTRY_89 in (held.get("nimbus_external_payloads") or []), held
+    elif case.startswith("c-"):
+        with pytest.raises(Exception) as raised:
+            backend.upsert(record)
+        assert len(_merges()) == 3, _writes(dataerai.requests())
+        assert not [r for r in dataerai.requests() if r.method == "PATCH"]
+        assert CHANGING.search(str(raised.value)), str(raised.value)
+    else:
+        with pytest.raises(Exception) as raised:
+            backend.upsert(record)
+        assert "500" in str(raised.value), str(raised.value)
+        held = dataerai.assets[asset]
+        assert _at(held["metadata"], "instrument.name") == {"value": "revised"}, held["metadata"]
+        assert held["description"] == "T", held["description"]
+        dataerai.respond(None)
+        before = len(dataerai.requests())
+        assert backend.upsert(record) == IDENT
+        again = _writes(dataerai.requests()[before:])
+        assert again == [f"PATCH {_asset_path(asset)}"], again
+        assert dataerai.assets[asset]["description"] == "revised title"
+    assert not _patches_carrying_metadata(dataerai), _patches_carrying_metadata(dataerai)

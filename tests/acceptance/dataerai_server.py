@@ -105,7 +105,9 @@ it is sent" say. Each behaviour, and where it comes from:
   metadata whole and answers 200 with the asset; 400 without
   ``expected_updated_at``; 409 with the measured text where it is not the
   asset's ``updated_at`` to the microsecond (second live report, section C).
-  Other modes are not modelled.
+  Other modes are not modelled. ``edit_asset`` changes a held asset as a
+  person in the web app, or another process, would, moving ``updated_at``
+  (S-0001-4's criteria write under nimbus this way).
 * Every metadata write alters what it keeps as measured (first live report,
   item 4): a string that, trimmed, is a JSON object or array becomes that
   structure, recursively; a float of magnitude 1e16 or more becomes the
@@ -727,6 +729,22 @@ class DataeraiServer:
             self.placement[new_id] = collection_id
             self.edges.setdefault(new_id, [])
         return new_id
+
+    def edit_asset(self, asset_id: str, change: Callable[[dict[str, Any]], None], *,
+                   moves_stamp: bool = True) -> str:
+        """Change a held asset in place, as a person or another process would; its ``updated_at``.
+
+        ``change`` is given the asset as the server keeps it. A write moves
+        ``updated_at`` (measured: second live report, section C, "What moves
+        updated_at"); ``moves_stamp=False`` is for a test that alters what the
+        instance stored as part of a write nimbus made, which moved it already.
+        """
+        with self._lock:
+            asset = self.assets[asset_id]
+            change(asset)
+            if moves_stamp:
+                asset["updated_at"] = self._next_stamp()
+            return asset["updated_at"]
 
     def collection_of(self, asset_id: str) -> str | None:
         """The collection an asset lies in, which the asset's own answer does not say."""
