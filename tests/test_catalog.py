@@ -748,7 +748,10 @@ def test_printable_drops_escape_sequences_controls_and_overrides():
     """What an instance names a project must not recolour or reorder a terminal."""
     from nimbus.catalog.config import printable
 
-    assert printable("Beamline \x1b[31mRed\x1b[0m") == "Beamline Red"
+    # The ESC goes and what followed it stays, as text no terminal acts on:
+    # a sequence dropped whole could take a character of a token with it.
+    assert printable("Beamline \x1b[31mRed\x1b[0m") == "Beamline [31mRed[0m"
+    assert printable("\x1bRed") == "Red"
     assert printable("a\x07b\x7fc\x9bd") == "abcd"
     assert printable("left‮right") == "leftright"
     assert printable("two\nlines") == "two lines"
@@ -832,7 +835,110 @@ def test_shown_looks_before_it_lowers_cuts_or_makes_printable(secret):
     from nimbus.catalog.config import shown
 
     assert shown(f"text/{secret}; charset=utf-8", 80) == "text/<the token>; charset=utf-8"
-    assert shown(f"\x1b[31m{secret}\x1b[0m", 300) == "<the token>"
+    assert shown(f"\x1b[31m{secret}\x1b[0m", 300) == "[31m<the token>[0m"
+
+
+# The F1 of the review 2026-12-08T1658: one ESC before a capital letter was
+# dropped with the letter, and the token was printed but for that letter.
+# The class: what nimbus does to the text to make it printable may take out
+# no character a token holds, and no run of 12 of a token's characters is
+# shown, whatever stands around it.
+
+_REVIEW_TOKEN = "tok-REVIEW;4f6c1d2e9aQWERTYuiopASDFGHjkl"
+
+
+def _runs_shown(token, text):
+    """Every run of 12 of ``token``'s characters in ``text``, without regard to case."""
+    low = text.lower()
+    return [token[i:i + 12] for i in range(len(token) - 11) if token[i:i + 12].lower() in low]
+
+
+@pytest.mark.parametrize("introducer", ["\x1b", "\x1b[", "\x1b]", "\x1b[3", "\x1b(", "\x9b",
+                                        "\x1bP", "\x1b[?25"])
+def test_shown_shows_no_run_of_a_token_an_escape_is_put_into(monkeypatch, introducer):
+    from nimbus.catalog.config import shown
+
+    monkeypatch.setenv(PAT_ENV_VAR, _REVIEW_TOKEN)
+    t = _REVIEW_TOKEN
+    for at in range(len(t) + 1):
+        for text in (t[:at] + introducer + t[at:], f"It said: {t[:at]}{introducer}{t[at:]} ok"):
+            out = shown(text, 300)
+            assert not _runs_shown(t, out), (at, out)
+            assert "<the token>" in out, (at, out)
+
+
+def test_shown_shows_no_run_of_a_token_the_review_split():
+    """The review's own reproduction, given the token as a request's and not the environment's."""
+    from nimbus.catalog.config import shown
+
+    t = _REVIEW_TOKEN
+    for text in (t, t[:4] + "\x1b" + t[4:], t[:4] + "\x1b[" + t[4:], t[:11] + "\x1b[" + t[11:],
+                 t[:4] + "\x1b[31m" + t[4:], t[:2] + "\x1b" + t[2:]):
+        out = shown(text, 300, token=t)
+        assert not _runs_shown(t, out), out
+
+
+def test_printable_takes_out_no_character_that_can_be_printed():
+    """What it returns is the text with control and format characters taken out, and no other."""
+    from nimbus.catalog.config import printable
+
+    text = "".join(chr(c) for c in range(0x20, 0x7f))
+    for introducer in ("\x1b", "\x1b[", "\x9b", "​", "\x00"):
+        for at in range(len(text)):
+            assert printable(text[:at] + introducer + text[at:], 300) == (
+                text[:at] + introducer.lstrip("\x1b\x9b​\x00") + text[at:])
+
+
+@pytest.mark.parametrize("form", ["upper", "lower", "inserted", "dropped", "middle"])
+def test_shown_hides_every_run_of_a_token_in_any_case(monkeypatch, form):
+    from nimbus.catalog.config import shown
+
+    t = _REVIEW_TOKEN
+    monkeypatch.setenv(PAT_ENV_VAR, t)
+    text = {"upper": t.upper(), "lower": t.lower(), "inserted": t[:20] + "*" + t[20:],
+            "dropped": t[:20] + t[21:], "middle": t[5:30]}[form]
+    out = shown(f"before {text} after", 300)
+    assert not _runs_shown(t, out), out
+    assert out.startswith("before <the token>") and out.endswith(" after")
+
+
+def test_a_run_of_a_token_where_the_cut_falls_is_not_shown_in_part(monkeypatch):
+    from nimbus.catalog.config import shown
+
+    t = _REVIEW_TOKEN
+    monkeypatch.setenv(PAT_ENV_VAR, t)
+    for at in range(270, 300):
+        out = shown("x" * at + t[3:].upper() + "y" * 50, 300)
+        assert not _runs_shown(t, out) and len(out) <= 300, out
+        assert out.startswith("x" * at) and "y" not in out, out
+
+
+def test_hidden_names_runs_of_a_token_and_changes_nothing_else(monkeypatch):
+    from nimbus.catalog.config import hidden
+
+    t = _REVIEW_TOKEN
+    monkeypatch.setenv(PAT_ENV_VAR, t)
+    assert hidden(f"a {t[2:30].lower()} b") == "a <the token> b"
+    assert hidden("a\x1b[31m b") == "a\x1b[31m b"
+
+
+def test_a_port_holding_the_token_leaves_it_in_no_context(secret, monkeypatch):
+    """The review 2026-12-08T1658's F4: ``from None`` hides a context, it does not drop it."""
+    from nimbus.catalog import CatalogConfigError
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=f"https://example.org:{secret}")
+    with pytest.raises(CatalogConfigError) as excinfo:
+        CatalogConfig.from_env()
+    assert excinfo.value.__context__ is None and excinfo.value.__cause__ is None
+    assert not _leaks(str(excinfo.value)), str(excinfo.value)
+
+
+def test_the_repr_of_a_configuration_shows_no_token_in_a_field_that_is_not_text(monkeypatch):
+    t = _REVIEW_TOKEN
+    monkeypatch.setenv(PAT_ENV_VAR, t)
+    config = CatalogConfig(host="https://example.org", ca_bundle=t.encode(),
+                           external_base_uri=[t])
+    assert not _runs_shown(t, repr(config)), repr(config)
 
 
 def test_a_value_a_person_set_is_quoted_without_repr(secret, monkeypatch):

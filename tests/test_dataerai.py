@@ -8,6 +8,7 @@ retry: the transport's ``sleep`` is replaced by one that records the waits.
 from __future__ import annotations
 
 import email.utils
+import http.client
 import http.server
 import json
 import socket
@@ -330,16 +331,74 @@ def test_an_announced_length_that_is_no_number_or_too_long_is_no_exception(token
 
 
 def test_an_answer_shorter_than_the_length_it_announced_is_not_believed(token):
-    """Whole JSON that is not the whole answer: a cut connection, retried and reported."""
+    """Whole JSON that is not the whole answer: a cut connection, reported and not sent again.
+
+    The F5 of the review 2026-12-08T1658: the status line came, so the request reached the
+    instance, and the requirement retries only a connection that gave no
+    byte. Before, it was sent four times.
+    """
     with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                     b"Content-Length: 4000\r\n\r\n"
                     b'{"id": "u", "name": "Op"}') as server:
         waits = []
         with pytest.raises(DataeraiError, match="IncompleteRead") as excinfo:
             _http(server.url, waits).get("/api/me/")
-    assert server.connections == dataerai_http.MAX_ATTEMPTS
-    assert len(waits) == dataerai_http.MAX_ATTEMPTS - 1
+    assert server.connections == 1 and waits == []
+    assert "stopped partway" in str(excinfo.value)
     assert TOKEN not in str(excinfo.value)
+    assert excinfo.value.__context__ is None and excinfo.value.__cause__ is None
+
+
+def test_an_answer_that_stalls_after_it_began_is_not_asked_for_again(token):
+    """The review 2026-12-08T1658's F5: retried, a ``POST`` that was received would be sent twice."""
+    with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 4000\r\n\r\n{\"id\": ", b"x", every=30) as server:
+        waits = []
+        with pytest.raises(DataeraiError, match="stopped partway") as excinfo:
+            _http(server.url, waits, timeout_s=0.2).get("/api/me/")
+    assert server.connections == 1 and waits == []
+    assert excinfo.value.__context__ is None
+
+
+@pytest.mark.parametrize("length", ["9_9_9_9_9_9_9_9_9_9", "+40", "4, 4", "0x10"])
+def test_an_announced_length_that_is_not_ascii_digits_is_refused_unread(token, monkeypatch, length):
+    """The review 2026-12-08T1658's F6: ``http.client`` reads ``9_9_9`` as a number."""
+    read = []
+    monkeypatch.setattr(http.client.HTTPResponse, "read1",
+                        lambda self, n=-1: read.append(n) or b"")
+    with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: " + length.encode() + b"\r\n"
+                    b"Connection: close\r\n\r\n{}") as server:
+        with pytest.raises(DataeraiError, match="which is not a length"):
+            _http(server.url).get("/api/me/")
+    assert read == []
+
+
+@pytest.mark.parametrize("place", ["name", "detail", "media type"])
+def test_the_check_shows_no_run_of_a_token_given_back_with_an_escape_before_a_capital(
+        fake, monkeypatch, capsys, place):
+    """The review 2026-12-08T1658's F1, through ``nimbus check-catalog``.
+
+    One ``ESC`` before a capital letter was dropped with the letter, and the
+    token was printed but for it: 39 of its 40 characters.
+    """
+    token = "tok-REVIEW;4f6c1d2e9aQWERTYuiopASDFGHjkl"
+    given = token[:4] + "\x1b" + token[4:]
+    fake.token = token
+    if place == "name":
+        fake.user["name"] = given
+        fake.add_project(PROJECT, given)
+    elif place == "detail":
+        fake.script("GET", "/api/me/", Scripted(400, {"detail": given}))
+    else:
+        fake.script("GET", "/api/me/", Scripted(200, b"{}", {"Content-Type": f"text/{given}"}))
+    _env(monkeypatch, fake.url, **{PAT: token})
+    code, out = _check(capsys)
+    assert code == (0 if place == "name" else 1), out
+    low = out.lower()
+    assert not [token[i:i + 12] for i in range(len(token) - 11)
+                if token[i:i + 12].lower() in low], out
+    assert "<the token>" in out
 
 
 def test_an_answer_of_the_length_it_announced_is_read(token):
@@ -419,6 +478,17 @@ def test_a_cursor_that_holds_the_token_is_not_sent_in_a_url(fake, token):
     assert all(TOKEN not in seen.target for seen in fake.seen)
 
 
+@pytest.mark.parametrize("cursor", [
+    TOKEN[2:].upper(), "x" + TOKEN[:14] + "\x1b" + TOKEN[14:], TOKEN[:10] + "-" + TOKEN[10:]])
+def test_a_cursor_that_holds_a_run_of_the_token_is_not_sent_in_a_url(fake, token, cursor):
+    """The review 2026-12-08T1658's F1, where text is sent and not shown: a run of 12, any case."""
+    fake.script("GET", "/api/projects/", Scripted(
+        200, [], {"X-Has-More": "true", "X-Next-Cursor": cursor}))
+    with pytest.raises(DataeraiError, match="does not put the token in a URL"):
+        DataeraiInstance(_config(fake.url)).projects()
+    assert len(fake.seen) == 1
+
+
 class _OneAnswer:
     """A loopback server that answers every connection with the bytes given, then
     ``drip`` bytes one at a time every ``every`` seconds until told to stop."""
@@ -480,17 +550,18 @@ def test_an_answer_that_trickles_in_is_cut_at_four_timeouts(token, head, drip):
     """A byte inside every socket timeout never trips it; the answer's deadline does.
 
     Not retried: an instance that answers that slowly will again, and four
-    tries would hold a run's teardown four times as long.
+    tries would hold a run's teardown four times as long. The socket's wait is
+    twenty drips long, so a loaded machine that delays the drip does not trip it.
     """
     import time
 
     with _OneAnswer(head, drip) as server:
         waits = []
         started = time.monotonic()
-        with pytest.raises(DataeraiError, match="took longer than 0.8 s"):
-            _http(server.url, waits, timeout_s=0.2).get("/api/me/")
+        with pytest.raises(DataeraiError, match="took longer than 4 s"):
+            _http(server.url, waits, timeout_s=1.0).get("/api/me/")
         took = time.monotonic() - started
-        assert took < 3.0, f"cut after {took:.1f} s, not at 0.8 s"
+        assert took < 8.0, f"cut after {took:.1f} s, not at 4 s"
         assert server.connections == 1 and waits == []
 
 

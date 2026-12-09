@@ -38,14 +38,21 @@
   printable, and nothing reaches a message, an exception, a warning or a file
   any other way: an instance that gives the token back as an answer's media
   type, a status line or a name that is not text no longer has it printed,
-  and no exception keeps a cause that quotes it. What an instance can make
+  and no exception keeps a cause that quotes it. Making text printable takes
+  out only the characters that cannot be printed, an escape's `ESC` among
+  them, and never the character after it, so an `ESC` put before a letter of
+  the token no longer takes that letter with it; and no run of 12 of the
+  token's characters is shown or sent in a URL, in any letter case. What an instance can make
   nimbus hold is bounded as a whole: a listing by its bytes over all its
   pages, an item by an ID that must be a UUID and a name of at most 1024
   characters, an answer by its count of values as well as its bytes, and
   what is made printable by what is shown; running out of a bound is a
   refusal that names it, never a `MemoryError`. A header given twice is read
   as both values, an item listed twice is refused, and a `Retry-After` of no
-  wait still waits the floor. TLS trust is the system store or
+  wait still waits the floor. An answer that began and then stopped is
+  reported and not asked for again, since the request reached the instance,
+  and a `Content-Length` that is not ASCII digits is refused before any of the
+  body is read. TLS trust is the system store or
   `NIMBUS_CATALOG_CA_BUNDLE` alone: `SSL_CERT_FILE`, `SSL_CERT_DIR` and
   `SSLKEYLOGFILE` are not read. A configuration built by hand is held to a
   wait a socket takes and to UUIDs, and a path with a `.` or empty part is

@@ -9,8 +9,9 @@ library would do by default is decided here instead, on purpose:
 * **The token goes in ``Authorization: Bearer`` to the configured host, and
   nowhere else.** It is read from the environment for each request, never
   kept on an object, and never put in a URL, a body, a log line or an error;
-  a request whose URL would hold it, because the instance handed it back as
-  a cursor or an ID, is not sent. Anything the instance says, and anything a
+  a request whose URL would hold it, or a run of ``config.SECRET_RUN_CHARS``
+  of it in any case, because the instance handed it back as a cursor or an
+  ID, is not sent. Anything the instance says, and anything a
   person set, is shown only through ``config.shown``, which looks for the
   token before the text is changed in any way: an error's detail, a name in
   a 2xx answer, a media type and a status line alike. No exception nimbus
@@ -41,7 +42,10 @@ library would do by default is decided here instead, on purpose:
   whole of one answer, from its status line to its last byte, by four times
   that, however slowly it trickles in.
 * **Retries are few and polite.** At most ``MAX_ATTEMPTS`` tries, on a
-  connection that failed or timed out and on 429, 502, 503 and 504. A
+  connection that failed or timed out before the answer began, and on 429,
+  502, 503 and 504. An answer that began and then stopped, cut or stalled,
+  was received: the request is not sent again, since for anything but a
+  ``GET`` the instance may have acted on it. A
   ``Retry-After`` of up to ``MAX_RETRY_AFTER_S`` is honoured; a longer one
   fails at once rather than holding a run's teardown for an hour. The waits
   are at least 0.5 s, 1 s and 2 s whatever ``Retry-After`` says, so an
@@ -83,6 +87,7 @@ from ..config import (
     CatalogConfig,
     CatalogConfigError,
     dataerai_server,
+    holds_secret,
     shown,
 )
 
@@ -366,7 +371,8 @@ class DataeraiHttp:
         target = quote(path, safe="/-_.~")
         if query:
             target += "?" + urlencode(query)
-        if token in target or token in unquote_plus(target):
+        if (holds_secret(target, token=token)
+                or holds_secret(unquote_plus(target), token=token)):
             # Only the instance could have put it there, as a cursor or an ID
             # it handed back; a URL is written to its access log and to any
             # proxy's, which record URLs and not headers.
@@ -414,6 +420,14 @@ class DataeraiHttp:
                     f"the server's name in {HOST_ENV_VAR} cannot be looked up "
                     f"as written. Give https://<server> with a name of letters, "
                     f"digits, hyphens and dots."
+                )
+            except _AnswerCut as exc:
+                # The status line came, so the request reached the instance:
+                # not sent again, whatever the method.
+                failure = DataeraiError(
+                    f"{self.host} stopped partway through its answer to {what} "
+                    f"({type(exc.cause).__name__}: {_scrub(exc.cause, token)}). "
+                    f"The request reached it and was not sent again."
                 )
             except (socket.timeout, TimeoutError):
                 if last:
@@ -608,24 +622,32 @@ class DataeraiHttp:
             watchdog.daemon = True
             watchdog.start()
             slow = False
+            began = False
+            cut_short: BaseException | None = None
             try:
                 response = connection.getresponse()
+                began = True
                 answer_headers: dict[str, str] = {}
                 for name, value in response.getheaders():
                     name = name.lower()
                     answer_headers[name] = (value if name not in answer_headers
                                             else f"{answer_headers[name]}, {value}")
                 raw = self._read(response, expired)
-            except Exception:
-                if not expired.is_set():
+            except Exception as exc:
+                if expired.is_set():
+                    slow = True  # raised below, outside this handler: no context
+                elif began and isinstance(exc, (OSError, http.client.HTTPException)):
+                    cut_short = exc  # raised below, outside this handler
+                else:
                     raise
-                slow = True  # raised below, outside this handler: no context
             finally:
                 watchdog.cancel()
             if slow or expired.is_set():
                 # A cut read may end quietly, as the end of the body would,
                 # and what was read before it is not the whole answer.
                 raise self._too_slow()
+            if cut_short is not None:
+                raise _AnswerCut(cut_short)
             return response.status, answer_headers, raw
         finally:
             # The response owns the socket once the answer closes the
@@ -649,13 +671,21 @@ class DataeraiHttp:
               expired: threading.Event | None = None) -> bytes:
         """The body, refused past ``MAX_ANSWER_BYTES`` or the answer's deadline.
 
-        An announced length is read as ASCII digits only, as ``_retry_after``
-        reads its header, and a length longer than any limit is refused by its
-        digits before ``int`` is asked, which past 4300 digits raises.
+        An announced length must be ASCII digits only, as ``_retry_after``
+        reads its header, or the answer is refused unread; and a length longer
+        than any limit is refused by its digits before ``int`` is asked, which
+        past 4300 digits raises.
         """
         declared = (response.getheader("Content-Length") or "").strip()
-        if re.fullmatch(r"[0-9]+", declared) and (
-                len(declared) > 18 or int(declared) > MAX_ANSWER_BYTES):
+        if declared and not re.fullmatch(r"[0-9]+", declared):
+            # http.client reads "9_9_9" and " +9" as numbers, and two lengths
+            # given twice as one joined by a comma it drops; none is a length
+            # HTTP allows, and none is read past.
+            raise DataeraiError(
+                f"{self.host} announced an answer of {shown(declared, 40)} "
+                f"bytes, which is not a length. It is not what the API documents."
+            )
+        if declared and (len(declared) > 18 or int(declared) > MAX_ANSWER_BYTES):
             raise DataeraiError(
                 f"{self.host} announced an answer of {shown(declared, 40)} "
                 f"bytes, over the {MAX_ANSWER_BYTES} nimbus reads. It is not "
@@ -682,6 +712,18 @@ class DataeraiHttp:
             # cut, retried and reported as one.
             raise http.client.IncompleteRead(bytes(body), response.length)
         return bytes(body)
+
+
+class _AnswerCut(Exception):
+    """An answer whose status line came and whose rest did not: received, so not retried.
+
+    Carries the failure that cut it rather than being raised from it, so the
+    ``DataeraiError`` made of it keeps no context that quotes the instance.
+    """
+
+    def __init__(self, cause: BaseException):
+        super().__init__(type(cause).__name__)
+        self.cause = cause
 
 
 def _out_of_memory(host: str, what: str) -> DataeraiError:

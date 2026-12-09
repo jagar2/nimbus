@@ -156,11 +156,23 @@ def _printable_prefix(text: str, most: int) -> tuple[str, bool]:
     has ``most``: a name of a megabyte from an instance is looked at as far
     as is shown, and no further. When the walk stops at its bound before it
     has ``most``, what it has is returned and more is said to follow.
+
+    **Each character that cannot be printed is dropped by itself, and no
+    character that can be is ever dropped.** An escape sequence is not
+    removed whole: its ``ESC`` (and the one-character ``CSI``, U+009B) goes,
+    and what followed it stays as the plain text it then is, ``[31m`` or
+    ``]0;title``, which no terminal acts on without the ``ESC``. Removing a
+    sequence whole meant deciding where it ends, and ``ESC`` followed by a
+    capital letter is a whole sequence: the instance could put one ``ESC``
+    before a letter of the token and have that letter removed with it, so
+    that what was printed was the token but for one character, and found by
+    no search. So what this returns is the text with characters taken out
+    and none changed but whitespace, and a token that was in the text is
+    whole in what it returns.
     """
     scan = _scanned(most)
     cut = len(text) > scan
-    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text[:scan])
-    text = re.sub(r"\x1b[@-_]", "", text)
+    text = text[:scan]
     kept: list[str] = []
     category = unicodedata.category
     for ch in text:
@@ -180,8 +192,10 @@ def printable(text: object, limit: int = 300) -> str:
     Whatever a catalogue or an environment hands back may hold an escape
     sequence that recolours a terminal, moves its cursor or hides the line
     that follows, and bidirectional overrides that make text read other than
-    it is. Escape sequences are dropped whole; every other control or format
-    character is dropped; what is left is cut to ``limit`` characters.
+    it is. Every control and format character is dropped, the ``ESC`` that
+    begins a sequence among them, and what is left is cut to ``limit``
+    characters. What followed an ``ESC`` is shown as the text it is; see
+    ``_printable_prefix`` for why a sequence is not dropped whole.
 
     Lone surrogates are dropped too. JSON's ``"\\ud800"`` decodes to one, it
     is no character at all, and no UTF-8 stream can write it, so a name
@@ -237,6 +251,76 @@ def _secrets(token: str | None) -> list[str]:
     return sorted(found, key=len, reverse=True)
 
 
+#: How long a part of a secret is never shown, whatever it stands among.
+#:
+#: Twelve characters of a token are as good as the token to anyone who can
+#: try the rest, and an instance that gives the token back with one character
+#: put into it, or one taken out by whatever nimbus does to the text, leaves
+#: parts longer than this on either side. So every run of this many of a
+#: secret's characters in a row is hidden, without regard to letter case, as
+#: well as the secret whole. A secret shorter than this is hidden whole.
+SECRET_RUN_CHARS = 12
+
+
+def _secret_pattern(secrets: list[str]) -> re.Pattern[str] | None:
+    """Every run of ``SECRET_RUN_CHARS`` of each secret, matched at every place and in any case.
+
+    A lookahead, so runs that overlap are each found: a secret whole is the
+    runs that cover it. ``re.IGNORECASE`` and not ``.lower()``, which can
+    change a text's length and so where a run stands in it.
+    """
+    runs = set()
+    for secret in secrets:
+        if len(secret) <= SECRET_RUN_CHARS:
+            runs.add(secret)
+        else:
+            runs.update(secret[i:i + SECRET_RUN_CHARS]
+                        for i in range(len(secret) - SECRET_RUN_CHARS + 1))
+    if not runs:
+        return None
+    alternatives = "|".join(re.escape(run) for run in sorted(runs, key=len, reverse=True))
+    return re.compile(f"(?=({alternatives}))", re.IGNORECASE)
+
+
+def _marked(text: str, secrets: list[str]) -> str:
+    """``text`` with every character of a run of a secret in it turned to ``\\x00``.
+
+    The length is kept, so a cut after this can neither leave a part of a
+    secret nor let a later one slide forward into what is shown.
+    """
+    pattern = _secret_pattern(secrets)
+    if pattern is None:
+        return text
+    hidden = bytearray(len(text))
+    for match in pattern.finditer(text):
+        start, end = match.span(1)
+        hidden[start:end] = b"\x01" * (end - start)
+    if not any(hidden):
+        return text
+    return "".join("\x00" if hidden[i] else ch for i, ch in enumerate(text))
+
+
+def holds_secret(text: str, *, token: str | None = None) -> bool:
+    """Whether ``text`` holds a secret, or a run of ``SECRET_RUN_CHARS`` of one, in any case.
+
+    For text that is not shown but sent, as an address is: what is sent is
+    refused, not changed.
+    """
+    pattern = _secret_pattern(_secrets(token))
+    return pattern is not None and pattern.search(text) is not None
+
+
+def hidden(text: str, *, token: str | None = None) -> str:
+    """``text``, already shown, with every secret and every run of one in it named again.
+
+    For text that ``shown`` passed and that was then changed for the stream
+    it is written to, as ``nimbus check-catalog`` escapes a character its
+    output cannot encode: an escape is itself text a token could be made of.
+    Nothing is cut or made printable here.
+    """
+    return re.sub("\x00+", SECRET_SHOWN_AS, _marked(text, _secrets(token)))
+
+
 def shown(text: object, limit: int = 300, *, token: str | None = None) -> str:
     """Text someone other than nimbus wrote, as it is safe to show. **The one place.**
 
@@ -254,11 +338,16 @@ def shown(text: object, limit: int = 300, *, token: str | None = None) -> str:
 
     1. the text as it came is searched, and every whole token replaced;
     2. it is made printable, up to ``limit`` and one token's length more,
-       and searched again, since dropping an escape sequence or an invisible
-       character joins a token the instance split;
-    3. a token found there is held at its own length while the text is cut
-       at ``limit``, so a cut can neither leave a part of one nor let a
-       later one slide forward into what is shown; then it is named.
+       and searched again, since dropping an invisible character or an
+       ``ESC`` joins a token the instance split. Making it printable only
+       takes characters out that no token holds (``_printable_prefix``), so
+       a token in the text is whole here;
+    3. this second search is of every run of ``SECRET_RUN_CHARS`` of a
+       token, in any case, and not only of the token whole: a token with a
+       character put into it or taken out of it is still hidden;
+    4. what was found is held at its own length while the text is cut at
+       ``limit``, so a cut can neither leave a part of one nor let a later
+       one slide forward into what is shown; then it is named.
 
     The cost is bounded by ``limit`` and not by the text: what lies past
     what is shown is searched once, by ``str.replace``, and not made
@@ -270,9 +359,8 @@ def shown(text: object, limit: int = 300, *, token: str | None = None) -> str:
         raw = raw.replace(secret, SECRET_SHOWN_AS)
     longest = len(secrets[0]) if secrets else 0
     kept, more = _printable_prefix(raw, limit + longest)
-    for secret in secrets:
-        # \x00 cannot survive _printable_prefix, so it marks only a secret.
-        kept = kept.replace(secret, "\x00" * len(secret))
+    # \x00 cannot survive _printable_prefix, so it marks only a secret.
+    kept = _marked(kept, secrets)
     if more and len(kept) < limit + longest:
         # The walk stopped at its bound, not at limit + longest, so the end
         # of what it kept may be the front of a token whose rest it did not
@@ -414,14 +502,20 @@ def dataerai_server(host: str) -> DataeraiServer:
             HOST_ENV_VAR,
             f"{shown} holds a space, a control character or an invisible one.",
         )
+    # Raised outside the handler: ``urlsplit``'s ValueError quotes the port
+    # as written, which may be a token pasted there, and ``from None`` only
+    # hides a context from a traceback; it still keeps it as __context__.
+    parts = None
     try:
         parts = urlsplit(host)
         port = parts.port
     except ValueError:
+        parts = None
+    if parts is None:
         raise CatalogConfigError(
             HOST_ENV_VAR, f"{shown} is not a URL: its port is not a number from 1 "
             "to 65535, or its server is not written as a URL's is."
-        ) from None
+        )
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise CatalogConfigError(
             HOST_ENV_VAR,
@@ -582,7 +676,10 @@ class CatalogConfig:
         fields = []
         for name in self.__dataclass_fields__:
             value = getattr(self, name)
-            text = _shown(value) if isinstance(value, str) else repr(value)
+            # A field built by hand may hold anything, bytes or a list of
+            # text among it: its repr goes through shown as well, which looks
+            # for the repr form of a token too.
+            text = _shown(value) if isinstance(value, str) else shown(repr(value), 120)
             fields.append(f"{name}={text}")
         return f"{type(self).__name__}({', '.join(fields)})"
 

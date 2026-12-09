@@ -107,10 +107,16 @@ reported as not answering what its API documents, rather than believed.
 
 **How nimbus treats a Dataerai instance.** The token goes only in the
 `Authorization` header, to the host configured; it is never printed, written
-or put in a URL, in whatever form an instance hands it back. TLS is verified
+or put in a URL, however an instance hands it back: split by a control or
+invisible character, in another letter case, or a part of 12 of its
+characters or more. A control character in what an instance says is dropped
+by itself, so what followed an escape's `ESC` is shown as plain text, `[31m`
+for example. TLS is verified
 against the system trust store or `NIMBUS_CATALOG_CA_BUNDLE` alone, and a
 redirect is reported, never followed. A request is tried at most four times,
-on a failed or timed-out connection and on 429, 502, 503 and 504, waiting at
+on a connection that failed or timed out before the answer began and on 429,
+502, 503 and 504 (an answer that began and then stopped is reported, not
+asked for again), waiting at
 least 0.5 s, 1 s and 2 s, or longer where `Retry-After` asks; one that asks
 more than 60 s fails at once. Every wait is bounded by
 `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`, and a whole answer by four times it. An

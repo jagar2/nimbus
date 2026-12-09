@@ -85,11 +85,11 @@ def _say(text: str = "") -> None:
     if escaped:
         # Escaping changed the text after it was searched for the token, and
         # an escape is itself text a token could be made of.
-        from ..catalog.config import PAT_ENV_VAR, SECRET_SHOWN_AS
+        # Through config.hidden, as everything shown goes through config:
+        # every run of the token in any case, not the token whole only.
+        from ..catalog.config import hidden
 
-        token = os.environ.get(PAT_ENV_VAR)
-        if token:
-            text = text.replace(token, SECRET_SHOWN_AS)
+        text = hidden(text)
     print(text, file=stream)
 
 
