@@ -7928,3 +7928,374 @@ def test_ac_0001_100_a_kadi_deposit_of_the_same_runs_sends_what_it_sent_on_the_b
         assert base, f"the base's Kadi deposit of run {n} sent nothing"
         assert all(target.startswith("/api/v1/") for _, target, _, _ in base), base
         assert this == base, (n, [(m, t) for m, t, _, _ in this], [(m, t) for m, t, _, _ in base])
+
+
+# === S-0001-9 — the documentation a user reads =====================================
+#
+# These criteria are about what four files say. A test reads them as text and looks
+# for the marks each statement leaves: the names, numbers and words the criterion
+# itself uses, together in one table row, one sentence or one part under one heading
+# (``documents``). It cannot judge that a sentence is clear or true; a person reading
+# the files is the final check, and these tests are what that person need not do.
+
+
+def _missing(text: str, marks: dict[str, list[str]], flags: int = re.IGNORECASE) -> list[str]:
+    """The statements of ``marks`` that no sentence of ``text`` makes.
+
+    Each statement is a list of patterns that must all match one sentence.
+    """
+    from .documents import sentences_with
+
+    return [what for what, patterns in marks.items()
+            if not sentences_with(text, *patterns, flags=flags)]
+
+
+# --- AC-0001-56 ---------------------------------------------------------------
+
+#: The catalogue table's rows, each by its variable, and the marks of its default.
+#: The defaults are the requirement's own (its table "What a person sets", and
+#: ``NIMBUS_CATALOG_INSECURE`` off where unset); each row must say one.
+_CATALOGUE_ROWS = {
+    "NIMBUS_CATALOG_BACKEND": [r"default|unset", r"`kadi`"],
+    "NIMBUS_CATALOG_HOST": [r"default|unset|\bnone\b"],
+    "NIMBUS_CATALOG_PAT": [r"default|unset|\bnone\b"],
+    "NIMBUS_CATALOG_CA_BUNDLE": [r"default|unset", r"system trust store"],
+    "NIMBUS_CATALOG_INSECURE": [r"default|unset"],
+    "NIMBUS_CATALOG_EXTERNAL_BASE_URI": [r"default|unset|\bnone\b"],
+    "NIMBUS_CATALOG_DATAERAI_PROJECT": [r"required|default"],
+    "NIMBUS_CATALOG_DATAERAI_COLLECTION": [r"required|default"],
+    "NIMBUS_CATALOG_UPLOAD_MAX_BYTES": [r"default|unset", r"\bnone\b|no (size )?limit|not set"],
+    "NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES": [r"default", r"\b1073741824\b"],
+    "NIMBUS_CATALOG_DATAERAI_TIMEOUT_S": [r"default", r"\b30\b"],
+}
+
+_BOTH_BACKENDS = r"both backends|either backend|for (both|either)\b|kadi and dataerai|dataerai and kadi"
+
+
+def test_ac_0001_56_the_catalogue_table_names_every_variable_with_its_default():
+    """AC-0001-56, its first sentences: the catalogue table of ``DEPLOYMENT.md``.
+
+    The catalogue table is the Markdown table that names ``NIMBUS_CATALOG_HOST`` in a
+    row's first cell. Each of the eleven variables has a row whose first cell names it,
+    and the row says its default (the marks in ``_CATALOGUE_ROWS``). The row of
+    ``_INSECURE`` says the Dataerai backend refuses it; the row of ``_DATAERAI_COLLECTION``
+    calls it the parent; the rows of ``_UPLOAD_MAX_BYTES`` and ``_CA_BUNDLE`` each say both
+    backends read it. Somewhere the document says, in one sentence, that ``SSL_CERT_FILE``
+    and ``SSL_CERT_DIR`` widen trust, and no sentence says they are not read or are
+    ignored.
+    """
+    from .documents import read_document, sentences_with, table_rows, tables
+
+    text = read_document("DEPLOYMENT.md")
+    found = [t for t in tables(text)
+             if any(r and "`NIMBUS_CATALOG_HOST`" in r[0] for r in table_rows(t))]
+    assert len(found) == 1, f"DEPLOYMENT.md has {len(found)} tables naming NIMBUS_CATALOG_HOST"
+    rows = {}
+    for cells in table_rows(found[0]):
+        m = re.fullmatch(r"`(NIMBUS_CATALOG_[A-Z_]+)`", cells[0])
+        if m:
+            rows[m.group(1)] = " ".join(cells[1:])
+
+    problems = []
+    for name, marks in _CATALOGUE_ROWS.items():
+        if name not in rows:
+            problems.append(f"no row for {name}")
+            continue
+        problems += [f"the row of {name} does not say its default ({p})"
+                     for p in marks if not re.search(p, rows[name], re.IGNORECASE)]
+    said = {
+        "NIMBUS_CATALOG_INSECURE": [r"dataerai", r"refus|reject"],
+        "NIMBUS_CATALOG_DATAERAI_COLLECTION": [r"parent"],
+        "NIMBUS_CATALOG_UPLOAD_MAX_BYTES": [_BOTH_BACKENDS],
+        "NIMBUS_CATALOG_CA_BUNDLE": [_BOTH_BACKENDS],
+    }
+    for name, marks in said.items():
+        problems += [f"the row of {name} does not say {p!r}"
+                     for p in marks if name in rows and not re.search(p, rows[name], re.IGNORECASE)]
+
+    widen = sentences_with(text, r"`SSL_CERT_FILE`", r"`SSL_CERT_DIR`", r"widen|trust")
+    if not [s for s in widen if not re.search(r"\bnot\b|n't\b|\bignor", s, re.IGNORECASE)]:
+        problems.append("no sentence says SSL_CERT_FILE and SSL_CERT_DIR also widen trust")
+    denied = sentences_with(text, r"SSL_CERT_(FILE|DIR)`?,? (and `?SSL_CERT_(FILE|DIR)`? )?"
+                                  r"(are|is) (not|never|ignored)")
+    problems += [f"says they do not widen trust: {s[:200]!r}" for s in denied]
+    assert problems == [], "\n".join(problems)
+
+
+#: The seven things the part on Dataerai says, in the criterion's order. Each has a
+#: lead, a mark that begins it, which must come after the previous lead; and the
+#: statements it holds, each a list of patterns one sentence of the part must match.
+_DATAERAI_PART = [
+    ("1. what an administrator must have done", r"`PAT_MANAGEMENT_ENABLED`", {
+        "the platform feature personal_access_tokens": [r"`personal_access_tokens`"],
+        "API tokens switched on in both places": [r"`PAT_MANAGEMENT_ENABLED`|`personal_access_tokens`",
+                                                  r"both|and the|as well"],
+        "the user a member of an organisation": [r"member", r"organi[sz]ation"],
+        "a project they may write to and an allocation": [r"project", r"allocation"],
+        "a parent collection the user may add collections and assets to and upload to":
+            [r"parent", r"collection", r"asset", r"upload"],
+        "the collection role Write does not include uploading":
+            [r"\bWrite\b", r"upload", r"\bnot\b|n't\b|\bwithout\b|\bexclud"],
+        "REPO_AGENT_PUBLIC_ENDPOINT, reachable by the control PC":
+            [r"`REPO_AGENT_PUBLIC_ENDPOINT`", r"reach"],
+        "over https where the daemon is used": [r"https", r"daemon"],
+        "the instance's terms accepted in a browser": [r"terms", r"browser"],
+        "the electron-microscopy record types": [r"record types?", r"electron"],
+        "what nimbus writes until the instance has them": [r"record types?|type", r"until|meanwhile|before"],
+    }),
+    ("2. the two ways to sign in", r"\b30\b[^.]{0,40}\b90\b[^.]{0,40}\b365\b", {
+        "a token in NIMBUS_CATALOG_PAT, made in the web app": [r"`NIMBUS_CATALOG_PAT`|token", r"web app"],
+        "with read and write": [r"read and write|read-write|read/write"],
+        "for 30, 90 or 365 days": [r"\b30\b", r"\b90\b", r"\b365\b", r"days?"],
+        "not renewed": [r"renew"],
+        "dataerai auth login with pip install nimbus[dataerai]":
+            [r"pip install[^`]*nimbus\[dataerai\]"],
+        "dataerai auth login": [r"dataerai auth login"],
+        "the variable wins": [r"`NIMBUS_CATALOG_PAT`", r"\bwins?\b|precedence|over the|in preference"],
+        "a stored sign-in only for the server it was made for":
+            [r"sign-in|signed in|sign in", r"\bonly\b", r"server|host"],
+        "an unattended control PC signs in with a token (--pat-stdin)":
+            [r"unattended", r"dataerai auth login --pat-stdin"],
+    }),
+    ("3. what the daemon needs", r"writable", {
+        "the daemon needs its own stored sign-in": [r"daemon", r"sign-in|signed in|sign in"],
+        "the daemon does not read a token from the environment":
+            [r"daemon", r"environment", r"\bnot\b|n't\b|never"],
+        "no directory above its configuration folder writable by group or others":
+            [r"writable", r"group", r"other"],
+    }),
+    ("4. how the project and the parent collection are found",
+     r"`nimbus check-catalog --places`", {
+        "the project and the parent collection found with --places":
+            [r"`nimbus check-catalog --places`", r"project|parent|collection"],
+    }),
+    ("5. how the instance is checked", r"`(nimbus check-catalog )?--write`", {
+        "nimbus check-catalog and then --write": [r"`nimbus check-catalog( --write)?`"],
+        "only --write shows whether the token may write and upload":
+            [r"--write", r"\bonly\b", r"upload"],
+        "the check leaves two records in Trash": [r"two records|both records", r"Trash"],
+        "which hold quota until deleted there": [r"quota", r"delet"],
+        "and one collection, nimbus-selfcheck": [r"`nimbus-selfcheck`", r"collection"],
+    }),
+    ("6. how a run is deposited and a failed one redone", r"`nimbus deposit\b", {
+        "how a run is deposited": [r"`nimbus deposit\b"],
+        "how a failed deposit is redone": [r"fail", r"again|redo|re-?run|retry|repeat"],
+    }),
+    ("7. the limits", r"`(NIMBUS_CATALOG)?_UPLOAD_MAX_BYTES`", {
+        "no size limit unless _UPLOAD_MAX_BYTES is set":
+            [r"_UPLOAD_MAX_BYTES`", r"no (size )?limit|unless|unset|not set"],
+        "what a reference holds": [r"referenc", r"uri|sha256|checksum|size"],
+        "which files go through the daemon": [r"daemon", r"_DAEMON_MIN_BYTES`|at or above|larger|over"],
+        "without the daemon a file goes by one upload": [r"\bone\b[^.]{0,40}(upload|`?PUT`?)|single upload"],
+        "which the storage may refuse for its size": [r"storage", r"refus|reject", r"size|large"],
+        "an upload's address lives under an hour": [r"address|URL", r"hour"],
+        "a killed upload is cleared at the latest an hour later":
+            [r"killed|interrupted|stopped|abandoned", r"clear|remov", r"hour"],
+        "quota is the instance's": [r"quota", r"instance"],
+        "Trash does not free quota": [r"quota", r"Trash", r"\bnot\b|n't\b|until|never"],
+        "a record is found by its title across the project": [r"title", r"project", r"found|find|look"],
+        "a renamed asset is not found and is deposited afresh": [r"renamed"],
+        "an asset in Trash is deposited afresh": [r"Trash", r"afresh|anew|a new|again"],
+        "two assets of one title are refused until a person renames or removes one":
+            [r"two assets|several assets|more than one asset", r"refus", r"renam|remov|delet"],
+        "a record made by hand can be linked to and is never overwritten":
+            [r"by hand|by a person|manually", r"never|not"],
+        "a record made by hand can be linked to": [r"by hand|by a person|manually", r"link"],
+        "an asset stays in the collection it was made in":
+            [r"asset", r"collection", r"stays|remains|never moved|not moved|is not moved"],
+        "metadata cannot make a request larger than 2621440 bytes": [r"\b2621440\b", r"metadata"],
+        "a string that is JSON text shows as the structure": [r"JSON", r"structure|object|array"],
+        "a float of 1e16 or more as an integer": [r"\b1e16\b", r"integer"],
+        "a NUL as U+FFFD": [r"NUL|U\+0000", r"U\+FFFD"],
+        "the metadata holds the path each file was uploaded from":
+            [r"metadata", r"path", r"uploaded from|read from|`source`"],
+        "description, type and tags are last-write-wins, the metadata is not":
+            [r"last[- ]write[- ]wins", r"description", r"tags", r"metadata"],
+        "links past the 500th outgoing one cannot be read back": [r"\b500(th)?\b", r"link"],
+        "a token expires": [r"token", r"expir"],
+    }),
+]
+
+
+def test_ac_0001_56_a_part_on_dataerai_says_each_thing_in_order():
+    """AC-0001-56, its numbered list: the part of ``DEPLOYMENT.md`` on Dataerai.
+
+    The part is the one under a heading that names Dataerai, with every heading under
+    it. Each of the criterion's seven items begins with a lead (``_DATAERAI_PART``)
+    that comes after the previous item's lead; and each statement of the item is made
+    by a sentence of the part, a sentence that holds all of that statement's marks.
+    Where a statement is what nimbus writes, or how something is redone, its marks are
+    loose: the test looks for the subject, not for the wording.
+    """
+    from .documents import first_after, flat, parts_titled, read_document
+
+    text = read_document("DEPLOYMENT.md")
+    found = parts_titled(text, r"dataerai")
+    problems, at = [], 0
+    if found:
+        part = max(found, key=lambda p: len(p.text)).text
+    else:
+        problems.append("DEPLOYMENT.md has no heading that names Dataerai; the rest is of the whole file")
+        part = text
+    for item, lead, statements in _DATAERAI_PART:
+        where = first_after(flat(part), lead, at)
+        if where < 0:
+            problems.append(f"{item}: its lead {lead!r} is not in the part after the item before")
+        else:
+            at = where
+        problems += [f"{item}: says nothing of {what}"
+                     for what in _missing(part, statements)]
+    assert problems == [], "\n".join(problems)
+
+
+# --- AC-0001-57 ---------------------------------------------------------------
+
+
+def test_ac_0001_57_the_readme_names_dataerai_and_its_extra():
+    """AC-0001-57, of ``README.md``.
+
+    One sentence says Dataerai deposition needs no extra; one says the ``dataerai``
+    extra adds the stored sign-in and large uploads (a sentence, list item or code line
+    naming the extra, a sign-in and large files or the daemon); and a part of the README
+    that names Dataerai points to ``DEPLOYMENT.md``.
+    """
+    from .documents import parts, read_document
+
+    text = read_document("README.md")
+    problems = _missing(text, {
+        "Dataerai deposition needs no extra":
+            [r"dataerai", r"no extra|without (any |an |the )?(`dataerai` )?extra|needs? nothing"
+                          r"|no (optional )?dependenc|standard library"],
+        "the dataerai extra adds the stored sign-in and large uploads":
+            [r"dataerai", r"extra|\[[^\]]*dataerai[^\]]*\]", r"sign-in|sign in|auth login",
+             r"large|daemon|big"],
+    })
+    lines = [ln for ln in text.splitlines()
+             if re.search(r"\[[^\]]*dataerai[^\]]*\]", ln, re.IGNORECASE)
+             and re.search(r"sign-in|sign in|auth login", ln, re.IGNORECASE)
+             and re.search(r"large|daemon", ln, re.IGNORECASE)]
+    if lines:
+        problems = [p for p in problems if not p.startswith("the dataerai extra")]
+    if not [p for p in parts(text)
+            if re.search(r"dataerai", p.title + p.text, re.IGNORECASE)
+            and "DEPLOYMENT.md" in p.text and p.level <= 2]:
+        problems.append("no part that names Dataerai points to DEPLOYMENT.md")
+    assert problems == [], "\n".join(problems)
+
+
+#: The places of ``llm.md`` that name the Dataerai backend, each by its heading.
+_LLM_PARTS = {
+    "its package map": r"package map",
+    "its data path": r"data path",
+    "its section on CatalogBackend": r"CatalogBackend",
+    "its section on doubles and the first-contact check": r"test|double|first[- ]contact",
+}
+
+
+def test_ac_0001_57_llm_md_names_dataerai_where_the_architecture_is_told():
+    """AC-0001-57, of ``llm.md``.
+
+    The parts under the headings of its package map, its data path, its section on
+    ``CatalogBackend`` and its section on how the package is tested (its doubles and the
+    first-contact check, ``nimbus check-catalog``) each name Dataerai. The section on
+    ``CatalogBackend`` names ``sample_id`` and ``experiment``. The table of variables
+    (the table naming ``NIMBUS_CATALOG_HOST``) names Dataerai, and a row of it naming
+    ``_UPLOAD_MAX_BYTES`` and ``_CA_BUNDLE`` says both backends read them. The
+    paragraph on dependencies (from its bold ``Dependencies`` to the next heading or rule)
+    names the ``dataerai`` extra.
+    """
+    from .documents import parts_titled, read_document, table_rows, tables
+
+    text = read_document("llm.md")
+    problems = []
+    for where, heading in _LLM_PARTS.items():
+        found = parts_titled(text, heading)
+        if not found:
+            problems.append(f"no heading for {where}")
+        elif not any(re.search(r"dataerai", p.text, re.IGNORECASE) for p in found):
+            problems.append(f"{where} does not name Dataerai")
+    backend = parts_titled(text, r"CatalogBackend")
+    if backend and not (re.search(r"`sample_id`", backend[0].text)
+                        and re.search(r"`experiment`", backend[0].text)):
+        problems.append("the section on CatalogBackend does not name sample_id and experiment")
+    tested = parts_titled(text, r"test|double|first[- ]contact")
+    if tested and not any(re.search(r"check[-_]catalog", p.text) for p in tested):
+        problems.append("the section on doubles does not name the first-contact check")
+
+    variables = [t for t in tables(text) if "NIMBUS_CATALOG_HOST" in t]
+    if not variables:
+        problems.append("no table of variables names NIMBUS_CATALOG_HOST")
+    else:
+        if not re.search(r"dataerai", variables[0], re.IGNORECASE):
+            problems.append("the table of variables does not name Dataerai")
+        both = [" | ".join(r) for r in table_rows(variables[0])
+                if re.search(_BOTH_BACKENDS, " ".join(r), re.IGNORECASE)]
+        for name in ("_UPLOAD_MAX_BYTES", "_CA_BUNDLE"):
+            if not any(name in r for r in both):
+                problems.append(f"the table does not say both backends read {name}")
+
+    m = re.search(r"\*\*Dependencies\.?\*\*(.*?)(?=\n#|\n---)", text, re.DOTALL)
+    if not m:
+        problems.append("no paragraph on dependencies")
+    elif not re.search(r"`dataerai`", m.group(1)):
+        problems.append("the paragraph on dependencies does not name the dataerai extra")
+    assert problems == [], "\n".join(problems)
+
+
+def test_ac_0001_57_the_changelog_has_an_entry_under_unreleased():
+    """AC-0001-57, of ``CHANGELOG.md``: under its heading that says Unreleased, an entry names Dataerai."""
+    from .documents import parts_titled, read_document
+
+    unreleased = parts_titled(read_document("CHANGELOG.md"), r"unreleased")
+    assert unreleased, "CHANGELOG.md has no heading that says Unreleased"
+    assert re.search(r"^\s*[-*] .*dataerai", unreleased[0].text,
+                     re.IGNORECASE | re.MULTILINE), "no entry under Unreleased names Dataerai"
+
+
+#: What none of the four files may say, each as patterns one sentence must all match,
+#: and a negation that, in the same sentence, takes the statement back.
+_NEVER_SAID = {
+    "that Kadi is the only backend": [
+        [r"kadi", r"\bonly\b[^.]{0,40}\b(backend|catalog(ue)?|implementation)\b"
+                  r"|\b(backend|catalog(ue)?|implementation)\b[^.]{0,20}\bonly\b"
+                  r"|\bsole\b|\bsingle (backend|catalog)"]],
+    "that one implementation is planned": [
+        [r"\bplanned\b", r"\bone\b|\bsingle\b|\bonly\b"],
+        [r"only one (real )?(implementation|backend)"]],
+    "that a backend must be able to choose a record's ID": [
+        [r"identifier (I|you|it|we) (chose|choose)"],
+        [r"client-(supplied|chosen|assigned) (identifier|id)"],
+        [r"\b(must|required|requires?|needs? to)\b",
+         r"\b(choose|chose|supply|assign)\b[^.]{0,40}\b(id|ids|identifier|identifiers)\b"]],
+}
+
+_NEGATED = r"\bnot\b|n't\b|\bno longer\b|\bneed not\b|\bnever\b|\bwithout\b"
+
+
+def test_ac_0001_57_none_says_kadi_is_the_only_backend_or_that_a_backend_chooses_ids():
+    """AC-0001-57, its last sentence: of ``README.md``, ``llm.md``, ``CHANGELOG.md`` and
+    ``src/nimbus/catalog/backends/base.py``.
+
+    No sentence says Kadi is the only backend, that one implementation is planned, or
+    that a backend must be able to choose a record's ID: no sentence holds every mark of
+    one of ``_NEVER_SAID``'s statements unless it takes it back (``_NEGATED``). The
+    porting checklist that lists client-supplied identifiers as required, and the "one-line
+    test" that asks for a record at an identifier the caller chose, are both such
+    statements. ``CHANGELOG.md`` is read under its Unreleased heading only: an entry of
+    a past release says what was true when it was released.
+    """
+    from .documents import parts_titled, read_document, sentences
+
+    texts = {name: read_document(name) for name in
+             ("README.md", "llm.md", "src/nimbus/catalog/backends/base.py")}
+    unreleased = parts_titled(read_document("CHANGELOG.md"), r"unreleased")
+    texts["CHANGELOG.md"] = unreleased[0].text if unreleased else read_document("CHANGELOG.md")
+    problems = []
+    for name, text in texts.items():
+        for s in sentences(text):
+            for what, ways in _NEVER_SAID.items():
+                if any(all(re.search(p, s) if p.startswith("identifier (I")
+                           else re.search(p, s, re.IGNORECASE) for p in way) for way in ways) \
+                        and not re.search(_NEGATED, s, re.IGNORECASE):
+                    problems.append(f"{name} says {what}: {s[:200]!r}")
+    assert problems == [], "\n".join(problems)
