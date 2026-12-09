@@ -5684,3 +5684,386 @@ def test_ac_0001_95_every_upload_is_recorded_on_the_record_under_the_lock(
     got = backend.get(IDENT)
     assert got is not None
     assert not [k for k in got.extras if k.startswith("nimbus_")], sorted(got.extras)
+
+
+# === S-0001-15: an unfinished upload is cleared, and the contract suite ========
+
+import ast  # noqa: E402 - kept beside the tests that use it
+import difflib  # noqa: E402
+import http.client  # noqa: E402
+import importlib  # noqa: E402
+import os as _os  # noqa: E402
+import xml.etree.ElementTree as ElementTree  # noqa: E402
+from datetime import timedelta  # noqa: E402
+
+#: The answer a declaration naming a base gets while a version is pending
+#: (second live report, section E; transcript E.1g (3)).
+PENDING_DETAIL = "Base must be the current native content with no pending version."
+#: An address lives under an hour; a version older than this by the
+#: instance's clock, and declared with ``sha256:`` on every file, is dead.
+DEAD_AFTER_S = 3600
+ONE_DAY_S = 86400
+
+
+# --- AC-0001-91 ---------------------------------------------------------------
+
+
+def _deletes(server: DataeraiServer) -> list[Received]:
+    return [r for r in server.requests() if r.method == "DELETE"]
+
+
+def _age_named(text: str, seconds: int) -> bool:
+    """Whether ``text`` gives an age of ``seconds``, in any of the usual forms."""
+    lowered = text.lower()
+    minutes, hours = seconds // 60, seconds // 3600
+    forms = [rf"\b{seconds}\s*(s\b|sec|second)", rf"\b{seconds}\b"]
+    if seconds < 3600:
+        forms += [rf"\b{minutes}\s*(m\b|min)", rf"\b0?:?{minutes}:{seconds % 60:02d}\b"]
+    if seconds % 3600 == 0:
+        forms += [rf"\b{hours}\s*(h\b|hour|hr)", rf"\b{hours}:00:00\b"]
+    if seconds % ONE_DAY_S == 0:
+        days = seconds // ONE_DAY_S
+        forms += [rf"\b{days}\s*(d\b|day)", r"\bone day\b", r"\ba day\b"]
+    return any(re.search(form, lowered) for form in forms)
+
+
+def _says_when_clearable(text: str, created: datetime) -> bool:
+    """Whether ``text`` says when a version made at ``created`` may be cleared."""
+    lowered = text.lower()
+    if not re.search(r"clear|remov|delet|cancel", lowered):
+        return False
+    due = created + timedelta(seconds=DEAD_AFTER_S)
+    stamps = {due.astimezone(timezone.utc).strftime("%H:%M:%S"),
+              due.astimezone(created.tzinfo).strftime("%H:%M:%S"),
+              due.astimezone().strftime("%H:%M:%S")}
+    forms = [r"\b1\s*(s\b|sec|second)", r"\b3600\b", r"\b(an|one|1)\s*h(ou)?r?\b",
+             r"\b60\s*(m\b|min)"]
+    return any(s in text for s in stamps) or any(re.search(f, lowered) for f in forms)
+
+
+@pytest.mark.parametrize("case", [
+    "a-sha256-3601s-old",
+    "a-sha256-3601s-old-clocks-a-day-apart",
+    "b-sha256-3599s-old",
+    "c-no-checksum-a-day-old",
+])
+def test_ac_0001_91_only_an_unfinished_upload_that_is_provably_dead_is_cleared(
+        case, dataerai, storage, catalog_env, no_dataerai, tmp_path):
+    """A pending version is removed only when declared with ``sha256:`` and over an hour old by the instance.
+
+    Measured (second live report, section E, "uploading" version; transcript
+    E.1g): a version left ``uploading`` blocks every declaration naming a
+    base with 409 and the detail ``PENDING_DETAIL``, and
+    ``DELETE /api/assets/<id>/content/<cid>/`` removes it, 204. The server
+    stops its clock at a whole second ``F`` so that the age it implies does
+    not grow while the test runs; every answer's ``Date`` names ``F``. The
+    measured transcripts do not record ``Date`` headers (they were not
+    logged); an origin server with a clock sends one (RFC 9110, 6.6.1), and
+    the criterion names it. Where the clocks differ, the instance is a day
+    ahead of the test's machine, so a version 3601 s old by the instance is
+    in the machine's future. ``dataerai`` is not importable in every case,
+    so no rule of the daemon applies.
+    """
+    skew = ONE_DAY_S if case.endswith("clocks-a-day-apart") else 0
+    frozen = float(int(time.time()) + skew)
+    dataerai.fix_clock(frozen)
+    server_now = dataerai.now()
+    asset, backend = _upload_asset(dataerai, catalog_env)
+    held = [{"filename": ACQ, "size": 1024, "checksum": "sha256:" + "ab" * 32}]
+    base = dataerai.add_content(asset, held, status="available")
+    if case.startswith("c-"):
+        age = ONE_DAY_S
+        pending_files = [{"filename": PREVIEW, "size": N_PREVIEW}]
+    else:
+        age = 3599 if case.startswith("b-") else 3601
+        pending_files = [{"filename": PREVIEW, "size": N_PREVIEW,
+                          "checksum": "sha256:" + "cd" * 32}]
+    created = server_now - timedelta(seconds=age)
+    pending = dataerai.add_content(asset, pending_files, status="uploading", created_at=created)
+    path = tmp_path / PREVIEW
+    sha = _seeded_file(path, N_PREVIEW, seed=91)
+    before = len(dataerai.requests())
+
+    raised: BaseException | None = None
+    try:
+        backend.attach(IDENT, str(path))
+    except Exception as exc:  # noqa: BLE001 - (b) and (c) must raise; judged below
+        raised = exc
+
+    since = dataerai.requests()[before:]
+    available = {c["id"] for c in dataerai.contents_of(asset) if c["status"] == "available"}
+    available.add(base)
+    deleted = [r.path for r in _deletes(dataerai)]
+    assert not [p for p in deleted if any(cid in p for cid in available)], \
+        ("a DELETE was sent for an available version", deleted)
+    declarations = [r for r in since if r.method == "POST" and r.path == _content_path(asset)]
+
+    if case.startswith("a-"):
+        assert raised is None, _exception_text(raised)
+        assert deleted == [f"{_content_path(asset)}{pending}/"], deleted
+        delete_at = _deletes(dataerai)[0].at
+        assert len(declarations) == 1, _writes(since)
+        assert declarations[0].at > delete_at, "the content request came before the DELETE"
+        declared = declarations[0].json()
+        assert declared.get("base_content_id") == base, declared
+        assert declared["files"] == [
+            {"filename": PREVIEW, "size": N_PREVIEW, "checksum": f"sha256:{sha}"}], declared
+        steps = _writes_and_puts(dataerai, storage, asset, server_since=before)
+        assert steps[:5] == ["DELETE " + deleted[0], "content", "transfer", "PUT", "complete"], \
+            steps
+        assert pending not in {c["id"] for c in dataerai.contents_of(asset)}
+        current = dataerai.current_content(asset)
+        assert current is not None and current["status"] == "available", current
+        assert sorted(f["filename"] for f in current["files"]) == sorted([ACQ, PREVIEW]), current
+        return
+
+    assert raised is not None, ("the attach returned with a version pending", _writes(since))
+    text = _exception_text(raised)
+    assert deleted == [], deleted
+    assert declarations == [], _writes(since)
+    assert pending.lower() in text.lower(), ("the version is not named", text)
+    assert _age_named(text, age), ("its age is not given", age, text)
+    lowered = text.lower()
+    assert re.search(r"under ?way|in progress|ongoing|still running|still being", lowered), \
+        ("it does not say an upload may be under way", text)
+    assert re.search(r"interrupt|abandon|killed|unfinished|stopped", lowered), \
+        ("it does not say the upload may have been interrupted", text)
+    if case.startswith("b-"):
+        assert _says_when_clearable(text, created), ("it does not say when it can be cleared", text)
+    assert {c["id"] for c in dataerai.contents_of(asset)} == {base, pending}
+
+
+# --- AC-0001-46 ---------------------------------------------------------------
+
+CONTRACT = "tests/test_catalog_contract.py"
+CONTRACT_BASE_REF = "agents/base"
+DATAERAI_CASE = "DataeraiCatalog"
+
+
+def _top_level_spans(source: str) -> tuple[set[int], ast.AST | None]:
+    """The lines (1-based) of the module's imports and of ``BACKENDS``, and ``BACKENDS``'s value."""
+    tree = ast.parse(source)
+    lines: set[int] = set()
+    backends = None
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            lines.update(range(node.lineno, node.end_lineno + 1))
+        targets = (node.targets if isinstance(node, ast.Assign)
+                   else [node.target] if isinstance(node, ast.AnnAssign) else [])
+        if any(isinstance(t, ast.Name) and t.id == "BACKENDS" for t in targets):
+            first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+            lines.update(range(first, node.end_lineno + 1))
+            backends = node.value
+    return lines, backends
+
+
+def _contract_differences(old: str, new: str) -> list[str]:
+    """Where ``new`` differs from ``old`` other than in its imports and one added ``BACKENDS`` entry."""
+    problems = []
+    old_allowed, old_backends = _top_level_spans(old)
+    new_allowed, new_backends = _top_level_spans(new)
+    old_lines, new_lines = old.splitlines(), new.splitlines()
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        for n in range(i1, i2):
+            if old_lines[n].strip() and n + 1 not in old_allowed:
+                problems.append(f"line {n + 1} of {CONTRACT_BASE_REF} changed: {old_lines[n]!r}")
+        for n in range(j1, j2):
+            if new_lines[n].strip() and n + 1 not in new_allowed:
+                problems.append(f"line {n + 1} changed: {new_lines[n]!r}")
+    if not isinstance(old_backends, ast.Dict) or not isinstance(new_backends, ast.Dict):
+        return problems + ["BACKENDS is not a literal dictionary"]
+
+    def entries(node: ast.Dict) -> dict[object, str]:
+        return {(k.value if isinstance(k, ast.Constant) else ast.dump(k)): ast.dump(v)
+                for k, v in zip(node.keys, node.values)}
+
+    before, after = entries(old_backends), entries(new_backends)
+    for key, value in before.items():
+        if after.get(key) != value:
+            problems.append(f"the BACKENDS entry {key!r} was changed or removed")
+    if set(after) - set(before) != {DATAERAI_CASE}:
+        problems.append(f"BACKENDS adds {sorted(map(str, set(after) - set(before)))}, "
+                        f"not one entry {DATAERAI_CASE!r}")
+    return problems
+
+
+def _junit_cases(report: Path) -> dict[str, str]:
+    """Each test case of a JUnit report by its name, as ``passed``, ``skipped``, ``failed`` or ``error``."""
+    outcome = {}
+    for case in ElementTree.parse(report).getroot().iter("testcase"):
+        kinds = {child.tag for child in case}
+        outcome[case.get("name", "")] = ("failed" if "failure" in kinds else
+                                         "error" if "error" in kinds else
+                                         "skipped" if "skipped" in kinds else "passed")
+    return outcome
+
+
+def test_ac_0001_46_the_backend_passes_the_contract_suite_as_the_suite_is_written(tmp_path):
+    """Each test over ``BACKENDS`` has a ``DataeraiCatalog`` case that passed; the file is the base's but for imports and that entry.
+
+    The criterion's command is run as it is given. ``-q -v`` together print
+    no test names, so the outcome of each case is read from a JUnit report
+    written to the test's own folder; ``-p no:cacheprovider`` keeps the run
+    from leaving a cache in the checkout.
+    """
+    report = tmp_path / "contract.xml"
+    env = dict(_os.environ, PYTHONDONTWRITEBYTECODE="1")
+    done = subprocess.run(
+        [PYTHON, "-m", "pytest", "-q", "-v", CONTRACT, "-p", "no:cacheprovider",
+         f"--junitxml={report}"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=540)
+    tail = (done.stdout + done.stderr)[-3000:]
+    assert report.exists(), tail
+    cases = _junit_cases(report)
+    over_backends = sorted({name.split("[", 1)[0] for name in cases
+                            if name.endswith("[MemoryCatalog]")})
+    assert over_backends, ("no test of the suite is parametrised over BACKENDS", tail)
+    missing = [t for t in over_backends if f"{t}[{DATAERAI_CASE}]" not in cases]
+    assert missing == [], (f"tests with no {DATAERAI_CASE} case", missing)
+    wrong = {name: got for name, got in cases.items()
+             if "[" in name and got != "passed"}
+    assert wrong == {}, ("cases over BACKENDS that did not pass, or were skipped", wrong, tail)
+    for t in over_backends:
+        for backend in ("MemoryCatalog", "KadiCatalog", DATAERAI_CASE):
+            assert cases.get(f"{t}[{backend}]") == "passed", (t, backend, tail)
+
+    old = subprocess.run(["git", "show", f"{CONTRACT_BASE_REF}:{CONTRACT}"], cwd=REPO,
+                         capture_output=True, text=True, check=True).stdout
+    new = (REPO / CONTRACT).read_text(encoding="utf-8")
+    assert _contract_differences(old, new) == []
+
+
+# --- AC-0001-92 ---------------------------------------------------------------
+
+#: What the criterion sends the double, and what it must give back.
+LISTED_TEXT = "[1, 2]"
+BIG_FLOAT = 1e23
+SUITE_DOES_NOT_FIT = ("the suite's exact comparison no longer fits what Dataerai stores: "
+                      "its record holds a value Dataerai alters")
+
+
+def _contract_module():
+    return importlib.import_module("tests.test_catalog_contract")
+
+
+def _double_backend(monkeypatch) -> tuple[object, object]:
+    """The ``DataeraiCatalog`` the contract suite's factory makes, and the configuration it was given."""
+    from nimbus.catalog import DataeraiCatalog
+
+    contract = _contract_module()
+    assert DATAERAI_CASE in contract.BACKENDS, \
+        f"the contract suite's BACKENDS has no {DATAERAI_CASE} entry"
+    given: list[object] = []
+    original = DataeraiCatalog.__init__
+
+    def _spy(self, config, *args, **kwargs):
+        given.append(config)
+        return original(self, config, *args, **kwargs)
+
+    monkeypatch.setattr(DataeraiCatalog, "__init__", _spy)
+    backend = contract.BACKENDS[DATAERAI_CASE]()
+    monkeypatch.setattr(DataeraiCatalog, "__init__", original)
+    assert isinstance(backend, DataeraiCatalog), type(backend)
+    assert given, "the factory made no DataeraiCatalog"
+    return backend, given[-1]
+
+
+def _send(host: str, token: str, method: str, path: str, body: object = None) -> tuple[int, bytes]:
+    split = urlsplit(host)
+    assert split.scheme == "http" and split.hostname in ("127.0.0.1", "::1", "localhost"), \
+        ("the double is not on the loopback over HTTP", host)
+    conn = http.client.HTTPConnection(split.hostname, split.port, timeout=10)
+    try:
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, split.path.rstrip("/") + path, body=payload, headers=headers)
+        answer = conn.getresponse()
+        return answer.status, answer.read()
+    finally:
+        conn.close()
+
+
+def _unfit_values(value, where: str = "extras") -> list[str]:
+    """What, at any depth, Dataerai would store otherwise than it was sent."""
+    found = []
+
+    def bad_text(text: str) -> bool:
+        return "\x00" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and bad_text(key):
+                found.append(f"{where}: key {key!r}")
+            found += _unfit_values(item, f"{where}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for n, item in enumerate(value):
+            found += _unfit_values(item, f"{where}[{n}]")
+    elif isinstance(value, str):
+        if value.strip().startswith(("[", "{")):
+            found.append(f"{where}: a text that is JSON's {value.strip()[0]!r}")
+        if bad_text(value):
+            found.append(f"{where}: a text holding U+0000 or a lone surrogate")
+    elif isinstance(value, float):
+        if math.isfinite(value) and abs(value) >= 1e16:
+            found.append(f"{where}: the float {value!r}")
+        if value == 0.0 and math.copysign(1.0, value) < 0:
+            found.append(f"{where}: -0.0")
+    return found
+
+
+@pytest.mark.parametrize("case", ["the-double-alters-as-dataerai", "the-suite-record-fits"])
+def test_ac_0001_92_the_contract_suite_is_met_against_a_double_that_alters_what_dataerai_alters(
+        case, monkeypatch):
+    """The double behind ``BACKENDS["DataeraiCatalog"]`` stores as measured, and the suite's record stays clear of it.
+
+    What Dataerai alters is measured: a JSON text becomes structure, in the
+    answer to the write as well (first live report, item on metadata
+    strings); ``1e+23`` is read back as the integer and ``-0.0`` as ``0.0``
+    (second live report, section E, ``numbers_v1``; transcript E.3a/E.3b); a
+    string holding U+0000 is answered 500 (second live report, section C,
+    NUL). The double is reached at the host of the configuration its factory
+    gave ``DataeraiCatalog``, with that configuration's token, project and
+    collection, by ``POST /api/assets/`` and ``GET /api/assets/<id>/`` as
+    the OpenAPI description gives them.
+    """
+    if case == "the-suite-record-fits":
+        record = _contract_module()._record()
+        unfit = _unfit_values(record.extras)
+        assert unfit == [], f"{SUITE_DOES_NOT_FIT}: {unfit}"
+        return
+
+    saved = dict(_os.environ)
+    try:
+        _backend, config = _double_backend(monkeypatch)
+        host = config.host
+        token = config.token
+        project, collection = config.dataerai_project, config.dataerai_collection
+    finally:
+        _os.environ.clear()
+        _os.environ.update(saved)
+
+    document = {"listed": LISTED_TEXT, "big": BIG_FLOAT, "negative_zero": -0.0}
+    status, raw = _send(host, token, "POST", "/api/assets/", {
+        "title": "ac-0001-92-probe", "owner_type": "project", "owner_id": project,
+        "collection_id": collection, "metadata": document})
+    assert status == 201, (status, raw[:500])
+    written = json.loads(raw)
+    assert written["metadata"]["listed"] == [1, 2], written["metadata"]
+
+    status, raw = _send(host, token, "GET", f"/api/assets/{written['id']}/")
+    assert status == 200, (status, raw[:500])
+    stored = json.loads(raw)["metadata"]
+    assert stored["listed"] == [1, 2], stored
+    assert type(stored["big"]) is int and stored["big"] == 100000000000000000000000, stored
+    zero = stored["negative_zero"]
+    assert type(zero) is float and zero == 0.0 and math.copysign(1.0, zero) > 0, stored
+
+    status, raw = _send(host, token, "POST", "/api/assets/", {
+        "title": "ac-0001-92-probe-nul", "owner_type": "project", "owner_id": project,
+        "collection_id": collection, "metadata": {**document, "nul": "a\x00b"}})
+    assert status == 500, ("U+0000 was not answered 500", status, raw[:500])

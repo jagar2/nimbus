@@ -828,6 +828,10 @@ class DataeraiServer:
         self.already_present_sha256: set[str] = set()
         #: When true, every completion is refused, as measured: 200, ``failed``.
         self.refuse_completion = False
+        #: The instance's own clock, in seconds since the epoch, when a test
+        #: fixed it (``fix_clock``); ``None`` is the machine's clock. It gives
+        #: the ``Date`` of every answer and every stamp the server makes.
+        self.clock: float | None = None
         self._stamp = datetime(2026, 12, 8, 11, 30, 0, tzinfo=_STAMP_ZONE)
         self.received: list[Received] = []
         self.connections = 0
@@ -945,16 +949,35 @@ class DataeraiServer:
 
     # --- content versions and transfers (S-0001-6) ------------------------------
 
+    def fix_clock(self, at: float) -> None:
+        """Stop the instance's clock at ``at`` (seconds since the epoch), whatever the machine's says.
+
+        Every answer's ``Date`` then names that second, and every stamp the
+        server makes is at or after it.
+        """
+        with self._lock:
+            self.clock = float(at)
+
+    def now(self) -> datetime:
+        """The instance's own time, in the zone of its stamps."""
+        return datetime.fromtimestamp(time.time() if self.clock is None else self.clock,
+                                      _STAMP_ZONE)
+
     def add_content(self, asset_id: str, files: list[dict[str, Any]], *,
-                    status: str = "available", content_id: str | None = None) -> str:
+                    status: str = "available", content_id: str | None = None,
+                    created_at: datetime | None = None) -> str:
         """A content version of a held asset, as if uploaded earlier, newest of its versions; its ID.
 
         ``files`` are the entries as the version lists them. The asset's
-        ``updated_at`` is left as it is.
+        ``updated_at`` is left as it is. ``created_at``, when given, is the
+        version's ``created_at`` and ``updated_at``, in the zone of the stamps.
         """
         with self._lock:
             content = self._new_content_held(asset_id, json.loads(json.dumps(files)), status,
                                              content_id)
+            if created_at is not None:
+                made = created_at.astimezone(_STAMP_ZONE).isoformat(timespec="microseconds")
+                content["created_at"] = content["updated_at"] = made
             self._declared[content["id"]] = [f.get("filename") for f in files]
             self._refresh_current(asset_id)
             return content["id"]
@@ -1063,8 +1086,10 @@ class DataeraiServer:
             current = available[-1] if available else None
             pending = [c for c in versions if c["status"] == "uploading"]
             if current is None or current["id"] != base_id or pending:
-                return Canned(409, {"detail": "The base is not the current content, "
-                                              "or a version is still pending."})
+                # Measured: second live report, section E ("uploading" version);
+                # transcript E.1g (3).
+                return Canned(409, {"detail": "Base must be the current native content "
+                                              "with no pending version."})
             names = {e["filename"] for e in declared}
             carried = [{k: v for k, v in f.items() if k in ("filename", "size", "checksum")}
                        for f in current["files"] if f.get("filename") not in names]
@@ -1238,7 +1263,7 @@ class DataeraiServer:
 
     def _next_stamp(self) -> str:
         """A new ``updated_at``, later than every earlier one, to the microsecond."""
-        now = datetime.now(_STAMP_ZONE)
+        now = self.now()
         self._stamp = max(now, self._stamp + timedelta(microseconds=1))
         return self._stamp.isoformat(timespec="microseconds")
 
@@ -1751,6 +1776,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
+
+    def date_time_string(self, timestamp: float | None = None) -> str:
+        """The ``Date`` of an answer, by the instance's own clock (``DataeraiServer.clock``)."""
+        if timestamp is None and self.owner.clock is not None:
+            timestamp = self.owner.clock
+        return super().date_time_string(timestamp)
 
     def _read_body(self) -> bytes:
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
