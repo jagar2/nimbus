@@ -108,8 +108,9 @@ it is sent" say. Each behaviour, and where it comes from:
   Other modes are not modelled.
 * Every metadata write alters what it keeps as measured (first live report,
   item 4): a string that, trimmed, is a JSON object or array becomes that
-  structure, recursively; a float of magnitude 1e16 or more becomes an
-  integer; -0.0 becomes 0.0. A string or key holding U+0000 or a lone
+  structure, recursively; a float of magnitude 1e16 or more becomes the
+  integer its shortest decimal text names (transcript item 4.10); -0.0
+  becomes 0.0. A string or key holding U+0000 or a lone
   surrogate is answered 500 with a plain-text page; a ``__proto__`` key 400.
   Tags have white space collapsed and are de-duplicated without regard to
   case (item 5).
@@ -153,6 +154,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -481,7 +483,8 @@ def stored_as_measured(value: Any) -> Any:
 
     A string that, trimmed, is a JSON object or array becomes that structure,
     recursively, unless it holds 12 or more levels of objects; a float of
-    magnitude 1e16 or more becomes an integer; -0.0 becomes 0.0. A string or
+    magnitude 1e16 or more becomes an integer (``measured_integer``); -0.0
+    becomes 0.0. A string or
     key holding U+0000 or a lone surrogate raises ``_ServerError``; a key
     ``__proto__`` raises ``ValueError``.
     """
@@ -512,8 +515,20 @@ def stored_as_measured(value: Any) -> Any:
         if value == 0.0:
             return 0.0
         if math.isfinite(value) and abs(value) >= 1e16:
-            return int(value)
+            return measured_integer(value)
     return value
+
+
+def measured_integer(value: float) -> int:
+    """The integer literal the measured instance gives back for a float of magnitude 1e16 or more.
+
+    It is the integer the float's shortest decimal text names, not the float's
+    exact binary value: ``1e+23`` comes back as ``100000000000000000000000``,
+    which Python does not count equal to ``1e23`` though ``float`` of it is
+    (first live report, transcript item 4.10, "f_1e23", "f_avogadro",
+    "f_1p5e300").
+    """
+    return int(Decimal(repr(value)))
 
 
 def normalised_tags(tags: list[Any]) -> list[str]:

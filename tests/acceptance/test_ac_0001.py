@@ -3353,3 +3353,423 @@ def test_ac_0001_86_a_token_that_may_not_make_a_collection_is_told_so(
     elif case == "404":
         assert COLLECTION_VAR in message, message
         assert re.search(r"not found|not visible|cannot see|can't see", message, re.I), message
+
+
+# === S-0001-13: the record's type, and what the instance alters =================
+#
+# The server takes Dataerai's 29 documented record types (``RecordTypeEnum``)
+# and, unless a test says otherwise, the nine of DSS-6870 besides; a value
+# outside what it takes is answered 400 as measured (first live report, item
+# 3). It keeps metadata as measured (``stored_as_measured``: first live
+# report, item 4, and transcript items 4.9 and 4.10; second live report,
+# section C, "U+0000"). ``CatalogRecord.experiment`` is added by S-0001-3, so
+# every record is built inside a test.
+
+from .dataerai_server import (  # noqa: E402 - kept beside the tests that use them
+    DOCUMENTED_RECORD_TYPES,
+    DSS_6870_RECORD_TYPES,
+)
+
+
+def _at(document, dotted: str):
+    """The value at ``dotted`` in a document nested by its dots; ``KeyError`` where absent."""
+    place = document
+    for part in dotted.split("."):
+        if not isinstance(place, dict):
+            raise KeyError(dotted)
+        place = place[part]
+    return place
+
+
+def _held_asset(server: DataeraiServer, identifier: str) -> dict:
+    """The one asset the server holds of ``identifier``, as it keeps it."""
+    held = server.assets_titled(identifier)
+    assert len(held) == 1, (identifier, held)
+    return json.loads(json.dumps(server.assets[held[0]]))
+
+
+def _the_create(server: DataeraiServer, n: int = 0) -> dict:
+    """The body of the ``n``-th ``POST /api/assets/`` the server received, as JSON."""
+    creates = server.requests_to("POST", "/api/assets/")
+    assert len(creates) > n, _writes(server.requests())
+    body = creates[n].json()
+    assert isinstance(body, dict), creates[n].body[:300]
+    return body
+
+
+def _record_of_extras(extras: dict):
+    """A record of ``I`` with these extras, built with the fields ``CatalogRecord`` had before.
+
+    It names no sample, so it is made in ``C`` itself; the criteria that use it
+    are about the metadata alone.
+    """
+    from nimbus.catalog import CatalogRecord
+
+    return CatalogRecord(identifier=IDENT, title="T", record_type="experiment",
+                         extras=extras, tags=list(TAGS_17))
+
+
+def _upsert_warning(backend, record) -> tuple[object, list[str]]:
+    """``backend.upsert(record)``, and the text of every ``RuntimeWarning`` it gave."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = backend.upsert(record)
+    return result, [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+# --- AC-0001-18 ---------------------------------------------------------------
+
+#: The record's type, its ``experiment``, and the asset's ``record_type`` by the rule.
+TYPES_18 = [
+    ("experiment", "single_frame", "stem_imaging"),
+    ("experiment", "eds_map", "eds"),
+    ("experiment", "point_eds", "eds"),
+    ("experiment", "saed", "electron_diffraction"),
+    ("experiment", "tilt_series", "electron_tomography"),
+    ("experiment", "tracked_tilt_series", "electron_tomography"),
+    ("experiment", "particle_loop", "electron_microscopy"),
+    ("experiment", "no_such_experiment", "experiment"),
+    ("experiment", None, "experiment"),
+    *[(value, None, value) for value in sorted(DOCUMENTED_RECORD_TYPES | DSS_6870_RECORD_TYPES)],
+    ("my-odd-type", None, "dataset"),
+    ("", None, "dataset"),
+]
+
+
+def test_ac_0001_18_the_record_type_goes_by_the_rule_and_reads_back_as_written(
+        dataerai, catalog_env):
+    """Each of the 49 records is made with the type the rule gives, and ``get`` gives its own back.
+
+    The server takes the 29 documented values and the nine of DSS-6870, and
+    refuses any other as measured (first live report, item 3). Each record
+    has its own identifier, so each is a create.
+    """
+    assert len(DOCUMENTED_RECORD_TYPES) == 29 and len(DSS_6870_RECORD_TYPES) == 9
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    wrong = {}
+    for n, (record_type, experiment, expected) in enumerate(TYPES_18, start=1):
+        identifier = f"{SAMPLE_S}-run-{n}"
+        case = f"{n} {record_type!r}/{experiment!r}"
+        record = _record_17(identifier, record_type=record_type, experiment=experiment)
+        try:
+            assert backend.upsert(record) == identifier
+            got = backend.get(identifier)
+        except Exception as exc:  # noqa: BLE001 - reported by case
+            wrong[case] = f"raised {_exception_text(exc)[:300]}"
+            continue
+        held = dataerai.assets_titled(identifier)
+        given = [dataerai.assets[a]["record_type"] for a in held]
+        if given != [expected]:
+            wrong[case] = f"the asset's record_type is {given}, not {expected!r}"
+        elif got is None or got.record_type != record_type:
+            wrong[case] = f"get gave the type {getattr(got, 'record_type', got)!r}"
+    assert not wrong, wrong
+
+
+# --- AC-0001-60 ---------------------------------------------------------------
+
+#: Each extras key, the string written as its value, and what ``get`` gives back.
+STRINGS_60 = [
+    ("altered.list", "[1, 2]", [1, 2]),
+    ("altered.object", '{"a": 1}', {"a": 1}),
+    ("altered.padded_list", "  [1, 2]", [1, 2]),
+    ("altered.empty_object", "{}", {}),
+    ("altered.nested_text", '{"a": "[3, 4]"}', {"a": [3, 4]}),
+    ("kept.see_note", "[see note 4]", "[see note 4]"),
+    ("kept.not_json", "{not json}", "{not json}"),
+    ("kept.digits", "7054117", "7054117"),
+    ("kept.true", "true", "true"),
+    ("kept.null", "null", "null"),
+    ("kept.exponent", "1e5", "1e5"),
+    ("kept.date", "2026-09-18", "2026-09-18"),
+    ("kept.quoted", '"quoted"', '"quoted"'),
+    ("kept.empty", "", ""),
+    ("kept.padded", " padded ", " padded "),
+    ("listed.strings", ["[1, 2]", "plain"], [[1, 2], "plain"]),
+]
+
+
+def test_ac_0001_60_a_string_the_instance_turns_into_a_structure_is_accepted(
+        dataerai, catalog_env):
+    """The strings go as they are; ``upsert`` accepts what the instance made of them; ``get`` gives that.
+
+    The criterion's extras values are the strings themselves, each a leaf as
+    it is. The server turns a string that, trimmed, is a JSON object or
+    array into that structure, recursively, at once in the answer to the
+    write, and leaves every other string as it is: first live report, item 4
+    ("ALTERED" and "UNCHANGED", each of these strings among them).
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    extras = {key: written for key, written, _ in STRINGS_60}
+    record = _record_of_extras(json.loads(json.dumps(extras)))
+
+    assert backend.upsert(record) == IDENT
+
+    metadata = _the_create(dataerai).get("metadata") or {}
+    sent_wrong = {}
+    for key, written, _ in STRINGS_60:
+        try:
+            sent = _at(metadata, key)
+        except KeyError:
+            sent_wrong[key] = "absent"
+            continue
+        if sent != written or not all(isinstance(s, str) for s in (
+                sent if isinstance(sent, list) else [sent])):
+            sent_wrong[key] = f"sent {sent!r}, written {written!r}"
+    assert not sent_wrong, sent_wrong
+
+    got = backend.get(IDENT)
+    assert got is not None
+    read_wrong = {key: (got.extras.get(key, "<absent>"), expected)
+                  for key, _, expected in STRINGS_60 if got.extras.get(key, "<absent>") != expected}
+    assert not read_wrong, read_wrong
+
+
+# --- AC-0001-61 ---------------------------------------------------------------
+
+#: Each extras key and the number written as its value.
+NUMBERS_61 = {
+    "n.f_1e16": 1e16,
+    "n.f_1e23": 1e23,
+    "n.f_avogadro": 6.02214076e+23,
+    "n.f_1p5e300": 1.5e300,
+    "n.f_1p5e_07": 1.5e-07,
+    "n.f_2pow53": 9007199254740992.0,
+    "n.f_2p5": 2.5,
+    "n.i_7054117": 7054117,
+    "n.i_big": 12345678901234567890,
+    "n.i_2pow63": 9223372036854775808,
+    "n.f_minus_zero": -0.0,
+    "n.listed": [1e20, 3, 2.5],
+}
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _read_back_wrong(written, got) -> str | None:
+    """What is wrong with ``got`` as AC-0001-61 reads a value written as ``written``."""
+    if isinstance(written, list):
+        if not isinstance(got, list) or len(got) != len(written):
+            return f"{got!r}"
+        wrong = [_read_back_wrong(w, g) for w, g in zip(written, got)]
+        return None if not any(wrong) else f"{got!r}: {wrong}"
+    if isinstance(written, float) and abs(written) >= 1e16:
+        ok = isinstance(got, int) and not isinstance(got, bool) and float(got) == written
+        return None if ok else f"{got!r} is not an integer n with float(n) == {written!r}"
+    if isinstance(written, float) and written == 0.0 and math.copysign(1.0, written) < 0:
+        return None if _is_number(got) and got == 0 else f"{got!r} is not zero"
+    ok = _is_number(got) and got == written and type(got) is type(written)
+    return None if ok else f"{got!r} ({type(got).__name__})"
+
+
+def test_ac_0001_61_a_number_is_accepted_by_its_value_and_read_back_as_the_instance_gives_it(
+        dataerai, catalog_env):
+    """Numbers go as JSON numbers; the integers the instance gives for large floats are accepted.
+
+    The server gives a float of magnitude 1e16 or more back as the integer
+    its shortest decimal text names, so ``1e23`` comes back as
+    ``100000000000000000000000``, which Python does not count equal to the
+    float though ``float`` of it is; and -0.0 as 0.0. First live report,
+    item 4, and transcript item 4.10 ("f_1e23", "f_avogadro", "f_1p5e300");
+    the integers and the other floats come back as they were sent (item
+    4.10, "i_2pow63", "f_9007199254740993", "f_1e-7"; item 4.4).
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_of_extras(dict(NUMBERS_61))
+
+    assert backend.upsert(record) == IDENT
+
+    metadata = _the_create(dataerai).get("metadata") or {}
+    sent_wrong = {}
+    for key, written in NUMBERS_61.items():
+        try:
+            sent = _at(metadata, key)
+        except KeyError:
+            sent_wrong[key] = "absent"
+            continue
+        pairs = list(zip(written, sent)) if isinstance(written, list) and isinstance(
+            sent, list) and len(sent) == len(written) else [(written, sent)]
+        for w, s in pairs:
+            if not _is_number(s) or isinstance(w, list):
+                sent_wrong[key] = f"sent {s!r}, not a JSON number"
+            elif isinstance(w, int) and s != w:
+                sent_wrong[key] = f"sent {s!r} for {w!r}"
+            elif isinstance(w, float) and float(s) != w:
+                sent_wrong[key] = f"sent {s!r} for {w!r}"
+    assert not sent_wrong, sent_wrong
+
+    got = backend.get(IDENT)
+    assert got is not None
+    read_wrong = {}
+    for key, written in NUMBERS_61.items():
+        found = _read_back_wrong(written, got.extras.get(key, "<absent>"))
+        if found:
+            read_wrong[key] = found
+    assert not read_wrong, read_wrong
+
+
+# --- AC-0001-87 ---------------------------------------------------------------
+
+LACKS_TYPES = re.compile(
+    r"(not|n't|lack|without|missing|unknown|no )[^.]*electron[- _]microscopy[^.]*types?"
+    r"|electron[- _]microscopy[^.]*types?[^.]*(not|n't|lack|missing|unknown)", re.I)
+
+
+def test_ac_0001_87_an_instance_without_the_new_types_still_takes_the_record(
+        dataerai, catalog_env):
+    """Refused ``eds``, the create is sent once more with ``measurement``; later the type is put right.
+
+    The server takes the 29 documented values only, and answers any of the
+    nine 400 ``{"record_type": ["\\"<value>\\" is not a valid choice."]}``, as
+    the measured instance answered ``experiment`` (first live report, item
+    3). Then it learns the nine, as an instance does when DSS-6870 is
+    deployed.
+    """
+    _microscopy_server(dataerai)
+    dataerai.record_types = set(DOCUMENTED_RECORD_TYPES)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(experiment="eds_map")
+
+    result, said = _upsert_warning(backend, record)
+
+    assert result == IDENT
+    creates = dataerai.requests_to("POST", "/api/assets/")
+    assert len(creates) == 2, _writes(dataerai.requests())
+    first, second = _the_create(dataerai, 0), _the_create(dataerai, 1)
+    assert first.get("record_type") == "eds", first.get("record_type")
+    assert second.get("record_type") == "measurement", second.get("record_type")
+    assert ({k: v for k, v in first.items() if k != "record_type"}
+            == {k: v for k, v in second.items() if k != "record_type"}), (first, second)
+    assert _held_asset(dataerai, IDENT)["record_type"] == "measurement"
+    named = [w for w in said if re.search(r"\beds\b", w) and "measurement" in w]
+    assert named, said
+    assert any(LACKS_TYPES.search(w) for w in named), named
+
+    got = backend.get(IDENT)
+    assert got is not None and got.record_type == "experiment", got
+
+    dataerai.record_types |= DSS_6870_RECORD_TYPES
+    before = len(dataerai.requests())
+    assert backend.upsert(record) == IDENT
+    patches = [r for r in dataerai.requests()[before:] if r.method == "PATCH"]
+    assert len(patches) == 1, _writes(dataerai.requests()[before:])
+    assert (patches[0].json() or {}).get("record_type") == "eds", patches[0].body[:300]
+    assert _held_asset(dataerai, IDENT)["record_type"] == "eds"
+
+
+#: A refusal of the create, and how many creates may be sent in all.
+REFUSALS_87 = {
+    "400-collection-id": (Canned(400, {"collection_id": "Collection not found."}), 1),
+    "400-detail": (Canned(400, {"detail": "JSON parse error - Expecting value"}), 1),
+    "400-title": (Canned(400, {"title": ["This field may not be blank."]}), 1),
+    "measurement-refused-too": (None, 2),
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSALS_87))
+def test_ac_0001_87_a_400_that_does_not_name_record_type_is_not_sent_again(
+        case, dataerai, catalog_env):
+    """Only a refusal that names ``record_type`` sends the create once more, and only once.
+
+    The three 400s are shapes the measured instance gave (first live report,
+    item 10). In the last case the server takes none of the nine nor
+    ``measurement``, so the second create is refused naming ``record_type``
+    as well: the requirement's rule sends the write "once more", not again.
+    """
+    canned, most = REFUSALS_87[case]
+    _microscopy_server(dataerai)
+    if canned is None:
+        dataerai.record_types = set(DOCUMENTED_RECORD_TYPES) - {"measurement"}
+    else:
+        dataerai.respond(lambda r: canned if (r.method, r.path) == ("POST", "/api/assets/")
+                         else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(experiment="eds_map")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(Exception):
+            backend.upsert(record)
+
+    assert len(dataerai.requests_to("POST", "/api/assets/")) == most, _writes(dataerai.requests())
+
+
+# --- AC-0001-88 ---------------------------------------------------------------
+
+#: The extras of AC-0001-88: two named values and eleven more, each holding U+0000.
+BAD_TEXT_88 = {
+    "a.b": {"value": "x\u0000y"},
+    "c": {"value": "p\ud800q"},
+    **{f"zz.k{n:02d}": {"value": f"v{n}\u0000"} for n in range(1, 12)},
+}
+
+
+def _bad_text_in(value) -> bool:
+    if isinstance(value, dict):
+        return any(_bad_text_in(k) or _bad_text_in(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_bad_text_in(v) for v in value)
+    return isinstance(value, str) and ("\x00" in value
+                                       or any(0xD800 <= ord(c) <= 0xDFFF for c in value))
+
+
+def _body_holds_bad_text(req: Received) -> bool:
+    """Whether a body holds U+0000 or a lone surrogate, raw or escaped."""
+    if not req.body:
+        return False
+    if b"\x00" in req.body:
+        return True
+    try:
+        text = req.body.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    try:
+        return _bad_text_in(json.loads(text))
+    except ValueError:
+        return bool(re.search(r"\\u0000|\\u[dD][89a-fA-F][0-9a-fA-F]{2}", text))
+
+
+def _names_key(text: str, key: str) -> bool:
+    return re.search(rf"(?<![\w.]){re.escape(key)}(?![\w.])", text) is not None
+
+
+def test_ac_0001_88_a_string_holding_u0000_or_a_lone_surrogate_is_written_with_ufffd(
+        dataerai, catalog_env):
+    """U+FFFD goes in place of each, a warning names ten keys at most and counts 13, ``get`` reads back.
+
+    The server answers a write holding U+0000 or a lone surrogate 500 with a
+    plain-text page, as measured: first live report, item 4 ("A string value
+    or key containing U+0000, or a lone surrogate -> HTTP 500"), and second
+    live report, section C ("U+0000: returns 500 in both modes").
+    """
+    _microscopy_server(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_of_extras(dict(BAD_TEXT_88))
+
+    result, said = _upsert_warning(backend, record)
+
+    assert result == IDENT
+    holding = [f"{r.method} {r.path}" for r in dataerai.requests() if _body_holds_bad_text(r)]
+    assert not holding, holding
+    metadata = _the_create(dataerai).get("metadata") or {}
+    assert _at(metadata, "a.b") == {"value": "x�y"}, _at(metadata, "a.b")
+    assert _at(metadata, "c") == {"value": "p�q"}, _at(metadata, "c")
+
+    naming = [w for w in said if any(_names_key(w, k) for k in BAD_TEXT_88)]
+    assert naming, said
+    fits = [w for w in naming
+            if 1 <= sum(_names_key(w, k) for k in BAD_TEXT_88) <= 10 and 13 in _numbers(w)]
+    assert fits, naming
+
+    got = backend.get(IDENT)
+    assert got is not None
+    held = _held_asset(dataerai, IDENT)["metadata"]
+    differ = {k: (got.extras.get(k, "<absent>"), _at(held, k))
+              for k in BAD_TEXT_88 if got.extras.get(k, "<absent>") != _at(held, k)}
+    assert not differ, differ
