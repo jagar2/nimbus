@@ -485,6 +485,19 @@ def foreign_institute(sample_id: str) -> str | None:
     return None if theirs == institute_code() else theirs
 
 
+def is_catalog_identifier(value: object) -> bool:
+    """Whether *value* is a record identifier the policy allows, as a whole.
+
+    The policy above and its length cap, held to the whole text: ``re.match``
+    with ``$`` also takes a text that ends in a line break, and an identifier
+    is written into URLs and titles, where a line break is not the same name.
+    For a backend that must refuse what it cannot carry before it sends
+    anything, rather than for a caller that mints identifiers.
+    """
+    return (isinstance(value, str) and 0 < len(value) <= CATALOG_IDENTIFIER_MAX_LEN
+            and _CATALOG_IDENTIFIER_RE.fullmatch(value) is not None)
+
+
 def validate_sample_id(sample_id: str) -> None:
     """Raise ``ValueError`` unless *sample_id* satisfies every constraint.
 

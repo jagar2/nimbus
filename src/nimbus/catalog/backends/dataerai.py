@@ -18,27 +18,67 @@ title. ``DataeraiInstance`` reads what a token can see, so ``nimbus
 check-catalog`` can say by name where deposits will land and ``--places`` can
 list the IDs to choose from, telling a parent from a sample's collection.
 
-**Built so far: choosing, configuring and reaching the instance.** The five
-record operations are not built in this version. Each asks for the token
-first, so a missing one is named before anything else, and then refuses,
-sending nothing; ``deposit_run`` refuses a Dataerai deposit before it starts.
-Neither ever falls back to Kadi.
+**A record is found by its identifier, across the project.** One lookup,
+``GET /api/assets/`` by owner and title, serves every operation; it is
+believed only when it is what was asked for, and several assets of one
+identifier are refused, never chosen between (D7). How a record is carried
+by an asset, and read back, is ``dataerai_record``'s.
+
+**Built so far: choosing, configuring and reaching the instance; creating a
+record where it belongs, and reading it back.** ``upsert`` makes a new
+record's asset in its sample's collection, and writes nothing where the
+asset already holds the record; writing a record again where it differs,
+linking, reading links and attaching are not built in this version. Each of
+those asks for the token first, so a missing one is named before anything
+else, and then refuses, sending nothing; ``deposit_run`` refuses a Dataerai
+deposit before it starts. Neither ever falls back to Kadi.
 """
 
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..config import CatalogConfig, shown
+from ...metadata.conventions import is_catalog_identifier
+from ..config import (
+    DATAERAI_COLLECTION_ENV_VAR,
+    DATAERAI_PROJECT_ENV_VAR,
+    PAT_ENV_VAR,
+    CatalogConfig,
+    shown,
+)
 from ..record import CatalogRecord
-from .dataerai_http import DataeraiError, DataeraiHttp
+from .dataerai_http import (
+    Answer,
+    DataeraiError,
+    DataeraiHttp,
+    encode_body,
+    refuse_large_body,
+)
+from .dataerai_record import (
+    CARRIED_KEYS,
+    IDENTIFIER_KEY,
+    UnreadableAsset,
+    checked,
+    differing_paths,
+    document,
+    nimbus_wrote,
+    record_of,
+    tags_after,
+    written_tags,
+)
 from .dataerai_signin import bearer_token
 
 #: Items asked for per page of a listing. Dataerai allows 1 to 500.
 PAGE_LIMIT = 100
+
+#: Assets asked for by the lookup. One is the answer; more than one is
+#: refused, and a page is enough to name them. Dataerai gives at most 100 to
+#: a page of assets (measured).
+LOOKUP_LIMIT = 100
 
 #: Pages read of one listing before nimbus stops and says so. A listing that
 #: never ends is a broken or hostile instance, not a long list of projects.
@@ -316,46 +356,56 @@ class DataeraiInstance:
 
     def _page_shape(self, answer: Any, what: str, cursors: set[str]) -> tuple[bool, str | None]:
         """Whether more pages follow and the cursor to the next, once the page is held to its shape."""
-        if answer.status == 404:
-            raise _not_documented(self.host, what, "404 for a listing")
-        if not isinstance(answer.body, list):
-            raise _not_documented(self.host, what, "not a list")
-        if len(answer.body) > PAGE_LIMIT:
+        return _page_shape(self.host, answer, what, cursors)
+
+
+def _page_shape(host: str, answer: Any, what: str, cursors: set[str]) -> tuple[bool, str | None]:
+    """Whether more pages follow and the cursor to the next, once the page is held to its shape.
+
+    The shape ``DataeraiInstance._listing`` describes: a list of at most
+    ``PAGE_LIMIT``; ``X-Has-More`` once, ``true`` or ``false``;
+    ``X-Next-Cursor`` once, exactly when there is more, and new.
+    """
+    if answer.status == 404:
+        raise _not_documented(host, what, "404 for a listing")
+    if not isinstance(answer.body, list):
+        raise _not_documented(host, what, "not a list")
+    if len(answer.body) > PAGE_LIMIT:
+        raise _not_documented(
+            host, what,
+            f"a page of {len(answer.body)} items, where at most "
+            f"{PAGE_LIMIT} were asked for")
+    for name in ("x-has-more", "x-next-cursor", "x-list-truncated"):
+        if name in answer.repeated:
             raise _not_documented(
-                self.host, what,
-                f"a page of {len(answer.body)} items, where at most "
-                f"{PAGE_LIMIT} were asked for")
-        for name in ("x-has-more", "x-next-cursor", "x-list-truncated"):
-            if name in answer.repeated:
-                raise _not_documented(
-                    self.host, what, f"a page that gives the header "
-                    f"{_HEADER_NAMES[name]} more than once")
-        if answer.header("X-List-Truncated") not in (None, "false"):
+                host, what, f"a page that gives the header "
+                f"{_HEADER_NAMES[name]} more than once")
+    if answer.header("X-List-Truncated") not in (None, "false"):
+        raise _not_documented(
+            host, what, "a page marked X-List-Truncated, a cut array, "
+            "where a page was asked for")
+    more = answer.header("X-Has-More")
+    if more not in ("true", "false"):
+        raise _not_documented(
+            host, what, "a page that does not say, as X-Has-More true "
+            "or false, whether more follow")
+    cursor = answer.header("X-Next-Cursor")
+    if more == "false":
+        if cursor is not None:
             raise _not_documented(
-                self.host, what, "a page marked X-List-Truncated, a cut array, "
-                "where a page was asked for")
-        more = answer.header("X-Has-More")
-        if more not in ("true", "false"):
-            raise _not_documented(
-                self.host, what, "a page that does not say, as X-Has-More true "
-                "or false, whether more follow")
-        cursor = answer.header("X-Next-Cursor")
-        if more == "false":
-            if cursor is not None:
-                raise _not_documented(
-                    self.host, what, "X-Has-More false, and an X-Next-Cursor all the same")
-            return False, None
-        if not cursor:
-            raise _not_documented(self.host, what, "more pages, and no cursor to them "
-                                  "(X-Has-More true without X-Next-Cursor)")
-        if len(cursor) > MAX_CURSOR_CHARS or not cursor.isascii() or not cursor.isprintable():
-            raise _not_documented(
-                self.host, what, f"a cursor that is not up to {MAX_CURSOR_CHARS} "
-                "printable ASCII characters")
-        if cursor in cursors:
-            raise _not_documented(self.host, what, "a cursor that repeats one given before")
-        cursors.add(cursor)
-        return True, cursor
+                host, what, "X-Has-More false, and an X-Next-Cursor all the same")
+        return False, None
+    if not cursor:
+        raise _not_documented(host, what, "more pages, and no cursor to them "
+                              "(X-Has-More true without X-Next-Cursor)")
+    if len(cursor) > MAX_CURSOR_CHARS or not cursor.isascii() or not cursor.isprintable():
+        raise _not_documented(
+            host, what, f"a cursor that is not up to {MAX_CURSOR_CHARS} "
+            "printable ASCII characters")
+    if cursor in cursors:
+        raise _not_documented(host, what, "a cursor that repeats one given before")
+    cursors.add(cursor)
+    return True, cursor
 
 
 #: How the headers a page must give once are named in a message.
@@ -392,6 +442,11 @@ class DataeraiCatalog:
         """The UUID of ``NIMBUS_CATALOG_DATAERAI_COLLECTION``: the parent of each sample's collection."""
         return self._collection
 
+    @property
+    def host(self) -> str:
+        """The instance, as it may be shown."""
+        return self._http.host
+
     def instance(self) -> DataeraiInstance:
         """Read access to the instance, sharing this backend's connection policy."""
         return DataeraiInstance(self._config, self._http)
@@ -403,15 +458,363 @@ class DataeraiCatalog:
         return NotImplementedError(
             f"{operation} in Dataerai is not built in this version of nimbus; "
             f"nothing was sent to {shown(self._config.host, 200)}. This version chooses, "
-            "configures and checks the instance (nimbus check-catalog), and "
-            "the run's archive stays on disk for a later nimbus deposit."
+            "configures and checks the instance (nimbus check-catalog), creates "
+            "and reads records, and the run's archive stays on disk for a "
+            "later nimbus deposit."
         )
 
+    # --- records ------------------------------------------------------------
+
     def upsert(self, record: CatalogRecord) -> str:
-        raise self._not_built("Writing a record")
+        """Create the record's asset, where it belongs, or find that the instance holds it already.
+
+        In order, as REQ-0001 states it: the record and the size of the body
+        are checked before anything is sent; the lookup; where there is no
+        asset, the sample's collection is found or made and one
+        ``POST /api/assets/`` carries everything, its answer is compared
+        with what was sent and the lookup is made again. Where there is an
+        asset that already holds the record, nothing is written: an upsert
+        repeated writes nothing.
+
+        **Writing a record again, where the asset holds something else, is
+        not built in this version**: it raises ``NotImplementedError``,
+        having written nothing, and the asset is as it was. An asset nimbus
+        did not write is never written to (Q21).
+        """
+        checked(record)
+        sent = document(record)
+        body = self._create_body(record, sent, self._collection)
+        try:
+            size = len(encode_body(body))
+        except (ValueError, TypeError, RecursionError):
+            size = None
+        if size is None:
+            raise ValueError(f"the record {record.identifier!r} cannot be written as "
+                             "strict JSON. Nothing was sent.")
+        refuse_large_body(size, f"POST /api/assets/ for the record {record.identifier!r}")
+        with self._http.operation():
+            asset = self._lookup(record.identifier)
+            if asset is None:
+                self._create(record, sent, body)
+            else:
+                self._already_held(record, sent, asset)
+        if record.links:
+            warnings.warn(
+                f"deposited {record.identifier!r} but did not link it to "
+                + ", ".join(f"{target!r} ({relation!r})" for relation, target in record.links[:10])
+                + ": linking records in Dataerai is not built in this version of nimbus. "
+                "Deposit it again once it is.",
+                RuntimeWarning, stacklevel=2,
+            )
+        return record.identifier
 
     def get(self, identifier: str) -> CatalogRecord | None:
-        raise self._not_built("Reading a record")
+        """The record of ``identifier``, or ``None``. Never by Dataerai's ID.
+
+        Anything that is not an identifier by nimbus's policy is ``None``
+        with nothing sent: an ``int``, a ``UUID`` object, a text in upper
+        case. A text that is (a UUID in lower case is) is looked for as a
+        title, and so never reaches an asset by its ID. ``get`` sends only
+        ``GET`` requests: the lookup, and the asset's relationships.
+        """
+        if not is_catalog_identifier(identifier):
+            return None
+        with self._http.operation():
+            asset = self._lookup(identifier)
+            if asset is None:
+                return None
+            links = self._links_of(identifier, asset["id"])
+            why = None
+            try:
+                return record_of(identifier, asset, links)
+            except UnreadableAsset as exc:
+                why = str(exc)
+            raise _not_documented(self.host, f"the lookup of {identifier!r}", why)
+
+    # --- the parts of an upsert and a get -------------------------------------------
+
+    def _send(self, method: str, path: str, *, query: dict[str, str] | None = None,
+              body: Any = None) -> Answer:
+        """One request; a refused token is named as one, with what to do about it."""
+        failure: DataeraiError | None = None
+        try:
+            return self._http.request(method, path, query=query, body=body)
+        except DataeraiError as exc:
+            if exc.status != 401:
+                raise
+            failure = DataeraiError(
+                f"{exc} The token was refused or has expired: set a valid one in "
+                f"{PAT_ENV_VAR}, or sign in again with dataerai auth login.",
+                status=401, detail=exc.detail)
+        raise failure
+
+    def _lookup(self, identifier: str) -> dict[str, Any] | None:
+        """The one asset of the project titled ``identifier``, or ``None``. **The lookup.**
+
+        Across the whole project (Q23): a record may lie in any sample's
+        collection, and ``get`` is told only the identifier. Measured: the
+        listing by ``title`` is exact and case-sensitive, finds an asset
+        wherever it lies in the project, and does not list one in Trash
+        (second live report of 2026-12-08, section B).
+
+        **Believed only when it is what was asked for**: a page of the
+        documented shape, each item an asset of this project, with a UUID
+        for its ID and exactly this title, and, where it says which record
+        it is, this one. **Several are refused** and named, and nimbus never
+        chooses between them (D7); a page that says more follow is several.
+        An asset with no ``nimbus_identifier`` is returned: a person made it
+        by hand, and it is found (Q21).
+        """
+        what = f"the lookup of {identifier!r} (GET /api/assets/)"
+        answer = self._send("GET", "/api/assets/", query={
+            "owner_type": "project", "owner_id": self._project,
+            "title": identifier, "limit": str(LOOKUP_LIMIT)})
+        if answer.status == 404:
+            raise _not_documented(self.host, what, "404, where a listing was asked for")
+        more, _ = _page_shape(self.host, answer, what, set())
+        found: dict[str, dict[str, Any]] = {}
+        for item in answer.body:
+            asset = self._asset_item(item, what)
+            if asset["title"] != identifier:
+                raise _not_documented(
+                    self.host, what, f"an asset whose title is not {identifier!r}, "
+                    "in a listing asked for by that title")
+            found.setdefault(asset["id"], asset)
+        if more or len(found) > 1:
+            ids = ", ".join(sorted(found)[:10])
+            many = f"more than {LOOKUP_LIMIT}" if more else str(len(found))
+            raise DataeraiError(
+                f"several assets of the project are titled {identifier!r} ({many}: "
+                f"{ids}{', ...' if more or len(found) > 10 else ''}"
+                f"{'; the listing says more pages follow' if more else ''}). nimbus "
+                "never chooses between them: a person must rename or remove all but "
+                "one in Dataerai. Nothing was written.")
+        if not found:
+            return None
+        asset = next(iter(found.values()))
+        metadata = asset.get("metadata")
+        if not isinstance(metadata, dict):
+            raise _not_documented(self.host, what, "an asset whose metadata is not a JSON object")
+        if nimbus_wrote(metadata) and metadata[IDENTIFIER_KEY] != identifier:
+            raise DataeraiError(
+                f"the asset {asset['id']} titled {identifier!r} names another record "
+                f"in its {IDENTIFIER_KEY}: its title was changed, or the metadata "
+                "was. nimbus will neither read it as this record nor write to it; "
+                "a person must put it right in Dataerai.")
+        return asset
+
+    def _asset_item(self, item: Any, what: str) -> dict[str, Any]:
+        """An asset of the configured project, its ID a UUID made lower case, or a failure."""
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            raise _not_documented(self.host, what, "an item that is not an asset with an ID")
+        if not _UUID_RE.fullmatch(item["id"]):
+            raise _not_documented(self.host, what, "an asset whose ID is not a UUID")
+        owner = item.get("owner_id")
+        if item.get("owner_type") != "project" or not isinstance(owner, str) \
+                or owner.lower() != self._project:
+            raise _not_documented(
+                self.host, what, "an asset another project, or no project, owns, "
+                f"where the assets of {DATAERAI_PROJECT_ENV_VAR} were asked for")
+        if not isinstance(item.get("title"), str):
+            raise _not_documented(self.host, what, "an asset whose title is not text")
+        return dict(item, id=item["id"].lower())
+
+    def _links_of(self, identifier: str, asset_id: str) -> list[tuple[str, str]]:
+        """The record's links, read from the asset's relationships.
+
+        **Reading links is not built in this version**: the listing is
+        read and held to its shape, and a warning says how many outgoing
+        relationships were not read, so a record is never reported as having
+        no provenance without saying so. ``link`` and ``relations`` come
+        with it.
+        """
+        what = f"GET /api/assets/{asset_id}/relationships/ for {identifier!r}"
+        answer = self._send("GET", f"/api/assets/{asset_id}/relationships/")
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} listed the asset {asset_id} of {identifier!r} and then "
+                "answered 404 for its relationships: it was moved to Trash or made "
+                "invisible meanwhile. Try again.", status=404)
+        if not isinstance(answer.body, list):
+            raise _not_documented(self.host, what, "not a list")
+        outgoing = sum(1 for edge in answer.body
+                       if isinstance(edge, dict) and edge.get("direction") == "outgoing")
+        if outgoing:
+            warnings.warn(
+                f"{identifier!r} has {outgoing} outgoing relationship(s) in Dataerai that "
+                "were not read: reading a record's links is not built in this version "
+                "of nimbus, so the record returned lists none.",
+                RuntimeWarning, stacklevel=3,
+            )
+        return []
+
+    def _create_body(self, record: CatalogRecord, sent: dict[str, Any],
+                     collection_id: str) -> dict[str, Any]:
+        """The body of the one ``POST /api/assets/`` that makes the record's asset.
+
+        No ``client_asset_id``: Dataerai chooses the ID (D2).
+        """
+        return {
+            "title": record.identifier,
+            "alias": record.identifier,
+            "description": record.title,
+            "record_type": record.record_type,
+            "tags": list(record.tags),
+            "owner_type": "project",
+            "owner_id": self._project,
+            "collection_id": collection_id,
+            "metadata": sent,
+        }
+
+    def _place_of(self, record: CatalogRecord) -> str:
+        """The collection a new asset of ``record`` is made in: its sample's, under the parent.
+
+        Found or made by ``POST /api/collections/<parent>/folder-tree/``,
+        which was measured to be an atomic find-or-create: eight calls at
+        once made one collection, where eight plain ``POST
+        /api/collections/`` made eight, and nimbus never sends that (second
+        live report of 2026-12-08, B.3 and B.4). Where two of the title
+        already exist, Dataerai reuses the first made, and nimbus takes what
+        it answers. A record of no sample goes in the parent itself.
+
+        **A parent the token may not add to is said so**, naming the
+        variable, and the run is put nowhere else.
+        """
+        if record.sample_id is None:
+            return self._collection
+        sample = record.sample_id
+        what = f"POST /api/collections/{self._collection}/folder-tree/"
+        failure: DataeraiError | None = None
+        try:
+            answer = self._send("POST", f"/api/collections/{self._collection}/folder-tree/",
+                                body={"paths": [sample]})
+        except DataeraiError as exc:
+            if exc.status != 403:
+                raise
+            failure = DataeraiError(
+                f"the token may not add a collection under the parent collection "
+                f"{self._collection} ({DATAERAI_COLLECTION_ENV_VAR}), where the "
+                f"collection of the sample {sample!r} would go: {self.host} answered "
+                f"403." + (f" It said: {exc.detail}" if exc.detail else "")
+                + " Give the token's user the right to add collections and records "
+                f"there, or name another parent in {DATAERAI_COLLECTION_ENV_VAR}. "
+                "Nothing was written.", status=403, detail=exc.detail)
+        if failure is not None:
+            raise failure
+        if answer.status == 404:
+            raise DataeraiError(
+                f"the parent collection {self._collection} of "
+                f"{DATAERAI_COLLECTION_ENV_VAR} was not found, or is not visible to "
+                f"this token ({self.host} answered 404 to {what}). nimbus check-catalog "
+                "--places lists the collections the token can see. Nothing was "
+                "written.", status=404)
+        body = answer.body
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            raise _not_documented(self.host, what, "no list of items")
+        mine = [i for i in items if isinstance(i, dict) and i.get("path") == sample]
+        if len(mine) != 1:
+            raise _not_documented(
+                self.host, what, f"{'no item' if not mine else 'more than one item'} "
+                f"for the path {sample!r} asked for")
+        collection = mine[0].get("collection_id")
+        if not isinstance(collection, str) or not _UUID_RE.fullmatch(collection):
+            raise _not_documented(self.host, what, "a collection_id that is not a UUID")
+        return collection.lower()
+
+    def _create(self, record: CatalogRecord, sent: dict[str, Any],
+                body: dict[str, Any]) -> None:
+        """Make the record's asset, believe the answer only as the asset asked for, look it up again."""
+        identifier = record.identifier
+        body = dict(body, collection_id=self._place_of(record))
+        what = "POST /api/assets/"
+        answer = self._send("POST", "/api/assets/", body=body)
+        asset = self._answered_asset(answer.body, identifier, what)
+        if answer.status == 200:
+            # Measured: the instance already held an asset of this title,
+            # owner and collection, and wrote nothing (first live report of
+            # 2026-12-08, item 3.5c). It is that asset that is to hold the
+            # record.
+            self._already_held(record, sent, asset)
+            return
+        if answer.status != 201:
+            raise _not_documented(self.host, what, f"{answer.status}, where 201 or 200 was expected")
+        differ = self._differences(record, sent, asset)
+        if differ:
+            raise DataeraiError(
+                f"{self.host} does not hold what was sent for {identifier!r}: the asset "
+                f"{asset['id']} it made differs in "
+                + ", ".join(self._http.shown(p, 120) for p in differ) + ".")
+        again = self._lookup(identifier)
+        if again is None or again["id"] != asset["id"]:
+            raise DataeraiError(
+                f"{self.host} made the asset {asset['id']} for {identifier!r}, and the "
+                "lookup made after it "
+                + ("does not find it" if again is None else f"finds another, {again['id']}")
+                + ". It is not what the API documents. Nothing more was written.")
+
+    def _answered_asset(self, body: Any, identifier: str, what: str) -> dict[str, Any]:
+        """The asset an answer to a create holds, **if it is the one asked for**, or a failure."""
+        if not isinstance(body, dict):
+            raise _not_documented(self.host, what, "not an asset")
+        title = body.get("title")
+        if isinstance(title, str) and title != identifier:
+            raise DataeraiError(
+                f"{self.host} answered {what} with another asset than the one asked "
+                f"for: one titled '{self._http.shown(title, 120)}', where "
+                f"{identifier!r} was asked for. Nothing more was sent.")
+        return self._asset_item(body, what)
+
+    def _differences(self, record: CatalogRecord, sent: dict[str, Any],
+                     asset: dict[str, Any]) -> list[str]:
+        """What of the record ``asset`` does not hold: field names, and dotted metadata paths.
+
+        The metadata is compared whole, allowing what the instance was
+        measured to alter (``dataerai_record.same_value``), with the keys of
+        the backend's own that a write carries taken from the asset. The tags
+        are compared as the instance keeps them, a tag a person added kept.
+        """
+        found = [name for name, want in (("alias", record.identifier),
+                                         ("description", record.title),
+                                         ("record_type", record.record_type))
+                 if asset.get(name) != want]
+        metadata = asset.get("metadata")
+        held_tags = asset.get("tags")
+        if not (isinstance(held_tags, list) and all(isinstance(t, str) for t in held_tags)
+                and held_tags == tags_after(held_tags, written_tags(metadata), record.tags)):
+            found.append("tags")
+        if not isinstance(metadata, dict):
+            return [*found, "metadata"]
+        whole = dict(sent)
+        for key in CARRIED_KEYS:
+            if key in metadata:
+                whole[key] = metadata[key]
+        return found + [f"metadata.{path}" for path in differing_paths(metadata, whole)]
+
+    def _already_held(self, record: CatalogRecord, sent: dict[str, Any],
+                      asset: dict[str, Any]) -> None:
+        """Return where ``asset`` holds the record already; otherwise raise, having written nothing."""
+        identifier = record.identifier
+        metadata = asset.get("metadata")
+        if not isinstance(metadata, dict) or not nimbus_wrote(metadata):
+            raise ValueError(
+                f"the asset {asset['id']} titled {identifier!r} was not written by "
+                f"nimbus (its metadata has no {IDENTIFIER_KEY}), and nimbus will not "
+                "write to it. A person who wants nimbus to own it renames or removes "
+                "it in Dataerai. Nothing was written.")
+        if metadata[IDENTIFIER_KEY] != identifier:
+            raise DataeraiError(
+                f"the asset {asset['id']} titled {identifier!r} names another record "
+                f"in its {IDENTIFIER_KEY}. nimbus will not write to it. Nothing was "
+                "written.")
+        differ = self._differences(record, sent, asset)
+        if differ:
+            raise NotImplementedError(
+                f"{identifier!r} is held by the asset {asset['id']}, which differs from "
+                "this record in "
+                + ", ".join(self._http.shown(p, 120) for p in differ)
+                + ". Writing a record again is not built in this version of nimbus, "
+                "and nothing was written.")
 
     def link(self, source: str, target: str, relation: str) -> None:
         raise self._not_built("Linking records")

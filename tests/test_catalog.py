@@ -175,6 +175,20 @@ def test_parent_links_build_the_provenance_chain():
     assert ("parent", "fkf-tio2-20260808-01") in record.links
 
 
+def test_a_record_carries_its_sample_and_the_experiment_that_made_it():
+    """A backend that files by sample, or types by technique, reads them here, not from the identifier."""
+    record = record_from_tree(_tree(), sample_id=SAMPLE, run_id="run-1", experiment="eds_map")
+    assert (record.sample_id, record.experiment) == (SAMPLE, "eds_map")
+    assert record_from_tree(_tree(), sample_id=SAMPLE).experiment is None
+
+
+def test_a_record_built_by_hand_is_of_no_sample_and_no_experiment():
+    from nimbus.catalog import CatalogRecord
+
+    record = CatalogRecord(identifier="x", title="t", record_type="experiment")
+    assert (record.sample_id, record.experiment) == (None, None)
+
+
 def test_a_top_level_sample_gets_no_parent_link():
     """NXem writes the literal string 'None' for a sample with no parent;
     that must not become an edge to a record called 'None'."""

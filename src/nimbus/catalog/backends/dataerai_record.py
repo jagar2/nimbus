@@ -1,0 +1,438 @@
+"""How a nimbus record is carried by a Dataerai asset, and read back. Pure data: no HTTP.
+
+Dataerai assigns every asset's ID (the developer's decision D2 of
+2026-12-08), so nothing of a record can live in the ID. What nimbus keeps on
+its side instead, as REQ-0001 states the conventions:
+
+* ``identifier`` is the asset's ``title`` and ``alias``, and the top-level
+  metadata string ``nimbus_identifier``. The title is what the lookup finds;
+  ``nimbus_identifier`` is what tells an asset nimbus wrote from one a person
+  made by hand with that title.
+* ``title`` is the asset's ``description``, which is what a person reads in
+  the web app, and ``nimbus_record.title``.
+* ``record_type`` is the asset's ``record_type`` and, as it was written,
+  ``nimbus_record.record_type``, which ``get`` gives back.
+* ``tags`` are the asset's ``tags`` and, as they were written,
+  ``nimbus_record.tags``: the instance collapses white space and drops a
+  tag that differs from another only in case (measured), and ``get`` gives
+  back what was written.
+* ``extras`` are the metadata document, each dotted key nested by its dots,
+  each leaf as it is, so the web app shows ``optics.defocus`` as a tree and
+  not as a key with dots in it. The keys as written are listed in
+  ``nimbus_record.keys``, which is how ``get`` un-nests them.
+
+**Top-level keys that begin ``nimbus_`` are the backend's own**, so an extra
+whose first part begins so is refused rather than let overwrite them.
+
+**A record the conventions cannot carry is refused before anything is
+sent** (``checked``), naming the identifier or the key: one that could not
+be read back as it was written is not deposited as something else.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Any
+
+from ...metadata.conventions import is_catalog_identifier, validate_sample_id
+from ..config import shown
+from ..record import CatalogRecord
+
+#: The top-level metadata key that names the record an asset is.
+IDENTIFIER_KEY = "nimbus_identifier"
+
+#: The top-level metadata key that holds what the asset's fields cannot.
+RECORD_KEY = "nimbus_record"
+
+#: What a top-level key of the backend's own begins with.
+OWN_PREFIX = "nimbus_"
+
+#: Keys of the backend's own that a later write carries from the asset as it
+#: holds them: what was uploaded or referenced is not part of the record a
+#: run's archive rebuilds, and a write of the record must not drop it.
+CARRIED_KEYS = ("nimbus_payloads", "nimbus_external_payloads")
+
+#: The deepest a record's metadata may nest, counting the parts of a dotted
+#: key and the levels of its value. nimbus's own records nest some six
+#: levels. Past this a document is refused rather than sent, since the
+#: answer that holds it must be parsed again, by the instance and by nimbus.
+MAX_DEPTH = 64
+
+
+class UnreadableAsset(ValueError):
+    """An asset whose fields nimbus wrote are not in the shape nimbus writes them.
+
+    The message is nimbus's own and quotes nothing the instance said.
+    """
+
+
+def _quoted(text: object) -> str:
+    """A value of a record, quoted for a message: escaped as Python writes it, then through ``shown``."""
+    return shown(repr(text), 120)
+
+
+def _bad_character(text: str) -> str | None:
+    """What makes ``text`` one the instance cannot store, or ``None``.
+
+    Measured: a string or a key that holds U+0000 or a lone surrogate is
+    answered 500 on every write path (first live report of 2026-12-08, item
+    4), and a lone surrogate cannot be written as UTF-8 at all.
+    """
+    if "\x00" in text:
+        return "U+0000"
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in text):
+        return "a lone surrogate"
+    return None
+
+
+# --- checking a record ------------------------------------------------------------
+
+
+def checked(record: CatalogRecord) -> None:
+    """Raise ``ValueError`` naming the identifier or the key, unless the conventions can carry ``record``.
+
+    Nothing is sent before this has passed. Checked: the identifier against
+    nimbus's policy, as a whole; the sample's ID; the title, type and tags
+    as text; and every extra, its key and its value at any depth.
+    """
+    if not isinstance(record, CatalogRecord):
+        raise ValueError(f"upsert takes a CatalogRecord, not {type(record).__name__}.")
+    identifier = record.identifier
+    if not is_catalog_identifier(identifier):
+        raise ValueError(shown(
+            f"the identifier {_quoted(identifier)} is not one nimbus's identifier "
+            "policy allows: 1 to 50 lower case letters, digits, '-' and '_'. "
+            "Nothing was sent.", 2000))
+    who = f"record {_quoted(identifier)}"
+    if record.sample_id is not None:
+        why = None
+        if not is_catalog_identifier(record.sample_id):
+            why = f"its sample_id {_quoted(record.sample_id)} is not a valid sample ID"
+        else:
+            try:
+                validate_sample_id(record.sample_id)
+            except ValueError as exc:
+                why = str(exc)
+        if why is not None:
+            raise ValueError(shown(f"{who}: {why}. Nothing was sent.", 2000))
+    for name in ("title", "record_type"):
+        if not isinstance(getattr(record, name), str):
+            raise ValueError(f"{who}: its {name} is not text. Nothing was sent.")
+    if record.experiment is not None and not isinstance(record.experiment, str):
+        raise ValueError(f"{who}: its experiment is not text. Nothing was sent.")
+    for name in ("title", "record_type"):
+        bad = _bad_character(getattr(record, name))
+        if bad:
+            raise ValueError(f"{who}: its {name} holds {bad}, which Dataerai does not "
+                             "store. Nothing was sent.")
+    if not isinstance(record.tags, (list, tuple)) or not all(
+            isinstance(t, str) and not _bad_character(t) for t in record.tags):
+        raise ValueError(f"{who}: its tags are not a list of text Dataerai can store. "
+                         "Nothing was sent.")
+    if not isinstance(record.extras, dict):
+        raise ValueError(f"{who}: its extras are not a mapping. Nothing was sent.")
+    keys = set()
+    for key in record.extras:
+        _check_key(who, key)
+        keys.add(key)
+    for key in record.extras:
+        parts = key.split(".")
+        for end in range(1, len(parts)):
+            above = ".".join(parts[:end])
+            if above in keys:
+                raise ValueError(shown(
+                    f"{who}: the extras keys {_quoted(above)} and {_quoted(key)} cannot "
+                    f"both be carried: {_quoted(key)} would nest inside the value of "
+                    f"{_quoted(above)}. Nothing was sent.", 2000))
+    for key, value in record.extras.items():
+        _check_value(who, key, value, len(key.split(".")))
+
+
+def _check_key(who: str, key: object) -> None:
+    if not isinstance(key, str):
+        raise ValueError(shown(f"{who}: the extras key {_quoted(key)} is not text. "
+                               "Nothing was sent.", 2000))
+    bad = _bad_character(key)
+    if bad:
+        raise ValueError(shown(
+            f"{who}: the extras key {_quoted(key)} holds {bad}, which Dataerai does "
+            "not store. Nothing was sent.", 2000))
+    parts = key.split(".")
+    if any(part == "" for part in parts):
+        raise ValueError(shown(
+            f"{who}: the extras key {_quoted(key)} has an empty part: it begins or "
+            "ends with a dot, or has two in a row, and could not be nested by its "
+            "dots and read back. Nothing was sent.", 2000))
+    if "__proto__" in parts:
+        raise ValueError(shown(
+            f"{who}: the extras key {_quoted(key)} has a part __proto__, which "
+            "Dataerai refuses as a metadata key. Nothing was sent.", 2000))
+    if parts[0].startswith(OWN_PREFIX):
+        raise ValueError(shown(
+            f"{who}: the extras key {_quoted(key)} begins {OWN_PREFIX}, which is "
+            "the backend's own. Nothing was sent.", 2000))
+    if len(parts) > MAX_DEPTH:
+        raise ValueError(shown(
+            f"{who}: the extras key {_quoted(key)} nests deeper than the "
+            f"{MAX_DEPTH} levels nimbus carries. Nothing was sent.", 2000))
+
+
+def _check_value(who: str, key: str, value: Any, depth: int) -> None:
+    """Raise ``ValueError`` naming ``key`` unless ``value`` is JSON Dataerai stores as sent."""
+    where = f"{who}: the value of the extras key {_quoted(key)}"
+    if depth > MAX_DEPTH:
+        raise ValueError(shown(f"{where} nests deeper than the {MAX_DEPTH} levels "
+                               "nimbus carries. Nothing was sent.", 2000))
+    if value is None or isinstance(value, (bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(shown(f"{where} holds {value!r}, which JSON cannot "
+                                   "carry. Nothing was sent.", 2000))
+        return
+    if isinstance(value, str):
+        bad = _bad_character(value)
+        if bad:
+            raise ValueError(shown(f"{where} holds a text with {bad}, which Dataerai "
+                                   "does not store. Nothing was sent.", 2000))
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _check_value(who, key, item, depth + 1)
+        return
+    if isinstance(value, dict):
+        for inner, item in value.items():
+            if not isinstance(inner, str):
+                raise ValueError(shown(f"{where} holds a key {_quoted(inner)} that is "
+                                       "not text. Nothing was sent.", 2000))
+            bad = _bad_character(inner)
+            if bad:
+                raise ValueError(shown(
+                    f"{where} holds a key {_quoted(inner)} with {bad}, which Dataerai "
+                    "does not store. Nothing was sent.", 2000))
+            if inner == "__proto__":
+                raise ValueError(shown(
+                    f"{where} holds a key __proto__, which Dataerai refuses as a "
+                    "metadata key. Nothing was sent.", 2000))
+            _check_value(who, key, item, depth + 1)
+        return
+    raise ValueError(shown(f"{where} is {type(value).__name__}, which JSON cannot "
+                           "carry. Nothing was sent.", 2000))
+
+
+# --- writing ----------------------------------------------------------------------
+
+
+def _json_copy(value: Any) -> Any:
+    """``value`` as JSON will carry it: a tuple as a list, every mapping and list a copy."""
+    if isinstance(value, dict):
+        return {key: _json_copy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_copy(item) for item in value]
+    return value
+
+
+def document(record: CatalogRecord) -> dict[str, Any]:
+    """The metadata document of ``record``, by the conventions. ``checked`` first."""
+    doc: dict[str, Any] = {}
+    for key, value in record.extras.items():
+        *parents, leaf = key.split(".")
+        place = doc
+        for part in parents:
+            place = place.setdefault(part, {})
+        place[leaf] = _json_copy(value)
+    doc[IDENTIFIER_KEY] = record.identifier
+    doc[RECORD_KEY] = {
+        "title": record.title,
+        "record_type": record.record_type,
+        "keys": sorted(record.extras),
+        "tags": list(record.tags),
+    }
+    return doc
+
+
+def normalised_tag(tag: str) -> str:
+    """A tag as the instance keeps it: its white space collapsed (measured)."""
+    return " ".join(tag.split())
+
+
+def tags_after(held: list[str], written_before: list[str], now: list[str]) -> list[str]:
+    """The asset's tags once ``now`` are written over what nimbus wrote before.
+
+    A tag a person added stays; a tag nimbus wrote before and no longer
+    writes goes; each tag written now is there once, compared as the instance
+    compares them: white space collapsed, without regard to case.
+    """
+    now_kept = [normalised_tag(t) for t in now if normalised_tag(t)]
+    dropped = ({normalised_tag(t).lower() for t in written_before}
+               - {t.lower() for t in now_kept})
+    after = [t for t in held if normalised_tag(t).lower() not in dropped]
+    present = {normalised_tag(t).lower() for t in after}
+    for tag in now_kept:
+        if tag.lower() not in present:
+            present.add(tag.lower())
+            after.append(tag)
+    return after
+
+
+# --- comparing what is held with what was sent -------------------------------------
+
+
+def _refuse_constant(constant: str) -> Any:
+    raise ValueError(f"{constant} is not JSON")
+
+
+def same_value(held: Any, sent: Any) -> bool:
+    """Whether the instance holding ``held`` holds ``sent``, allowing what it was measured to alter.
+
+    Measured at every write path (first and second live reports of
+    2026-12-08): a string that, trimmed, is JSON text of an object or an
+    array is stored as that structure, recursively; a float of magnitude 1e16
+    or more comes back as an integer ``n`` with ``float(n)`` equal to it; and
+    −0.0 comes back as 0.0. Nothing else is allowed: a type that changed is a
+    difference, and ``True`` is not ``1``.
+    """
+    if sent is None or isinstance(sent, bool):
+        return type(held) is type(sent) and held == sent
+    if isinstance(sent, str):
+        if isinstance(held, str):
+            return held == sent
+        if isinstance(held, (dict, list)):
+            trimmed = sent.strip()
+            if trimmed[:1] not in ("{", "["):
+                return False
+            try:
+                parsed = json.loads(trimmed, parse_constant=_refuse_constant)
+            except (ValueError, RecursionError):
+                return False
+            return isinstance(parsed, (dict, list)) and same_value(held, parsed)
+        return False
+    if isinstance(sent, int):
+        return type(held) is int and held == sent
+    if isinstance(sent, float):
+        if type(held) is float:
+            return held == sent  # -0.0 == 0.0
+        if type(held) is int and abs(sent) >= 1e16:
+            return float(held) == sent
+        return False
+    if isinstance(sent, (list, tuple)):
+        return (isinstance(held, list) and len(held) == len(sent)
+                and all(same_value(h, s) for h, s in zip(held, sent)))
+    if isinstance(sent, dict):
+        return (isinstance(held, dict) and held.keys() == sent.keys()
+                and all(same_value(held[k], sent[k]) for k in sent))
+    return False
+
+
+def differing_paths(held: Any, sent: Any, limit: int = 10) -> list[str]:
+    """The dotted paths at which ``held`` does not hold ``sent``, at most ``limit``.
+
+    A key the instance holds that was not sent differs, as does one sent and
+    not held: the document is the record's, whole.
+    """
+    found: list[str] = []
+    _differing(held, sent, "", found, limit)
+    return found
+
+
+def _differing(held: Any, sent: Any, path: str, found: list[str], limit: int) -> None:
+    if len(found) >= limit:
+        return
+    if isinstance(sent, dict) and isinstance(held, dict):
+        for key in sent:
+            here = f"{path}.{key}" if path else str(key)
+            if key not in held:
+                found.append(here)
+            else:
+                _differing(held[key], sent[key], here, found, limit)
+            if len(found) >= limit:
+                return
+        for key in held:
+            if key not in sent:
+                found.append(f"{path}.{key}" if path else str(key))
+                if len(found) >= limit:
+                    return
+    elif not same_value(held, sent):
+        found.append(path or "the whole document")
+
+
+# --- reading back -----------------------------------------------------------------
+
+
+def nimbus_wrote(metadata: dict[str, Any]) -> bool:
+    """Whether an asset's metadata says nimbus wrote it: it holds ``nimbus_identifier``."""
+    return IDENTIFIER_KEY in metadata
+
+
+def written_tags(metadata: Any) -> list[str]:
+    """The tags nimbus last wrote to an asset, as written, or none."""
+    if isinstance(metadata, dict):
+        kept = metadata.get(RECORD_KEY)
+        if isinstance(kept, dict) and isinstance(kept.get("tags"), list):
+            return [t for t in kept["tags"] if isinstance(t, str)]
+    return []
+
+
+def record_of(identifier: str, asset: dict[str, Any],
+              links: list[tuple[str, str]]) -> CatalogRecord:
+    """The record ``asset`` holds, as it was written where nimbus wrote it.
+
+    An asset nimbus wrote gives back its title, type, tags and extras as they
+    were written, from ``nimbus_record``; its extras un-nested by the keys
+    listed there, each as the instance holds it. A key a person has since
+    removed is not given; a tag a person added is. An asset a person made
+    by hand, with no ``nimbus_identifier``, is read as it stands: its
+    description as the title, its type and tags, and its top-level metadata
+    as the extras. No key of the backend's own is given as an extra.
+
+    Raises ``UnreadableAsset`` where the fields nimbus wrote are not in the
+    shape it writes them.
+    """
+    metadata = asset.get("metadata")
+    if not isinstance(metadata, dict):
+        raise UnreadableAsset("an asset whose metadata is not a JSON object")
+    held_tags = asset.get("tags")
+    if not isinstance(held_tags, list) or not all(isinstance(t, str) for t in held_tags):
+        raise UnreadableAsset("an asset whose tags are not a list of text")
+    if not nimbus_wrote(metadata):
+        description = asset.get("description")
+        record_type = asset.get("record_type")
+        return CatalogRecord(
+            identifier=identifier,
+            title=description if isinstance(description, str) else "",
+            record_type=record_type if isinstance(record_type, str) else "",
+            extras={k: v for k, v in metadata.items() if not k.startswith(OWN_PREFIX)},
+            links=links,
+            tags=list(held_tags),
+        )
+    kept = metadata.get(RECORD_KEY)
+    if not (isinstance(kept, dict) and isinstance(kept.get("title"), str)
+            and isinstance(kept.get("record_type"), str)
+            and isinstance(kept.get("keys"), list)
+            and all(isinstance(k, str) for k in kept["keys"])
+            and isinstance(kept.get("tags"), list)
+            and all(isinstance(t, str) for t in kept["tags"])):
+        raise UnreadableAsset(f"an asset whose {RECORD_KEY} is not what nimbus writes")
+    extras: dict[str, Any] = {}
+    for key in kept["keys"]:
+        parts = key.split(".")
+        if not key or parts[0].startswith(OWN_PREFIX):
+            continue
+        place: Any = metadata
+        for part in parts:
+            if not isinstance(place, dict) or part not in place:
+                break
+            place = place[part]
+        else:
+            extras[key] = place
+    spelled = {normalised_tag(t).lower(): t for t in reversed(kept["tags"])}
+    tags = [spelled.get(normalised_tag(t).lower(), t) for t in held_tags]
+    return CatalogRecord(
+        identifier=identifier,
+        title=kept["title"],
+        record_type=kept["record_type"],
+        extras=extras,
+        links=links,
+        tags=tags,
+    )

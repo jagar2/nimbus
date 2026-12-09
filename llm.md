@@ -76,7 +76,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
 | `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
-| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/memory.py`, `config.py` |
+| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
 | `processing/` | Image analysis used to *decide where to point the beam* — particle finding, tilt stacks. Never used to acquire |
@@ -170,6 +170,14 @@ repackaged run must update its record, never leave two claiming to describe one
 acquisition. Record identifiers derive from the sample and run, never from a
 number the catalogue allocates, so moving hosts is a change of configuration
 rather than a re-identification of everything.
+
+`CatalogRecord` also carries `sample_id` and `experiment`, nimbus's own
+words for the run's sample and the experiment that made it, so a backend that
+files by sample (Dataerai puts each sample's records in a collection of its
+own) need not parse them out of the identifier. Kadi ignores both.
+Dataerai assigns its own IDs: its backend finds a record by the identifier as
+the asset's title, across the project, and refuses where several assets hold
+one identifier rather than choosing.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.

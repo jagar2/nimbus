@@ -95,6 +95,22 @@
   `127.0.0.0/8` and `::1` only, and a name the C library reads as an address
   (`0x7f000001`) is refused. A character the check's output cannot write is
   printed as `?`.
+- **A record is created in Dataerai where it belongs, found by its identifier
+  and read back.** `CatalogRecord` carries the run's `sample_id` and
+  `experiment`, which `record_from_tree` sets; Kadi ignores both. The Dataerai
+  backend's `upsert` makes a new record's asset in a collection of the
+  sample's name under the configured parent, found or made by Dataerai's
+  folder-tree call, with no ID of nimbus's choosing; the identifier is the
+  asset's title and alias, the extras are nested by their dots, and what the
+  asset's fields cannot hold is kept under `nimbus_record`. `get` finds a
+  record by its title across the project and gives it back as it was
+  written. Several assets of one identifier are refused and named, never
+  chosen between; an asset a person made is found, and never written to. A
+  record the conventions cannot carry, or whose body would be over the
+  2621440 bytes the instance takes, is refused before anything is sent. A
+  refusal is given in the instance's words with the field it is about, and
+  a 404 that is not JSON is a path not routed, not an absent record. Writing
+  a record again where it differs, links and attachments are not built yet.
 
 ### Fixed
 

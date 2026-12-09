@@ -63,9 +63,15 @@ here instead, on purpose:
 * **An answer is untrusted.** It must be JSON, at most ``MAX_ANSWER_BYTES``
   and ``MAX_ANSWER_VALUES``, strict (no ``NaN``), and the caller then checks
   its shape. A header given twice is read as both values, as HTTP combines
-  them, so the second cannot quietly override the first. Only a 404 means
-  absent; any other status is a failure that says which. Running out of a
-  bound is a refusal naming it, never a ``MemoryError``.
+  them, so the second cannot quietly override the first. Only a 404 whose
+  body is JSON means absent: the instance answers a path it does not route
+  404 with an HTML page. Any other status is a failure that says which, in
+  the instance's words, whatever shape they come in, with the field they
+  are about. Running out of a bound is a refusal naming it, never a
+  ``MemoryError``.
+* **No body is sent over ``MAX_BODY_BYTES``**, the most the instance takes
+  (D12); a larger one is refused before anything is sent, naming its size
+  and the limit.
 """
 
 from __future__ import annotations
@@ -145,6 +151,14 @@ ANSWER_TIMEOUTS = 4
 #: that the request fails at once.
 MAX_RETRY_AFTER_DIGITS = 9
 
+#: The largest request body sent: 2621440 bytes (2.5 MiB). Measured: Dataerai
+#: answers a larger body, sent with a bearer token, 400 with an HTML page and
+#: closes the connection without reading it (first live report of
+#: 2026-12-08, item 10). The developer decided such a body is refused before
+#: it is sent, naming its size and the limit (D12), so a record too large to
+#: deposit says why instead of failing as a broken connection.
+MAX_BODY_BYTES = 2621440
+
 #: How much of what an instance says is shown in an error.
 MAX_SHOWN_CHARS = 300
 
@@ -178,6 +192,28 @@ class DataeraiError(RuntimeError):
         self.detail = detail
 
 
+class BodyTooLarge(ValueError):
+    """A request body over ``MAX_BODY_BYTES``, refused before anything was sent.
+
+    A ``ValueError``: what is too large is the record nimbus was given, not
+    the instance's answer, and repeating the call changes nothing.
+    """
+
+
+def encode_body(body: Any) -> bytes:
+    """A request body as it is sent: strict JSON, in UTF-8, nothing escaped that need not be."""
+    return json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
+
+
+def refuse_large_body(size: int, what: str) -> None:
+    """Raise ``BodyTooLarge`` for a body of ``size`` bytes over ``MAX_BODY_BYTES``."""
+    if size > MAX_BODY_BYTES:
+        raise BodyTooLarge(
+            f"the body of {what} would be {size} bytes, over the limit of "
+            f"{MAX_BODY_BYTES} bytes a Dataerai instance takes; nothing was sent."
+        )
+
+
 @dataclass(frozen=True)
 class Answer:
     """What the instance answered: status, headers, the parsed JSON body, its size.
@@ -208,23 +244,71 @@ def _scrub(text: object, token: str | None) -> str:
 _NOT_JSON = (UnicodeDecodeError, ValueError, RecursionError)
 
 
-def _detail_of(raw: bytes, token: str | None) -> str | None:
-    """The ``detail`` (or ``message``) of an error answer, made safe to show.
+def _parsed_error(raw: bytes) -> tuple[bool, Any]:
+    """Whether an error answer's body is JSON, and what it holds.
 
     Held to the bounds of a 2xx answer before it is parsed: an error is no
-    more trusted than a success.
+    more trusted than a success. An empty body is neither: it is not
+    reported as text that is not JSON.
     """
-    if _values_in(raw) > MAX_ANSWER_VALUES:
-        return None
+    if not raw.strip() or _values_in(raw) > MAX_ANSWER_VALUES:
+        return False, None
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        return True, json.loads(raw.decode("utf-8"))
     except (*_NOT_JSON, MemoryError):
+        return False, None
+
+
+def _detail_of(raw: bytes, token: str | None) -> str | None:
+    """What an error answer says, in the instance's words, made safe to show.
+
+    Dataerai was measured to refuse in several shapes (first live report of
+    2026-12-08, item 10): ``{"detail": "..."}``; ``{"<field>": ["..."]}``;
+    ``{"<field>": "..."}``; one nested by index,
+    ``{"file_hashes": {"0": {"sha256": ["..."]}}}``; and
+    ``{"non_field_errors": [...]}``. ``detail`` (or ``message``, ``error``)
+    is given alone where there is one; otherwise every message is given with
+    the dotted path of the field it is about, since "This field may not be
+    blank." is no help without the field's name. At most ``MAX_SHOWN_CHARS``
+    of the whole, through ``shown``.
+    """
+    is_json, parsed = _parsed_error(raw)
+    if not is_json:
         return None
     if isinstance(parsed, dict):
         for key in ("detail", "message", "error"):
             if isinstance(parsed.get(key), str):
                 return _scrub(parsed[key], token)
-    return None
+    said: list[str] = []
+    _said_in(parsed, "", said)
+    if not said:
+        return None
+    return _scrub("; ".join(said), token)
+
+
+#: The most messages gathered from one error answer. What is shown is cut at
+#: ``MAX_SHOWN_CHARS`` in any case; this bounds the walk.
+_MAX_SAID = 20
+
+
+def _said_in(value: Any, path: str, said: list[str], depth: int = 0) -> None:
+    """Each text of an error body, with the dotted path to it, into ``said``."""
+    if len(said) >= _MAX_SAID or depth > 8:
+        return
+    if isinstance(value, str):
+        said.append(f"{path}: {value}" if path and path != "non_field_errors" else value)
+    elif isinstance(value, list):
+        for item in value:
+            _said_in(item, path, said, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _said_in(item, f"{path}.{key}" if path else str(key), said, depth + 1)
+
+
+def _is_json_type(headers: dict[str, str]) -> bool:
+    """Whether an answer's ``Content-Type`` is JSON, compared lowered and cut at its parameters."""
+    given = headers.get("content-type", "")
+    return given.split(";")[0].strip().lower() == "application/json"
 
 
 def _values_in(raw: bytes) -> int:
@@ -498,7 +582,8 @@ class DataeraiHttp:
             "User-Agent": USER_AGENT,
         }
         if body is not None:
-            payload = json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            payload = encode_body(body)
+            refuse_large_body(len(payload), f"{method} {shown(path, 120, token=token)}")
             headers["Content-Type"] = "application/json"
 
         what = f"{method} {shown(path, 120, token=token)}"
@@ -637,12 +722,28 @@ class DataeraiHttp:
                 status=status,
             )
         if status == 404:
-            return Answer(status, headers, None, len(raw), repeated)
+            # Only a 404 whose body is JSON means absent. Measured: a path
+            # the instance does not route is answered 404 with an HTML page
+            # (first live report of 2026-12-08, item 6), and reading that as
+            # "no such record" would deposit a second record, or report none,
+            # because of a wrong path or a proxy in front of the instance.
+            is_json, parsed = _parsed_error(raw)
+            if not is_json or not _is_json_type(headers):
+                raise DataeraiError(
+                    f"{self.host} answered 404 to {what} with a body that is not "
+                    "JSON: a path the instance does not route, not an object it "
+                    f"lacks. It is not what the API documents. Is {HOST_ENV_VAR} "
+                    "the Dataerai instance itself?",
+                    status=status,
+                )
+            return Answer(status, headers, parsed, len(raw), repeated)
         if not 200 <= status < 300:
             detail = _detail_of(raw, token)
+            not_json = detail is None and raw.strip() and not _parsed_error(raw)[0]
             raise DataeraiError(
                 f"{self.host} answered {status} to {what}."
-                + (f" It said: {detail}" if detail else ""),
+                + (f" It said: {detail}" if detail else "")
+                + (" Its body was not JSON, so nimbus shows none of it." if not_json else ""),
                 status=status, detail=detail,
             )
         if not raw and status == 204:
@@ -651,7 +752,7 @@ class DataeraiHttp:
         # the header is the instance's text, and lowering it before it is
         # searched would hide a token with a capital in it.
         given = headers.get("content-type", "")
-        if given.split(";")[0].strip().lower() != "application/json":
+        if not _is_json_type(headers):
             kind = shown(given, 80, token=token) if given else "no content type"
             raise DataeraiError(
                 f"the answer of {self.host} to {what} is not what the API "

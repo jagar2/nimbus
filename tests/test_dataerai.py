@@ -21,6 +21,7 @@ from nimbus.catalog import CatalogBackend, CatalogConfig, DataeraiCatalog
 from nimbus.catalog.backends import dataerai_http
 from nimbus.catalog.backends.dataerai import DataeraiInstance, ListingCut
 from nimbus.catalog.backends.dataerai_http import DataeraiError, DataeraiHttp
+from nimbus.catalog.backends.dataerai_record import document
 
 from .fake_dataerai import COLLECTION, PROJECT, TOKEN, FakeDataerai, Scripted
 
@@ -121,7 +122,63 @@ def test_only_a_path_under_api_is_sent():
 
 def test_a_404_is_returned_as_absent_and_nothing_else_is(fake, token):
     answer = _http(fake.url).get("/api/projects/00000000-0000-4000-8000-000000000000/")
-    assert answer.status == 404 and answer.body is None
+    assert answer.status == 404 and answer.body == {"detail": "Not found."}
+
+
+@pytest.mark.parametrize("body, content_type", [
+    (b"<!DOCTYPE html><html><body><h1>Not Found</h1></body></html>", "text/html; charset=utf-8"),
+    (b"Not Found", "text/plain"),
+    (b'{"detail": "Not found."}', "text/html"),
+])
+def test_a_404_that_is_not_json_is_a_path_not_routed_and_not_absence(
+        fake, token, body, content_type):
+    """Measured: an unrouted path is answered 404 with an HTML page; it is not "no such record".
+
+    Read as absent, a wrong path or a proxy in front of the instance would
+    make ``upsert`` create a second record, or ``get`` report none.
+    """
+    fake.script("GET", "/api/me/", Scripted(404, body, {"Content-Type": content_type}))
+    with pytest.raises(DataeraiError, match="404 .* not JSON.*does not route") as excinfo:
+        _http(fake.url).get("/api/me/")
+    assert excinfo.value.status == 404
+
+
+@pytest.mark.parametrize("body, said", [
+    ({"title": ["This field may not be blank."]}, "title: This field may not be blank."),
+    ({"collection_id": "Collection not found."}, "collection_id: Collection not found."),
+    ({"file_hashes": {"0": {"sha256": ["Does not match."]}}}, "file_hashes.0.sha256: Does not match."),
+    ({"non_field_errors": ["Expected a dictionary."]}, "It said: Expected a dictionary."),
+    ({"detail": "No.", "code": "ERR_X"}, "It said: No."),
+])
+def test_a_refusal_is_given_in_the_instances_words_with_the_field_it_is_about(
+        fake, token, body, said):
+    """Dataerai refuses in several shapes (measured); a message without the field's name helps nobody."""
+    fake.script("POST", "/api/assets/", Scripted(400, body))
+    with pytest.raises(DataeraiError) as excinfo:
+        _http(fake.url).request("POST", "/api/assets/", body={})
+    assert said in str(excinfo.value)
+    assert "400" in str(excinfo.value)
+
+
+def test_a_refusal_whose_body_is_not_json_says_so_and_shows_none_of_it(fake, token):
+    page = b"<html><title>\x1b[31mBad</title>" + b"Wv" * 5000 + b"</html>"
+    fake.script("POST", "/api/assets/", Scripted(400, page, {"Content-Type": "text/html"}))
+    with pytest.raises(DataeraiError) as excinfo:
+        _http(fake.url).request("POST", "/api/assets/", body={})
+    message = str(excinfo.value)
+    assert "not JSON" in message and "WvWv" not in message and "\x1b" not in message
+
+
+def test_a_body_over_the_instances_limit_is_refused_before_it_is_sent(fake, token):
+    """D12: Dataerai answers a body over 2621440 bytes with an HTML 400 and a closed connection."""
+    with pytest.raises(dataerai_http.BodyTooLarge, match="2621440") as excinfo:
+        _http(fake.url).request("POST", "/api/assets/", body={"n": "x" * 2621440})
+    assert isinstance(excinfo.value, ValueError)
+    assert fake.seen == []
+    exactly = 2621440 - len(b'{"n": ""}')
+    fake.script("POST", "/api/assets/", Scripted(200, {}))
+    _http(fake.url).request("POST", "/api/assets/", body={"n": "x" * exactly})
+    assert len(fake.seen[-1].body) == 2621440
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 409, 422, 500])
@@ -791,8 +848,6 @@ def test_the_backend_refuses_a_kadi_configuration():
 
 
 @pytest.mark.parametrize("call", [
-    lambda b: b.upsert(None),
-    lambda b: b.get("fkf-tio2-20260808-01-run-1"),
     lambda b: b.link("a", "b", "parent"),
     lambda b: b.relations("a"),
     lambda b: b.attach("a", "/nowhere"),
@@ -1054,7 +1109,7 @@ def test_a_host_holding_the_token_is_not_shown(fake, monkeypatch, capsys):
     config = _config(f"https://{token}.example.org")
     assert token not in repr(config)
     with pytest.raises(NotImplementedError) as excinfo:
-        DataeraiCatalog(config).get("fkf-tio2-20260808-01-run-1")
+        DataeraiCatalog(config).relations("fkf-tio2-20260808-01-run-1")
     assert token not in str(excinfo.value)
     assert token not in DataeraiHttp(config).host
 
@@ -1810,3 +1865,228 @@ def test_an_answer_cut_short_of_its_length_is_said_not_to_be_documented(token):
         with pytest.raises(DataeraiError, match="cut short .* not what the API documents"):
             _http(server.url).get("/api/me/")
         assert server.connections == 1
+
+
+# --- a record: created where it belongs, found by its identifier, read back ----------------
+
+
+IDENT = "fkf-tio2-20260808-01-run-1"
+SAMPLE_ID = "fkf-tio2-20260808-01"
+ASSET = "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b"
+CHILD = "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d"
+ASSETS = "/api/assets/"
+TREE = f"/api/collections/{COLLECTION}/folder-tree/"
+
+
+def _record(**changes):
+    from nimbus.catalog import CatalogRecord
+
+    fields = dict(identifier=IDENT, title="T", record_type="experiment",
+                  extras={"optics.defocus": {"value": 1.5e-07, "unit": "m"}},
+                  tags=["nimbus"], sample_id=SAMPLE_ID)
+    fields.update(changes)
+    return CatalogRecord(**fields)
+
+
+def _asset(record=None, **fields):
+    """An asset as the instance answers it (first live report of 2026-12-08, item 3.1, in part)."""
+    record = record or _record()
+    asset = {"id": ASSET, "title": record.identifier, "alias": record.identifier,
+             "description": record.title, "record_type": record.record_type,
+             "tags": list(record.tags), "owner_type": "project", "owner_id": PROJECT,
+             "metadata": document(record), "updated_at": "2026-12-08T11:29:06.683603-06:00"}
+    asset.update(fields)
+    return asset
+
+
+def _asset_page(*assets, more=False):
+    """A page of the asset listing, with the paging headers it always gives (measured)."""
+    headers = {"X-Page-Limit": "100", "X-Has-More": "true" if more else "false"}
+    if more:
+        headers["X-Next-Cursor"] = "ct1:b2Zmc2V0OjEwMA=="
+    return Scripted(200, list(assets), headers)
+
+
+def _tree_answer(path=SAMPLE_ID, collection=CHILD):
+    return Scripted(200, {"items": [{"path": path, "collection_id": collection, "created": True}],
+                          "created_count": 1, "reused_count": 0})
+
+
+def _sent(fake):
+    return [(s.method, s.path) for s in fake.seen]
+
+
+def test_a_new_record_is_made_in_its_samples_collection_and_looked_up_again(fake, token):
+    """The lookup, the folder-tree call, one create, the lookup again: and no ID of nimbus's."""
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(_asset()))
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, _asset()))
+
+    assert DataeraiCatalog(_config(fake.url)).upsert(_record()) == IDENT
+
+    assert _sent(fake) == [("GET", ASSETS), ("POST", TREE), ("POST", ASSETS), ("GET", ASSETS)]
+    lookup = fake.seen[0].query
+    assert lookup == {"owner_type": ["project"], "owner_id": [PROJECT], "title": [IDENT],
+                      "limit": ["100"]}
+    assert json.loads(fake.seen[1].body) == {"paths": [SAMPLE_ID]}
+    body = json.loads(fake.seen[2].body)
+    assert "client_asset_id" not in body
+    assert body["collection_id"] == CHILD and body["owner_id"] == PROJECT
+    assert (body["title"], body["alias"], body["description"]) == (IDENT, IDENT, "T")
+    assert body["metadata"] == document(_record())
+
+
+def test_a_record_of_no_sample_is_made_in_the_parent_and_places_nothing(fake, token):
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(_asset(_record(sample_id=None))))
+    fake.script("POST", ASSETS, Scripted(201, _asset(_record(sample_id=None))))
+    DataeraiCatalog(_config(fake.url)).upsert(_record(sample_id=None))
+    assert ("POST", TREE) not in _sent(fake)
+    assert json.loads(fake.seen[1].body)["collection_id"] == COLLECTION
+
+
+def test_a_record_the_instance_holds_already_is_not_written_again(fake, token):
+    """A tag the instance normalised, a float it gave back as an integer: still the same record."""
+    record = _record(tags=["nimbus", "in  situ"], extras={"n.big": {"value": 1e20}})
+    held = _asset(record, tags=["nimbus", "in situ", "reviewed"])
+    held["metadata"]["n"]["big"]["value"] = 10**20
+    fake.script("GET", ASSETS, _asset_page(held))
+    assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_a_record_that_differs_from_its_asset_is_not_written_in_this_version(fake, token):
+    fake.script("GET", ASSETS, _asset_page(_asset(description="old")))
+    with pytest.raises(NotImplementedError, match="description.*not built.*nothing was written"):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_an_asset_a_person_made_is_never_written_to(fake, token):
+    """Q21: replacing a person's metadata whole, unattended, is the step that cannot be undone."""
+    fake.script("GET", ASSETS, _asset_page(_asset(metadata={"note": "keep"})))
+    with pytest.raises(ValueError, match=f"{ASSET}.*not written by nimbus"):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_a_create_answered_200_is_the_asset_the_instance_held_and_wrote_nothing_to(fake, token):
+    """Measured: 200 with the asset it already held of that title, owner and collection."""
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(200, _asset()))
+    assert DataeraiCatalog(_config(fake.url)).upsert(_record()) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("POST", TREE), ("POST", ASSETS)]
+
+
+@pytest.mark.parametrize("answer, says", [
+    (_asset(metadata={**document(_record()), "extra": 1}), "metadata.extra"),
+    (_asset(description="other"), "description"),
+    (_asset(tags=[]), "tags"),
+    (_asset(owner_id="0b8f6a1e-1c2d-4e3f-9a0b-1c2d3e4f5a02"), "another project"),
+])
+def test_a_create_whose_answer_does_not_hold_what_was_sent_fails(fake, token, answer, says):
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, answer))
+    with pytest.raises(DataeraiError, match=says):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert _sent(fake) == [("GET", ASSETS), ("POST", TREE), ("POST", ASSETS)]
+
+
+@pytest.mark.parametrize("after, says", [
+    (_asset_page(), "does not find it"),
+    (_asset_page(_asset(id="6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c")), "finds another"),
+    (_asset_page(_asset(), _asset(id="6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c")), "several"),
+])
+def test_the_lookup_after_a_create_must_find_the_asset_made_and_only_it(fake, token, after, says):
+    fake.script("GET", ASSETS, _asset_page(), after)
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, _asset()))
+    with pytest.raises(DataeraiError, match=says):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert [m for m, _ in _sent(fake)].count("POST") == 2
+
+
+def test_several_assets_of_one_identifier_are_named_and_never_chosen_between(fake, token):
+    other = "6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c"
+    fake.script("GET", ASSETS, _asset_page(_asset(), _asset(id=other.upper())))
+    backend = DataeraiCatalog(_config(fake.url))
+    for call in (lambda: backend.get(IDENT), lambda: backend.upsert(_record())):
+        with pytest.raises(DataeraiError) as excinfo:
+            call()
+        assert IDENT in str(excinfo.value) and ASSET in str(excinfo.value)
+        assert other in str(excinfo.value) and "rename or remove" in str(excinfo.value)
+    assert {m for m, _ in _sent(fake)} == {"GET"}
+
+
+def test_the_same_asset_listed_twice_is_one_asset(fake, token):
+    fake.script("GET", ASSETS, _asset_page(_asset(), _asset(id=ASSET.upper())))
+    fake.script("GET", f"/api/assets/{ASSET}/relationships/", Scripted(200, []))
+    assert DataeraiCatalog(_config(fake.url)).get(IDENT).identifier == IDENT
+
+
+def test_an_asset_that_names_another_record_is_neither_read_nor_written(fake, token):
+    metadata = dict(document(_record()), nimbus_identifier=f"{SAMPLE_ID}-run-9")
+    fake.script("GET", ASSETS, _asset_page(_asset(metadata=metadata)))
+    backend = DataeraiCatalog(_config(fake.url))
+    for call in (lambda: backend.get(IDENT), lambda: backend.upsert(_record())):
+        with pytest.raises(DataeraiError, match="nimbus_identifier"):
+            call()
+    assert {m for m, _ in _sent(fake)} == {"GET"}
+
+
+def test_get_reads_the_record_and_its_relationships_and_says_what_it_did_not_read(fake, token):
+    """Reading links is not built yet: an outgoing edge is warned of, never silently dropped."""
+    fake.script("GET", ASSETS, _asset_page(_asset()))
+    fake.script("GET", f"/api/assets/{ASSET}/relationships/", Scripted(200, [
+        {"id": CHILD, "type": "parent", "direction": "outgoing",
+         "related_asset": {"id": ASSET, "title": "x", "alias": "x"}},
+        {"id": CHILD, "type": "parent", "direction": "incoming",
+         "related_asset": {"id": ASSET, "title": "y", "alias": "y"}}]))
+    with pytest.warns(RuntimeWarning, match="1 outgoing relationship"):
+        got = DataeraiCatalog(_config(fake.url)).get(IDENT)
+    assert (got.title, got.extras, got.links) == ("T", _record().extras, [])
+    assert _sent(fake) == [("GET", ASSETS), ("GET", f"/api/assets/{ASSET}/relationships/")]
+
+
+@pytest.mark.parametrize("value", [1, None, ASSET.upper(), "a b", "x" * 51, f"{IDENT}\n"])
+def test_get_of_what_is_not_an_identifier_is_none_and_sends_nothing(fake, token, value):
+    assert DataeraiCatalog(_config(fake.url)).get(value) is None
+    assert fake.seen == []
+
+
+def test_a_refused_token_at_the_lookup_names_where_the_token_comes_from(fake, token):
+    fake.token = "another-token"
+    with pytest.raises(DataeraiError, match=f"401.*refused or has expired.*{PAT}"):
+        DataeraiCatalog(_config(fake.url)).get(IDENT)
+
+
+@pytest.mark.parametrize("answer, says", [
+    (Scripted(403, {"detail": "Token does not have the required scope."}),
+     "may not add a collection.*NIMBUS_CATALOG_DATAERAI_COLLECTION.*required scope"),
+    (Scripted(404, {"detail": "Not found."}),
+     "NIMBUS_CATALOG_DATAERAI_COLLECTION was not found, or is not visible"),
+    (_tree_answer(path="fkf-tio2-20260808-99"), "no item for the path"),
+    (_tree_answer(collection="../../admin"), "not a UUID"),
+    (Scripted(200, {"items": "x"}), "no list of items"),
+])
+def test_a_sample_collection_that_cannot_be_had_puts_the_run_nowhere(fake, token, answer, says):
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, answer)
+    with pytest.raises(DataeraiError, match=says):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert ("POST", ASSETS) not in _sent(fake)
+
+
+def test_a_record_too_large_for_the_instance_is_refused_before_the_lookup(fake, token):
+    record = _record(extras={"notes": {"value": "n" * 3_000_000}})
+    with pytest.raises(ValueError, match=r"\d+ bytes, over the limit of 2621440 bytes"):
+        DataeraiCatalog(_config(fake.url)).upsert(record)
+    assert fake.seen == []
+
+
+def test_links_a_record_carries_are_warned_of_and_do_not_cost_the_deposit(fake, token):
+    fake.script("GET", ASSETS, _asset_page(_asset()))
+    record = _record(links=[("parent", "fkf-tio2-20260808-01")])
+    with pytest.warns(RuntimeWarning, match="did not link it to 'fkf-tio2-20260808-01'"):
+        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
