@@ -180,16 +180,23 @@ class DataeraiError(RuntimeError):
     The message says what happened in words a person at the microscope can act
     on, and carries at most ``MAX_SHOWN_CHARS`` of what the instance said, with
     no control character and never the token.
+
+    ``fields`` are the names of the fields a refusal is about, where its
+    body is a JSON object keyed by them, as Dataerai refuses a field
+    (``{"record_type": ["..."]}``, first live report of 2026-12-08, item 10).
+    They are for deciding what to do, as whether a write may be sent again
+    with another type, and are never shown.
     """
 
     def __init__(self, message: str, *, status: int | None = None,
-                 detail: str | None = None):
+                 detail: str | None = None, fields: frozenset[str] = frozenset()):
         # The whole message through shown as well as each part of it: a
         # message is composed in many places, and this is the one every
         # DataeraiError passes.
         super().__init__(shown(message, MAX_MESSAGE_CHARS))
         self.status = status
         self.detail = detail
+        self.fields = fields
 
 
 class BodyTooLarge(ValueError):
@@ -284,6 +291,23 @@ def _detail_of(raw: bytes, token: str | None) -> str | None:
     if not said:
         return None
     return _scrub("; ".join(said), token)
+
+
+#: The longest field name ``_fields_of`` keeps. Dataerai's are short words.
+_MAX_FIELD_CHARS = 64
+
+
+def _fields_of(raw: bytes) -> frozenset[str]:
+    """The names of the fields an error answer is about: the keys of its JSON object, if it is one.
+
+    Only names up to ``_MAX_FIELD_CHARS`` are kept; a longer one is no field
+    nimbus sends.
+    """
+    is_json, parsed = _parsed_error(raw)
+    if not is_json or not isinstance(parsed, dict):
+        return frozenset()
+    return frozenset(key for key in parsed
+                     if isinstance(key, str) and len(key) <= _MAX_FIELD_CHARS)
 
 
 #: The most messages gathered from one error answer. What is shown is cut at
@@ -744,7 +768,7 @@ class DataeraiHttp:
                 f"{self.host} answered {status} to {what}."
                 + (f" It said: {detail}" if detail else "")
                 + (" Its body was not JSON, so nimbus shows none of it." if not_json else ""),
-                status=status, detail=detail,
+                status=status, detail=detail, fields=_fields_of(raw),
             )
         if not raw and status == 204:
             return Answer(status, headers, None, 0, repeated)

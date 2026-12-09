@@ -13,10 +13,12 @@ import pytest
 from nimbus.catalog import CatalogRecord
 from nimbus.catalog.backends.dataerai_record import (
     UnreadableAsset,
+    asset_type,
     checked,
     differing_paths,
     document,
     record_of,
+    replaced,
     same_value,
     tags_after,
 )
@@ -144,11 +146,12 @@ def test_the_contract_suites_record_can_be_carried():
     ({"extras": {".".join(["k"] * 65): {}}}, "64"),
 ])
 def test_what_the_conventions_cannot_carry_is_refused_naming_it(changes, named):
-    """Interim, until S-0001-13: a value with U+0000 or a lone surrogate is refused, not replaced.
+    """A value with U+0000 or a lone surrogate is refused here as well.
 
-    Measured, the instance answers such a value 500, and a lone surrogate
-    cannot be written as UTF-8 at all; refusing it names the key, where
-    sending it would only report a 500.
+    ``upsert`` replaces each in a value before it checks (``replaced``,
+    Q17), so what reaches ``checked`` with one is a key, or a record that
+    was not passed through it: measured, the instance answers such text 500,
+    and a lone surrogate cannot be written as UTF-8 at all.
     """
     with pytest.raises(ValueError) as excinfo:
         checked(_record(**changes))
@@ -213,3 +216,69 @@ def test_tags_keep_what_a_person_added_and_lose_what_nimbus_no_longer_writes():
     after = tags_after(held, ["nimbus", "in  situ", "incomplete"], ["Nimbus", "in  situ", "new"])
     assert after == ["nimbus", "in situ", "reviewed", "new"]
     assert tags_after(["a", "b"], ["a", "b"], ["a", "b"]) == ["a", "b"]
+
+
+# --- the record's type ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("record_type, experiment, expected", [
+    ("experiment", "single_frame", "stem_imaging"),
+    ("experiment", "eds_map", "eds"),
+    ("experiment", "point_eds", "eds"),
+    ("experiment", "saed", "electron_diffraction"),
+    ("experiment", "tilt_series", "electron_tomography"),
+    ("experiment", "tracked_tilt_series", "electron_tomography"),
+    ("experiment", "particle_loop", "electron_microscopy"),
+    ("experiment", "no_such_experiment", "experiment"),
+    ("experiment", None, "experiment"),
+    ("measurement", "eds_map", "measurement"),
+    ("eels", None, "eels"),
+    ("sample_specimen", None, "sample_specimen"),
+    ("my-odd-type", None, "dataset"),
+    ("Dataset", None, "dataset"),
+    ("", None, "dataset"),
+])
+def test_the_asset_type_goes_by_the_rule(record_type, experiment, expected):
+    """REQ-0001, "The record's type" (D3, Q24); the record's own type is kept in its metadata."""
+    record = _record(record_type=record_type, experiment=experiment)
+    assert asset_type(record) == expected
+    assert document(record)["nimbus_record"]["record_type"] == record_type
+
+
+# --- text the instance cannot store -----------------------------------------------------------
+
+
+def test_a_record_with_nothing_to_replace_is_returned_as_it_is():
+    record = _record()
+    assert replaced(record) == (record, [])
+    assert replaced(record)[0] is record
+
+
+def test_each_u0000_and_lone_surrogate_in_a_value_is_replaced_and_its_place_named():
+    record = _record(title="a\x00", tags=["ok", "t\udc00"],
+                     extras={"x.y": {"value": ("p\ud800q", {"k": ["\x00"]})},
+                             "z": {"value": "fine"}})
+    new, names = replaced(record)
+    assert names == ["title", "tags", "x.y"]
+    assert (new.title, new.tags) == ("a\ufffd", ["ok", "t\ufffd"])
+    assert new.extras["x.y"] == {"value": ("p\ufffdq", {"k": ["\ufffd"]})}
+    assert new.extras["z"] is record.extras["z"]
+    assert record.title == "a\x00" and record.extras["x.y"]["value"][0] == "p\ud800q"
+    checked(new)
+
+
+def test_a_key_is_never_replaced_so_it_is_still_refused():
+    record = _record(extras={"x": {"value": {"a\x00": "b\x00"}}})
+    new, names = replaced(record)
+    assert names == ["x"] and list(new.extras["x"]["value"]) == ["a\x00"]
+    with pytest.raises(ValueError, match="U\\+0000"):
+        checked(new)
+
+
+def test_what_is_not_a_record_is_left_for_checked_to_refuse():
+    assert replaced("not a record") == ("not a record", [])
+    deep: object = "\x00"
+    for _ in range(100):
+        deep = [deep]
+    record = _record(extras={"x": {"value": deep}})
+    assert replaced(record) == (record, [])

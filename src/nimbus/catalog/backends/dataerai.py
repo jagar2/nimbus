@@ -25,10 +25,12 @@ identifier are refused, never chosen between (D7). How a record is carried
 by an asset, and read back, is ``dataerai_record``'s.
 
 **Built so far: choosing, configuring and reaching the instance; creating a
-record where it belongs, and reading it back.** ``upsert`` makes a new
-record's asset in its sample's collection, and writes nothing where the
-asset already holds the record; writing a record again where it differs,
-linking, reading links and attaching are not built in this version. Each of
+record where it belongs, of the type the rule gives it, and reading it
+back.** ``upsert`` makes a new record's asset in its sample's collection,
+writes nothing where the asset already holds the record, and writes the
+asset's type where that is all that differs; writing a record again where
+anything else differs, linking, reading links and attaching are not built in
+this version. Each of
 those asks for the token first, so a missing one is named before anything
 else, and then refuses, sending nothing; ``deposit_run`` refuses a Dataerai
 deposit before it starts. Neither ever falls back to Kadi.
@@ -60,13 +62,17 @@ from .dataerai_http import (
 )
 from .dataerai_record import (
     CARRIED_KEYS,
+    ELECTRON_MICROSCOPY_TYPES,
+    FALLBACK_TYPE,
     IDENTIFIER_KEY,
     UnreadableAsset,
+    asset_type,
     checked,
     differing_paths,
     document,
     nimbus_wrote,
     record_of,
+    replaced,
     tags_after,
     written_tags,
 )
@@ -476,12 +482,32 @@ class DataeraiCatalog:
         asset that already holds the record, nothing is written: an upsert
         repeated writes nothing.
 
-        **Writing a record again, where the asset holds something else, is
-        not built in this version**: it raises ``NotImplementedError``,
-        having written nothing, and the asset is as it was. An asset nimbus
-        did not write is never written to (Q21).
+        **The asset's type goes by the rule** (``dataerai_record.asset_type``),
+        and an instance that has not got the nine types of DSS-6870 takes
+        the record as ``measurement``, with a warning (Q16); a later upsert,
+        once it has them, writes the finer type, which is the one difference
+        from what the asset holds that this version writes. **Text the
+        instance cannot store** is written with U+FFFD in its place, with a
+        warning naming where (Q17).
+
+        **Writing a record again, where the asset holds anything else that
+        differs, is not built in this version**: it raises
+        ``NotImplementedError``, having written nothing, and the asset is as
+        it was. An asset nimbus did not write is never written to (Q21).
         """
+        record, changed = replaced(record)
         checked(record)
+        if changed:
+            warnings.warn(
+                "Dataerai does not store U+0000 or a lone surrogate in a text, so "
+                f"nimbus writes U+FFFD in place of each in {len(changed)} field(s) of "
+                f"the record {record.identifier!r}: "
+                + ", ".join(shown(repr(name), 120) for name in changed[:10])
+                + (", ..." if len(changed) > 10 else "")
+                + ". The run's archive on disk keeps the exact values; what get "
+                "reads back is what was written.",
+                RuntimeWarning, stacklevel=2,
+            )
         sent = document(record)
         body = self._create_body(record, sent, self._collection)
         try:
@@ -658,7 +684,7 @@ class DataeraiCatalog:
             "title": record.identifier,
             "alias": record.identifier,
             "description": record.title,
-            "record_type": record.record_type,
+            "record_type": asset_type(record),
             "tags": list(record.tags),
             "owner_type": "project",
             "owner_id": self._project,
@@ -728,7 +754,7 @@ class DataeraiCatalog:
         identifier = record.identifier
         body = dict(body, collection_id=self._place_of(record))
         what = "POST /api/assets/"
-        answer = self._send("POST", "/api/assets/", body=body)
+        answer, written_type = self._typed_write("POST", "/api/assets/", body, record)
         asset = self._answered_asset(answer.body, identifier, what)
         if answer.status == 200:
             # Measured: the instance already held an asset of this title,
@@ -739,7 +765,7 @@ class DataeraiCatalog:
             return
         if answer.status != 201:
             raise _not_documented(self.host, what, f"{answer.status}, where 201 or 200 was expected")
-        differ = self._differences(record, sent, asset)
+        differ = self._differences(record, sent, asset, written_type)
         if differ:
             raise DataeraiError(
                 f"{self.host} does not hold what was sent for {identifier!r}: the asset "
@@ -766,17 +792,24 @@ class DataeraiCatalog:
         return self._asset_item(body, what)
 
     def _differences(self, record: CatalogRecord, sent: dict[str, Any],
-                     asset: dict[str, Any]) -> list[str]:
+                     asset: dict[str, Any], record_type: str) -> list[str]:
         """What of the record ``asset`` does not hold: field names, and dotted metadata paths.
 
-        The metadata is compared whole, allowing what the instance was
-        measured to alter (``dataerai_record.same_value``), with the keys of
-        the backend's own that a write carries taken from the asset. The tags
-        are compared as the instance keeps them, a tag a person added kept.
+        ``record_type`` is the asset's type the record is to have: the
+        rule's, or the one that was written in its place.
+
+        The metadata is compared whole, allowing exactly what the instance
+        was measured to alter (``dataerai_record.same_value``: a string
+        that is JSON text of an object or an array held as that structure; a
+        float of magnitude 1e16 or more held as an integer of its value;
+        −0.0 as 0.0), with the keys of the backend's own that a write
+        carries taken from the asset. Any other difference is named. The
+        tags are compared as the instance keeps them, a tag a person added
+        kept.
         """
         found = [name for name, want in (("alias", record.identifier),
                                          ("description", record.title),
-                                         ("record_type", record.record_type))
+                                         ("record_type", record_type))
                  if asset.get(name) != want]
         metadata = asset.get("metadata")
         held_tags = asset.get("tags")
@@ -791,9 +824,79 @@ class DataeraiCatalog:
                 whole[key] = metadata[key]
         return found + [f"metadata.{path}" for path in differing_paths(metadata, whole)]
 
+    def _typed_write(self, method: str, path: str, body: dict[str, Any],
+                     record: CatalogRecord, *,
+                     again: bool = True) -> tuple[Answer | None, str]:
+        """Send a write that carries ``record_type``, and the type the asset was written with.
+
+        **Where the instance refuses one of the nine types of DSS-6870** with
+        a 400 that names ``record_type``, as an instance without them refuses
+        any value outside its list (measured, first live report of
+        2026-12-08, item 3), the write is sent once more with
+        ``FALLBACK_TYPE`` and a warning says so (Q16): no deposit is lost to
+        the instance's version, and the record's own type is kept in its
+        metadata all the same. Once more and no more; any other refusal is
+        raised as it came. With ``again`` false the write is not sent once
+        more, the asset holding the fallback already: the answer is
+        ``None``, and the warning says the asset keeps that type.
+        """
+        wanted = body["record_type"]
+        failure: DataeraiError | None = None
+        try:
+            return self._send(method, path, body=body), wanted
+        except DataeraiError as exc:
+            if not (exc.status == 400 and "record_type" in exc.fields
+                    and wanted in ELECTRON_MICROSCOPY_TYPES):
+                failure = exc
+        if failure is not None:
+            raise failure
+        warnings.warn(
+            f"the Dataerai instance does not have the electron-microscopy record types "
+            f"(Dataerai's DSS-6870): it refused the type {wanted!r} for the record "
+            f"{record.identifier!r}, "
+            + (f"so it was written as {FALLBACK_TYPE!r} instead"
+               if again else f"whose asset keeps the type {FALLBACK_TYPE!r}")
+            + f". The record's own type, {record.record_type!r}, is kept in its "
+            f"metadata, and a later deposit writes {wanted!r} once the instance "
+            f"has those types. Instance: {self.host}",
+            RuntimeWarning, stacklevel=4,
+        )
+        if not again:
+            return None, FALLBACK_TYPE
+        return self._send(method, path, body=dict(body, record_type=FALLBACK_TYPE)), FALLBACK_TYPE
+
+    def _retype(self, record: CatalogRecord, asset: dict[str, Any], wanted: str) -> None:
+        """Write the asset's type where it is the one thing that differs: one ``PATCH``.
+
+        This is how an asset written as ``FALLBACK_TYPE``, by an instance
+        that had not got the nine types, takes the finer type once the
+        instance has them (Q16). ``PATCH`` holds no lock (measured, second
+        live report of 2026-12-08), and the type is last-write-wins, as
+        REQ-0001 states. Where the asset holds the fallback and the instance
+        still refuses the finer type, it is left as it is and a warning says
+        so. What the answer holds must be that asset, of that type.
+        """
+        what = f"PATCH /api/assets/{asset['id']}/"
+        answer, written = self._typed_write(
+            "PATCH", f"/api/assets/{asset['id']}/", {"record_type": wanted}, record,
+            again=asset.get("record_type") != FALLBACK_TYPE)
+        if answer is None:
+            return
+        held = self._asset_item(answer.body, what)
+        if held["id"] != asset["id"]:
+            raise _not_documented(self.host, what, "another asset than the one written to")
+        if held.get("record_type") != written:
+            raise DataeraiError(
+                f"{self.host} does not hold what was sent for {record.identifier!r}: "
+                f"the asset {asset['id']} differs in record_type after {what}.")
+
     def _already_held(self, record: CatalogRecord, sent: dict[str, Any],
                       asset: dict[str, Any]) -> None:
-        """Return where ``asset`` holds the record already; otherwise raise, having written nothing."""
+        """Return where ``asset`` holds the record already, or differs only in its type; else raise.
+
+        Where the type is all that differs, it is written (``_retype``).
+        Otherwise, where anything differs, it raises having written nothing.
+        """
         identifier = record.identifier
         metadata = asset.get("metadata")
         if not isinstance(metadata, dict) or not nimbus_wrote(metadata):
@@ -807,7 +910,11 @@ class DataeraiCatalog:
                 f"the asset {asset['id']} titled {identifier!r} names another record "
                 f"in its {IDENTIFIER_KEY}. nimbus will not write to it. Nothing was "
                 "written.")
-        differ = self._differences(record, sent, asset)
+        wanted = asset_type(record)
+        differ = self._differences(record, sent, asset, wanted)
+        if differ == ["record_type"]:
+            self._retype(record, asset, wanted)
+            return
         if differ:
             raise NotImplementedError(
                 f"{identifier!r} is held by the asset {asset['id']}, which differs from "

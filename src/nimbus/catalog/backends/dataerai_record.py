@@ -10,8 +10,9 @@ its side instead, as REQ-0001 states the conventions:
   made by hand with that title.
 * ``title`` is the asset's ``description``, which is what a person reads in
   the web app, and ``nimbus_record.title``.
-* ``record_type`` is the asset's ``record_type`` and, as it was written,
-  ``nimbus_record.record_type``, which ``get`` gives back.
+* ``record_type`` is, as it was written, ``nimbus_record.record_type``,
+  which ``get`` gives back; the asset's ``record_type``, from Dataerai's
+  closed list, is the one ``asset_type`` gives it by the rule.
 * ``tags`` are the asset's ``tags`` and, as they were written,
   ``nimbus_record.tags``: the instance collapses white space and drops a
   tag that differs from another only in case (measured), and ``get`` gives
@@ -26,13 +27,17 @@ whose first part begins so is refused rather than let overwrite them.
 
 **A record the conventions cannot carry is refused before anything is
 sent** (``checked``), naming the identifier or the key: one that could not
-be read back as it was written is not deposited as something else.
+be read back as it was written is not deposited as something else. The one
+exception is text the instance cannot store: ``replaced`` writes U+FFFD in
+place of U+0000 and of a lone surrogate in a value, and says where (Q17).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
+import re
 from typing import Any
 
 from ...metadata.conventions import is_catalog_identifier, validate_sample_id
@@ -58,6 +63,48 @@ CARRIED_KEYS = ("nimbus_payloads", "nimbus_external_payloads")
 #: levels. Past this a document is refused rather than sent, since the
 #: answer that holds it must be parsed again, by the instance and by nimbus.
 MAX_DEPTH = 64
+
+#: Dataerai's record types as its API documents them: a closed list, and a
+#: value outside it is answered 400 naming ``record_type`` (first live
+#: report of 2026-12-08, item 3).
+DOCUMENTED_TYPES = frozenset((
+    "instrument", "instrument_part", "supply", "dataset", "figure", "sample_specimen",
+    "synthesis", "fabrication", "processing", "assembly", "measurement", "imaging",
+    "spectroscopy", "diffraction_scattering", "mechanical_testing", "thermal_analysis",
+    "electrical_testing", "chemical_assay", "biological_assay", "environmental_observation",
+    "calibration", "quality_control", "simulation", "analysis", "model", "protocol_workflow",
+    "software_code", "jupyter_notebook", "log",
+))
+
+#: The nine types Dataerai's own requirement DSS-6870 adds (the developer's
+#: decision D3 of 2026-12-08). An instance that has not got them yet refuses
+#: them as it refuses any value outside its list.
+ELECTRON_MICROSCOPY_TYPES = frozenset((
+    "experiment", "electron_microscopy", "stem_imaging", "tem_imaging", "eds", "eels",
+    "electron_diffraction", "four_d_stem", "electron_tomography",
+))
+
+#: What a record of one of the nine is written as, once, where the instance
+#: refuses it (Q16): the documented type nearest to all of them.
+FALLBACK_TYPE = "measurement"
+
+#: The finest type certain from the name of the experiment that made a run
+#: of the type ``experiment`` (Q24). An experiment nimbus gains later is
+#: ``experiment`` until this names it: a type once written is seen by people,
+#: and a guess is worse than the general word.
+EXPERIMENT_TYPES = {
+    "single_frame": "stem_imaging",
+    "eds_map": "eds",
+    "point_eds": "eds",
+    "saed": "electron_diffraction",
+    "tilt_series": "electron_tomography",
+    "tracked_tilt_series": "electron_tomography",
+    "particle_loop": "electron_microscopy",
+}
+
+#: What the instance cannot store in a text, and what is written in its place.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+REPLACEMENT = "�"
 
 
 class UnreadableAsset(ValueError):
@@ -222,6 +269,96 @@ def _check_value(who: str, key: str, value: Any, depth: int) -> None:
 
 
 # --- writing ----------------------------------------------------------------------
+
+
+def asset_type(record: CatalogRecord) -> str:
+    """The asset's ``record_type`` for ``record``, by REQ-0001's rule (D3, Q24).
+
+    A type other than ``experiment`` is itself where it is one of
+    Dataerai's values, the documented or the nine of DSS-6870, and
+    ``dataset`` otherwise: the list is closed, and a value outside it would
+    be refused. The type ``experiment`` goes by the experiment that made the
+    run, through ``EXPERIMENT_TYPES``. The record's own type is kept in
+    ``nimbus_record.record_type`` whatever this gives, and ``get`` reads
+    that. Where the instance refuses one of the nine, the backend sends the
+    write once more with ``FALLBACK_TYPE``; that is not this rule's.
+    """
+    if record.record_type == "experiment":
+        return EXPERIMENT_TYPES.get(record.experiment or "", "experiment")
+    if record.record_type in DOCUMENTED_TYPES or record.record_type in ELECTRON_MICROSCOPY_TYPES:
+        return record.record_type
+    return "dataset"
+
+
+def _replaced_in(value: Any, depth: int) -> tuple[Any, bool]:
+    """``value`` with ``REPLACEMENT`` for what the instance cannot store in a text, and whether any was.
+
+    Text values only, at any depth: a key is left as it is, so that
+    ``checked`` still refuses one that holds such a character (Q17). Past
+    ``MAX_DEPTH`` a value is left for ``checked`` to refuse as well.
+    """
+    if isinstance(value, str):
+        new = _UNSTORABLE.sub(REPLACEMENT, value)
+        return new, new != value
+    if depth > MAX_DEPTH:
+        return value, False
+    if isinstance(value, dict):
+        out, changed = {}, False
+        for key, item in value.items():
+            out[key], hit = _replaced_in(item, depth + 1)
+            changed = changed or hit
+        return (out, True) if changed else (value, False)
+    if isinstance(value, (list, tuple)):
+        items, changed = [], False
+        for item in value:
+            new, hit = _replaced_in(item, depth + 1)
+            items.append(new)
+            changed = changed or hit
+        if not changed:
+            return value, False
+        return (tuple(items) if isinstance(value, tuple) else items), True
+    return value, False
+
+
+def replaced(record: CatalogRecord) -> tuple[CatalogRecord, list[str]]:
+    """``record`` with U+FFFD in place of each U+0000 and lone surrogate in its text, and where (Q17).
+
+    Measured: the instance answers 500 to a string that holds either, on
+    every write path (first live report of 2026-12-08, item 4; second,
+    section C), and a lone surrogate cannot be written as UTF-8 at all. So
+    the run deposits with each such character replaced, rather than not at
+    all: the change is nimbus's own, the caller warns of it, naming the
+    places, and the archive on disk keeps the exact value. What is replaced
+    is the title, the type, the tags and every text value of the extras;
+    the names returned are ``title``, ``record_type``, ``tags`` and the
+    extras keys, in that order. A key that holds such a character is not a
+    value and is left, for ``checked`` to refuse: the record could not be
+    read back under the key it was written with.
+
+    A record that is not of the shape ``checked`` asks for is returned as it
+    is, for ``checked`` to refuse.
+    """
+    if not isinstance(record, CatalogRecord):
+        return record, []
+    changes: dict[str, Any] = {}
+    names: list[str] = []
+    for name in ("title", "record_type", "tags"):
+        new, hit = _replaced_in(getattr(record, name), 1)
+        if hit:
+            changes[name] = new
+            names.append(name)
+    if isinstance(record.extras, dict):
+        extras, any_hit = {}, False
+        for key, value in record.extras.items():
+            extras[key], hit = _replaced_in(value, 1)
+            if hit:
+                any_hit = True
+                names.append(key if isinstance(key, str) else repr(key))
+        if any_hit:
+            changes["extras"] = extras
+    if not changes:
+        return record, []
+    return dataclasses.replace(record, **changes), names
 
 
 def _json_copy(value: Any) -> Any:

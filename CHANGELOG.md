@@ -111,6 +111,22 @@
   refusal is given in the instance's words with the field it is about, and
   a 404 that is not JSON is a path not routed, not an absent record. Writing
   a record again where it differs, links and attachments are not built yet.
+- **A Dataerai record has a Dataerai type, and what the instance alters is
+  accepted and no more.** The asset's `record_type` comes from Dataerai's
+  closed list by a rule: a run of the type `experiment` takes the finest type
+  its experiment makes certain (`single_frame` is `stem_imaging`, `eds_map`
+  and `point_eds` are `eds`, `saed` is `electron_diffraction`, the tilt series
+  are `electron_tomography`, `particle_loop` is `electron_microscopy`, any
+  other is `experiment`); another type is itself where Dataerai has it, and
+  `dataset` where it does not. `get` gives back the type as written. An
+  instance that has not got the nine electron-microscopy types yet takes the
+  record as `measurement`, with a warning, and a later deposit writes the finer
+  type once it has them. A string the instance turns into the structure it
+  spells, a float of 1e16 or more it gives back as an integer of its value, and
+  −0.0 given back as 0.0 are accepted, and any other difference fails, naming
+  it. U+0000 and a lone surrogate in a value, which the instance cannot store,
+  are written as U+FFFD, with a warning that names where; the archive on disk
+  keeps the exact text.
 
 ### Fixed
 

@@ -21,7 +21,7 @@ from nimbus.catalog import CatalogBackend, CatalogConfig, DataeraiCatalog
 from nimbus.catalog.backends import dataerai_http
 from nimbus.catalog.backends.dataerai import DataeraiInstance, ListingCut
 from nimbus.catalog.backends.dataerai_http import DataeraiError, DataeraiHttp
-from nimbus.catalog.backends.dataerai_record import document
+from nimbus.catalog.backends.dataerai_record import document, replaced
 
 from .fake_dataerai import COLLECTION, PROJECT, TOKEN, FakeDataerai, Scripted
 
@@ -2090,3 +2090,145 @@ def test_links_a_record_carries_are_warned_of_and_do_not_cost_the_deposit(fake, 
     record = _record(links=[("parent", "fkf-tio2-20260808-01")])
     with pytest.warns(RuntimeWarning, match="did not link it to 'fkf-tio2-20260808-01'"):
         assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+
+
+# --- the record's type, and text the instance cannot store ------------------------------
+
+
+def _patch_path(asset=ASSET):
+    return f"/api/assets/{asset}/"
+
+
+def _refused_type(value):
+    """How an instance refuses a type outside its list (first live report of 2026-12-08, item 3)."""
+    return Scripted(400, {"record_type": [f'"{value}" is not a valid choice.']})
+
+
+def test_the_asset_type_goes_by_the_rule_and_the_record_keeps_its_own(fake, token):
+    record = _record(experiment="eds_map")
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(_asset(record, record_type="eds")))
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, _asset(record, record_type="eds")))
+    assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    body = json.loads(fake.seen[2].body)
+    assert body["record_type"] == "eds"
+    assert body["metadata"]["nimbus_record"]["record_type"] == "experiment"
+
+
+def test_an_instance_without_the_nine_types_takes_the_record_as_measurement(fake, token):
+    """Q16: the create is sent once more with ``measurement``, and a warning says why."""
+    record = _record(experiment="saed")
+    held = _asset(record, record_type="measurement")
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(held))
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, _refused_type("electron_diffraction"), Scripted(201, held))
+    with pytest.warns(RuntimeWarning, match="does not have the electron-microscopy record "
+                      "types.*'electron_diffraction'.*'measurement'"):
+        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    creates = [json.loads(s.body) for s in fake.seen if (s.method, s.path) == ("POST", ASSETS)]
+    assert [c["record_type"] for c in creates] == ["electron_diffraction", "measurement"]
+    assert {k: v for k, v in creates[0].items() if k != "record_type"} == \
+        {k: v for k, v in creates[1].items() if k != "record_type"}
+
+
+@pytest.mark.parametrize("record, refusal", [
+    (_record(experiment="saed"), Scripted(400, {"title": ["This field may not be blank."]})),
+    (_record(experiment="saed"), Scripted(400, {"detail": "record_type"})),
+    (_record(record_type="dataset"), _refused_type("dataset")),
+])
+def test_only_a_refusal_of_one_of_the_nine_by_record_type_is_sent_again(
+        fake, token, record, refusal):
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, refusal)
+    with pytest.raises(DataeraiError, match="400"):
+        DataeraiCatalog(_config(fake.url)).upsert(record)
+    assert _sent(fake).count(("POST", ASSETS)) == 1
+
+
+def test_the_fallback_refused_too_is_not_sent_a_third_time(fake, token):
+    fake.script("GET", ASSETS, _asset_page())
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, _refused_type("eds"), _refused_type("measurement"))
+    with pytest.warns(RuntimeWarning), pytest.raises(DataeraiError, match="400"):
+        DataeraiCatalog(_config(fake.url)).upsert(_record(experiment="point_eds"))
+    assert _sent(fake).count(("POST", ASSETS)) == 2
+
+
+def test_an_asset_held_as_measurement_takes_the_finer_type_by_one_patch(fake, token):
+    record = _record(experiment="tilt_series")
+    fake.script("GET", ASSETS, _asset_page(_asset(record, record_type="measurement")))
+    fake.script("PATCH", _patch_path(),
+                Scripted(200, _asset(record, record_type="electron_tomography")))
+    assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("PATCH", _patch_path())]
+    assert json.loads(fake.seen[1].body) == {"record_type": "electron_tomography"}
+
+
+def test_an_asset_held_as_measurement_stays_so_where_the_instance_still_lacks_the_types(
+        fake, token):
+    record = _record(experiment="tilt_series")
+    fake.script("GET", ASSETS, _asset_page(_asset(record, record_type="measurement")))
+    fake.script("PATCH", _patch_path(), _refused_type("electron_tomography"))
+    with pytest.warns(RuntimeWarning, match="keeps the type 'measurement'"):
+        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    assert _sent(fake) == [("GET", ASSETS), ("PATCH", _patch_path())]
+
+
+def test_a_type_a_person_changed_is_written_back_or_as_measurement(fake, token):
+    record = _record(experiment="particle_loop")
+    fake.script("GET", ASSETS, _asset_page(_asset(record, record_type="imaging")))
+    fake.script("PATCH", _patch_path(), _refused_type("electron_microscopy"),
+                Scripted(200, _asset(record, record_type="measurement")))
+    with pytest.warns(RuntimeWarning, match="written as 'measurement'"):
+        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    patches = [json.loads(s.body) for s in fake.seen if s.method == "PATCH"]
+    assert patches == [{"record_type": "electron_microscopy"}, {"record_type": "measurement"}]
+
+
+@pytest.mark.parametrize("answer, says", [
+    (_asset(record_type="imaging"), "differs in record_type"),
+    (_asset(id="6f2a1b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c", record_type="experiment"),
+     "another asset"),
+])
+def test_the_answer_to_the_patch_must_hold_the_type_written(fake, token, answer, says):
+    fake.script("GET", ASSETS, _asset_page(_asset(record_type="measurement")))
+    fake.script("PATCH", _patch_path(), Scripted(200, answer))
+    with pytest.raises(DataeraiError, match=says):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+
+
+def test_a_type_that_differs_with_anything_else_is_not_written_in_this_version(fake, token):
+    fake.script("GET", ASSETS, _asset_page(_asset(record_type="measurement", description="old")))
+    with pytest.raises(NotImplementedError, match="description, record_type"):
+        DataeraiCatalog(_config(fake.url)).upsert(_record())
+    assert _sent(fake) == [("GET", ASSETS)]
+
+
+def test_text_the_instance_cannot_store_is_written_with_ufffd_and_said(fake, token):
+    """Q17: the run deposits; the warning names where, ten at most, and counts them all."""
+    extras = {f"k{n:02d}": {"value": f"a\x00{n}"} for n in range(12)}
+    extras["s"] = {"value": ["p\ud800q", 1]}
+    record = _record(title="T\x00", extras=extras)
+    written, _ = replaced(record)
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(_asset(written)))
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, _asset(written)))
+    with pytest.warns(RuntimeWarning) as caught:
+        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
+    said = " ".join(str(w.message) for w in caught)
+    assert "14 field(s)" in said and "'title'" in said and "'k08'" in said
+    assert "'k09'" not in said and "'s'" not in said
+    body = json.loads(fake.seen[2].body)
+    assert body["description"] == "T�"
+    assert body["metadata"]["k00"] == {"value": "a�0"}
+    assert body["metadata"]["s"] == {"value": ["p�q", 1]}
+    assert b"\\u0000" not in fake.seen[2].body and b"\x00" not in fake.seen[2].body
+    assert record.extras["k00"] == {"value": "a\x000"}
+
+
+def test_a_key_holding_u0000_is_still_refused_and_nothing_is_sent(fake, token):
+    with pytest.raises(ValueError, match="U\\+0000"):
+        DataeraiCatalog(_config(fake.url)).upsert(
+            _record(extras={"x": {"value": {"a\x00": "b\x00"}}}))
+    assert fake.seen == []
