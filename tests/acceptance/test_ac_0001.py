@@ -6067,3 +6067,606 @@ def test_ac_0001_92_the_contract_suite_is_met_against_a_double_that_alters_what_
         "title": "ac-0001-92-probe-nul", "owner_type": "project", "owner_id": project,
         "collection_id": collection, "metadata": {**document, "nul": "a\x00b"}})
     assert status == 500, ("U+0000 was not answered 500", status, raw[:500])
+
+
+# === S-0001-12: a large file goes through Dataerai's daemon =====================
+#
+# The stand-in SDK is on the import path unless a criterion says otherwise,
+# and its daemon is signed in to the server as the server's user (the user of
+# the token), with a token of its own, ``DAEMON_TOKEN``: the daemon uses its
+# own stored sign-in and is never given nimbus's (second live report, section
+# D; the requirement's "How an upload goes"). It acts on the server as the
+# daemon was measured to act: see ``stand_in_sdk``. What nimbus itself sent is
+# told from what the daemon sent by the token each request carries.
+
+from .stand_in_sdk import DAEMON_TOKEN  # noqa: E402 - kept beside the tests that use it
+
+MIB = 1048576
+#: The threshold the criteria set, 1 MiB.
+DAEMON_MIN_1M = str(MIB)
+#: What a thread is given beyond a criterion's bound to be seen to end.
+GRACE_S = 2.0
+#: Warnings that are no part of what nimbus says.
+NOT_NIMBUS_WARNINGS = (DeprecationWarning, PendingDeprecationWarning, ResourceWarning)
+
+
+def _daemon_backend(server: DataeraiServer, catalog_env, sdk, threshold: str | None,
+                    watch: tuple[str, ...] = (TOKEN,), **behaviour):
+    """The asset of ``I`` with no content, the stand-in's daemon as ``behaviour`` says, and the backend.
+
+    ``sdk`` is the stand-in, or ``None`` where ``dataerai`` is unimportable.
+    ``threshold`` is ``NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES``, unset where
+    ``None``.
+    """
+    asset = _nimbus_asset_of_i(server)
+    server.accept_token(DAEMON_TOKEN)
+    if sdk is not None:
+        sdk.configure(mode="given", signed_in=True, watch=list(watch))
+        sdk.daemon(server.url, **behaviour)
+    changes = {} if threshold is None else {DAEMON_MIN_VAR: threshold}
+    catalog_env(dataerai_env(server.url, **changes))
+    from nimbus.catalog import CatalogConfig, DataeraiCatalog
+
+    return asset, DataeraiCatalog(CatalogConfig.from_env())
+
+
+def _sdk_settings(sdk, **changes) -> None:
+    """Change some of the stand-in's settings, keeping the rest (its daemon among them)."""
+    held = json.loads((sdk.root / "stand_in.json").read_text(encoding="utf-8"))
+    held.update(changes)
+    sdk.configure(**held)
+
+
+def _by_nimbus(server: DataeraiServer, since: int = 0) -> list[Received]:
+    """The requests nimbus sent: those that carry its token, not the daemon's."""
+    return [r for r in server.requests()[since:]
+            if r.header_values("Authorization") == [f"Bearer {TOKEN}"]]
+
+
+def _nimbus_writes_and_puts(server: DataeraiServer, storage: StorageServer, asset: str,
+                            server_since: int = 0, storage_since: int = 0) -> list[str]:
+    """Every write nimbus sent and every request to the storage, in order, as ``_step`` names them."""
+    mine = {id(r) for r in _by_nimbus(server, server_since)}
+    return [_step(where, r, asset)
+            for where, r in _timeline(server, storage, server_since, storage_since)
+            if where == "storage" or (id(r) in mine and r.method != "GET")]
+
+
+def _no_upload_by_nimbus(server: DataeraiServer, asset: str, since: int = 0) -> list[str]:
+    """Any declaration, transfer, completion or abort nimbus sent itself: none may be."""
+    return [_step("dataerai", r, asset) for r in _by_nimbus(server, since)
+            if _step("dataerai", r, asset) in ("content", "transfer", "complete", "abort")]
+
+
+def _same_path(given: object, path: Path) -> bool:
+    return isinstance(given, str) and given in {str(path), str(path.absolute()),
+                                                str(path.resolve()), os.path.abspath(path)}
+
+
+def _uploaded_as_37(server: DataeraiServer, storage: StorageServer, asset: str, size: int,
+                    sha: str, server_since: int = 0, storage_since: int = 0) -> None:
+    """The file went as AC-0001-37 says: declared, a transfer, one ``PUT``, completed, by nimbus."""
+    steps = _nimbus_writes_and_puts(server, storage, asset, server_since, storage_since)
+    assert steps[:4] == ["content", "transfer", "PUT", "complete"], steps
+    assert steps.count("PUT") == 1, steps
+    declared = [r for r in _by_nimbus(server, server_since)
+                if r.method == "POST" and r.path == _content_path(asset)]
+    assert declared[0].json()["files"] == [
+        {"filename": ACQ, "size": size, "checksum": f"sha256:{sha}"}], declared[0].body[:400]
+
+
+def _uploading(server: DataeraiServer, asset: str) -> list[str]:
+    return [c["id"] for c in server.contents_of(asset) if c["status"] == "uploading"]
+
+
+def _attach_watched(backend, path: Path, limit: float) -> dict:
+    """``attach(I, path)`` in a thread, given ``limit`` seconds; whether and when it ended, and its warnings.
+
+    A thread, so that an attach held past the criterion's bound is seen to be
+    held and the test goes on; the stand-in's blocked calls end when the test
+    does.
+    """
+    result: dict = {"raised": None, "ended": None}
+
+    def _run() -> None:
+        try:
+            backend.attach(IDENT, str(path))
+        except BaseException as exc:  # noqa: BLE001 - judged by the test
+            result["raised"] = exc
+        finally:
+            result["ended"] = time.time()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result["started"] = time.time()
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        worker.join(limit)
+        result["finished"] = not worker.is_alive()
+        result["warnings"] = [(w.category, str(w.message)) for w in caught]
+    return result
+
+
+def _runtime_warning_text(watched: dict) -> str:
+    return "\n".join(text for category, text in watched["warnings"]
+                     if issubclass(category, RuntimeWarning))
+
+
+# --- AC-0001-93 ---------------------------------------------------------------
+
+CASES_93 = {
+    # case: (the threshold, the file's size, whether it goes through the daemon)
+    "a-1048575-bytes-by-put": (DAEMON_MIN_1M, MIB - 1, False),
+    "b-1048576-bytes-by-daemon": (DAEMON_MIN_1M, MIB, True),
+    "c-unset-2mib-by-put": (None, 2 * MIB, False),
+    "d-zero-1-byte-by-daemon": ("0", 1, True),
+}
+
+
+@pytest.mark.parametrize("case", list(CASES_93))
+def test_ac_0001_93_a_file_goes_through_the_daemon_when_large_and_by_put_otherwise(
+        case, dataerai, storage, stand_in_sdk, catalog_env, tmp_path):
+    """At or above the threshold, one ``update_content(A, [path])`` and no upload of nimbus's own.
+
+    The daemon can be used in every case: the SDK imports, its client
+    connects, and ``auth_status()`` answers the server's own origin and the
+    ``id`` of ``GET /api/me/``. Below the threshold, and with it unset (so
+    1073741824), the file goes as AC-0001-37 and the daemon is not asked to
+    upload.
+    """
+    threshold, size, through_daemon = CASES_93[case]
+    asset, backend = _daemon_backend(dataerai, catalog_env, stand_in_sdk, threshold)
+    path = tmp_path / ACQ
+    sha = _seeded_file(path, size, seed=93)
+
+    backend.attach(IDENT, str(path))
+
+    calls = stand_in_sdk.calls("update_content")
+    if not through_daemon:
+        assert calls == [], calls
+        _uploaded_as_37(dataerai, storage, asset, size, sha)
+        return
+    assert len(calls) == 1, [c["args"] for c in calls]
+    asset_arg, paths = calls[0]["args"]
+    assert asset_arg == asset, asset_arg
+    assert isinstance(paths, list) and len(paths) == 1 and _same_path(paths[0], path), paths
+    assert _no_upload_by_nimbus(dataerai, asset) == [], _writes(_by_nimbus(dataerai))
+    assert [r.method for r in storage.requests()] == ["PUT"], "a PUT besides the daemon's"
+    current = dataerai.current_content(asset)
+    assert current is not None and current["status"] == "available", current
+    assert [(f["filename"], f["size"]) for f in current["files"]] == [(ACQ, size)], current
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "abc", "1099511627777"])
+def test_ac_0001_93_a_threshold_that_is_not_a_whole_number_in_range_is_refused(
+        value, catalog_env):
+    """``CatalogConfig.from_env()`` raises ``CatalogConfigError`` naming the variable."""
+    catalog_env(dataerai_env("http://127.0.0.1:9", **{DAEMON_MIN_VAR: value}))
+
+    outcome, got = _from_env_outcome()
+
+    assert outcome == "refused", (outcome, got)
+    assert DAEMON_MIN_VAR in str(got), str(got)
+
+
+# --- AC-0001-94 ---------------------------------------------------------------
+
+ARCHIVE_94 = 2 * MIB
+CASES_94 = ["a-archive-replaced", "b-preview-gone", "c-preview-changed", "d-nothing-changed"]
+GONE = re.compile(r"not found|missing|no longer|gone|does not exist|doesn't exist|no such file"
+                  r"|cannot be read|can't be read|could not be read|unreadable|absent", re.I)
+CHANGED = re.compile(r"chang|differ|sha-?256|checksum|hash|modif|not the same|mismatch"
+                     r"|no longer match|does not match|doesn't match", re.I)
+
+
+def _held_fields(server: DataeraiServer, asset: str) -> dict:
+    """What AC-0001-94 says no upload may change: the asset's fields and its other metadata."""
+    held = json.loads(json.dumps(server.assets[asset]))
+    return {"title": held["title"], "description": held["description"],
+            "record_type": held["record_type"], "tags": held["tags"],
+            "metadata": {k: v for k, v in held["metadata"].items() if k != "nimbus_payloads"}}
+
+
+@pytest.mark.parametrize("case", CASES_94)
+def test_ac_0001_94_a_daemon_upload_keeps_the_records_other_files_or_the_daemon_is_not_used(
+        case, dataerai, storage, stand_in_sdk, catalog_env, tmp_path):
+    """The daemon's call carries every file of the version, each checked first; else by ``PUT`` on a base.
+
+    Measured: a daemon upload makes a version holding only that call's files,
+    each with a ``blake3:`` checksum (second live report, transcript items
+    D.11e to D.11g and D.12d). The version before is as nimbus's own
+    presigned uploads leave one: each file listed with ``sha256:`` and
+    recorded in ``nimbus_payloads`` with the ``source`` it was read from.
+    """
+    asset, backend = _daemon_backend(dataerai, catalog_env, stand_in_sdk, DAEMON_MIN_1M)
+    folder = tmp_path / "run"
+    folder.mkdir()
+    archive, preview = folder / ACQ, folder / PREVIEW
+    sha_archive = _seeded_file(archive, ARCHIVE_94, seed=94)
+    sha_preview = _seeded_file(preview, N_PREVIEW, seed=194)
+    base = dataerai.add_content(asset, [
+        {"filename": ACQ, "size": ARCHIVE_94, "checksum": f"sha256:{sha_archive}"},
+        {"filename": PREVIEW, "size": N_PREVIEW, "checksum": f"sha256:{sha_preview}"}])
+    recorded = [
+        {"filename": ACQ, "size_bytes": ARCHIVE_94, "sha256": sha_archive,
+         "checksum": f"sha256:{sha_archive}", "source": str(archive.absolute())},
+        {"filename": PREVIEW, "size_bytes": N_PREVIEW, "sha256": sha_preview,
+         "checksum": f"sha256:{sha_preview}", "source": str(preview.absolute())}]
+    dataerai.edit_asset(asset, lambda a: a["metadata"].__setitem__("nimbus_payloads", recorded))
+    before = _held_fields(dataerai, asset)
+    if case != "d-nothing-changed":
+        sha_archive = _seeded_file(archive, ARCHIVE_94, seed=941)
+    if case == "b-preview-gone":
+        preview.unlink()
+    elif case == "c-preview-changed":
+        _seeded_file(preview, N_PREVIEW, seed=1194)
+    since, storage_since = len(dataerai.requests()), len(storage.requests())
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        backend.attach(IDENT, str(archive))
+    said = "\n".join(str(w.message) for w in caught if issubclass(w.category, RuntimeWarning))
+
+    calls = stand_in_sdk.calls("update_content")
+    if case == "a-archive-replaced":
+        assert len(calls) == 1, [c["args"] for c in calls]
+        asset_arg, paths = calls[0]["args"]
+        assert asset_arg == asset, asset_arg
+        assert isinstance(paths, list) and len(paths) == 2, paths
+        assert any(_same_path(p, archive) for p in paths) \
+            and any(_same_path(p, preview) for p in paths), paths
+        assert _no_upload_by_nimbus(dataerai, asset, since) == []
+        current = dataerai.current_content(asset)
+        assert current is not None and current["status"] == "available", current
+        listed = {f["filename"]: f for f in current["files"]}
+        assert sorted(listed) == sorted([ACQ, PREVIEW]), current
+        assert all(str(f.get("checksum", "")).startswith("blake3:") for f in listed.values()), \
+            current
+        entries = {e.get("filename"): e for e in _payload_entries(dataerai, asset)
+                   if isinstance(e, dict)}
+        assert sorted(entries) == sorted([ACQ, PREVIEW]), entries
+        for name, sha in ((ACQ, sha_archive), (PREVIEW, sha_preview)):
+            assert entries[name].get("checksum") == listed[name]["checksum"], (name, entries)
+            assert entries[name].get("sha256") == sha, (name, entries)
+    elif case in ("b-preview-gone", "c-preview-changed"):
+        assert calls == [], [c["args"] for c in calls]
+        steps = _nimbus_writes_and_puts(dataerai, storage, asset, since, storage_since)
+        assert steps[:4] == ["content", "transfer", "PUT", "complete"], steps
+        declared = [r for r in _by_nimbus(dataerai, since)
+                    if r.method == "POST" and r.path == _content_path(asset)][0].json()
+        assert declared.get("base_content_id") == base, declared
+        assert declared["files"] == [
+            {"filename": ACQ, "size": ARCHIVE_94, "checksum": f"sha256:{sha_archive}"}], declared
+        current = dataerai.current_content(asset)
+        assert sorted(f["filename"] for f in current["files"]) == sorted([ACQ, PREVIEW]), current
+        assert PREVIEW in said and re.search(r"daemon", said, re.I), said
+        reason = GONE if case == "b-preview-gone" else CHANGED
+        assert reason.search(said), ("it does not say why", said)
+    else:
+        assert calls == [], [c["args"] for c in calls]
+        assert _nimbus_writes_and_puts(dataerai, storage, asset, since, storage_since) == []
+
+    if case in ("a-archive-replaced", "d-nothing-changed"):
+        since, storage_since = len(dataerai.requests()), len(storage.requests())
+        made = len(stand_in_sdk.calls("update_content"))
+        backend.attach(IDENT, str(preview))
+        assert [r.method for r in _by_nimbus(dataerai, since) if r.method != "GET"] == [], \
+            _writes(_by_nimbus(dataerai, since))
+        assert storage.requests()[storage_since:] == []
+        assert len(stand_in_sdk.calls("update_content")) == made
+
+    assert _held_fields(dataerai, asset) == before
+
+
+# --- AC-0001-96 ---------------------------------------------------------------
+
+OTHER_ORIGIN_96 = "https://dataerai.example.org"
+OTHER_USER_96 = "0b7c2d4e-5f6a-4b8c-9d0e-1f2a3b4c5d6e"
+CASES_96 = {
+    "a-sdk-not-importable": {},
+    "b-no-daemon-file-not-found": {"client_raises": {
+        "type": "FileNotFoundError",
+        "message": "[Errno 2] No such file or directory: 'run/dataerai-transfer.sock'"}},
+    "b-connection-refused": {"client_raises": {
+        "type": "ConnectionRefusedError", "message": "[Errno 111] Connection refused"}},
+    "b-spawned-daemon-exited": {"client_raises": {
+        "type": "RuntimeError", "message": "Spawned daemon exited before connection (code 1)"}},
+    "c-not-signed-in": {"auth_status": {
+        "raise": "ERR_AUTH_REAUTH_REQUIRED", "message": "the stand-in daemon holds no sign-in"}},
+    "d-signed-in-to-another-server": {"server_url": OTHER_ORIGIN_96},
+    "e-signed-in-as-another-user": {"user_id": OTHER_USER_96},
+    "f-auth-status-does-not-return": {"auth_status": "hang"},
+}
+#: AC-0001-96 (f): the attach has moved on within this many seconds.
+MOVED_ON_96_S = 60.0
+
+
+@pytest.mark.parametrize("case", list(CASES_96))
+def test_ac_0001_96_where_the_daemon_cannot_be_used_the_file_goes_by_put_and_nimbus_says_why(
+        case, dataerai, storage, catalog_env, request, tmp_path):
+    """With the threshold at 0, a daemon that cannot be used costs a warning, never the upload.
+
+    (b): ``FileNotFoundError`` and ``ConnectionRefusedError`` are what the
+    client raised with no daemon and no binary (second live report,
+    transcript items D.9a to D.9c); the ``RuntimeError`` of a daemon that
+    exits as it is spawned is the criterion's, read in the SDK's code and not
+    provoked. (c): ``ERR_AUTH_REAUTH_REQUIRED`` is what ``auth_status()``
+    raised for a revoked sign-in (D.15e). (d) and (e): ``auth_status()``
+    gives ``server_url`` and ``user_id`` (D.9d, D.15c). (f): the stand-in's
+    ``auth_status()`` never returns; the attach is watched for 60 s and no
+    longer.
+    """
+    sdk = None if case.startswith("a-") else request.getfixturevalue("stand_in_sdk")
+    if sdk is None:
+        request.getfixturevalue("no_dataerai")
+    asset, backend = _daemon_backend(dataerai, catalog_env, sdk, "0", **CASES_96[case])
+    path = tmp_path / ACQ
+    sha = _seeded_file(path, N_ACQ, seed=96)
+
+    watched = _attach_watched(backend, path, MOVED_ON_96_S + GRACE_S)
+
+    assert watched["finished"], "the attach had not moved on after 60 s"
+    assert watched["raised"] is None, _exception_text(watched["raised"])
+    if case.startswith("f-"):
+        took = watched["ended"] - watched["started"]
+        assert took <= MOVED_ON_96_S + GRACE_S, f"the attach took {took:.1f} s"
+    if sdk is not None:
+        assert sdk.calls("update_content") == [], sdk.calls("update_content")
+    _uploaded_as_37(dataerai, storage, asset, N_ACQ, sha)
+
+    said = _runtime_warning_text(watched)
+    if case.startswith("a-"):
+        assert [t for c, t in watched["warnings"] if not issubclass(c, NOT_NIMBUS_WARNINGS)] \
+            == [], watched["warnings"]
+        return
+    assert re.search(r"daemon", said, re.I), ("no RuntimeWarning about the daemon",
+                                              watched["warnings"])
+    if case.startswith("b-"):
+        assert "dataerai-cli" in said, said
+        assert re.search(r"start|launch|spawn|run|reach|connect", said, re.I), said
+    elif case.startswith("c-"):
+        assert AUTH_LOGIN in said, said
+        assert re.search(r"sign|log", said, re.I), said
+    elif case.startswith("d-"):
+        assert dataerai.url in said and OTHER_ORIGIN_96 in said, said
+    elif case.startswith("e-"):
+        assert re.search(r"\b(another|other|different)\b.{0,30}\buser|\buser\b.{0,60}"
+                         r"\b(differ|other|another|not)", said, re.I | re.S), said
+    else:
+        assert re.search(r"time|did not (answer|respond|return)|no answer|not answer|"
+                         r"respond|hung|hang|\b30\s*s", said, re.I), said
+
+
+# --- AC-0001-97 ---------------------------------------------------------------
+
+QUOTA_97 = ("ERR_QUOTA_EXCEEDED: the allocation has too little room left for this write "
+            "(the stand-in's text)")
+#: The message of AC-0001-97 (b), as the criterion gives it.
+PERMISSION_97 = ("create asset content: POST asset content: HTTP 403: "
+                 "You do not have permission to perform this action.")
+STORAGE_97 = "a storage operation failed (the stand-in's text)"
+PAUSED_97 = "5d6e7f80-91a2-4b3c-8d4e-5f6a7b8c9d0e"
+ANOTHER_CONTENT_97 = "6e7f8091-a2b3-4c4d-9e5f-708192a3b4c5"
+#: AC-0001-97 (d): no part for 600 s, and raised within 660 s of the last.
+NO_PART_97_S = 600.0
+RAISED_AFTER_PART_97_S = 660.0
+#: AC-0001-97 (e): raised within 60 s of the daemon's last answer; it stops answering this
+#: many seconds into the upload.
+RAISED_AFTER_ANSWER_97_S = 60.0
+STOPS_ANSWERING_97_S = 3.0
+DAEMON_STOPPED = re.compile(r"stop|not answer|no answer|unresponsive|no longer|hung|hang|silent"
+                            r"|not respond|did not respond", re.I)
+CASES_97 = {
+    "a-quota": {"update_content": {"raise": "ERR_QUOTA_EXCEEDED", "message": QUOTA_97}},
+    "b-permission-403": {"update_content": {"raise": "ERR_SERVER_ERROR",
+                                            "message": PERMISSION_97}},
+    "c-storage-error": {"update_content": {"raise": "storage_error", "message": STORAGE_97}},
+    "d-no-part-for-600s": {"update_content": "stall"},
+    "e-daemon-stops-answering": {"update_content": "hang",
+                                 "stop_answering_after_s": STOPS_ANSWERING_97_S},
+    "f-another-content": {"return_content_id": ANOTHER_CONTENT_97},
+    "f-not-available": {},
+    "f-size-not-listed": {},
+    "g-a-paused-transfer-is-cancelled-first": {},
+}
+
+
+def _after_the_daemons_completion(server: DataeraiServer, asset: str, case: str):
+    """A ``decorate`` function: once the daemon's completion is done, the content shows ``case``."""
+    done: list[str] = []
+
+    def _decorate(req: Received, canned: Canned) -> Canned:
+        if not _is_complete(req) or canned.status != 200 or done \
+                or req.header_values("Authorization") != [f"Bearer {DAEMON_TOKEN}"]:
+            return canned
+        content_id = server.transfers[req.path.split("/")[3]]["content_id"]
+        done.append(content_id)
+        if case == "f-not-available":
+            server.alter_content(asset, content_id, lambda c: c.__setitem__("status", "failed"))
+            server.pin_current(asset, content_id)
+        else:
+            server.alter_content(asset, content_id, lambda c: next(
+                f for f in c["files"] if f.get("filename") == ACQ).__setitem__("size", N_ACQ + 7))
+        return canned
+
+    return _decorate
+
+
+@pytest.mark.parametrize("case", list(CASES_97))
+def test_ac_0001_97_a_daemon_upload_that_fails_or_stalls_is_ended_reported_and_leaves_nothing_unfinished(
+        case, dataerai, storage, stand_in_sdk, catalog_env, tmp_path):
+    """It raises, never falls back to a ``PUT``, cancels what stalls, and clears a paused transfer first.
+
+    The daemon's codes are as measured (second live report, transcript item
+    D.15): ``ERR_QUOTA_EXCEEDED`` before any byte moves (D.15f), a 403 as
+    ``ERR_SERVER_ERROR`` with the status only in its text (D.15b),
+    ``storage_error`` in lower case (D.10b, D.14c). A refused upload leaves no
+    version (D.15f). In (d) the stand-in reports one part of half the file
+    and then nothing, and its call stays blocked even when cancelled (D.14j:
+    a blocked call is not woken); the test waits at most 660 s after that
+    part. In (e) the daemon stops answering 3 s into the upload: from then on
+    no call returns. In (g) the daemon lists, as a restarted one registers it
+    (D.11a, D.14h), a ``paused`` transfer of the file whose version is
+    ``uploading``; a cancel removes that version (D.13c, D.14i'). The
+    listing names no asset (D.11b): only the transfer's ``src_paths`` tie it
+    to this file. That is the state (e) leaves for the next attach, set up
+    here directly.
+    """
+    asset, backend = _daemon_backend(dataerai, catalog_env, stand_in_sdk, "0")
+    path = tmp_path / ACQ
+    _seeded_file(path, N_ACQ, seed=97)
+    if case.startswith("g-"):
+        version = dataerai.add_content(asset, [{"filename": ACQ, "size": N_ACQ, "checksum": ""}],
+                                       status="uploading")
+        stand_in_sdk.daemon(dataerai.url, transfers=[{
+            "transfer_id": PAUSED_97, "status": "paused", "direction": "upload",
+            "bytes_done": 0, "bytes_total": N_ACQ, "chunk_count": 1,
+            "src_paths": [str(path)], "_asset": asset, "_content": version}])
+    else:
+        stand_in_sdk.daemon(dataerai.url, **CASES_97[case])
+    if case in ("f-not-available", "f-size-not-listed"):
+        dataerai.decorate(_after_the_daemons_completion(dataerai, asset, case))
+    limit = {"d-no-part-for-600s": RAISED_AFTER_PART_97_S + 15.0,
+             "e-daemon-stops-answering": STOPS_ANSWERING_97_S + RAISED_AFTER_ANSWER_97_S + 10.0
+             }.get(case, 60.0)
+
+    watched = _attach_watched(backend, path, limit)
+
+    assert watched["finished"], f"the attach was still held after {limit:.0f} s"
+    if case.startswith("g-"):
+        assert watched["raised"] is None, _exception_text(watched["raised"])
+        cancels = stand_in_sdk.calls("cancel_transfer")
+        uploads = stand_in_sdk.calls("update_content")
+        assert [c["args"] for c in cancels] == [[PAUSED_97]], cancels
+        assert len(uploads) == 1 and cancels[0]["at"] < uploads[0]["at"], (cancels, uploads)
+        assert _uploading(dataerai, asset) == [], dataerai.contents_of(asset)
+        current = dataerai.current_content(asset)
+        assert current is not None and current["status"] == "available", current
+        return
+
+    assert watched["raised"] is not None, "the attach returned"
+    said = _exception_text(watched["raised"])
+    assert _no_upload_by_nimbus(dataerai, asset) == [], ("it fell back to an upload of its own",
+                                                         _writes(_by_nimbus(dataerai)))
+    daemon_files = 1 if case.startswith("f-") else 0
+    assert [r.method for r in storage.requests()] == ["PUT"] * daemon_files, \
+        "a PUT besides the daemon's"
+    if case == "a-quota":
+        assert re.search(r"quota", said, re.I), said
+    elif case == "b-permission-403":
+        assert "ERR_SERVER_ERROR" in said, said
+        assert re.search(r"permi|may not|not allowed|forbidden|not permitted", said, re.I) \
+            and re.search(r"upload", said, re.I), said
+    elif case == "d-no-part-for-600s":
+        made = stand_in_sdk.transfers()
+        assert [c["args"] for c in stand_in_sdk.calls("cancel_transfer")] == [
+            [made[0]["transfer_id"]]], stand_in_sdk.calls("cancel_transfer")
+        last_part = stand_in_sdk.calls("progress")[-1]["at"]
+        assert watched["ended"] - last_part <= RAISED_AFTER_PART_97_S + GRACE_S, \
+            f"raised {watched['ended'] - last_part:.0f} s after the last part"
+    elif case == "e-daemon-stops-answering":
+        last_answer = max(stand_in_sdk.answers() or [watched["started"]])
+        assert watched["ended"] - last_answer <= RAISED_AFTER_ANSWER_97_S + GRACE_S, \
+            f"raised {watched['ended'] - last_answer:.0f} s after the daemon's last answer"
+        assert re.search(r"daemon", said, re.I) and DAEMON_STOPPED.search(said), said
+    elif case.startswith("f-"):
+        current = dataerai.current_content(asset)
+        if case == "f-another-content":
+            assert current["id"] in said, (current["id"], said)
+        elif case == "f-not-available":
+            assert "failed" in said and "available" in said, said
+        else:
+            assert re.search(rf"(?<!\d){N_ACQ}(?!\d)", said) \
+                and re.search(rf"(?<!\d){N_ACQ + 7}(?!\d)", said), said
+        assert not [e for e in _payload_entries(dataerai, asset)
+                    if isinstance(e, dict) and e.get("filename") == ACQ], \
+            _payload_entries(dataerai, asset)
+    if case != "e-daemon-stops-answering":
+        assert _uploading(dataerai, asset) == [], dataerai.contents_of(asset)
+
+
+# --- AC-0001-98 ---------------------------------------------------------------
+
+REFRESH_98 = "stand-in-refresh-token-9d2f4b6a81c3e7"
+CASES_98 = ["update-error-repeats-the-token", "update-error-repeats-the-refresh-token",
+            "auth-error-repeats-the-token", "auth-error-repeats-the-refresh-token",
+            "auth-status-email-is-the-token"]
+
+
+def _files_under(folder: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("case", CASES_98)
+def test_ac_0001_98_nothing_of_the_sdk_or_the_daemon_makes_a_secret_show_and_the_token_is_never_given_to_them(
+        case, dataerai, storage, stand_in_sdk, catalog_env, tmp_path, monkeypatch, capsys, caplog):
+    """Neither the token nor the refresh token is shown; no SDK call or daemon environment holds the token.
+
+    An attach with the token in ``NIMBUS_CATALOG_PAT``, then ``nimbus
+    check-catalog`` through its ``main`` with that variable unset and the
+    token taken from the SDK. The SDK's configuration folder is
+    ``$XDG_CONFIG_HOME/dataerai`` (second live report, transcript item
+    D.4c); a stored sign-in with the refresh token lies there, and nothing
+    under it may change. A variable the test set itself (``NIMBUS_CATALOG_PAT``,
+    in the attach) is not one nimbus added. Judged as AC-0001-74: without
+    regard to letter case, the token and every run of 12 of its characters.
+    """
+    xdg = tmp_path / "xdg-config"
+    (xdg / "dataerai").mkdir(parents=True)
+    stored = xdg / "dataerai" / "credentials"
+    stored.write_text(json.dumps({
+        "access_token": "stand-in-access-token-98", "refresh_token": REFRESH_98,
+        "token_type": "Bearer", "server_url": dataerai.url, "client_id": "dataerai-cli"}),
+        encoding="utf-8")
+    stored.chmod(0o600)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    before = _files_under(xdg)
+    secret = REFRESH_98 if "refresh" in case else TOKEN
+    repeating = f"backend said: Authorization: Bearer {secret}; that token was refused"
+    behaviour = {
+        "update-error": {"update_content": {"raise": "ERR_SERVER_ERROR", "message": repeating}},
+        "auth-error-r": {"auth_status": {"raise": "ERR_AUTH_REAUTH_REQUIRED",
+                                         "message": repeating}},
+        "auth-status-": {"user_email": TOKEN},
+    }[case[:12]]
+    asset, backend = _daemon_backend(dataerai, catalog_env, stand_in_sdk, "0",
+                                     watch=(TOKEN, REFRESH_98), **behaviour)
+    path = tmp_path / ACQ
+    _seeded_file(path, N_ACQ, seed=98)
+    caplog.set_level(logging.DEBUG)
+    capsys.readouterr()
+
+    raised_text = ""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            backend.attach(IDENT, str(path))
+        except Exception as exc:  # noqa: BLE001 - its text is what is judged
+            raised_text = _exception_text(exc)
+    out = capsys.readouterr()
+    asked = "update_content" if case.startswith("update-") else "auth_status"
+    assert stand_in_sdk.calls(asked), (
+        f"the attach never called {asked}(), so the secret it gives back was never tried",
+        [c["call"] for c in stand_in_sdk.calls()])
+    shown = {"the attach": "\n".join([raised_text, out.out, out.err,
+                                      *(str(w.message) for w in caught),
+                                      *(r.getMessage() for r in caplog.records)])}
+    attach_calls = len(stand_in_sdk.calls())
+
+    _sdk_settings(stand_in_sdk, token=TOKEN, server_url=dataerai.url, signed_in=True)
+    catalog_env(dataerai_env(dataerai.url, **{PAT_VAR: None, DAEMON_MIN_VAR: "0"}))
+    seen = _check_seeing_everything(capsys, caplog)
+    shown["the check"] = "\n".join([_text_of(seen), *seen["warnings"], *seen["logs"],
+                                    seen["escaped"]])
+
+    for where, text in shown.items():
+        for name, value in (("the token", TOKEN), ("the refresh token", REFRESH_98)):
+            assert not shows_secret(text, value), (where, name, shows_secret(text, value))
+    calls = stand_in_sdk.calls()
+    assert not [c["call"] for c in calls if 0 in c.get("holds", [])], \
+        "an SDK call was given the token"
+    for n, c in enumerate(calls):
+        allowed = {PAT_VAR} if n < attach_calls else set()
+        added = set(c.get("env_holds", [])) | set(c.get("daemon_env_holds", []))
+        assert added <= allowed, (c["call"], sorted(added - allowed))
+    assert _files_under(xdg) == before, "a file under the SDK's configuration folder changed"

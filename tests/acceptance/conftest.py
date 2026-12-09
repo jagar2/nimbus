@@ -145,6 +145,7 @@ def stand_in_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[St
     try:
         yield sdk
     finally:
+        sdk.release()
         forget_dataerai_modules()
 
 
