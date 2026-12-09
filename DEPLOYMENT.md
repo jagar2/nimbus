@@ -60,13 +60,13 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 |---|---|
 | `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Unset or empty means `kadi`; any other value is refused |
 | `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more, the server an IP address or a name of ASCII letters, digits, hyphens, underscores and dots (an international name in its `xn--` form), or an IPv6 address in brackets without a zone, as `https://[2001:db8::1]:8443`; plain `http://` only to this machine |
-| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored |
+| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored. For Dataerai it may be unset: the token is then taken from the sign-in `dataerai auth login` stored on this PC, where the `dataerai` extra is installed, and only where that sign-in was made for `NIMBUS_CATALOG_HOST` |
 | `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store. Default: the system trust store. For Dataerai it is the one way to widen trust: `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read, and `SSLKEYLOGFILE` is ignored |
 | `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. The Dataerai backend refuses it |
 | `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog |
 | `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
-| `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the collection the records go in. Required |
-| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded. Default: 4294967296 for Dataerai, none for Kadi |
+| `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the **parent** collection, in that project. Each sample's runs go in a collection of the sample's name under it, made at that sample's first deposit. Required |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded. Default: none, for either backend: every payload is uploaded |
 | `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
 
@@ -95,10 +95,24 @@ catalog will refuse.
 
 **Choosing Dataerai.** Set `NIMBUS_CATALOG_BACKEND=dataerai`, the host and
 the token, then run `nimbus check-catalog --places` to list the projects the
-token can see (and, once the project is set, its collections), and set the two
-UUIDs. `nimbus check-catalog` then signs in, reads the project and the
-collection, and prints their names: where deposits will land. It sends only
-reads. Each fault is named by the variable that fixes it, before anything is
+token can see (and, once the project is set, its collections, each with the
+collection it lies in), and set the two UUIDs. The collection is the parent:
+each sample's runs go in a collection of the sample's name under it, made at
+that sample's first deposit, and `--places` counts those rather than listing
+them once the parent is set. `nimbus check-catalog` then signs in, reads the
+project and the parent, and prints their names: where deposits will land, and
+where the token came from. It sends only reads.
+
+**Signing in without a token in the environment.** Install the extra
+(`pip install 'nimbus[dataerai]'`, which brings Dataerai's SDK and its
+`dataerai` command), run `dataerai auth login` on the control PC, and leave
+`NIMBUS_CATALOG_PAT` unset. nimbus then asks Dataerai's SDK for that sign-in's
+token at each operation and keeps it no longer. It uses it only where the
+sign-in was made for `NIMBUS_CATALOG_HOST`, the same scheme, server and port:
+`http://localhost:<port>` and `http://127.0.0.1:<port>` are two servers here.
+`DATAERAI_TOKEN` or `DATAERAI_SERVER` set without the other is refused, since
+the SDK would then pair a token with a server it was not made for. A token in
+`NIMBUS_CATALOG_PAT` always wins, and the SDK is then not imported at all. Each fault is named by the variable that fixes it, before anything is
 sent. A listing is read in pages of at most 100 items, 100 pages and 64 MiB
 at most; an instance whose page holds more than was asked, does not say
 whether more follow, lists one item twice, gives an ID that is not a UUID or a

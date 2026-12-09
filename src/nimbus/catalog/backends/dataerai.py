@@ -1,24 +1,28 @@
 """The Dataerai backend.
 
-Dataerai is the second catalogue behind the seam in ``base.py``, and it passes
-that module's one-line test: an asset can be created at an ID the client
-chooses (``client_asset_id``), with nested metadata, and fetched back by that
-ID. nimbus speaks to it over its documented REST API only, through
-``dataerai_http``; nothing of Dataerai's is installed or imported.
+Dataerai is the second catalogue behind the seam in ``base.py``. It assigns
+every asset's ID itself, and nimbus sends none (the developer's decision D2
+of 2026-12-08): a record is found by its identifier, which is the asset's
+title, and Dataerai's ID is never a record's name in nimbus. nimbus speaks to
+it over its documented REST API, through ``dataerai_http``; Dataerai's SDK is
+imported only to find a stored sign-in (``dataerai_signin``), where its extra
+is installed.
 
 **Where records go is configured, never guessed.** Every asset nimbus writes is
-owned by one project and placed in one collection, each named by UUID in the
-environment (``NIMBUS_CATALOG_DATAERAI_PROJECT`` and ``_COLLECTION``). A UUID
-survives a rename and cannot be confused between two collections of one title.
-``DataeraiInstance`` reads what a token can see, so ``nimbus check-catalog``
-can say by name where deposits will land and ``--places`` can list the IDs to
-choose from.
+owned by one project and placed under one **parent** collection, each named by
+UUID in the environment (``NIMBUS_CATALOG_DATAERAI_PROJECT`` and
+``_COLLECTION``). Each sample's runs go in a child collection of the parent,
+titled with the sample's ID and made at that sample's first deposit (D5). A
+UUID survives a rename and cannot be confused between two collections of one
+title. ``DataeraiInstance`` reads what a token can see, so ``nimbus
+check-catalog`` can say by name where deposits will land and ``--places`` can
+list the IDs to choose from, telling a parent from a sample's collection.
 
 **Built so far: choosing, configuring and reaching the instance.** The five
-record operations are not built in this version. Each reads the token first,
-so a missing one is named before anything else, and then refuses, sending
-nothing; ``deposit_run`` refuses a Dataerai deposit before it starts. Neither
-ever falls back to Kadi.
+record operations are not built in this version. Each asks for the token
+first, so a missing one is named before anything else, and then refuses,
+sending nothing; ``deposit_run`` refuses a Dataerai deposit before it starts.
+Neither ever falls back to Kadi.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from typing import Any
 from ..config import CatalogConfig, shown
 from ..record import CatalogRecord
 from .dataerai_http import MAX_ANSWER_BYTES, DataeraiError, DataeraiHttp
+from .dataerai_signin import bearer_token
 
 #: Items asked for per page of a listing. Dataerai allows 1 to 500.
 PAGE_LIMIT = 100
@@ -62,17 +67,21 @@ _UUID_RE = re.compile(
 
 @dataclass(frozen=True)
 class Place:
-    """A project or a collection: its ID and the name a person knows it by.
+    """A project, a collection or the signed-in user: its ID and the name a person knows it by.
 
-    ``owner_project`` is the project that owns a collection, when it is one.
-    ``access`` is how the token sees a project (``direct``, ``organization``,
-    ``public``), when the instance says.
+    ``id`` is a UUID in lower case. ``name`` has been made safe to show while
+    the operation that read it still held the token (``DataeraiHttp.shown``),
+    since the token is not kept past it. ``owner_project`` is the project
+    that owns a collection, and ``parent`` the collection it lies in, ``None``
+    at the top level; both lower case. ``access`` is how the token sees a
+    project (``direct``, ``organization``, ``public``), when the instance says.
     """
 
     id: str
     name: str
     owner_project: str | None = None
     access: str | None = None
+    parent: str | None = None
 
 
 def _not_documented(host: str, what: str, why: str) -> DataeraiError:
@@ -87,7 +96,9 @@ class DataeraiInstance:
     Each method sends ``GET`` requests and nothing else, checks the answer's
     shape before believing it, and raises ``DataeraiError`` naming what was
     wrong. A 404 is returned as ``None`` where the method says so: the one
-    status that means absent.
+    status that means absent. **Each method is one operation**: the token is
+    asked for once in it and forgotten at its end, and what it returns to be
+    shown has been searched for that token first.
     """
 
     def __init__(self, config: CatalogConfig, http: DataeraiHttp | None = None):
@@ -99,31 +110,41 @@ class DataeraiInstance:
         """The instance, as it may be shown."""
         return self._http.host
 
-    def me(self) -> dict[str, Any]:
-        """The user the token signs in as. Raises if the token is refused."""
-        answer = self._http.get("/api/me/")
-        if answer.status == 404:
-            raise _not_documented(self.host, "GET /api/me/", "404, where the signed-in user was expected")
-        body = answer.body
-        if not isinstance(body, dict) or not isinstance(body.get("id"), str):
-            raise _not_documented(self.host, "GET /api/me/", "not a user with an ID")
-        return body
+    def me(self) -> Place:
+        """The user the token signs in as, named by their name, email or ID. Raises if refused."""
+        what = "GET /api/me/"
+        with self._http.operation():
+            answer = self._http.get("/api/me/")
+            if answer.status == 404:
+                raise _not_documented(self.host, what, "404, where the signed-in user was expected")
+            body = answer.body
+            if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+                raise _not_documented(self.host, what, "not a user with an ID")
+            # Text only: str() of a list or an object would quote the strings
+            # in it, changing them before they are searched for the token.
+            who = next((body[key] for key in ("name", "email", "id")
+                        if isinstance(body.get(key), str) and body[key]), "")
+            return Place(id=self._http.shown(body["id"], 40).lower(),
+                         name=self._http.shown(who, 120))
 
     def project(self, project_id: str) -> Place | None:
         """The project of this ID, or ``None`` when it is absent or unseen."""
-        return self._item("projects", project_id, "name")
+        with self._http.operation():
+            return self._item("projects", project_id, "name")
 
     def collection(self, collection_id: str) -> Place | None:
         """The collection of this ID, or ``None`` when it is absent or unseen."""
-        return self._item("collections", collection_id, "title")
+        with self._http.operation():
+            return self._item("collections", collection_id, "title")
 
     def projects(self) -> list[Place]:
         """Every project the token can see, over every page."""
         what = "GET /api/projects/"
-        return self._places(
-            (self._place(item, "name", what)
-             for item in self._listing("/api/projects/", {"access_scope": "home"})),
-            what)
+        with self._http.operation():
+            return self._places(
+                (self._place(item, "name", what)
+                 for item in self._listing("/api/projects/", {"access_scope": "home"})),
+                what)
 
     def collections_of(self, project_id: str) -> list[Place]:
         """Every collection the project owns, over every page.
@@ -134,17 +155,18 @@ class DataeraiInstance:
         as this project's would offer a person a place nobody configured.
         """
         what = "GET /api/collections/"
-        query = {"owner_type": "project", "owner_id": project_id}
+        query = {"owner_type": "project", "owner_id": project_id.lower()}
 
         def owned() -> Iterator[Place]:
             for item in self._listing("/api/collections/", query):
                 place = self._place(item, "title", what)
-                if (place.owner_project or "").lower() != project_id.lower():
+                if (place.owner_project or "") != project_id.lower():
                     raise _not_documented(
                         self.host, what, "a collection another project, or none, owns")
                 yield place
 
-        return self._places(owned(), what)
+        with self._http.operation():
+            return self._places(owned(), what)
 
     # --- reading answers ----------------------------------------------------
 
@@ -154,7 +176,7 @@ class DataeraiInstance:
         if answer.status == 404:
             return None
         place = self._place(answer.body, name_key, f"GET {path}")
-        if place.id.lower() != item_id.lower():
+        if place.id != item_id.lower():
             raise _not_documented(self.host, f"GET {path}", "it describes another ID")
         return place
 
@@ -168,7 +190,7 @@ class DataeraiInstance:
         seen: set[str] = set()
         kept = []
         for place in places:
-            key = place.id.lower()
+            key = place.id
             if key in seen:
                 raise _not_documented(self.host, what, f"the item {place.id} listed twice")
             seen.add(key)
@@ -185,7 +207,12 @@ class DataeraiInstance:
         rather than cut, since cutting is a change made before the text is
         shown, and ``shown`` looks for the token before any change. So a
         listing of ``MAX_PAGES`` pages keeps a few megabytes at most, however
-        large its pages were.
+        large its pages were. ``parent_id``, where the item has one, is a UUID
+        or null, as measured (second live report of 2026-12-08, B.1).
+
+        **What is kept is made safe to show here**, inside the operation and
+        while the token it was read with is known, since the token is not
+        kept past it; the IDs are kept in lower case.
         """
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             raise _not_documented(self.host, what, "an item without an ID")
@@ -206,11 +233,15 @@ class DataeraiInstance:
             raise _not_documented(
                 self.host, what, f"an item whose access_scope is longer than the "
                 f"{MAX_LABEL_CHARS} characters nimbus keeps")
+        parent = item.get("parent_id")
+        if parent is not None and not (isinstance(parent, str) and _UUID_RE.fullmatch(parent)):
+            raise _not_documented(self.host, what, "an item whose parent is not a UUID")
         return Place(
-            id=item["id"],
-            name=name,
-            owner_project=owner,
-            access=access if isinstance(access, str) else None,
+            id=item["id"].lower(),
+            name=self._http.shown(name, MAX_NAME_CHARS),
+            owner_project=owner.lower() if owner else None,
+            access=self._http.shown(access, MAX_LABEL_CHARS) if isinstance(access, str) else None,
+            parent=parent.lower() if parent else None,
         )
 
     def _listing(self, path: str, query: dict[str, str]) -> Iterator[Any]:
@@ -304,7 +335,7 @@ class DataeraiCatalog:
 
     @property
     def collection(self) -> str:
-        """The UUID of ``NIMBUS_CATALOG_DATAERAI_COLLECTION``."""
+        """The UUID of ``NIMBUS_CATALOG_DATAERAI_COLLECTION``: the parent of each sample's collection."""
         return self._collection
 
     def instance(self) -> DataeraiInstance:
@@ -314,7 +345,7 @@ class DataeraiCatalog:
     def _not_built(self, operation: str) -> NotImplementedError:
         # The token first, so a deployment with none is told so before it is
         # told anything else, exactly as it will be once these are built.
-        self._config.token
+        bearer_token(self._config.host)
         return NotImplementedError(
             f"{operation} in Dataerai is not built in this version of nimbus; "
             f"nothing was sent to {shown(self._config.host, 200)}. This version chooses, "

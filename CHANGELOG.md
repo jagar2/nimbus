@@ -13,8 +13,8 @@
   by name where deposits will land, sending only reads, and
   `nimbus check-catalog --places` lists the projects and collections a token
   can see. nimbus speaks to Dataerai over its documented REST API with
-  Python's standard library: no new dependency, nothing of Dataerai's
-  installed. What the instance answers is untrusted: an answer that trickles
+  Python's standard library: the core's dependencies are unchanged. What the
+  instance answers is untrusted: an answer that trickles
   in is cut at four timeouts, status line and headers included, whether it
   keeps the connection or closes it; one that is
   malformed, nested past the parser or holds an unreadable `Retry-After` is a
@@ -58,6 +58,25 @@
   wait a socket takes and to UUIDs, and a path with a `.` or empty part is
   not sent. The timeout takes ASCII digits only, and a host with a backslash
   or a `%` is refused for that, by name.
+- **Dataerai's backend follows the decisions of 2026-12-08.** The collection
+  `NIMBUS_CATALOG_DATAERAI_COLLECTION` names is the **parent**: each sample's
+  runs will go in a collection of the sample's name under it, made at that
+  sample's first deposit. `nimbus check-catalog` says so, and says whether the
+  token came from `NIMBUS_CATALOG_PAT` or from Dataerai's stored sign-in;
+  `--places` prints each collection with the one it lies in, or as at the top
+  level, and with the parent set, marks it and counts the collections under
+  it rather than listing them. With `NIMBUS_CATALOG_PAT` unset, the token is
+  taken from the sign-in `dataerai auth login` stored, through Dataerai's SDK,
+  from a new optional extra, `dataerai` (`dataerai-sdk[rest]` and
+  `dataerai-cli`), imported only then. It is used only where that sign-in was
+  made for the host configured, by scheme, server and port, is asked for at
+  each operation and kept no longer, and is never shown; `DATAERAI_TOKEN` or
+  `DATAERAI_SERVER` set without the other is refused, since the SDK would
+  pair a token with a server it was not made for. Nothing is referenced for
+  its size unless a site sets `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`: Dataerai's
+  default of 4 GiB is gone, as for Kadi. The tests clear every `DATAERAI_*`
+  variable and keep Dataerai's SDK unimportable, so no test reaches a stored
+  sign-in or a daemon.
 
 ### Fixed
 

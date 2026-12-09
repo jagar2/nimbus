@@ -32,6 +32,10 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 #: Environment variable holding the personal access token.
+#:
+#: For Dataerai it may be left unset: the token is then taken from Dataerai's
+#: own stored sign-in (``dataerai auth login``), through its SDK, where the
+#: ``dataerai`` extra is installed. See ``backends/dataerai_signin.py``.
 PAT_ENV_VAR = "NIMBUS_CATALOG_PAT"
 
 #: Environment variable naming the catalog instance.
@@ -81,8 +85,10 @@ BACKEND_NAMES = ("kadi", "dataerai")
 
 #: Payloads at or above this many bytes are referenced, not uploaded.
 #:
-#: Read for every backend when set. Unset, Kadi keeps ``DEFAULT_UPLOAD_MAX_BYTES``
-#: (no threshold) and Dataerai takes ``DATAERAI_DEFAULT_UPLOAD_MAX_BYTES``.
+#: Read for every backend when set. **Unset, there is no threshold, for either
+#: backend**: every payload is uploaded, and what the storage refuses is
+#: reported (the developer's decision D6 of 2026-12-08). A site with a small
+#: allocation may still set one.
 UPLOAD_MAX_BYTES_ENV_VAR = "NIMBUS_CATALOG_UPLOAD_MAX_BYTES"
 
 #: UUID of the Dataerai project that owns every asset nimbus writes.
@@ -92,20 +98,17 @@ UPLOAD_MAX_BYTES_ENV_VAR = "NIMBUS_CATALOG_UPLOAD_MAX_BYTES"
 #: lists the projects a token can see, so nobody has to dig one out by hand.
 DATAERAI_PROJECT_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_PROJECT"
 
-#: UUID of the Dataerai collection every asset nimbus writes is put in.
+#: UUID of the Dataerai **parent** collection.
+#:
+#: Each sample's runs go in a child collection of it, titled with the
+#: sample's ID and made at that sample's first deposit (the developer's
+#: decision D5 of 2026-12-08); a record with no sample goes in the parent
+#: itself. So this names where a site's runs are gathered, not the one
+#: collection every record lands in.
 DATAERAI_COLLECTION_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_COLLECTION"
 
 #: Longest single wait, in seconds, for the Dataerai instance or its storage.
 DATAERAI_TIMEOUT_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_TIMEOUT_S"
-
-#: Dataerai's threshold when ``UPLOAD_MAX_BYTES_ENV_VAR`` is unset: 4 GiB.
-#:
-#: One presigned upload is the only protocol nimbus speaks to Dataerai's
-#: storage, and its ceiling is understood to be about 5 GiB (inferred from
-#: Dataerai's code by the survey, not measured). An archive under 4 GiB stays
-#: clear of it; one above is referenced by path, size and SHA-256 instead of
-#: failing at the storage after the bytes were sent.
-DATAERAI_DEFAULT_UPLOAD_MAX_BYTES = 4 * 1024**3
 
 #: Dataerai's timeout when ``DATAERAI_TIMEOUT_ENV_VAR`` is unset, and its range.
 DATAERAI_DEFAULT_TIMEOUT_S = 30.0
@@ -767,7 +770,7 @@ class CatalogConfig:
         return cls(
             host=host,
             external_base_uri=os.environ.get(EXTERNAL_BASE_URI_ENV_VAR),
-            upload_max_bytes=_upload_max_bytes(DATAERAI_DEFAULT_UPLOAD_MAX_BYTES),
+            upload_max_bytes=_upload_max_bytes(DEFAULT_UPLOAD_MAX_BYTES),
             ca_bundle=ca_bundle,
             insecure=False,
             backend="dataerai",
@@ -798,8 +801,9 @@ class CatalogConfig:
         if not self.dataerai_collection:
             raise CatalogConfigError(
                 DATAERAI_COLLECTION_ENV_VAR,
-                "is not set. Give the UUID of the collection the records go "
-                "in; nimbus check-catalog --places lists a project's.",
+                "is not set. Give the UUID of the parent collection: each "
+                "sample's runs go in a collection of the sample's name under "
+                "it. nimbus check-catalog --places lists a project's.",
             )
         for variable, value in ((DATAERAI_PROJECT_ENV_VAR, self.dataerai_project),
                                 (DATAERAI_COLLECTION_ENV_VAR, self.dataerai_collection)):

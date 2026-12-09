@@ -26,6 +26,12 @@ the real instance is the source of truth over this file:
   ``X-Next-Cursor`` lead to the next. ``owner_type`` and ``owner_id`` filter
   collections. *Documented* (the listings' parameters). The cursor's content
   is opaque to a client and invented here.
+* A collection has ``parent_id``, ``None`` at the top level, and a child is
+  owned by its parent's project. *Measured* (second live report of
+  2026-12-08, B.1).
+* An instance accepts every live token of its users, so a token from
+  Dataerai's stored sign-in is accepted beside the one a person set
+  (``accept_token``).
 
 Nothing else is modelled. ``script`` gives canned answers to one path, in
 order, for the tests that need an instance to refuse or misbehave.
@@ -73,6 +79,8 @@ class FakeDataerai:
 
     def __init__(self, token: str = TOKEN, *, page_size: int = 2):
         self.token = token
+        #: Tokens accepted besides ``token``.
+        self.also_accepted: set[str] = set()
         self.page_size = page_size
         self.user = {"id": "0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", "name": "Test Operator"}
         self.projects: dict[str, dict[str, Any]] = {}
@@ -88,9 +96,14 @@ class FakeDataerai:
         self.projects[project_id] = {"id": project_id, "name": name,
                                      "access_scope": "direct"}
 
-    def add_collection(self, collection_id: str, title: str, project_id: str | None) -> None:
+    def add_collection(self, collection_id: str, title: str, project_id: str | None,
+                       parent_id: str | None = None) -> None:
         self.collections[collection_id] = {"id": collection_id, "title": title,
-                                           "owner_project_id": project_id}
+                                           "owner_project_id": project_id,
+                                           "parent_id": parent_id}
+
+    def accept_token(self, token: str) -> None:
+        self.also_accepted.add(token)
 
     def standard(self) -> "FakeDataerai":
         """The configured project and collection, the second owned by the first."""
@@ -139,7 +152,8 @@ class FakeDataerai:
         scripted = self._scripts.get((req.method, req.path))
         if scripted:
             return scripted.pop(0) if len(scripted) > 1 else scripted[0]
-        if req.header("Authorization") != [f"Bearer {self.token}"]:
+        if req.header("Authorization") not in ([f"Bearer {t}"]
+                                               for t in (self.token, *self.also_accepted)):
             return Scripted(401, {"detail": "Authentication credentials were not provided."})
         parts = [p for p in req.path.split("/") if p]
         if req.method != "GET":

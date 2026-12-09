@@ -14,11 +14,17 @@ whose shell configures one would otherwise deposit every test run into it.
 
 from __future__ import annotations
 
+import importlib.abc
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
 from nimbus.runs.storage import DATA_ROOT_ENV_VAR
+
+#: The verifier's acceptance tests, which govern their own Dataerai stand-ins.
+ACCEPTANCE = Path(__file__).resolve().parent / "acceptance"
 
 
 @pytest.fixture(autouse=True)
@@ -67,3 +73,39 @@ def _no_catalog(monkeypatch):
     for name in list(os.environ):
         if name.startswith("NIMBUS_CATALOG_"):
             monkeypatch.delenv(name, raising=False)
+
+
+class _NoDataeraiSdk(importlib.abc.MetaPathFinder):
+    """Makes ``import dataerai`` fail, whatever is installed or on the path."""
+
+    def find_spec(self, name, path, target=None):  # noqa: ANN001, ANN201
+        if name.split(".")[0] == "dataerai":
+            raise ImportError(f"{name} is kept from the tests by tests/conftest.py")
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _no_dataerai_sign_in(request, monkeypatch):
+    """No test reaches a Dataerai sign-in stored on this machine, or its daemon.
+
+    With ``NIMBUS_CATALOG_PAT`` unset the Dataerai backend asks Dataerai's
+    SDK for a stored sign-in, and the SDK reads ``DATAERAI_*`` variables, a
+    credentials file under ``XDG_CONFIG_HOME`` and the keyring. A developer
+    who has run ``dataerai auth login``, or whose shell sets those, would
+    otherwise have a test send their token to a test's server. So every
+    ``DATAERAI_*`` variable is cleared, by its prefix as the catalogue's are,
+    and the SDK is made unimportable: a test of the sign-in hands the backend
+    a stand-in of its own (``dataerai_signin._sdk_rest``).
+
+    The acceptance tests are left to their own ``conftest.py``, which clears
+    the same variables and puts a stand-in SDK on the path where a criterion
+    asks for one.
+    """
+    for name in list(os.environ):
+        if name.startswith("DATAERAI_"):
+            monkeypatch.delenv(name, raising=False)
+    if ACCEPTANCE in Path(str(request.node.path)).resolve().parents:
+        return
+    for name in [m for m in sys.modules if m == "dataerai" or m.startswith("dataerai.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_NoDataeraiSdk(), *sys.meta_path])

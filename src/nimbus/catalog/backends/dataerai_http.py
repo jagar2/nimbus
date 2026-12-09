@@ -1,14 +1,19 @@
 """HTTP to a Dataerai instance, with Python's standard library and nothing else.
 
-Dataerai is reached through its documented REST API and nothing else of
-Dataerai's: no SDK, no command-line tool, no daemon. nimbus is GPL-3.0-only and
-Dataerai's software is proprietary, and a control PC should not need a client
-library to deposit a run. So the HTTP is ``http.client``, and everything a
-library would do by default is decided here instead, on purpose:
+Dataerai is reached through its documented REST API, and every request goes
+through here. Dataerai's SDK is used for two things only, each in a module of
+its own and only where its optional extra is installed: finding a stored
+sign-in (``dataerai_signin``) and, in a later version, uploading a large file
+through its daemon. A control PC needs neither to deposit a run, so the HTTP
+is ``http.client``, and everything a library would do by default is decided
+here instead, on purpose:
 
 * **The token goes in ``Authorization: Bearer`` to the configured host, and
-  nowhere else.** It is read from the environment for each request, never
-  kept on an object, and never put in a URL, a body, a log line or an error;
+  nowhere else.** It is ``NIMBUS_CATALOG_PAT``, or else Dataerai's stored
+  sign-in for this host (``dataerai_signin.bearer_token``); it is asked for
+  once for each operation (``DataeraiHttp.operation``) and forgotten when the
+  operation ends, never kept on an object, and never put in a URL, a body, a
+  log line or an error;
   a request whose URL would hold it, or a run of ``config.SECRET_RUN_CHARS``
   of it in any case, because the instance handed it back as a cursor or an
   ID, is not sent. Anything the instance says, and anything a
@@ -72,6 +77,8 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import quote, unquote_plus, urlencode
@@ -90,6 +97,7 @@ from ..config import (
     holds_secret,
     shown,
 )
+from .dataerai_signin import bearer_token
 
 #: Tries of one request, the first included.
 MAX_ATTEMPTS = 4
@@ -290,12 +298,14 @@ class DataeraiHttp:
     Construction opens nothing and reads no token: a run that ends up not
     depositing must not have needed credentials or a network to get that far.
     ``sleep`` and ``clock`` are injectable so tests of the retry policy need
-    not wait in real time.
+    not wait in real time, and ``token_for`` so a test of the sign-in need
+    not install Dataerai's SDK.
     """
 
     def __init__(self, config: CatalogConfig, *,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 token_for: Callable[[str], str] = bearer_token):
         # The host's rules are held here as well as in from_env: this is what
         # sends the token, and a configuration built by hand has been through
         # nothing. So plain HTTP to another machine, a user and password, a
@@ -326,12 +336,62 @@ class DataeraiHttp:
         self._timeout = float(timeout)
         self._sleep = sleep
         self._clock = clock
+        self._token_for = token_for
         self._tls: ssl.SSLContext | None = None
+        # The token of the operation under way in each thread, and how deep.
+        self._held = threading.local()
 
     @property
     def host(self) -> str:
         """The instance, as the person configured it, as it may be shown."""
         return shown(self._config.host, 200)
+
+    # --- the token, one operation at a time ------------------------------------
+
+    @contextmanager
+    def operation(self) -> Iterator[None]:
+        """One operation: the token is asked for at its first request and forgotten at its end.
+
+        A backend method, a listing, a step of the check: each is one. A
+        stored sign-in's token may be refreshed or revoked between two runs
+        of a microscope, so it is asked for again each time and not kept on
+        an object for the life of a process. Within one operation it is
+        asked once, so a listing of a hundred pages does not ask the SDK a
+        hundred times. An operation begun inside another is part of it.
+        Requests outside any operation ask for the token each time.
+        """
+        held = self._held
+        if getattr(held, "depth", 0):
+            held.depth += 1
+            try:
+                yield
+            finally:
+                held.depth -= 1
+            return
+        held.depth, held.token = 1, None
+        try:
+            yield
+        finally:
+            held.depth, held.token = 0, None
+
+    def _token(self) -> str:
+        """The token for the next request: the operation's, asked for once, or a fresh one."""
+        held = self._held
+        if not getattr(held, "depth", 0):
+            return self._token_for(self._config.host)
+        if held.token is None:
+            held.token = self._token_for(self._config.host)
+        return held.token
+
+    def shown(self, text: object, limit: int = MAX_SHOWN_CHARS) -> str:
+        """``text`` the instance said, made safe to show, searched for this operation's token too.
+
+        What an operation hands back to be shown after it ends is passed
+        through this before it ends: the token is forgotten then, and a
+        stored sign-in's token is in no variable that ``config.shown`` could
+        look in later.
+        """
+        return shown(text, limit, token=getattr(self._held, "token", None))
 
     # --- one request --------------------------------------------------------
 
@@ -348,9 +408,9 @@ class DataeraiHttp:
         ``DataeraiError`` for every other status, for a redirect, for an answer
         that is not strict JSON within ``MAX_ANSWER_BYTES`` and
         ``MAX_ANSWER_VALUES``, and for a connection that could not be made or
-        verified. Raises the config's ``RuntimeError`` naming
-        ``NIMBUS_CATALOG_PAT`` before anything is sent when the token is
-        unset.
+        verified. Raises ``dataerai_signin.SignInError``, a
+        ``RuntimeError`` naming ``NIMBUS_CATALOG_PAT``, before anything is
+        sent when no token can be had.
 
         **Every failure is raised outside the handler that caught its
         cause**, so it carries no ``__context__``: the cause is often
@@ -360,13 +420,15 @@ class DataeraiHttp:
         """
         if _api_path_refused(path):
             raise ValueError(f"not an API path nimbus sends: {shown(path, 120)}")
-        token = self._config.token  # first: no token, no connection
-        if not _HEADER_SAFE.fullmatch(token):
+        token = self._token()  # first: no token, no connection
+        if not isinstance(token, str) or not _HEADER_SAFE.fullmatch(token):
             # Checked here because http.client's own refusal quotes the
             # header's value, which would put the token in an error.
+            where = (PAT_ENV_VAR if os.environ.get(PAT_ENV_VAR)
+                     else "the token of Dataerai's stored sign-in")
             raise DataeraiError(
-                f"{PAT_ENV_VAR} holds a space, a line break or another "
-                "character a token cannot have. Copy the token again."
+                f"{where} holds a space, a line break or another "
+                "character a token cannot have. Nothing was sent."
             )
         target = quote(path, safe="/-_.~")
         if query:

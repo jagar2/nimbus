@@ -422,13 +422,12 @@ def test_no_host_is_no_catalogue_whatever_the_backend_says(monkeypatch):
 
 
 def test_dataerai_defaults(monkeypatch):
-    """4 GiB stays under the inferred single-upload ceiling; 30 s is a wait, not a hang."""
-    from nimbus.catalog.config import DATAERAI_DEFAULT_UPLOAD_MAX_BYTES
-
+    """No size threshold (D6: always upload, report what the storage refuses); 30 s is a wait."""
     _dataerai_env(monkeypatch)
     config = CatalogConfig.from_env()
     assert config.backend == "dataerai"
-    assert config.upload_max_bytes == DATAERAI_DEFAULT_UPLOAD_MAX_BYTES == 4294967296
+    assert config.upload_max_bytes is None
+    assert not any(config.is_external(size) for size in (1, 4 * 1024**3, 2**62))
     assert config.timeout_s == 30.0
     assert config.insecure is False
     assert config.dataerai_project == _PROJECT

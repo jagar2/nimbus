@@ -600,7 +600,7 @@ def test_a_ca_bundle_that_is_not_a_certificate_is_named(token, tmp_path):
 
 def test_the_project_and_the_collection_are_read_by_their_ids(fake, token):
     instance = DataeraiInstance(_config(fake.url))
-    assert instance.me()["id"]
+    assert instance.me().id == fake.user["id"]
     project = instance.project(PROJECT)
     collection = instance.collection(COLLECTION)
     assert (project.id, project.name) == (PROJECT, "Microscopy")
@@ -847,9 +847,11 @@ def test_the_check_runs_both_place_probes_when_the_first_fails(fake, monkeypatch
 
 
 def test_the_check_names_a_missing_token_and_sends_nothing(fake, monkeypatch, capsys):
+    """No token and no SDK (the tests keep it unimportable): the token step fails, sending nothing."""
     _env(monkeypatch, fake.url, **{PAT: None})
     code, out = _check(capsys)
-    assert code == 2 and PAT in out
+    assert code == 1 and PAT in out
+    assert "nimbus[dataerai]" in out
     assert fake.seen == []
 
 
@@ -1251,3 +1253,330 @@ def test_the_check_s_help_names_both_catalogues(capsys):
         check_catalog.main(["--help"])
     out = capsys.readouterr().out
     assert "Kadi4Mat" in out and "Dataerai" in out
+
+
+# --- where the token comes from: the variable, or Dataerai's stored sign-in ----------------
+
+#: The token a stand-in stored sign-in gives. Distinctive, so finding it is not chance.
+STORED = "stored-sign-in-token-0a1b2c3d4e"
+
+
+class _Sdk:
+    """A stand-in for ``dataerai.rest``: the two functions the measured SDK offers nimbus.
+
+    Measured (second live report of 2026-12-08, D.5): ``resolve_server_url()``
+    and ``resolve_token()`` each give a text, or raise ``AuthError`` with no
+    sign-in. It gives ``tokens`` one per call, the last repeated, and records
+    each call.
+    """
+
+    def __init__(self, server, tokens=(STORED,), fail=None):
+        self.server = server
+        self.tokens = list(tokens)
+        self.fail = fail
+        self.calls = []
+
+    def resolve_server_url(self, explicit=None):
+        self.calls.append("server")
+        if self.fail is not None:
+            raise self.fail
+        return self.server
+
+    def resolve_token(self, explicit=None, *, allow_refresh=True, http_client=None):
+        self.calls.append("token")
+        if self.fail is not None:
+            raise self.fail
+        return self.tokens.pop(0) if len(self.tokens) > 1 else self.tokens[0]
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    """Install a stand-in SDK for ``server``; ``NIMBUS_CATALOG_PAT`` unset."""
+    from nimbus.catalog.backends import dataerai_signin
+
+    monkeypatch.delenv(PAT, raising=False)
+
+    def install(server, **kwargs):
+        stand_in = _Sdk(server, **kwargs)
+        monkeypatch.setattr(dataerai_signin, "_sdk_rest", lambda: stand_in)
+        return stand_in
+
+    return install
+
+
+def test_the_variable_is_the_token_and_the_sdk_is_never_asked(monkeypatch):
+    from nimbus.catalog.backends import dataerai_signin
+
+    def no_sdk():
+        raise AssertionError("the SDK was asked though NIMBUS_CATALOG_PAT is set")
+
+    monkeypatch.setattr(dataerai_signin, "_sdk_rest", no_sdk)
+    monkeypatch.setenv(PAT, TOKEN)
+    assert dataerai_signin.bearer_token("https://dataerai.example.org") == TOKEN
+    assert dataerai_signin.token_source() == dataerai_signin.FROM_VARIABLE
+
+
+def test_without_the_variable_or_the_extra_both_ways_in_are_named(monkeypatch):
+    """The tests keep ``dataerai`` unimportable, as on a control PC without the extra."""
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token, token_source
+
+    monkeypatch.delenv(PAT, raising=False)
+    with pytest.raises(SignInError) as excinfo:
+        bearer_token("https://dataerai.example.org")
+    assert PAT in str(excinfo.value) and "nimbus[dataerai]" in str(excinfo.value)
+    assert excinfo.value.__context__ is None
+    assert token_source() == "stored sign-in"
+
+
+@pytest.mark.parametrize("host, stored", [
+    ("https://dataerai.example.org", "https://dataerai.example.org"),
+    ("https://dataerai.example.org", "https://DataErai.Example.org:443/"),
+    ("http://127.0.0.1:18473", "http://127.0.0.1:18473"),
+    ("https://[2001:db8::5]", "https://[2001:db8::5]:443"),
+])
+def test_a_stored_sign_in_for_the_host_gives_its_token(sdk, host, stored):
+    """One origin however it is written: case of the name, the scheme's own port, a slash."""
+    from nimbus.catalog.backends.dataerai_signin import bearer_token
+
+    stand_in = sdk(stored)
+    assert bearer_token(host) == STORED
+    assert stand_in.calls == ["server", "token"]
+
+
+@pytest.mark.parametrize("stored", [
+    "http://localhost:18473",            # another name for this machine is another origin
+    "http://127.0.0.1:18474",            # another port
+    "https://127.0.0.1:18473",           # another scheme
+    "http://127.0.0.1:18473/api",        # not an origin at all
+    "http://user@127.0.0.1:18473",
+    "http://127.0.0.1:notaport",
+    "",
+])
+def test_a_stored_sign_in_for_another_server_is_refused_before_its_token_is_asked(sdk, stored):
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token
+
+    stand_in = sdk(stored)
+    with pytest.raises(SignInError) as excinfo:
+        bearer_token("http://127.0.0.1:18473")
+    text = str(excinfo.value)
+    assert "another server" in text and "http://127.0.0.1:18473" in text
+    if stored:
+        assert stored in text
+    assert stand_in.calls == ["server"], "the token of another server's sign-in was asked for"
+
+
+def test_a_server_the_sdk_gives_that_is_not_text_is_another_server(sdk):
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token
+
+    sdk(["http://127.0.0.1:18473"])
+    with pytest.raises(SignInError, match="another server"):
+        bearer_token("http://127.0.0.1:18473")
+
+
+@pytest.mark.parametrize("step", ["server", "token"])
+def test_what_the_sdk_says_when_it_fails_is_not_shown(sdk, step):
+    """Its error may quote a sign-in; nimbus names its type, in its own words, with no context."""
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token
+
+    class AuthError(Exception):
+        pass
+
+    stand_in = sdk("http://127.0.0.1:18473")
+    secret = "refresh-token-9f8e7d6c5b4a3"
+    if step == "server":
+        stand_in.fail = AuthError(f"no sign-in; refresh {secret}")
+    else:
+        stand_in.resolve_token = lambda *a, **k: (_ for _ in ()).throw(AuthError(secret))
+    with pytest.raises(SignInError) as excinfo:
+        bearer_token("http://127.0.0.1:18473")
+    text = str(excinfo.value)
+    assert secret not in text and "AuthError" in text
+    assert PAT in text and "dataerai auth login" in text
+    assert excinfo.value.__context__ is None and excinfo.value.__cause__ is None
+
+
+@pytest.mark.parametrize("token", ["", None, 42])
+def test_a_stored_sign_in_that_gives_no_token_is_refused(sdk, token):
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token
+
+    sdk("http://127.0.0.1:18473", tokens=[token])
+    with pytest.raises(SignInError, match="no token"):
+        bearer_token("http://127.0.0.1:18473")
+
+
+@pytest.mark.parametrize("given, missing", [
+    ("DATAERAI_SERVER", "DATAERAI_TOKEN"),
+    ("DATAERAI_TOKEN", "DATAERAI_SERVER"),
+])
+def test_the_sdk_s_variables_must_pair_a_token_with_its_server(sdk, monkeypatch, given, missing):
+    """Measured (D.5b, D.5i): the SDK takes each alone, pairing it with another's sign-in."""
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token
+
+    stand_in = sdk("http://127.0.0.1:18473")
+    monkeypatch.setenv(given, "http://127.0.0.1:18473" if given == "DATAERAI_SERVER" else "x" * 20)
+    with pytest.raises(SignInError) as excinfo:
+        bearer_token("http://127.0.0.1:18473")
+    assert given in str(excinfo.value) and missing in str(excinfo.value)
+    assert stand_in.calls == []
+
+
+def test_the_token_is_asked_once_an_operation_and_forgotten_after(fake):
+    """A listing of many pages asks once; the next operation asks again; none is kept."""
+    fake.add_project("33333333-3333-4333-8333-333333333333", "Spectroscopy")
+    fake.add_project("44444444-4444-4444-8444-444444444444", "Tomography")
+    given = iter(f"{STORED}-{n}" for n in range(1, 10))
+    asked = []
+    for n in range(1, 10):
+        fake.accept_token(f"{STORED}-{n}")
+
+    def token_for(host):
+        asked.append(host)
+        return next(given)
+
+    http = DataeraiHttp(_config(fake.url), sleep=lambda s: None, token_for=token_for)
+    instance = DataeraiInstance(_config(fake.url), http)
+
+    assert len(instance.projects()) == 3  # two pages
+    assert len(asked) == 1
+    assert instance.project(PROJECT) is not None
+    assert len(asked) == 2
+    sent = [s.header("Authorization") for s in fake.seen]
+    assert sent == [[f"Bearer {STORED}-1"]] * 2 + [[f"Bearer {STORED}-2"]]
+    assert getattr(http._held, "token", None) is None
+
+    http.get("/api/me/")
+    http.get("/api/me/")
+    assert len(asked) == 4, "outside an operation each request asks"
+    with http.operation():
+        with http.operation():
+            http.get("/api/me/")
+        http.get("/api/me/")
+    assert len(asked) == 5, "an operation inside another is part of it"
+
+
+def test_what_an_operation_hands_back_is_searched_for_its_stored_token(fake):
+    """The token is forgotten when the operation ends, so a name is made safe before then."""
+    fake.accept_token(STORED)
+    fake.user["name"] = f"Bearer {STORED}"
+    fake.add_project(PROJECT, f"{STORED[:6]}\x1b[0m{STORED[6:]}")
+    fake.add_collection(COLLECTION, f"{STORED[:4]}​{STORED[4:]}", PROJECT, None)
+    http = DataeraiHttp(_config(fake.url), token_for=lambda host: STORED)
+    instance = DataeraiInstance(_config(fake.url), http)
+
+    names = [instance.me().name, instance.project(PROJECT).name,
+             instance.collection(COLLECTION).name,
+             *(p.name for p in instance.projects()),
+             *(c.name for c in instance.collections_of(PROJECT))]
+    assert all(STORED not in name and "<the token>" in name for name in names), names
+
+
+def test_a_collection_s_parent_is_kept_and_held_to_a_uuid(fake, token):
+    child = "55555555-5555-4555-8555-555555555555"
+    fake.add_collection(child, "fkf-tio2-20260808-01", PROJECT, COLLECTION.upper())
+    places = {p.id: p for p in DataeraiInstance(_config(fake.url)).collections_of(PROJECT)}
+    assert places[COLLECTION].parent is None
+    assert places[child].parent == COLLECTION
+
+    fake.collections[child]["parent_id"] = "../../admin"
+    with pytest.raises(DataeraiError, match="parent is not a UUID"):
+        DataeraiInstance(_config(fake.url)).collections_of(PROJECT)
+
+
+# --- the check, signed in either way, and what it says of the parent ------------------------
+
+
+def test_the_check_signs_in_with_a_stored_sign_in_and_says_so(fake, sdk, monkeypatch, capsys):
+    tokens = [f"{STORED}-{n}" for n in range(1, 5)]
+    for t in tokens:
+        fake.accept_token(t)
+    stand_in = sdk(fake.url, tokens=tokens)
+    _env(monkeypatch, fake.url, **{PAT: None})
+    code, out = _check(capsys)
+    assert code == 0, out
+    assert "stored sign-in" in out and "dataerai auth login" in out
+    assert stand_in.calls.count("token") == 3, "the token, the project, the collection"
+    assert len({tuple(s.header("Authorization")) for s in fake.seen}) == 3
+    assert not any(t in out for t in tokens)
+
+
+def test_a_refused_stored_sign_in_says_how_to_sign_in_again(fake, sdk, monkeypatch, capsys):
+    sdk(fake.url)  # a token the double does not accept
+    _env(monkeypatch, fake.url, **{PAT: None})
+    code, out = _check(capsys)
+    assert code == 1
+    assert "refused or has expired" in out and "dataerai auth login" in out
+    assert STORED not in out
+
+
+def test_a_stored_sign_in_for_another_server_fails_the_check_sending_nothing(
+        fake, sdk, monkeypatch, capsys):
+    sdk("https://dataerai.example.org")
+    _env(monkeypatch, fake.url, **{PAT: None})
+    code, out = _check(capsys)
+    assert code == 1 and "another server" in out
+    assert fake.url in out and "https://dataerai.example.org" in out
+    assert fake.seen == []
+
+
+def test_the_check_says_the_collection_is_the_parent_and_where_samples_go(
+        fake, monkeypatch, capsys):
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys)
+    assert code == 0, out
+    line = next(line for line in out.splitlines() if "TEM runs" in line)
+    assert "parent" in line
+    assert "sample's first deposit" in out
+    assert f"from {PAT}" in out
+
+
+def _family(fake):
+    """``COLLECTION`` with two samples' collections under it, one with a child of its own,
+    and one more collection of the project at the top level."""
+    ids = {name: f"{n}{n}{n}{n}{n}{n}{n}{n}-{n}{n}{n}{n}-4{n}{n}{n}-8{n}{n}{n}-{n * 12}"
+           for n, name in zip("5678", ("sample-a", "sample-b", "inner", "calibrations"))}
+    fake.add_collection(ids["sample-a"], "fkf-tio2-20260808-01", PROJECT, COLLECTION)
+    fake.add_collection(ids["sample-b"], "fkf-sto-20260809-01", PROJECT, COLLECTION)
+    fake.add_collection(ids["inner"], "inner-folder", PROJECT, ids["sample-b"])
+    fake.add_collection(ids["calibrations"], "Calibrations", PROJECT, None)
+    return ids
+
+
+def test_places_without_a_parent_set_says_where_each_collection_lies(fake, monkeypatch, capsys):
+    ids = _family(fake)
+    _env(monkeypatch, fake.url, NIMBUS_CATALOG_DATAERAI_COLLECTION=None)
+    code, out = _check(capsys, "--places")
+    assert code == 0, out
+    lines = {key: next(line for line in out.splitlines() if value in line)
+             for key, value in [*ids.items(), ("parent", COLLECTION)]}
+    assert "under TEM runs" in lines["sample-a"] and "under TEM runs" in lines["sample-b"]
+    assert "under fkf-sto-20260809-01" in lines["inner"]
+    assert "top level" in lines["parent"] and "top level" in lines["calibrations"]
+
+
+def test_places_with_the_parent_set_counts_what_lies_under_it_and_lists_none(
+        fake, monkeypatch, capsys):
+    ids = _family(fake)
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys, "--places")
+    assert code == 0, out
+    line = next(line for line in out.splitlines() if COLLECTION in line)
+    assert "the parent in use" in line and "3 collection(s) under it" in line
+    for key in ("sample-a", "sample-b", "inner"):
+        assert ids[key] not in out
+    assert ids["calibrations"] in out
+
+
+def test_places_says_when_the_parent_set_is_not_the_project_s(fake, monkeypatch, capsys):
+    _env(monkeypatch, fake.url,
+         NIMBUS_CATALOG_DATAERAI_COLLECTION="99999999-9999-4999-8999-999999999999")
+    code, out = _check(capsys, "--places")
+    assert code == 0, out
+    assert "is not among them" in out
+
+
+def test_a_circle_of_parents_ends():
+    from nimbus.tools.check_catalog import _under
+
+    parents = {"a": "b", "b": "a", "c": "a"}
+    assert _under("c", parents, "a")
+    assert not _under("a", parents, "z")

@@ -76,7 +76,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
 | `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
-| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/memory.py`, `config.py` |
+| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
 | `processing/` | Image analysis used to *decide where to point the beam* — particle finding, tilt stacks. Never used to acquire |
@@ -250,10 +250,10 @@ PIDs — do not describe them as persistent.
 | `NIMBUS_INSTITUTE_CODE`, `NIMBUS_INSTRUMENT_LOCATION` | site identity |
 | `NIMBUS_OPERATOR`, `NIMBUS_OPERATOR_ID`, `NIMBUS_OPERATOR_ORCID` | who acquired it (`NXuser`) |
 | `NIMBUS_MATERIALS_FILE`, `NIMBUS_USERS_FILE` | site vocabularies. **A materials file replaces the built-in list rather than extending it** |
-| `NIMBUS_CATALOG_HOST`, `NIMBUS_CATALOG_PAT` | catalogue. **Absence of the host is what turns deposition off** — not a flag |
+| `NIMBUS_CATALOG_HOST`, `NIMBUS_CATALOG_PAT` | catalogue. **Absence of the host is what turns deposition off** — not a flag. For Dataerai an unset token means Dataerai's stored sign-in for that host (`catalog/backends/dataerai_signin.py`) |
 | `NIMBUS_CATALOG_BACKEND` | `kadi` (unset) or `dataerai`; anything else is refused, never guessed |
-| `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S` | Dataerai's place (UUIDs) and its wait bound. Validated whole in `catalog/config.py` before anything is sent |
-| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too. Dataerai's default threshold is 4 GiB, Kadi's none |
+| `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S` | Dataerai's place (UUIDs: the project, and the **parent** collection under which each sample's runs get a collection of their own) and its wait bound. Validated whole in `catalog/config.py` before anything is sent |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too. Unset, there is no threshold for either |
 | `NIMBUS_CAMERA_LENGTHS_FILE`, `NIMBUS_ED_CALIBRATION_FILE` | operator-supplied calibrations |
 
 **Operator identity comes from the environment, never the OS login.** On a
@@ -270,7 +270,9 @@ Extras, reported through `_optional.py` when absent: `analysis`
 (scikit-image/learn, scipy, opencv-headless — for *deciding where to point the
 beam*, never for acquiring), `catalog` (kadi-apy), `nxem` (pynxtools, pinned,
 for validation), `companion` (fastapi/uvicorn), `quantem`, `hyperspy`,
-`zarr` (a redundant alias of the core pins), `dev` (pytest).
+`zarr` (a redundant alias of the core pins), `dev` (pytest), `dataerai`
+(Dataerai's SDK and command, imported only by `catalog/backends/dataerai_signin.py`
+to read a stored sign-in, and only when `NIMBUS_CATALOG_PAT` is unset).
 
 The acquisition half must stay importable without any extra, because it runs
 where installing things may be impossible. `opencv-python-headless`

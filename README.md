@@ -66,6 +66,7 @@ that could not write NXem would fail on the first acquisition.
 ```bash
 pip install -e ".[dev,analysis]"   # + drift correction and particle finding
 pip install -e ".[dev,catalog]"    # + Kadi4Mat deposition
+pip install -e ".[dev,dataerai]"   # + Dataerai's stored sign-in (`dataerai auth login`)
 ```
 
 `analysis` is for deciding *where to look* — cross-correlating tilts, detecting
