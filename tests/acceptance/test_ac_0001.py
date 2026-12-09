@@ -4581,3 +4581,405 @@ def test_ac_0001_90_an_asset_nimbus_did_not_write_is_found_and_linked_and_never_
                                          or r.path.startswith("/api/transfers/"))]
     assert to_hand == [], to_hand
     assert not _forced(dataerai), _forced(dataerai)
+
+
+# === S-0001-5: records can be linked, and the links read back ==================
+#
+# A link is an outgoing relationship of the source's asset, its ``type`` the
+# relation verbatim (D11). The server keeps edges as the first live report's
+# item 8 measured (``dataerai_server``: ``_relate``, ``add_edge`` and the
+# listing's cut at 500).
+
+from .dataerai_server import DUPLICATE_EDGE  # noqa: E402 - kept beside the tests that use it
+
+#: ``I2`` and ``A2`` of AC-0001-31 are ``J`` and its asset; ``I1`` and ``A1`` are ``I`` and ``A``.
+IDENT_I3 = f"{SAMPLE_S}-run-3"
+ASSET_I3 = "3b4c5d6e-7f80-4a91-8b2c-3d4e5f60718a"
+#: The ID of an edge that sorts after every other, so the listing's cut drops it.
+LAST_EDGE_ID = "ffffffff-ffff-4fff-bfff-ffffffffffff"
+CUT = re.compile(r"\bcut\b|truncat|incomplete|partial|not all", re.I)
+
+
+def _relationships_path(asset: str) -> str:
+    return f"/api/assets/{asset}/relationships/"
+
+
+def _nimbus_asset(server: DataeraiServer, identifier: str, asset_id: str | None = None, *,
+                  project: str = PROJECT_P, collection: str | None = CHILD_S) -> str:
+    """An asset nimbus wrote for ``identifier``."""
+    return server.add_asset(identifier, project, collection,
+                            _nimbus_metadata(identifier, LEAVES_17), asset_id=asset_id,
+                            description="T", record_type="experiment", tags=list(TAGS_17))
+
+
+def _pairs(got) -> list[tuple]:
+    return [tuple(edge) for edge in got]
+
+
+def _recorded(call):
+    """``call()``'s result and every warning it gave, shown always."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = call()
+    return result, caught
+
+
+def _runtime_warnings(caught) -> list[str]:
+    return [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def _since(server: DataeraiServer, before: int) -> list[Received]:
+    return server.requests()[before:]
+
+
+# --- AC-0001-31 ---------------------------------------------------------------
+
+
+def test_ac_0001_31_a_link_is_an_outgoing_relationship_readable_afterwards(dataerai, catalog_env):
+    """Two lookups, the listing of ``A1``'s edges, one ``POST`` there; read back from ``I1`` only.
+
+    The ``POST`` and its 201 with the outgoing edge, which the target lists
+    as incoming, are as measured (first live report, item 8; transcript
+    items 8.1 to 8.6).
+    """
+    _nimbus_asset_of_i(dataerai)
+    _asset_of_j(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    path = _relationships_path(ASSET_A)
+
+    backend.link(IDENT, IDENT_J, "derived-from")
+
+    sent = dataerai.requests()
+    lookups = [r for r in sent if is_lookup(r)]
+    assert sorted(_lookup_title(r) for r in lookups) == sorted([IDENT, IDENT_J]), \
+        [r.target for r in sent]
+    assert all(is_lookup_of(r, _lookup_title(r), PROJECT_P) for r in lookups), \
+        [r.target for r in lookups]
+    assert [f"{r.method} {r.path}" for r in sent if not is_lookup(r)] == \
+        [f"GET {path}", f"POST {path}"], [f"{r.method} {r.target}" for r in sent]
+    assert (sent[-1].method, sent[-1].path) == ("POST", path), [r.target for r in sent]
+    assert sent[-1].json() == {"to_asset_id": ASSET_J, "type": "derived-from"}, sent[-1].body
+    assert sent[-1].status == 201
+
+    assert ("derived-from", IDENT_J) in _pairs(backend.relations(IDENT))
+    from_i2 = _pairs(backend.relations(IDENT_J))
+    assert not [p for p in from_i2 if p[0] == "derived-from"], from_i2
+
+
+# --- AC-0001-32 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["twice", "post-answers-409", "edge-listed-twice"])
+def test_ac_0001_32_linking_twice_makes_one_edge(case, dataerai, catalog_env):
+    """The same ``link`` twice sends one ``POST``; a 409 is done; an edge listed twice is one pair.
+
+    ``post-answers-409``: another client made the edge between nimbus's
+    reading of the listing and its ``POST``: the first listing is answered
+    ``[]`` while the server holds the edge, so the ``POST`` meets the
+    measured 409 ``An identical relationship already exists.`` (first live
+    report, item 8), and the listing shows the edge after it.
+    ``edge-listed-twice``: every listing of ``A1``'s edges gives each edge
+    twice, which the measured instance was not seen to do.
+    """
+    _nimbus_asset_of_i(dataerai)
+    _asset_of_j(dataerai)
+    path = _relationships_path(ASSET_A)
+    if case == "post-answers-409":
+        dataerai.add_edge(ASSET_A, ASSET_J, "derived-from")
+        first = [True]
+
+        def _first_listing_empty(req: Received) -> Canned | None:
+            if (req.method, req.path) == ("GET", path) and first:
+                first.clear()
+                return Canned(200, [])
+            return None
+
+        dataerai.respond(_first_listing_empty)
+    elif case == "edge-listed-twice":
+        def _twice(req: Received, canned: Canned) -> Canned:
+            if (req.method, req.path) == ("GET", path) and canned.status == 200:
+                return Canned(200, [e for e in canned.body for _ in (0, 1)], dict(canned.headers))
+            return canned
+
+        dataerai.decorate(_twice)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    backend.link(IDENT, IDENT_J, "derived-from")
+    backend.link(IDENT, IDENT_J, "derived-from")
+
+    posts = dataerai.requests_to("POST", path)
+    assert len(posts) == 1, [f"{r.method} {r.target} {r.status}" for r in dataerai.requests()]
+    assert posts[0].status == (409 if case == "post-answers-409" else 201)
+    pairs = _pairs(backend.relations(IDENT))
+    assert pairs.count(("derived-from", IDENT_J)) == 1, pairs
+    held = [e for e in dataerai.edges[ASSET_A] if e["direction"] == "outgoing"]
+    assert len(held) == 1, held
+
+
+# --- AC-0001-33 ---------------------------------------------------------------
+
+#: Each case: which assets the server holds, the call's arguments, and whether no request may be sent.
+CASES_33 = {
+    "a-source-not-found": ("j", (IDENT, IDENT_J, "parent"), False),
+    "a-target-not-found": ("i", (IDENT, IDENT_J, "parent"), False),
+    "a-post-answers-404": ("both", (IDENT, IDENT_J, "parent"), False),
+    "b-empty": ("both", (IDENT, IDENT_J, ""), True),
+    "b-256-characters": ("both", (IDENT, IDENT_J, "r" * 256), True),
+    "b-space-before": ("both", (IDENT, IDENT_J, " parent"), True),
+    "b-space-after": ("both", (IDENT, IDENT_J, "parent "), True),
+    "c-source-is-target": ("both", (IDENT, IDENT, "parent"), True),
+}
+
+
+@pytest.mark.parametrize("case", list(CASES_33))
+def test_ac_0001_33_a_link_that_cannot_be_made_says_so(case, dataerai, catalog_env):
+    """``ValueError`` naming both identifiers; for a bad relation or a self-link, before any request.
+
+    ``a-post-answers-404``: both lookups find their asset, and the ``POST``
+    is answered 404 ``{"detail": "to_asset_id not found."}``, as the
+    measured instance answers a target that is gone, not visible, or in
+    Trash (first live report, item 8).
+    """
+    held, args, nothing_sent = CASES_33[case]
+    _with_child_of_s(dataerai)
+    if held in ("i", "both"):
+        _nimbus_asset_of_i(dataerai)
+    if held in ("j", "both"):
+        _asset_of_j(dataerai)
+    if case == "a-post-answers-404":
+        dataerai.respond(lambda r: Canned(404, {"detail": "to_asset_id not found."})
+                         if r.method == "POST" and r.path.endswith("/relationships/") else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    with pytest.raises(ValueError) as raised:
+        backend.link(*args)
+
+    message = str(raised.value)
+    assert args[0] in message and args[1] in message, message
+    sent = [f"{r.method} {r.target}" for r in dataerai.requests()]
+    if nothing_sent:
+        assert sent == [], sent
+    elif case != "a-post-answers-404":
+        assert not [s for s in sent if s.startswith("POST")], sent
+
+
+# --- AC-0001-34 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["a-parent-exists", "b-parent-missing"])
+def test_ac_0001_34_a_records_links_go_with_it_and_a_missing_parent_does_not_cost_the_deposit(
+        case, dataerai, catalog_env):
+    """A record carrying ``("parent", J)`` is upserted; ``J`` exists, or does not.
+
+    In (b) the warning must come from ``J`` being missing, so the lookup of
+    ``J`` must have been sent: the criterion's "a missing parent".
+    """
+    _with_child_of_s(dataerai)
+    if case == "a-parent-exists":
+        _asset_of_j(dataerai)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    record = _record_17(links=[("parent", IDENT_J)])
+
+    written, caught = _recorded(lambda: backend.upsert(record))
+
+    assert written == IDENT
+    if case == "a-parent-exists":
+        assert ("parent", IDENT_J) in _pairs(backend.relations(IDENT))
+    else:
+        said = _runtime_warnings(caught)
+        assert [w for w in said if IDENT in w and IDENT_J in w], said
+        looked_for_j = [r for r in dataerai.requests() if is_lookup_of(r, IDENT_J, PROJECT_P)]
+        assert looked_for_j, [r.target for r in dataerai.requests()]
+        got = backend.get(IDENT)
+        assert got is not None and got.identifier == IDENT, got
+
+
+# --- AC-0001-35 ---------------------------------------------------------------
+
+IDENT_I4 = f"{SAMPLE_S}-run-4"
+IDENT_I5 = f"{SAMPLE_S}-run-5"
+NICE_NAME = "TiO2 lamella — nice name"
+THREE = re.compile(r"\b(3|three)\b", re.I)
+
+
+def _four_edges_of_i(server: DataeraiServer) -> None:
+    """``I``'s four outgoing edges of AC-0001-35, to the assets of (a) to (d)."""
+    _nimbus_asset_of_i(server)
+    _asset_of_j(server)
+    nice = server.add_asset(NICE_NAME, PROJECT_P, CHILD_S, {"note": "by hand"},
+                            description="by hand")
+    elsewhere = _nimbus_asset(server, IDENT_I4, project=OTHER_PROJECT, collection=None)
+    _nimbus_asset(server, IDENT_I4)
+    i5 = _nimbus_asset(server, IDENT_I5)
+    _nimbus_asset(server, IDENT_I5, collection=COLLECTION_C)
+    server.add_edge(ASSET_A, ASSET_J, "derived-from")
+    for target in (nice, elsewhere, i5):
+        server.add_edge(ASSET_A, target, "parent")
+
+
+@pytest.mark.parametrize("case", ["four-edges", "no-such-record", "not-a-text",
+                                  "listing-403", "listing-500"])
+def test_ac_0001_35_a_target_is_believed_only_when_the_lookup_proves_it(
+        case, dataerai, catalog_env):
+    """Of ``I``'s four edges only the one to ``I2`` is a single record of ``P`` at the edge's ID.
+
+    (b) is an asset a person titled ``TiO2 lamella — nice name``; (c) an
+    asset titled ``I4`` of another project, while ``P`` holds its own ``I4``
+    at another ID; (d) one of two assets of ``P`` titled ``I5``. Each
+    ``related_asset`` carries ``id``, ``title`` and ``alias``, as measured
+    (first live report, item 8). The 403 to the listing is
+    ``{"detail": "You do not have permission to perform this action."}``,
+    which the measured instance was not seen to give a read; the 500 is an
+    HTML page, as the measured instance gives one.
+    """
+    _four_edges_of_i(dataerai)
+    path = _relationships_path(ASSET_A)
+    if case == "listing-403":
+        dataerai.answer("GET", path, 403,
+                        {"detail": "You do not have permission to perform this action."})
+    elif case == "listing-500":
+        dataerai.respond(lambda r: Canned(500, b"<h1>Server Error (500)</h1>",
+                                          {"Content-Type": "text/html; charset=utf-8"})
+                         if (r.method, r.path) == ("GET", path) else None)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    if case == "four-edges":
+        got, caught = _recorded(lambda: backend.relations(IDENT))
+        assert _pairs(got) == [("derived-from", IDENT_J)], got
+        assert not [p for p in _pairs(got) if UUID_IN_TEXT.search(str(p[1]))], got
+        said = _runtime_warnings(caught)
+        assert [w for w in said if THREE.search(w)], said
+    elif case == "no-such-record":
+        assert _pairs(backend.relations("no-such-record-20260101-99")) == []
+        sent = dataerai.requests()
+        assert sent and all(is_lookup_of(r, "no-such-record-20260101-99", PROJECT_P)
+                            for r in sent), [r.target for r in sent]
+    elif case == "not-a-text":
+        assert _pairs(backend.relations(1)) == []
+        assert dataerai.requests() == []
+    else:
+        with pytest.raises(Exception) as raised:
+            backend.relations(IDENT)
+        status = case.rsplit("-", 1)[1]
+        assert dataerai.requests_to("GET", path), [r.target for r in dataerai.requests()]
+        assert status in str(raised.value), _exception_text(raised.value)
+
+
+# --- AC-0001-36 ---------------------------------------------------------------
+
+
+def _cut_listing(server: DataeraiServer, case: str) -> None:
+    """``I``'s edges, more than 500, so the listing is cut as measured (transcript item 8.7).
+
+    (a) 510 outgoing edges, ``bulk-000`` to ``bulk-509``, to five records of
+    ``P``, and none incoming; (b) one outgoing edge, to ``I2``, and 510
+    incoming from five records of ``P``. ``I3`` is a record of ``P``.
+    """
+    _nimbus_asset_of_i(server)
+    _asset_of_j(server)
+    _nimbus_asset(server, IDENT_I3, ASSET_I3)
+    others = [_nimbus_asset(server, f"{SAMPLE_S}-run-{100 + k}") for k in range(5)]
+    if case == "a":
+        for n in range(510):
+            server.add_edge(ASSET_A, others[n % 5], f"bulk-{n:03d}")
+    else:
+        server.add_edge(ASSET_A, ASSET_J, "derived-from")
+        for n in range(510):
+            server.add_edge(others[n % 5], ASSET_A, f"bulk-{n:03d}")
+
+
+@pytest.mark.parametrize("case", ["a-500-outgoing-201", "a-500-outgoing-409",
+                                  "b-1-outgoing-499-incoming-201",
+                                  "b-1-outgoing-499-incoming-409"])
+def test_ac_0001_36_a_cut_listing_is_never_read_as_a_whole_one(case, dataerai, catalog_env):
+    """500 edges listed with ``X-Truncated: true`` and no paging header; then a link not listed.
+
+    The cut, its header, and outgoing edges filling it first are as measured
+    (first live report, item 8, "Cut"; transcript items 8.7a and 8.7b). In
+    ``a-…-409`` the server holds ``I -> I3`` ``parent`` past the cut, and
+    the ``POST`` meets the measured duplicate check, which does not depend on
+    the listing (transcript item 8.7c). In ``b-…-409`` no outgoing edge can
+    lie past the cut, so the ``POST`` is answered the same 409 directly, as
+    where another client made the edge a moment before.
+    """
+    which = case[0]
+    _cut_listing(dataerai, which)
+    path = _relationships_path(ASSET_A)
+    if case == "a-500-outgoing-409":
+        dataerai.add_edge(ASSET_A, ASSET_I3, "parent", edge_id=LAST_EDGE_ID)
+    elif case.startswith("b-") and case.endswith("409"):
+        dataerai.respond(lambda r: Canned(409, {"detail": DUPLICATE_EDGE})
+                         if (r.method, r.path) == ("POST", path) else None)
+    listed, cut = dataerai.relationship_listing(ASSET_A)
+    assert cut and len(listed) == 500
+    outgoing = [(e["type"], e["related_asset"]["title"]) for e in listed
+                if e["direction"] == "outgoing"]
+    assert len(outgoing) == (500 if which == "a" else 1)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    got, caught = _recorded(lambda: backend.relations(IDENT))
+
+    said = [w for w in _runtime_warnings(caught) if CUT.search(w)]
+    if which == "a":
+        assert sorted(_pairs(got)) == sorted(outgoing), (len(got), _pairs(got)[:3])
+        assert [w for w in said if IDENT in w and re.search(r"outgoing", w, re.I)], \
+            _runtime_warnings(caught)
+    else:
+        assert _pairs(got) == [("derived-from", IDENT_J)], _pairs(got)[:5]
+        assert said == [], said
+
+    before = len(dataerai.requests())
+    backend.link(IDENT, IDENT_I3, "parent")
+
+    posts = [r for r in _since(dataerai, before) if (r.method, r.path) == ("POST", path)]
+    assert len(posts) == 1, [f"{r.method} {r.target}" for r in _since(dataerai, before)]
+    assert posts[0].json() == {"to_asset_id": ASSET_I3, "type": "parent"}, posts[0].body
+    assert posts[0].status == (409 if case.endswith("409") else 201)
+
+
+# --- AC-0001-83, on the requests of ``link`` -------------------------------------
+
+
+@pytest.mark.parametrize("end", ["source", "target"])
+@pytest.mark.parametrize("case", list(BAD_IDS_83))
+def test_ac_0001_83_an_id_goes_into_a_path_only_when_it_is_a_uuid_link(
+        case, end, dataerai, catalog_env):
+    """``link(I, J, "parent")`` where the lookup of one end hands back an ID that is no lower-case UUID.
+
+    The lookup's answer is the measured asset (first live report, item 3.1)
+    with its ``id`` replaced. In upper case it is the UUID of the asset the
+    server holds, which the server routes only in lower case (live report,
+    section 6).
+    """
+    bad = BAD_IDS_83[case]
+    _nimbus_asset_of_i(dataerai)
+    _asset_of_j(dataerai)
+    title, real = (IDENT, ASSET_A) if end == "source" else (IDENT_J, ASSET_J)
+    if case == "uuid-in-upper-case":
+        bad = real.upper()
+
+    def _handing_back(req: Received, canned: Canned) -> Canned:
+        if is_lookup(req, title) and canned.status == 200 and isinstance(canned.body, list):
+            items = [dict(item, id=bad) for item in canned.body]
+            return Canned(200, items, dict(canned.headers))
+        return canned
+
+    dataerai.decorate(_handing_back)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    if case == "uuid-in-upper-case":
+        backend.link(IDENT, IDENT_J, "parent")
+        targets = [r.target for r in dataerai.requests()]
+        assert not [t for t in targets if bad in t], targets
+        posts = dataerai.requests_to("POST", _relationships_path(ASSET_A))
+        assert len(posts) == 1 and posts[0].json() == {"to_asset_id": ASSET_J, "type": "parent"}
+        return
+    with pytest.raises(Exception) as raised:
+        backend.link(IDENT, IDENT_J, "parent")
+    assert NOT_DOCUMENTED.search(_exception_text(raised.value)), _exception_text(raised.value)
+    paths = [r.path for r in dataerai.requests()]
+    assert _paths_with_dot_parts(dataerai) == []
+    if bad == "":
+        assert not [p for p in paths if "//" in p], paths
+    else:
+        assert not [p for p in paths if str(bad) in p], paths

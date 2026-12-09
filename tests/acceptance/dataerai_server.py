@@ -89,7 +89,12 @@ it is sent" say. Each behaviour, and where it comes from:
   /api/assets/{id}/relationships/`` makes an outgoing edge, which the target
   lists as incoming (documented as ``AssetRelationshipWrite``; answers as
   measured, item 8: see ``_relate``). An edge to an asset in Trash is in no
-  listing (same item).
+  listing (same item). The listing gives outgoing edges first, then incoming,
+  each ordered by edge ID, and at most ``RELATIONSHIP_LISTING_LIMIT`` (500) of
+  them; a cut listing carries ``X-Truncated: true`` and no paging header, a
+  whole one no such header (first live report, item 8, "Cut"; transcript items
+  8.6, 8.7a and 8.7b). ``add_edge`` makes an edge as the instance's own
+  service would, without a request.
 * ``trash_asset`` puts an asset in Trash as a person would; it is kept as it
   was, and its title is free (first live report, item 7). Trash's own paths
   are not modelled (a ``GET`` there is 404, any other method 405), since no
@@ -490,6 +495,8 @@ def rendezvous(key: Callable[[Received], "str | None"], count: int,
 MAX_PAGE_LIMIT = 500
 #: The largest page of assets: the asset listing always sends ``X-Page-Limit: 100`` (measured).
 ASSET_PAGE_LIMIT = 100
+#: The most edges ``GET /api/assets/{id}/relationships/`` lists (first live report, item 8).
+RELATIONSHIP_LISTING_LIMIT = 500
 #: The largest request body the instance takes with a bearer token (measured; D12).
 BODY_LIMIT = 2621440
 
@@ -513,7 +520,9 @@ DSS_6870_RECORD_TYPES = frozenset((
 ))
 
 #: The text of the 409 ``merge-metadata`` gives on a stale stamp (measured).
-STALE_STAMP = "Record changed since review. Reload it and review your metadata again."
+#: The 409 to an edge the source already has (first live report, item 8).
+DUPLICATE_EDGE = "An identical relationship already exists."
+STALE_STAMP ="Record changed since review. Reload it and review your metadata again."
 
 
 class _ServerError(Exception):
@@ -1028,8 +1037,8 @@ class DataeraiServer:
                 return body if isinstance(body, Canned) else self._patch_asset(asset_id, body)
             return Canned(405, {"detail": f'Method "{method}" not allowed.'})
         if parts[3] == "relationships" and len(parts) == 4 and method == "GET":
-            return Canned(200, [json.loads(json.dumps(e)) for e in self.edges.get(asset_id, [])
-                                if e["related_asset"]["id"] not in self.trashed])
+            listed, cut = self._relationship_listing(asset_id)
+            return Canned(200, listed, {"X-Truncated": "true"} if cut else {})
         if parts[3] == "relationships" and len(parts) == 4 and method == "POST":
             body = _json_body(req)
             return body if isinstance(body, Canned) else self._relate(asset_id, body)
@@ -1191,8 +1200,13 @@ class DataeraiServer:
             return Canned(400, {"detail": "An asset cannot be related to itself."})
         if any(e["direction"] == "outgoing" and e["related_asset"]["id"] == target
                and e["type"].strip() == kind.strip() for e in self.edges.get(source, [])):
-            return Canned(409, {"detail": "An identical relationship already exists."})
-        edge_id = str(uuid.uuid4())
+            return Canned(409, {"detail": DUPLICATE_EDGE})
+        return Canned(201, json.loads(json.dumps(self._add_edge_held(source, target, kind))))
+
+    def _add_edge_held(self, source: str, target: str, kind: str,
+                       edge_id: str | None = None) -> dict[str, Any]:
+        """Keep an edge ``source`` -> ``target``: outgoing at the source, incoming at the target."""
+        edge_id = edge_id or str(uuid.uuid4())
 
         def _edge(direction: str, other: str) -> dict[str, Any]:
             held = self.assets[other]
@@ -1204,7 +1218,30 @@ class DataeraiServer:
         outgoing = _edge("outgoing", target)
         self.edges.setdefault(source, []).append(outgoing)
         self.edges.setdefault(target, []).append(_edge("incoming", source))
-        return Canned(201, json.loads(json.dumps(outgoing)))
+        return outgoing
+
+    def add_edge(self, source: str, target: str, kind: str, *, edge_id: str | None = None) -> str:
+        """An edge the instance holds, as if made earlier by its own service; its ID.
+
+        As the measurement made its 510 edges in the Django shell (first live
+        report, transcript item 8.7): no request, and no duplicate check.
+        """
+        with self._lock:
+            assert source in self.assets and target in self.assets, (source, target)
+            return self._add_edge_held(source, target, kind, edge_id)["id"]
+
+    def relationship_listing(self, asset_id: str) -> tuple[list[dict[str, Any]], bool]:
+        """What ``GET /api/assets/{asset_id}/relationships/`` lists now, and whether it is cut."""
+        with self._lock:
+            return self._relationship_listing(asset_id)
+
+    def _relationship_listing(self, asset_id: str) -> tuple[list[dict[str, Any]], bool]:
+        """Outgoing edges first, then incoming, each by edge ID; cut at 500 (measured, item 8)."""
+        live = [e for e in self.edges.get(asset_id, [])
+                if e["related_asset"]["id"] not in self.trashed]
+        ordered = sorted(live, key=lambda e: (e["direction"] != "outgoing", e["id"]))
+        listed = ordered[:RELATIONSHIP_LISTING_LIMIT]
+        return json.loads(json.dumps(listed)), len(ordered) > len(listed)
 
     def _folder_tree(self, parent_id: str, body: dict[str, Any]) -> Canned:
         parent = self.collections.get(parent_id)
