@@ -13,12 +13,13 @@ import http.server
 import json
 import socket
 import threading
+import time
 
 import pytest
 
 from nimbus.catalog import CatalogBackend, CatalogConfig, DataeraiCatalog
 from nimbus.catalog.backends import dataerai_http
-from nimbus.catalog.backends.dataerai import DataeraiInstance
+from nimbus.catalog.backends.dataerai import DataeraiInstance, ListingCut
 from nimbus.catalog.backends.dataerai_http import DataeraiError, DataeraiHttp
 
 from .fake_dataerai import COLLECTION, PROJECT, TOKEN, FakeDataerai, Scripted
@@ -271,7 +272,11 @@ def test_a_connection_that_cannot_be_made_is_tried_four_times(token):
 
 
 def test_an_instance_that_never_answers_fails_within_its_timeouts(token):
-    """Four connections, each waiting at most the timeout."""
+    """Four connections, each waiting at most the timeout.
+
+    The timeout is 0.5 s, so the operation's five seconds hold the three
+    waits between tries (recorded here, not slept) and the four timeouts.
+    """
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
@@ -279,7 +284,7 @@ def test_an_instance_that_never_answers_fails_within_its_timeouts(token):
         waits = []
         with pytest.raises(DataeraiError, match="did not answer in time"):
             _http(f"http://127.0.0.1:{listener.getsockname()[1]}", waits,
-                  timeout_s=0.2).get("/api/me/")
+                  timeout_s=0.5).get("/api/me/")
         assert len(waits) == 3
     finally:
         listener.close()
@@ -301,12 +306,20 @@ def test_a_retry_after_that_cannot_be_read_is_none_not_an_exception(value):
     assert dataerai_http._retry_after(value, 0) is None
 
 
-def test_a_retry_after_of_endless_digits_fails_at_once(fake, token):
+def test_a_retry_after_of_endless_digits_cannot_be_read_and_changes_nothing(fake, token):
+    """AC-0001-76 (c): a number of 5000 digits is as ``soon``: the backoff's waits, four tries."""
     fake.script("GET", "/api/me/", Scripted(503, {"detail": "busy"}, {"Retry-After": "9" * 5000}))
     waits = []
-    with pytest.raises(DataeraiError, match="longer than nimbus waits"):
+    with pytest.raises(DataeraiError, match="503"):
         _http(fake.url, waits).get("/api/me/")
-    assert len(fake.seen) == 1 and waits == []
+    assert len(fake.seen) == 4
+    assert [round(w, 1) // 1 for w in waits] == [0.0, 1.0, 2.0]
+
+
+def test_a_retry_after_of_nine_digits_is_read_and_ten_is_not():
+    read = dataerai_http._retry_after
+    assert read("9" * dataerai_http.MAX_RETRY_AFTER_DIGITS, 0) == float("9" * 9)
+    assert read("9" * (dataerai_http.MAX_RETRY_AFTER_DIGITS + 1), 0) is None
 
 
 def test_a_busy_answer_with_an_unreadable_retry_after_is_retried_on_the_backoff(fake, token):
@@ -470,7 +483,8 @@ def test_the_connection_goes_to_the_server_and_port_written(token, host, hostnam
 def test_a_cursor_that_holds_the_token_is_not_sent_in_a_url(fake, token):
     """Only the instance could hand it back; a URL reaches access logs that headers do not."""
     fake.script("GET", "/api/projects/", Scripted(
-        200, [], {"X-Has-More": "true", "X-Next-Cursor": f"page-{TOKEN}"}))
+        200, [{"id": PROJECT, "name": "M"}],
+        {"X-Has-More": "true", "X-Next-Cursor": f"page-{TOKEN}"}))
     with pytest.raises(DataeraiError, match="does not put the token in a URL") as excinfo:
         DataeraiInstance(_config(fake.url)).projects()
     assert TOKEN not in str(excinfo.value)
@@ -481,10 +495,14 @@ def test_a_cursor_that_holds_the_token_is_not_sent_in_a_url(fake, token):
 @pytest.mark.parametrize("cursor", [
     TOKEN[2:].upper(), "x" + TOKEN[:14] + "\x1b" + TOKEN[14:], TOKEN[:10] + "-" + TOKEN[10:]])
 def test_a_cursor_that_holds_a_run_of_the_token_is_not_sent_in_a_url(fake, token, cursor):
-    """The review 2026-12-08T1658's F1, where text is sent and not shown: a run of 12, any case."""
+    """The review 2026-12-08T1658's F1, where text is sent and not shown: a run of 12, any case.
+
+    A cursor holding an escape is refused before that, as not printable;
+    either way it is not sent.
+    """
     fake.script("GET", "/api/projects/", Scripted(
-        200, [], {"X-Has-More": "true", "X-Next-Cursor": cursor}))
-    with pytest.raises(DataeraiError, match="does not put the token in a URL"):
+        200, [{"id": PROJECT, "name": "M"}], {"X-Has-More": "true", "X-Next-Cursor": cursor}))
+    with pytest.raises(DataeraiError, match="does not put the token in a URL|printable ASCII"):
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 1
 
@@ -643,9 +661,10 @@ def test_a_listing_that_says_more_and_gives_no_cursor_fails(fake, token):
 
 
 def test_a_listing_whose_cursor_repeats_fails_rather_than_looping(fake, token):
-    # Pages of no item, so the cursor is what repeats and not a project.
+    # The cursor is held to its shape before the page's items are counted,
+    # so it is the cursor that is named, and not the project it repeats.
     fake.script("GET", "/api/projects/", Scripted(
-        200, [], {"X-Has-More": "true", "X-Next-Cursor": "same"}))
+        200, [{"id": PROJECT, "name": "M"}], {"X-Has-More": "true", "X-Next-Cursor": "same"}))
     with pytest.raises(DataeraiError, match="repeats"):
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 2
@@ -661,13 +680,17 @@ def test_a_listing_that_never_ends_is_cut_at_max_pages(fake, token, monkeypatch)
 
     def endless(req):
         if req.path == "/api/projects/":
-            return Scripted(200, [], {"X-Has-More": "true", "X-Next-Cursor": str(next(count))})
+            n = next(count)
+            return Scripted(200, [{"id": f"00000000-0000-4000-8000-{n:012d}", "name": f"P{n}"}],
+                            {"X-Has-More": "true", "X-Next-Cursor": str(n)})
         return original(req)
 
     fake._answer = endless
-    with pytest.raises(DataeraiError, match="more than 3 pages"):
+    with pytest.raises(ListingCut, match="more than 3 pages") as excinfo:
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 3
+    assert [p.name for p in excinfo.value.places] == ["P0", "P1", "P2"]
+    assert "not all the token can see" in str(excinfo.value)
 
 
 def test_a_page_of_more_items_than_were_asked_for_is_not_believed(fake, token):
@@ -930,8 +953,8 @@ def test_a_refusal_whose_reason_holds_a_lone_surrogate_is_printed(fake, monkeypa
 
 
 @pytest.mark.parametrize("args", [(), ("--places",)])
-def test_a_name_the_output_cannot_encode_is_escaped_not_a_traceback(fake, monkeypatch, args):
-    """cp1252 is what Python writes to a redirected stream on a Windows control PC."""
+def test_a_name_the_output_cannot_encode_is_replaced_not_a_traceback(fake, monkeypatch, args):
+    """cp1252 is what Python writes to a redirected stream on a Windows control PC (AC-0001-82)."""
     import io
     import sys
 
@@ -946,7 +969,7 @@ def test_a_name_the_output_cannot_encode_is_escaped_not_a_traceback(fake, monkey
     stream.flush()
     out = raw.getvalue().decode("cp1252")
     assert code == 0, out
-    assert "TiO\\u2082 \\u03b1-phase" in out
+    assert "TiO? ?-phase" in out
 
 
 # --- the token, looked for before the text is changed ------------------------------------
@@ -1036,14 +1059,14 @@ def test_a_host_holding_the_token_is_not_shown(fake, monkeypatch, capsys):
     assert token not in DataeraiHttp(config).host
 
 
-def test_escaping_for_the_output_cannot_make_the_token(monkeypatch):
-    """A character the stream cannot write becomes its escape, which is text a token may be."""
+def test_replacing_for_the_output_cannot_make_the_token(monkeypatch):
+    """A character the stream cannot write becomes ``?``, which joins what stood either side."""
     import io
     import sys
 
     from nimbus.tools import check_catalog
 
-    monkeypatch.setenv(PAT, "a\\u2082b")
+    monkeypatch.setenv(PAT, "a?b")
     raw = io.BytesIO()
     stream = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
     monkeypatch.setattr(sys, "stdout", stream)
@@ -1068,13 +1091,22 @@ def _uuid(n):
     return f"00000000-0000-4000-8000-{n:012d}"
 
 
-def test_a_page_of_the_items_asked_for_with_names_past_the_bound_is_refused(fake, token):
-    """The review's ``repro.py fat``: 100 items as asked, 31 MiB, 3 GiB over 100 pages."""
+def test_a_name_past_the_bound_is_kept_to_it_and_not_refused(fake, token):
+    """AC-0001-78 (b): a person still needs the ID; 255 characters of a name are kept."""
     from nimbus.catalog.backends.dataerai import MAX_NAME_CHARS
 
+    fat = [{"id": _uuid(n), "name": "A" * 50_000} for n in range(100)]
+    fake.script("GET", "/api/projects/", _page(fat))
+    projects = DataeraiInstance(_config(fake.url)).projects()
+    assert len(projects) == 100
+    assert all(len(p.name) == MAX_NAME_CHARS and p.name.endswith("…") for p in projects)
+
+
+def test_a_page_larger_than_an_answer_may_be_is_refused(fake, token):
+    """The review's ``repro.py fat``: 100 items as asked, 31 MiB a page."""
     fat = [{"id": _uuid(n), "name": "A" * 310_000} for n in range(100)]
     fake.script("GET", "/api/projects/", _page(fat, True, "c1"))
-    with pytest.raises(DataeraiError, match=f"longer than the {MAX_NAME_CHARS} characters"):
+    with pytest.raises(DataeraiError, match="over the 8388608"):
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 1
 
@@ -1087,26 +1119,47 @@ def test_a_name_at_the_bound_is_kept(fake, token):
     assert len(project.name) == MAX_NAME_CHARS
 
 
-def test_a_listing_is_bounded_by_its_bytes_over_all_its_pages(fake, token, monkeypatch):
-    """Pages each within every other bound still end the listing at its whole size."""
+def test_a_listing_is_bounded_by_its_items_over_all_its_pages(fake, token, monkeypatch):
+    """Past ``MAX_ITEMS`` the listing is cut, and keeps the whole pages before."""
     from nimbus.catalog.backends import dataerai
 
-    monkeypatch.setattr(dataerai, "MAX_LISTING_BYTES", 5000)
+    monkeypatch.setattr(dataerai, "MAX_ITEMS", 25)
     count = iter(range(10_000))
     original = fake._answer
 
     def pages(req):
         if req.path == "/api/projects/":
             n = next(count)
-            return _page([{"id": _uuid(n * 10 + i), "name": "p" * 200} for i in range(10)],
+            return _page([{"id": _uuid(n * 10 + i), "name": "p"} for i in range(10)],
                          True, f"c{n}")
         return original(req)
 
     fake._answer = pages
-    with pytest.raises(DataeraiError, match="more than 5000 bytes .* the most nimbus reads"):
+    with pytest.raises(ListingCut, match="more than 25 items") as excinfo:
         DataeraiInstance(_config(fake.url)).projects()
-    # A page is some 2,600 bytes: the first is within the bound, the second not.
-    assert len(fake.seen) == 2
+    assert len(fake.seen) == 3
+    assert len(excinfo.value.places) == 20
+
+
+def test_a_listing_cut_by_the_operations_time_keeps_what_it_read(fake, token, monkeypatch):
+    """AC-0001-76 (a): the listing as a whole is one operation of ten timeouts."""
+    clock = [0.0]
+    monkeypatch.setattr(dataerai_http.time, "monotonic", lambda: clock[0])
+    count = iter(range(10_000))
+    original = fake._answer
+
+    def slow(req):
+        if req.path == "/api/projects/":
+            clock[0] += 0.9  # each page answered 0.9 timeouts after it was asked
+            n = next(count)
+            return _page([{"id": _uuid(n), "name": f"P{n}"}], True, f"c{n}")
+        return original(req)
+
+    fake._answer = slow
+    with pytest.raises(ListingCut, match="did not answer in time") as excinfo:
+        DataeraiInstance(_config(fake.url, timeout_s=1)).projects()
+    assert len(fake.seen) == 12
+    assert len(excinfo.value.places) == 12
 
 
 @pytest.mark.parametrize("item, why", [
@@ -1142,13 +1195,38 @@ def test_running_out_of_memory_is_a_refusal_not_a_memory_error(fake, token, monk
     assert excinfo.value.__context__ is None
 
 
-def test_the_check_ends_a_fat_listing_with_a_refusal_naming_its_bound(fake, monkeypatch, capsys):
-    fat = [{"id": _uuid(n), "name": "A" * 310_000} for n in range(100)]
-    fake.script("GET", "/api/projects/", _page(fat, True, "c1"))
+def test_the_check_prints_a_wide_listing_one_line_an_item(fake, monkeypatch, capsys):
+    """AC-0001-78 (b): 40 characters of an ID and 120 of a name, each item on one line."""
+    fat = [{"id": _uuid(n), "name": "A" * 50_000} for n in range(100)]
+    fake.script("GET", "/api/projects/", _page(fat))
+    _env(monkeypatch, fake.url)
+    code, out = _check(capsys, "--places")
+    assert code == 0
+    lines = [line for line in out.splitlines() if "AAAA" in line]
+    assert len(lines) == 100
+    assert all(line.count("A") <= 120 for line in lines)
+
+
+def test_the_check_prints_what_a_cut_listing_read_and_says_it_is_cut(fake, monkeypatch, capsys):
+    """AC-0001-78 (c): a listing without end is printed as far as it went, and called cut."""
+    from nimbus.catalog.backends import dataerai
+
+    monkeypatch.setattr(dataerai, "MAX_PAGES", 3)
+    count = iter(range(1000))
+    original = fake._answer
+
+    def endless(req):
+        if req.path == "/api/projects/":
+            n = next(count)
+            return _page([{"id": _uuid(n), "name": f"Project {n}"}], True, f"c{n}")
+        return original(req)
+
+    fake._answer = endless
     _env(monkeypatch, fake.url)
     code, out = _check(capsys, "--places")
     assert code == 1
-    assert "longer than the 1024 characters nimbus keeps" in out
+    assert "not all this token can see" in out
+    assert all(f"Project {n}" in out for n in range(3))
 
 
 # --- the smaller findings of the four reviews ---------------------------------------------
@@ -1177,9 +1255,43 @@ def test_a_listing_that_repeats_an_item_is_not_read_as_many(fake, token):
         return original(req)
 
     fake._answer = again
-    with pytest.raises(DataeraiError, match="listed twice"):
+    with pytest.raises(ListingCut, match="adds nothing new") as excinfo:
         DataeraiInstance(_config(fake.url)).projects()
     assert len(fake.seen) == 2
+    assert [p.id for p in excinfo.value.places] == [PROJECT]
+
+
+def test_an_item_listed_twice_on_one_page_is_counted_once(fake, token):
+    fake.script("GET", "/api/projects/", _page([{"id": PROJECT, "name": "M"},
+                                                {"id": PROJECT.upper(), "name": "M"}]))
+    assert [p.id for p in DataeraiInstance(_config(fake.url)).projects()] == [PROJECT]
+
+
+@pytest.mark.parametrize("headers, why", [
+    ({"X-Has-More": "false", "X-Next-Cursor": "c1"}, "X-Next-Cursor all the same"),
+    ({"X-Has-More": "True", "X-Next-Cursor": "c1"}, "X-Has-More"),
+    ({"X-Has-More": "true", "X-Next-Cursor": "c" * 3000}, "printable ASCII"),
+    ({"X-Has-More": "true", "X-Next-Cursor": "c\u00e91"}, "printable ASCII"),
+    ({"X-Has-More": "false", "X-List-Truncated": "yes"}, "X-List-Truncated"),
+])
+def test_a_page_is_held_to_the_measured_paging_headers(fake, token, headers, why):
+    fake.script("GET", "/api/projects/", Scripted(200, [{"id": PROJECT, "name": "M"}], headers))
+    with pytest.raises(ListingCut, match=why) as excinfo:
+        DataeraiInstance(_config(fake.url)).projects()
+    assert excinfo.value.places == []
+    assert len(fake.seen) == 1
+
+
+def test_a_cursor_given_twice_is_not_read_as_either(token):
+    """AC-0001-79 (b): two ``X-Next-Cursor`` of different values."""
+    page = json.dumps([{"id": PROJECT, "name": "M"}]).encode()
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"X-Has-More: true\r\nX-Next-Cursor: c1\r\nX-Next-Cursor: c9\r\n"
+            b"Content-Length: " + str(len(page)).encode() + b"\r\nConnection: close\r\n\r\n" + page)
+    with _OneAnswer(head) as server:
+        with pytest.raises(DataeraiError, match="X-Next-Cursor more than once"):
+            DataeraiInstance(_config(server.url)).projects()
+        assert server.connections == 1
 
 
 @pytest.mark.parametrize("asked", ["0", "Thu, 01 Jan 1970 00:00:00 GMT"])
@@ -1580,3 +1692,121 @@ def test_a_circle_of_parents_ends():
     parents = {"a": "b", "b": "a", "c": "a"}
     assert _under("c", parents, "a")
     assert not _under("a", parents, "z")
+
+
+# --- S-0001-11: time as a whole, the handshake, a cut answer ------------------------------
+
+
+def test_a_retry_after_longer_than_the_operation_has_left_fails_at_once(fake, token):
+    """AC-0001-76 (d): at a timeout of 1 the operation has 10 s, and 30 s is not waited for."""
+    fake.script("GET", "/api/me/", Scripted(503, {"detail": "busy"}, {"Retry-After": "30"}))
+    waits = []
+    with pytest.raises(DataeraiError, match="longer than the .* this operation has left"):
+        _http(fake.url, waits, timeout_s=1).get("/api/me/")
+    assert len(fake.seen) == 1 and waits == []
+
+
+def test_a_retry_after_the_operation_has_time_for_is_waited(fake, token):
+    """At the default timeout 30 s is within the operation's 300, and under the 60 s cap."""
+    fake.script("GET", "/api/me/",
+                Scripted(503, {"detail": "busy"}, {"Retry-After": "30"}),
+                Scripted(200, {"id": "u"}))
+    waits = []
+    assert _http(fake.url, waits, timeout_s=30).get("/api/me/").body == {"id": "u"}
+    assert waits == [30.0]
+
+
+def test_a_backoff_longer_than_the_operation_has_left_fails_rather_than_waits(
+        fake, token, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(dataerai_http.time, "monotonic", lambda: clock[0])
+
+    def busy(req):
+        clock[0] += 9.6  # the operation has 10 s; the first wait is at least 0.5 s
+        return Scripted(503, {"detail": "busy"})
+
+    fake._answer = busy
+    waits = []
+    with pytest.raises(DataeraiError, match="did not answer in time .* took too long"):
+        _http(fake.url, waits, timeout_s=1).get("/api/me/")
+    assert len(fake.seen) == 1 and waits == []
+
+
+def test_an_operation_spent_sends_nothing_more(fake, token, monkeypatch):
+    """Inside one operation, a request made after its time is spent is not sent."""
+    clock = [0.0]
+    monkeypatch.setattr(dataerai_http.time, "monotonic", lambda: clock[0])
+    http = _http(fake.url, timeout_s=1)
+    with http.operation():
+        http.get("/api/me/")
+        clock[0] = 10.5
+        with pytest.raises(DataeraiError, match="did not answer in time"):
+            http.get("/api/me/")
+    assert len(fake.seen) == 1
+
+
+def test_a_handshake_given_a_byte_at_a_time_is_cut_at_the_timeout(token):
+    """AC-0001-75: TLS that never finishes is given one timeout per connection, four tries."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+    connections = []
+
+    def dribble(conn):
+        # A handshake record's header announcing 16 KiB, then its bytes one
+        # at a time: never an error, and never done.
+        with conn:
+            try:
+                conn.sendall(b"\x16\x03\x03\x40\x00")
+                while not stop.is_set():
+                    conn.sendall(b"\x00")
+                    stop.wait(0.05)
+            except OSError:
+                return
+
+    def accept():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            connections.append(conn)
+            threading.Thread(target=dribble, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    port = listener.getsockname()[1]
+    config = _config(f"https://127.0.0.1:{port}", timeout_s=0.5)
+    http = DataeraiHttp(config, sleep=lambda s: None)
+    http._tls = dataerai_http._client_context()  # trusts nothing: the handshake never ends anyway
+    raised = []
+
+    def ask():
+        try:
+            http.get("/api/me/")
+        except Exception as exc:  # noqa: BLE001 - judged below
+            raised.append(exc)
+
+    # In a thread of its own, so that a build which does not bound the
+    # handshake fails here rather than holding the suite for ever.
+    asking = threading.Thread(target=ask, daemon=True)
+    started = time.monotonic()
+    try:
+        asking.start()
+        asking.join(10)
+    finally:
+        stop.set()
+        listener.close()
+    assert not asking.is_alive(), "the handshake was not cut"
+    assert time.monotonic() - started < 4 * 0.5 + 1.5
+    assert len(raised) == 1 and isinstance(raised[0], DataeraiError), raised
+    assert "did not answer in time" in str(raised[0])
+    assert len(connections) == 4
+
+
+def test_an_answer_cut_short_of_its_length_is_said_not_to_be_documented(token):
+    """AC-0001-79 (f): 25 bytes of whole JSON where 4000 were announced."""
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n"
+            b"Connection: close\r\n\r\n" + b'{"email":"a@example.org"}')
+    with _OneAnswer(head) as server:
+        with pytest.raises(DataeraiError, match="cut short .* not what the API documents"):
+            _http(server.url).get("/api/me/")
+        assert server.connections == 1

@@ -560,15 +560,16 @@ def test_a_password_in_the_host_is_not_repeated_in_the_refusal(monkeypatch, host
     "https://dataerai.example.org/#s3cret-pw",
     "https://dataerai.example.org/s3cret-pw ",
 ])
-def test_a_refused_host_is_quoted_only_as_far_as_its_server(monkeypatch, host):
-    """A path, a query or a fragment can carry a secret as readily as a password can."""
+def test_a_refused_host_is_not_repeated(monkeypatch, host):
+    """AC-0001-80: no part of a refused host is quoted; a path or a server may hold a secret."""
     from nimbus.catalog import CatalogConfigError
 
     _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
     with pytest.raises(CatalogConfigError) as excinfo:
         CatalogConfig.from_env()
     assert "s3cret-pw" not in str(excinfo.value)
-    assert "dataerai.example.org" in str(excinfo.value)
+    assert "dataerai.example.org" not in str(excinfo.value)
+    assert excinfo.value.variable == "NIMBUS_CATALOG_HOST"
 
 
 @pytest.mark.parametrize("host", [
@@ -940,16 +941,23 @@ def test_the_repr_of_a_configuration_shows_no_token_in_a_field_that_is_not_text(
     assert not _runs_shown(t, repr(config)), repr(config)
 
 
-def test_a_value_a_person_set_is_quoted_without_repr(secret, monkeypatch):
-    """``repr`` would double the backslash after the value was searched, and print it."""
-    from nimbus.catalog import CatalogConfigError
-    from nimbus.catalog.config import DATAERAI_TIMEOUT_ENV_VAR
+@pytest.mark.parametrize("variable", [
+    "NIMBUS_CATALOG_DATAERAI_TIMEOUT_S", "NIMBUS_CATALOG_UPLOAD_MAX_BYTES",
+    "NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES", "NIMBUS_CATALOG_DATAERAI_PROJECT",
+    "NIMBUS_CATALOG_DATAERAI_COLLECTION"])
+def test_a_refused_value_is_not_repeated_whatever_the_token(secret, monkeypatch, variable):
+    """AC-0001-80: the value is not quoted, so neither is a token pasted into it.
 
-    _dataerai_env(monkeypatch, **{DATAERAI_TIMEOUT_ENV_VAR: secret})
-    with pytest.raises(CatalogConfigError) as excinfo:
+    Without ``NIMBUS_CATALOG_PAT`` set too: nimbus then knows no token to
+    look for, and a refusal that quoted the value would show it.
+    """
+    from nimbus.catalog import CatalogConfigError
+
+    _dataerai_env(monkeypatch, **{variable: secret})
+    monkeypatch.delenv(PAT_ENV_VAR, raising=False)
+    with pytest.raises(CatalogConfigError, match=variable) as excinfo:
         CatalogConfig.from_env()
     assert not _leaks(str(excinfo.value)), str(excinfo.value)
-    assert "<the token>" in str(excinfo.value)
 
 
 def test_the_repr_of_a_configuration_shows_no_token_pasted_into_it(secret):
@@ -983,3 +991,59 @@ def test_a_refused_host_is_told_what_is_wrong_with_it(monkeypatch, host, said):
     _dataerai_env(monkeypatch, **{HOST_ENV_VAR: host})
     with pytest.raises(CatalogConfigError, match=said):
         CatalogConfig.from_env()
+
+
+# --- S-0001-11: the daemon's threshold, and what plain HTTP may reach ----------------------
+
+
+def test_the_daemon_threshold_defaults_to_a_gibibyte(monkeypatch):
+    from nimbus.catalog.config import DATAERAI_DAEMON_MIN_BYTES_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_DAEMON_MIN_BYTES_ENV_VAR: None})
+    assert CatalogConfig.from_env().daemon_min_bytes == 1073741824
+
+
+@pytest.mark.parametrize("value, read", [("0", 0), ("1099511627776", 1099511627776),
+                                         ("1048576", 1048576)])
+def test_the_daemon_threshold_is_read_across_its_range(monkeypatch, value, read):
+    from nimbus.catalog.config import DATAERAI_DAEMON_MIN_BYTES_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_DAEMON_MIN_BYTES_ENV_VAR: value})
+    assert CatalogConfig.from_env().daemon_min_bytes == read
+
+
+@pytest.mark.parametrize("value", ["1099511627777", "9" * 5000, "-1", "1e9", "1_0", "١٠",
+                                   " 10", "0x10"])
+def test_a_daemon_threshold_outside_its_range_or_form_is_refused_by_name(monkeypatch, value):
+    """AC-0001-80 (d): a number of 5000 digits among them, refused before ``int`` is asked."""
+    from nimbus.catalog import CatalogConfigError
+    from nimbus.catalog.config import DATAERAI_DAEMON_MIN_BYTES_ENV_VAR
+
+    _dataerai_env(monkeypatch, **{DATAERAI_DAEMON_MIN_BYTES_ENV_VAR: value})
+    with pytest.raises(CatalogConfigError, match=DATAERAI_DAEMON_MIN_BYTES_ENV_VAR):
+        CatalogConfig.from_env()
+
+
+def test_a_kadi_deployment_does_not_read_the_daemon_threshold(monkeypatch):
+    """A Kadi deployment that sets nothing new behaves exactly as today, and this is new."""
+    monkeypatch.setenv("NIMBUS_CATALOG_HOST", "https://kadi.example.org")
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES", "not a number")
+    assert CatalogConfig.from_env().backend == "kadi"
+
+
+@pytest.mark.parametrize("host", ["http://[::ffff:127.0.0.1]", "http://0x7f000001",
+                                  "http://0177.0.0.1", "https://0x7f000001"])
+def test_plain_http_reaches_only_this_machine_written_plainly(monkeypatch, host):
+    """An address in a form nobody writes on purpose, or mapped into IPv6, is not the loopback."""
+    from nimbus.catalog import CatalogConfigError
+
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    with pytest.raises(CatalogConfigError, match="NIMBUS_CATALOG_HOST"):
+        CatalogConfig.from_env()
+
+
+@pytest.mark.parametrize("host", ["http://localhost:8000", "http://127.0.0.2:8000",
+                                  "http://[::1]:8000", "https://[::ffff:192.0.2.1]"])
+def test_the_loopback_and_an_address_over_tls_are_accepted(monkeypatch, host):
+    _dataerai_env(monkeypatch, NIMBUS_CATALOG_HOST=host)
+    assert CatalogConfig.from_env().host == host

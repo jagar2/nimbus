@@ -252,7 +252,7 @@ PIDs — do not describe them as persistent.
 | `NIMBUS_MATERIALS_FILE`, `NIMBUS_USERS_FILE` | site vocabularies. **A materials file replaces the built-in list rather than extending it** |
 | `NIMBUS_CATALOG_HOST`, `NIMBUS_CATALOG_PAT` | catalogue. **Absence of the host is what turns deposition off** — not a flag. For Dataerai an unset token means Dataerai's stored sign-in for that host (`catalog/backends/dataerai_signin.py`) |
 | `NIMBUS_CATALOG_BACKEND` | `kadi` (unset) or `dataerai`; anything else is refused, never guessed |
-| `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S` | Dataerai's place (UUIDs: the project, and the **parent** collection under which each sample's runs get a collection of their own) and its wait bound. Validated whole in `catalog/config.py` before anything is sent |
+| `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S`, `_DAEMON_MIN_BYTES` | Dataerai's place (UUIDs: the project, and the **parent** collection under which each sample's runs get a collection of their own), its wait bound (`T`: each wait; `4 × T` an answer; `10 × T` an operation, waits included) and the size from which a file will go through Dataerai's daemon. Validated whole in `catalog/config.py` before anything is sent; a refusal names the variable and never repeats its value |
 | `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too. Unset, there is no threshold for either |
 | `NIMBUS_CAMERA_LENGTHS_FILE`, `NIMBUS_ED_CALIBRATION_FILE` | operator-supplied calibrations |
 

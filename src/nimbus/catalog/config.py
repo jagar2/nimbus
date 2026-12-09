@@ -14,11 +14,13 @@ the other catalogue because of one would put a run where nobody looks for it.
 **A Dataerai configuration is checked whole before anything is sent.** Kadi's
 variables are taken as given, as they always were. Dataerai's are new, so
 they are validated here: the host's shape, plain HTTP only to this machine,
-the project and the collection as UUIDs, the size threshold and the timeout as
-numbers in range, and ``NIMBUS_CATALOG_INSECURE`` refused outright. A fault is
-a ``CatalogConfigError`` naming the variable, raised before any connection is
-opened, so a person sees which line of their environment to fix rather than a
-network error several layers later.
+the project and the collection as UUIDs, the size thresholds and the timeout
+as numbers in range, and ``NIMBUS_CATALOG_INSECURE`` refused outright. A fault
+is a ``CatalogConfigError`` naming the variable, raised before any connection
+is opened, so a person sees which line of their environment to fix rather than
+a network error several layers later. **A refusal never repeats the value**: a
+person may have pasted a password or the token into it, and a refusal is
+printed and written into a run's manifest.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import ipaddress
 import math
 import os
 import re
+import socket
 import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -106,6 +109,17 @@ DATAERAI_PROJECT_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_PROJECT"
 #: itself. So this names where a site's runs are gathered, not the one
 #: collection every record lands in.
 DATAERAI_COLLECTION_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_COLLECTION"
+
+#: A file at or above this many bytes goes through Dataerai's daemon, where it
+#: can be used (the developer's decision D10 of 2026-12-08). Read and held to
+#: its range here, with the rest of a Dataerai configuration, so that a value
+#: that is wrong is refused before anything is sent, as every other is.
+DATAERAI_DAEMON_MIN_BYTES_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES"
+
+#: The daemon's threshold when unset (1 GiB), and its range: 0 (every file
+#: that can go through the daemon does) to 1 TiB.
+DATAERAI_DEFAULT_DAEMON_MIN_BYTES = 1073741824
+DATAERAI_DAEMON_MIN_BYTES_RANGE = (0, 1099511627776)
 
 #: Longest single wait, in seconds, for the Dataerai instance or its storage.
 DATAERAI_TIMEOUT_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_TIMEOUT_S"
@@ -394,28 +408,23 @@ def _shown(value: str) -> str:
 _LABEL_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
 
 
-def _server_of(host: str) -> str:
-    """``host`` cut to its scheme and server, for a message about it.
-
-    A path, a query or a fragment can carry a secret as readily as a password
-    can, and a refusal is written into a run's manifest, so what a message
-    quotes of the host stops where the server does. Called only once a user
-    and password are ruled out.
-    """
-    scheme, sep, rest = host.partition("://")
-    if not sep:
-        scheme, rest = "", host
-    return scheme + sep + re.split(r"[/?#\\]", rest, maxsplit=1)[0]
-
-
 def _is_loopback(hostname: str) -> bool:
-    """Whether ``hostname`` names this machine, so plain HTTP cannot leave it."""
+    """Whether ``hostname`` names this machine, so plain HTTP cannot leave it.
+
+    ``localhost``, ``127.0.0.0/8`` and ``::1``, and nothing else. An IPv4
+    address mapped into IPv6 (``::ffff:127.0.0.1``) is not taken: whether it
+    reaches the loopback depends on the PC's IPv6 settings, and Python's own
+    answer for it changed between versions.
+    """
     if hostname.lower() == "localhost":
         return True
     try:
-        return ipaddress.ip_address(hostname).is_loopback
+        address = ipaddress.ip_address(hostname)
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address):
+        return address == ipaddress.IPv6Address("::1")
+    return address.is_loopback
 
 
 def _is_server_name(hostname: str) -> bool:
@@ -428,7 +437,8 @@ def _is_server_name(hostname: str) -> bool:
     form, so what a person reads in the variable is what is looked up, and
     a look-alike letter cannot send the token elsewhere. A name whose last
     label is all digits (``2130706433``, ``127.1``) is refused: resolvers read
-    it as an address in a form nobody writes on purpose.
+    it as an address in a form nobody writes on purpose, and so is any name
+    the C library's ``inet_aton`` reads as an address (``0x7f000001``).
     """
     try:
         ipaddress.ip_address(hostname)
@@ -437,6 +447,15 @@ def _is_server_name(hostname: str) -> bool:
         pass
     name = hostname[:-1] if hostname.endswith(".") else hostname
     if not name or len(name) > 253 or not name.isascii():
+        return False
+    try:
+        socket.inet_aton(name)
+    except OSError:
+        pass
+    else:
+        # An address in a form nobody writes on purpose, which the C
+        # library reads as one: 0x7f000001 and 0177.0.0.1 are 127.0.0.1.
+        # The dotted quad itself was taken above, by ipaddress.
         return False
     labels = name.split(".")
     if not all(_LABEL_RE.fullmatch(label) for label in labels):
@@ -478,12 +497,12 @@ def dataerai_server(host: str) -> DataeraiServer:
     would send the token in clear, which is tolerable only when it never
     leaves this machine.
 
-    **A user or password is looked for first, before anything quotes the
-    value**, and is refused without repeating it: with a second fault in the
-    same value (a wrong scheme, no scheme, a bad port, a trailing space) the
-    refusal for that fault would otherwise carry the password into a run's
-    manifest. No host nimbus accepts holds an ``@`` anywhere, so any ``@`` is
-    taken as one. Every later message quotes the scheme and server only.
+    **No refusal repeats the value**, whatever is wrong with it: it names
+    the variable and says what is wrong. A host may hold a password, a token
+    pasted into its path or its server, or a name nobody outside the site
+    should read, and a refusal is printed and written into a run's manifest.
+    No host nimbus accepts holds an ``@`` anywhere, so any ``@`` is taken as
+    a user or password, and said to be one.
 
     **Brackets hold an IPv6 address and nothing else**, without a zone:
     ``urlsplit`` hands back what is between them as the server, so
@@ -499,7 +518,12 @@ def dataerai_server(host: str) -> DataeraiServer:
             f"here. Give https://<server> only; the token goes in "
             f"{PAT_ENV_VAR}, and nothing else is a credential.",
         )
-    shown = _shown(_server_of(host))
+    # The value is never quoted. A message about it goes into a run's
+    # manifest and a person's terminal, and whatever is wrong with it, it may
+    # also hold a password, a token pasted into its path or its server, or a
+    # name nobody should see: AC-0001-80 asks that no refusal repeat it. The
+    # variable is named and the fault described; the person has the value.
+    shown = "the value"
     if any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") for ch in host):
         raise CatalogConfigError(
             HOST_ENV_VAR,
@@ -604,8 +628,8 @@ def _uuid_variable(name: str) -> str | None:
     if not _UUID_RE.fullmatch(value):
         raise CatalogConfigError(
             name,
-            f"{_shown(value)} is not a UUID. Give the ID itself, as "
-            "nimbus check-catalog --places prints it.",
+            "the value is not a UUID (8-4-4-4-12 hexadecimal digits). Give "
+            "the ID itself, as nimbus check-catalog --places prints it.",
         )
     return value.lower()
 
@@ -620,8 +644,25 @@ def _upload_max_bytes(default: int | None) -> int | None:
     if not re.fullmatch(r"[0-9]{1,19}", value) or int(value) <= 0:
         raise CatalogConfigError(
             UPLOAD_MAX_BYTES_ENV_VAR,
-            f"{_shown(value)} is not a whole number of bytes above 0 "
-            "(at most 19 digits).",
+            "the value is not a whole number of bytes above 0 (ASCII "
+            "digits, at most 19 of them).",
+        )
+    return int(value)
+
+
+def _dataerai_daemon_min_bytes() -> int:
+    value = os.environ.get(DATAERAI_DAEMON_MIN_BYTES_ENV_VAR, "")
+    if not value:
+        return DATAERAI_DEFAULT_DAEMON_MIN_BYTES
+    low, high = DATAERAI_DAEMON_MIN_BYTES_RANGE
+    # Digits counted before int() is asked, as for the upload threshold: the
+    # top of the range has 13, and int() of 5000 digits raises a ValueError
+    # no caller of from_env catches.
+    if not re.fullmatch(r"[0-9]{1,13}", value) or not low <= int(value) <= high:
+        raise CatalogConfigError(
+            DATAERAI_DAEMON_MIN_BYTES_ENV_VAR,
+            f"the value is not a whole number of bytes from {low} to {high} "
+            "(ASCII digits).",
         )
     return int(value)
 
@@ -638,7 +679,8 @@ def _dataerai_timeout() -> float:
     if not math.isfinite(seconds) or not low <= seconds <= high:
         raise CatalogConfigError(
             DATAERAI_TIMEOUT_ENV_VAR,
-            f"{_shown(value)} is not a number of seconds from {low:g} to {high:g}.",
+            f"the value is not a number of seconds from {low:g} to {high:g}, "
+            "written in ASCII digits with at most one point.",
         )
     return seconds
 
@@ -674,6 +716,8 @@ class CatalogConfig:
     dataerai_collection: str | None = None
     #: Dataerai only: the longest single wait, in seconds.
     timeout_s: float = DATAERAI_DEFAULT_TIMEOUT_S
+    #: Dataerai only: the size from which a file goes through Dataerai's daemon.
+    daemon_min_bytes: int = DATAERAI_DEFAULT_DAEMON_MIN_BYTES
 
     def __repr__(self) -> str:
         fields = []
@@ -777,6 +821,7 @@ class CatalogConfig:
             dataerai_project=_uuid_variable(DATAERAI_PROJECT_ENV_VAR),
             dataerai_collection=_uuid_variable(DATAERAI_COLLECTION_ENV_VAR),
             timeout_s=_dataerai_timeout(),
+            daemon_min_bytes=_dataerai_daemon_min_bytes(),
         )
 
     def require_dataerai_place(self) -> tuple[str, str]:
@@ -809,8 +854,9 @@ class CatalogConfig:
                                 (DATAERAI_COLLECTION_ENV_VAR, self.dataerai_collection)):
             if not isinstance(value, str) or not _UUID_RE.fullmatch(value):
                 raise CatalogConfigError(
-                    variable, f"{_shown(str(value))} is not a UUID. Give the ID "
-                    "itself, as nimbus check-catalog --places prints it.")
+                    variable, "the value is not a UUID (8-4-4-4-12 hexadecimal "
+                    "digits). Give the ID itself, as nimbus check-catalog "
+                    "--places prints it.")
         return self.dataerai_project.lower(), self.dataerai_collection.lower()
 
     def is_external(self, size_bytes: int) -> bool:

@@ -67,7 +67,8 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 | `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
 | `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the **parent** collection, in that project. Each sample's runs go in a collection of the sample's name under it, made at that sample's first deposit. Required |
 | `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded. Default: none, for either backend: every payload is uploaded |
-| `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. Default: 30 |
+| `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` | Dataerai: a file at or above this many bytes goes through Dataerai's daemon, where it can be used; a whole number from 0 to 1099511627776, in ASCII digits. Default: 1073741824 (1 GiB). Read and checked now; uploads come in a later version |
+| `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. One answer is given four times it, and one operation ten times it. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
 
 ```bash
@@ -113,11 +114,17 @@ sign-in was made for `NIMBUS_CATALOG_HOST`, the same scheme, server and port:
 `DATAERAI_TOKEN` or `DATAERAI_SERVER` set without the other is refused, since
 the SDK would then pair a token with a server it was not made for. A token in
 `NIMBUS_CATALOG_PAT` always wins, and the SDK is then not imported at all. Each fault is named by the variable that fixes it, before anything is
-sent. A listing is read in pages of at most 100 items, 100 pages and 64 MiB
-at most; an instance whose page holds more than was asked, does not say
-whether more follow, lists one item twice, gives an ID that is not a UUID or a
-name over 1024 characters, or lists a collection the project does not own, is
-reported as not answering what its API documents, rather than believed.
+sent, and the value is never repeated: a person may have pasted a password or
+the token into it. A listing is read in pages of at most 100 items, and 100
+pages and 10000 items at most; of each item nimbus keeps its ID, which must be
+a UUID, and 255 characters of its name. A page that holds more than was asked,
+does not say once, as `X-Has-More` `true` or `false`, whether more follow,
+gives a cursor twice, again, or when it says no more follow, adds no item not
+listed already, or lists a collection the project does not own is reported as
+not answering what its API documents, rather than believed. A listing that
+stops before its end, for that or because it is too long or too slow, is
+printed by `--places` as far as it was read and said to be cut, not all the
+token can see, and the check exits 1.
 
 **How nimbus treats a Dataerai instance.** The token goes only in the
 `Authorization` header, to the host configured; it is never printed, written
@@ -132,11 +139,16 @@ on a connection that failed or timed out before the answer began and on 429,
 502, 503 and 504 (an answer that began and then stopped is reported, not
 asked for again), waiting at
 least 0.5 s, 1 s and 2 s, or longer where `Retry-After` asks; one that asks
-more than 60 s fails at once. Every wait is bounded by
-`NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`, and a whole answer by four times it. An
-answer must be JSON of at most 32 MiB and a million values; anything else is
+more than 60 s, or more than the operation has left, fails at once; one that
+cannot be read (more than nine digits among it) changes nothing. Every wait,
+and the connection with its TLS handshake, is bounded by
+`NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`; a whole answer, from the request sent to
+its last byte, by four times it; and one operation (a step of the check, a
+listing) by ten times it, its waits included. An answer must be JSON of at
+most 8 MiB and a million values, whole as announced; anything else is
 reported as not what the API documents, and at most 300 characters of what
-the instance said are shown, with no control character.
+the instance said are shown, with no control character. A character the
+output cannot write is printed as `?`.
 
 In this version depositing into Dataerai is not built yet: a run with
 `dataerai` chosen is archived as always, and its deposit is recorded as

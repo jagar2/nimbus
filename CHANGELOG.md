@@ -29,7 +29,7 @@
   refused. The host's rules hold for a configuration built by hand as for one
   read from the environment, and a URL that would carry the token, as a
   cursor the instance handed back, is not sent. The check
-  writes a character its output cannot encode as an escape, rather than
+  writes a character its output cannot encode as one it can, rather than
   stopping. Depositing into Dataerai is not built yet; a run with `dataerai`
   chosen is archived, and its deposit recorded as refused, never sent to Kadi.
 - **The connection to a Dataerai instance holds against one that is hostile
@@ -43,13 +43,12 @@
   them, and never the character after it, so an `ESC` put before a letter of
   the token no longer takes that letter with it; and no run of 12 of the
   token's characters is shown or sent in a URL, in any letter case. What an instance can make
-  nimbus hold is bounded as a whole: a listing by its bytes over all its
-  pages, an item by an ID that must be a UUID and a name of at most 1024
-  characters, an answer by its count of values as well as its bytes, and
+  nimbus hold is bounded as a whole: a listing by its pages and items, an
+  item by an ID that must be a UUID and 255 characters kept of its name,
+  an answer by its count of values as well as its bytes, and
   what is made printable by what is shown; running out of a bound is a
   refusal that names it, never a `MemoryError`. A header given twice is read
-  as both values, an item listed twice is refused, and a `Retry-After` of no
-  wait still waits the floor. An answer that began and then stopped is
+  as both values, and a `Retry-After` of no wait still waits the floor. An answer that began and then stopped is
   reported and not asked for again, since the request reached the instance,
   and a `Content-Length` that is not ASCII digits is refused before any of the
   body is read. TLS trust is the system store or
@@ -77,6 +76,25 @@
   default of 4 GiB is gone, as for Kadi. The tests clear every `DATAERAI_*`
   variable and keep Dataerai's SDK unimportable, so no test reaches a stored
   sign-in or a daemon.
+- **What the reviews of Dataerai's first story found is held as a class.**
+  One operation (a step of the check, a listing) is given ten timeouts as a
+  whole, its waits included, and a `Retry-After` longer than it has left fails
+  at once; one that cannot be read, a number of more than nine digits among
+  them, waits the backoff. The connection and its TLS handshake are given one
+  timeout, however slowly the handshake comes. An answer is read to 8 MiB.
+  A listing keeps 255 characters of a name and no longer refuses a longer one;
+  it is held to 100 pages and 10000 items, counts an item listed twice once,
+  and refuses a page that adds nothing new, `X-Has-More` or `X-Next-Cursor`
+  given twice, and a cursor where no more follow. A listing that stops early
+  is printed by `--places` as far as it was read, and said to be cut. An
+  answer cut short of its length says it is not what the API documents.
+  `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` is read and held to 0 to 1 TiB
+  (default 1 GiB). A refused setting names its variable and no longer repeats
+  its value, so neither a password nor a token pasted into it is shown, even
+  with `NIMBUS_CATALOG_PAT` unset. Plain HTTP is allowed to `localhost`,
+  `127.0.0.0/8` and `::1` only, and a name the C library reads as an address
+  (`0x7f000001`) is refused. A character the check's output cannot write is
+  printed as `?`.
 
 ### Fixed
 

@@ -43,9 +43,13 @@ here instead, on purpose:
   the environment and would route the token through them.
 * **No proxy, no cookie, no connection reuse.** Each attempt is one fresh
   connection, so a half-read answer cannot poison the next request.
-* **Every wait is bounded** by ``NIMBUS_CATALOG_DATAERAI_TIMEOUT_S``, and the
-  whole of one answer, from its status line to its last byte, by four times
-  that, however slowly it trickles in.
+* **Every wait is bounded** by ``NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`` (``T``):
+  each wait for bytes, and the connection with its TLS handshake as a whole;
+  the whole of one answer, from the request sent to its last byte, by
+  ``4 × T``, however slowly it trickles in; and one operation (a backend
+  method, a listing, a step of the check), its waits between tries included,
+  by ``10 × T``. When an operation's time is spent it fails and sends
+  nothing more, so no instance can hold a run's teardown longer than that.
 * **Retries are few and polite.** At most ``MAX_ATTEMPTS`` tries, on a
   connection that failed or timed out before the answer began, and on 429,
   502, 503 and 504. An answer that began and then stopped, cut or stalled,
@@ -54,7 +58,8 @@ here instead, on purpose:
   ``Retry-After`` of up to ``MAX_RETRY_AFTER_S`` is honoured; a longer one
   fails at once rather than holding a run's teardown for an hour. The waits
   are at least 0.5 s, 1 s and 2 s whatever ``Retry-After`` says, so an
-  instance that asks for no wait is not asked again at once.
+  instance that asks for no wait is not asked again at once; a wait longer
+  than the operation has left fails at once.
 * **An answer is untrusted.** It must be JSON, at most ``MAX_ANSWER_BYTES``
   and ``MAX_ANSWER_VALUES``, strict (no ``NaN``), and the caller then checks
   its shape. A header given twice is read as both values, as HTTP combines
@@ -114,16 +119,31 @@ MAX_RETRY_AFTER_S = 60.0
 #: Waits before the second, third and fourth try when no ``Retry-After`` came.
 BACKOFF_S = (0.5, 1.0, 2.0)
 
-#: The largest answer read. Nothing nimbus asks Dataerai for is near this; an
-#: answer that is larger is broken or hostile, and reading it whole would let
-#: the instance choose how much memory the control PC spends.
-MAX_ANSWER_BYTES = 32 * 1024 * 1024
+#: The largest answer read: 8 MiB. Nothing nimbus asks Dataerai for is near
+#: this (a full page of a listing is tens of kilobytes); an answer that is
+#: larger is broken or hostile, and reading it whole would let the instance
+#: choose how much memory the control PC spends.
+MAX_ANSWER_BYTES = 8 * 1024 * 1024
 
 #: The most JSON values one answer may hold, counted before it is parsed (as
 #: its commas, ``[`` and ``{``, which is never fewer). A parsed value costs
-#: far more than its bytes: 32 MiB of ``{},`` is ten million dictionaries and
-#: most of a gigabyte. Nothing nimbus asks for holds a hundredth of this.
+#: far more than its bytes: 8 MiB of ``{},`` is nearly three million
+#: dictionaries and some hundreds of megabytes, where AC-0001-77 holds the
+#: whole check under 384 MiB. Nothing nimbus asks for holds a hundredth of
+#: this.
 MAX_ANSWER_VALUES = 1_000_000
+
+#: One operation is given this many timeouts as a whole, its waits included.
+OPERATION_TIMEOUTS = 10
+
+#: One answer is given this many timeouts, from its request sent to its last byte.
+ANSWER_TIMEOUTS = 4
+
+#: The most digits of a ``Retry-After`` read as a number of seconds. A day is
+#: five; more than nine is no wait any instance means, and is read as a value
+#: that cannot be read, which changes nothing, rather than as a wait so long
+#: that the request fails at once.
+MAX_RETRY_AFTER_DIGITS = 9
 
 #: How much of what an instance says is shown in an error.
 MAX_SHOWN_CHARS = 300
@@ -163,15 +183,15 @@ class Answer:
     """What the instance answered: status, headers, the parsed JSON body, its size.
 
     ``headers`` are keyed by lower-cased name; a header given more than once
-    holds every value, joined by ``", "`` as HTTP joins them. ``size`` is the
-    bytes of the body as read, so a caller that reads many answers can bound
-    them as a whole.
+    holds every value, joined by ``", "`` as HTTP joins them, and its name is
+    in ``repeated``. ``size`` is the bytes of the body as read.
     """
 
     status: int
     headers: dict[str, str]
     body: Any
     size: int = 0
+    repeated: frozenset[str] = frozenset()
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -274,15 +294,19 @@ def _retry_after(value: str | None, now: float) -> float | None:
     """Seconds a ``Retry-After`` asks for, or ``None`` if absent or unreadable.
 
     Both of its documented forms: a number of seconds, and an HTTP date.
-    Seconds are ASCII digits only: ``str.isdigit`` is true for ``²`` and
-    other digits ``float`` refuses, and a header is the instance's to write.
-    Anything else that cannot be read is ``None``, never an exception.
+    Seconds are ASCII digits only, at most ``MAX_RETRY_AFTER_DIGITS`` of
+    them: ``str.isdigit`` is true for ``²`` and other digits ``float``
+    refuses, and a header is the instance's to write. Anything else that
+    cannot be read is ``None``, never an exception, and a ``None`` changes
+    nothing: the wait is the backoff's (AC-0001-76).
     """
     if not value:
         return None
     value = value.strip()
     if re.fullmatch(r"[0-9]+", value):
-        return float(value)  # far past any limit is inf, which fails at once
+        if len(value) > MAX_RETRY_AFTER_DIGITS:
+            return None
+        return float(value)
     try:
         when = email.utils.parsedate_to_datetime(value)
         if when is None:
@@ -359,6 +383,12 @@ class DataeraiHttp:
         asked once, so a listing of a hundred pages does not ask the SDK a
         hundred times. An operation begun inside another is part of it.
         Requests outside any operation ask for the token each time.
+
+        **An operation is also given ``OPERATION_TIMEOUTS`` timeouts as a
+        whole**, from its start, the waits between tries included: no
+        instance can hold a step of the check, or a run's teardown, longer,
+        however it paces its answers. A request outside any operation is an
+        operation of its own.
         """
         held = self._held
         if getattr(held, "depth", 0):
@@ -369,10 +399,27 @@ class DataeraiHttp:
                 held.depth -= 1
             return
         held.depth, held.token = 1, None
+        held.deadline = time.monotonic() + self.operation_s
         try:
             yield
         finally:
-            held.depth, held.token = 0, None
+            held.depth, held.token, held.deadline = 0, None, None
+
+    @property
+    def operation_s(self) -> float:
+        """The longest one operation may take, its waits included."""
+        return OPERATION_TIMEOUTS * self._timeout
+
+    def _left(self, deadline: float) -> float:
+        return deadline - time.monotonic()
+
+    def _out_of_time(self, what: str) -> DataeraiError:
+        return DataeraiError(
+            f"{self.host} did not answer in time for {what}: nimbus gives one "
+            f"operation {self.operation_s:g} s ({OPERATION_TIMEOUTS} times "
+            f"{DATAERAI_TIMEOUT_ENV_VAR}), waits included, and it took too "
+            "long. Nothing more was sent."
+        )
 
     def _token(self) -> str:
         """The token for the next request: the operation's, asked for once, or a fresh one."""
@@ -455,12 +502,20 @@ class DataeraiHttp:
             headers["Content-Type"] = "application/json"
 
         what = f"{method} {shown(path, 120, token=token)}"
+        deadline = getattr(self._held, "deadline", None)
+        if not getattr(self._held, "depth", 0) or deadline is None:
+            deadline = time.monotonic() + self.operation_s
         for attempt in range(1, MAX_ATTEMPTS + 1):
             last = attempt == MAX_ATTEMPTS
             failure: DataeraiError | None = None
             again = False
+            if self._left(deadline) <= 0:
+                raise self._out_of_time(what)
             try:
-                status, answer_headers, raw = self._exchange(method, target, headers, payload)
+                status, answer_headers, raw = self._exchange(
+                    method, target, headers, payload, deadline)
+            except _OutOfTime:
+                failure = self._out_of_time(what)
             except ssl.SSLCertVerificationError as exc:
                 failure = DataeraiError(
                     f"the certificate of {self.host} could not be verified "
@@ -488,8 +543,10 @@ class DataeraiHttp:
                 # not sent again, whatever the method.
                 failure = DataeraiError(
                     f"{self.host} stopped partway through its answer to {what} "
-                    f"({type(exc.cause).__name__}: {_scrub(exc.cause, token)}). "
-                    f"The request reached it and was not sent again."
+                    f"({type(exc.cause).__name__}: {_scrub(exc.cause, token)}): "
+                    "the answer was cut short of what it announced, and is not "
+                    "what the API documents. The request reached it and was not "
+                    "sent again."
                 )
             except (socket.timeout, TimeoutError):
                 if last:
@@ -511,7 +568,7 @@ class DataeraiHttp:
             if failure is not None:
                 raise failure
             if again:
-                self._sleep(self._backoff(attempt))
+                self._wait(self._backoff(attempt), deadline, what)
                 continue
 
             if status in RETRY_STATUSES:
@@ -531,11 +588,31 @@ class DataeraiHttp:
                         status=status, detail=detail,
                     )
                 floor = BACKOFF_S[min(attempt, len(BACKOFF_S)) - 1]
-                self._sleep(self._backoff(attempt) if asked is None else max(asked, floor))
+                if asked is not None and asked > self._left(deadline):
+                    raise DataeraiError(
+                        f"{self.host} answered {status} to {what} and asked to "
+                        f"be retried after {asked:.0f} s, longer than the "
+                        f"{max(0.0, self._left(deadline)):.1f} s this operation "
+                        f"has left of the {self.operation_s:g} s nimbus gives "
+                        "it. Try again later.",
+                        status=status,
+                    )
+                self._wait(self._backoff(attempt) if asked is None else max(asked, floor),
+                           deadline, what)
                 continue
 
             return self._believe(status, answer_headers, raw, what, token)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _wait(self, seconds: float, deadline: float, what: str) -> None:
+        """Wait before the next try, or fail now if the operation has not that long left.
+
+        Failing at once, rather than waiting what is left and then failing,
+        gives the time back to the run that is waiting on the catalogue.
+        """
+        if seconds >= self._left(deadline):
+            raise self._out_of_time(what)
+        self._sleep(seconds)
 
     def _backoff(self, attempt: int) -> float:
         """The wait after try ``attempt``: its floor, plus up to a quarter more.
@@ -550,6 +627,7 @@ class DataeraiHttp:
     def _believe(self, status: int, headers: dict[str, str], raw: bytes,
                  what: str, token: str) -> Answer:
         """Turn one answer into an ``Answer``, or a failure that says why."""
+        repeated = frozenset(n for n in headers.pop(_REPEATED, "").split(", ") if n)
         if 300 <= status < 400:
             raise DataeraiError(
                 f"{self.host} answered {what} with a redirect ({status}). nimbus "
@@ -559,7 +637,7 @@ class DataeraiHttp:
                 status=status,
             )
         if status == 404:
-            return Answer(status, headers, None, len(raw))
+            return Answer(status, headers, None, len(raw), repeated)
         if not 200 <= status < 300:
             detail = _detail_of(raw, token)
             raise DataeraiError(
@@ -568,7 +646,7 @@ class DataeraiHttp:
                 status=status, detail=detail,
             )
         if not raw and status == 204:
-            return Answer(status, headers, None, 0)
+            return Answer(status, headers, None, 0, repeated)
         # Compared lowered and cut at its parameters, and shown as it came:
         # the header is the instance's text, and lowering it before it is
         # searched would hide a token with a capital in it.
@@ -605,7 +683,7 @@ class DataeraiHttp:
             failure = _out_of_memory(self.host, what)
         if failure is not None:
             raise failure
-        return Answer(status, headers, body, len(raw))
+        return Answer(status, headers, body, len(raw), repeated)
 
     # --- the wire -----------------------------------------------------------
 
@@ -637,63 +715,106 @@ class DataeraiHttp:
         raise failure
 
     def _exchange(self, method: str, target: str, headers: dict[str, str],
-                  payload: bytes | None) -> tuple[int, dict[str, str], bytes]:
+                  payload: bytes | None, deadline: float,
+                  ) -> tuple[int, dict[str, str], bytes]:
         """One connection, one request, one answer read within its bounds.
 
-        **The whole answer, its status line and headers included, is bounded
-        by four timeouts.** The socket's timeout bounds each wait, and a
-        server that sends a byte just inside it, forever, never trips it; a
-        check of the clock between reads of the body cannot reach the status
-        line and headers, which ``getresponse`` reads in one call. So a
-        watchdog shuts the socket down at the deadline, whatever is being
-        read, and the read that was waiting ends at once. It shuts the socket
-        itself down, below TLS, so that no TLS state is changed by a thread
-        other than the one reading. A failure past the deadline is reported
-        as the slow answer it is, whichever exception the cut read raised.
+        **The connection, its TLS handshake included, is bounded by one
+        timeout as a whole**, and **the whole answer, from the request sent
+        to its last byte, by ``ANSWER_TIMEOUTS``**; each by less when the
+        operation has less left (``deadline``). The socket's timeout bounds
+        each wait, and a server that sends a byte just inside it, forever,
+        never trips it: a handshake given a byte at a time, a status line,
+        headers or chunk sizes without end. A check of the clock between
+        reads cannot reach what ``ssl`` and ``getresponse`` read in one call.
+        So a watchdog shuts the connection down at the deadline, whatever is
+        being read, and the read that was waiting ends at once. A failure
+        past the deadline is reported as the slow answer it is, whichever
+        exception the cut read raised.
 
-        **The watchdog holds the socket itself**, taken once the request is
-        sent, and not ``connection.sock``: for an answer that closes the
-        connection (``Connection: close``, or HTTP/1.0) ``getresponse`` hands
-        the socket to the response and sets ``connection.sock`` to ``None``,
-        and a watchdog that looked there at the deadline would find nothing
-        to cut while a chunk's size, or trailer lines without end, held the
-        read. What comes before the answer is bounded by the socket's own
-        timeout: the connection per address tried, the TLS handshake and the
-        sending of the request each as a whole.
+        **The watchdog holds a duplicate of the socket**, made the moment
+        the connection is opened. Wrapping the socket in TLS detaches the
+        object it was made as, and an answer that closes the connection
+        (``Connection: close``, HTTP/1.0) takes the socket from the
+        connection; a shutdown reaches the connection through any descriptor
+        of it, so the duplicate cuts it at every stage. It is shut down
+        below TLS, so that no TLS state is changed by a thread other than
+        the one reading.
+
+        **A connection that the watchdog cut before any byte of an answer
+        came is retried**, as one that timed out is; an answer that began and
+        was cut is not, since the instance may have acted on the request.
 
         **A header given twice is kept twice**, joined by ``", "`` as HTTP
         joins a repeated field: kept as the last of the two, ``X-Has-More:
-        true`` then ``X-Has-More: false`` would end a listing short.
+        true`` then ``X-Has-More: false`` would end a listing short. The
+        names given more than once are returned too, so that a header that
+        must be given once can be held to it.
         """
+        left = self._left(deadline)
+        if left <= 0:
+            raise _OutOfTime()
         connection = self._connection()
+        held: list[socket.socket] = []
+
+        def opened(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None,
+                   *args: Any, **kwargs: Any) -> socket.socket:
+            sock = socket.create_connection(address, timeout, source_address, *args, **kwargs)
+            held.append(sock.dup())
+            return sock
+
+        connection._create_connection = opened  # type: ignore[attr-defined]
+        expired = threading.Event()
+
+        def cut() -> None:
+            expired.set()
+            for sock in held:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # closed already: nothing is left to wait on
+
         response: http.client.HTTPResponse | None = None
         try:
-            connection.request(method, target, body=payload, headers=headers)
-            sock = connection.sock
-            expired = threading.Event()
+            # The connection and its handshake.
+            by_operation = left < self._timeout
+            watchdog = _armed(min(self._timeout, left), cut)
+            refused: BaseException | None = None
+            try:
+                connection.connect()
+            except Exception as exc:
+                if not expired.is_set():
+                    raise
+                refused = exc
+            finally:
+                watchdog.cancel()
+            if refused is not None or expired.is_set():
+                if by_operation:
+                    raise _OutOfTime()
+                raise socket.timeout("the connection was not made in time")
 
-            def cut() -> None:
-                expired.set()
-                if sock is not None:
-                    try:
-                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
-                    except OSError:
-                        pass  # closed already: nothing is left to wait on
-
-            watchdog = threading.Timer(self._answer_deadline_s, cut)
-            watchdog.daemon = True
-            watchdog.start()
+            # The request and its answer.
+            left = self._left(deadline)
+            if left <= 0:
+                raise _OutOfTime()
+            by_operation = left < self._answer_deadline_s
+            watchdog = _armed(min(self._answer_deadline_s, left), cut)
             slow = False
             began = False
             cut_short: BaseException | None = None
             try:
+                connection.request(method, target, body=payload, headers=headers)
                 response = connection.getresponse()
                 began = True
                 answer_headers: dict[str, str] = {}
+                repeated: set[str] = set()
                 for name, value in response.getheaders():
                     name = name.lower()
-                    answer_headers[name] = (value if name not in answer_headers
-                                            else f"{answer_headers[name]}, {value}")
+                    if name in answer_headers:
+                        repeated.add(name)
+                        answer_headers[name] = f"{answer_headers[name]}, {value}"
+                    else:
+                        answer_headers[name] = value
                 raw = self._read(response, expired)
             except Exception as exc:
                 if expired.is_set():
@@ -707,9 +828,13 @@ class DataeraiHttp:
             if slow or expired.is_set():
                 # A cut read may end quietly, as the end of the body would,
                 # and what was read before it is not the whole answer.
+                if by_operation:
+                    raise _OutOfTime()
                 raise self._too_slow()
             if cut_short is not None:
                 raise _AnswerCut(cut_short)
+            if repeated:
+                answer_headers[_REPEATED] = ", ".join(sorted(repeated))
             return response.status, answer_headers, raw
         finally:
             # The response owns the socket once the answer closes the
@@ -717,11 +842,13 @@ class DataeraiHttp:
             if response is not None:
                 response.close()
             connection.close()
+            for sock in held:
+                sock.close()
 
     @property
     def _answer_deadline_s(self) -> float:
         """The longest one answer may take, from its request sent to its last byte."""
-        return 4 * self._timeout
+        return ANSWER_TIMEOUTS * self._timeout
 
     def _too_slow(self) -> DataeraiError:
         return DataeraiError(
@@ -774,6 +901,23 @@ class DataeraiHttp:
             # cut, retried and reported as one.
             raise http.client.IncompleteRead(bytes(body), response.length)
         return bytes(body)
+
+
+#: The key under which ``_exchange`` lists the names of headers given more
+#: than once. Not a header name: HTTP names hold no space.
+_REPEATED = " repeated"
+
+
+def _armed(seconds: float, cut: Callable[[], None]) -> threading.Timer:
+    """A watchdog that calls ``cut`` after ``seconds``, started."""
+    timer = threading.Timer(max(0.0, seconds), cut)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+class _OutOfTime(Exception):
+    """The operation's time ran out during one exchange; reported by ``request``."""
 
 
 class _AnswerCut(Exception):

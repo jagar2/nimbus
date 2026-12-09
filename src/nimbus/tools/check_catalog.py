@@ -71,25 +71,25 @@ def _say(text: str = "") -> None:
     Names come from the catalogue, and the output is a terminal or a file
     whose encoding is not nimbus's to choose: Python writes cp1252 to a
     redirected stream on a Windows control PC, where an honest ``TiO₂`` has
-    no character. A character the stream cannot take is written as its
-    escape (``\\u2082``) rather than ending the check in a traceback, so the
-    check's verdict always arrives and nothing is silently dropped. Text the
-    stream can encode is printed exactly as before.
+    no character, and ``ascii`` where the locale is C. A character the
+    stream cannot take is replaced by one it can (``?``), as AC-0001-82
+    asks, rather than ending the check in a ``UnicodeEncodeError``, so the
+    check's verdict always arrives. Text the stream can encode is printed
+    exactly as before.
     """
     stream = sys.stdout
     encoding = getattr(stream, "encoding", None) or "utf-8"
-    escaped = False
+    replaced = False
     try:
         text.encode(encoding)
     except UnicodeEncodeError:
-        text, escaped = text.encode(encoding, "backslashreplace").decode(encoding), True
+        text, replaced = text.encode(encoding, "replace").decode(encoding), True
     except LookupError:
-        text, escaped = text.encode("ascii", "backslashreplace").decode("ascii"), True
-    if escaped:
-        # Escaping changed the text after it was searched for the token, and
-        # an escape is itself text a token could be made of.
-        # Through config.hidden, as everything shown goes through config:
-        # every run of the token in any case, not the token whole only.
+        text, replaced = text.encode("ascii", "replace").decode("ascii"), True
+    if replaced:
+        # Replacing changed the text after it was searched for the token, and
+        # could join two parts of one; it is searched again, through
+        # config.hidden, for every run of the token in any case.
         from ..catalog.config import hidden
 
         text = hidden(text)
@@ -541,13 +541,31 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
     top level. With the parent collection set, it is marked as the one in
     use, and the collections under it, one for each sample, are counted and
     not listed: there may be thousands, and none is a place to configure.
+
+    **A listing that stopped before its end is printed as far as it was
+    read, and said to be cut**: a person looking for an ID may find it
+    there, and is told it is not all the token can see; the check then
+    exits 1. Each item is one line, at most 40 characters of its ID and 120
+    of its name.
     """
+    from ..catalog.backends.dataerai import ListingCut
     from ..catalog.backends.dataerai_http import DataeraiError
     from ..catalog.backends.dataerai_signin import SignInError
     from ..catalog.config import DATAERAI_COLLECTION_ENV_VAR, shown
 
+    def _cut(exc: ListingCut, what: str) -> None:
+        if exc.places:
+            _say(f"\n{what} read before the listing stopped ({len(exc.places)}). "
+                 "The list is cut: it is not all this token can see.")
+            for place in exc.places:
+                _say(f"  {shown(place.id, 40)}  {shown(place.name, 120)}")
+
     try:
         projects = instance.projects()
+    except ListingCut as exc:
+        _cut(exc, "Projects")
+        _say(f"  could not list every project: {refused(exc, 'the listing')}")
+        return 1
     except (DataeraiError, SignInError) as exc:
         _say(f"  could not list the projects: {refused(exc, 'the listing')}")
         return 1
@@ -565,6 +583,10 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
         return 0
     try:
         collections = instance.collections_of(config.dataerai_project)
+    except ListingCut as exc:
+        _cut(exc, f"Collections of project {shown(config.dataerai_project, 40)}")
+        _say(f"  could not list every collection: {refused(exc, 'the listing')}")
+        return 1
     except (DataeraiError, SignInError) as exc:
         _say(f"  could not list the collections: {refused(exc, 'the listing')}")
         return 1
