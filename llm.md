@@ -385,7 +385,7 @@ answer.
 | Add a modality | `microscopes/capabilities.py` for the Protocol, then a client method per vendor, then the server route, then an experiment |
 | Support another instrument | A client subclass in `microscopes/<vendor>/` and a server module. Nothing above them changes |
 | Add a metadata field | `nxem/tree.py` / `build.py`, and `metadata/snapshot.py` if it comes from the instrument. Never in a writer |
-| Add an ELN or repository | Implement `CatalogBackend` (five operations), register the backend, and pass the contract suite |
+| Add an ELN or repository | Implement `CatalogBackend` (five operations), construct it in `backends.backend_for`, add it to `BACKENDS`, and pass the contract suite. The ELN may assign its own IDs, as Dataerai does, where one exact query finds a record by nimbus's identifier. The porting note in `backends/base.py` lists the rest |
 | Change what a run writes | `runs/storage.py` (`archived_run`, `_finish_run`) and `nxem/sink.py` |
 | Understand a failure mid-run | `runs/errors.py` for classification and retry, `runs/teardown.py` for what is guaranteed |
 | Diagnose an instrument link | `nimbus check-link`, then the server console. The client stack only ever says "no reply yet" — **instrument the server** |

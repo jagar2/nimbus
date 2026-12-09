@@ -66,8 +66,15 @@ that could not write NXem would fail on the first acquisition.
 ```bash
 pip install -e ".[dev,analysis]"   # + drift correction and particle finding
 pip install -e ".[dev,catalog]"    # + Kadi4Mat deposition
-pip install -e ".[dev,dataerai]"   # + Dataerai's stored sign-in (`dataerai auth login`)
+pip install -e ".[dev,dataerai]"   # + Dataerai's stored sign-in and large uploads through its daemon
 ```
+
+Depositing into Dataerai needs no extra: nimbus speaks to its REST API with
+Python's standard library. The `dataerai` extra adds what Dataerai's own
+software gives: the sign-in `dataerai auth login` stores, in place of a token
+in the environment, and large uploads through Dataerai's daemon. How to set
+either catalogue up, and what an administrator of a Dataerai instance must
+have done first, is in [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
 `analysis` is for deciding *where to look* — cross-correlating tilts, detecting
 blobs. Acquisition and archiving never need it.

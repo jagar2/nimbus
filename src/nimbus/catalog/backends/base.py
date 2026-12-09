@@ -15,7 +15,8 @@ and token. **Nothing may key off a backend's numeric id**, which is why
 Porting nimbus to a different electronic lab notebook
 -----------------------------------------------------
 
-Implement the five methods below and add the class to ``BACKENDS`` in
+Implement the five methods below, construct the class in
+``backends.backend_for``, and add it to ``BACKENDS`` in
 ``tests/test_catalog_contract.py``. **That suite is the definition of a correct
 backend** — the Protocol says which methods exist and cannot say what they must
 do, and the things easiest to get wrong on a real system are exactly the ones a
@@ -55,19 +56,27 @@ Choosing an electronic lab notebook: what it must be able to do
 The seam makes the *code* swappable. It cannot make an unsuitable system
 suitable, so check the target against this before writing a backend for it.
 
-**The one-line test.** *Can I create a record at an identifier I chose, with
-nested typed metadata, and fetch it back by that same identifier?* If yes, the
-rest is detail. Kadi4Mat can. openBIS can. An ELN that assigns its own id and
-treats yours as a title cannot, without a mapping layer — and that layer is
-precisely the coupling this seam exists to avoid.
+**The one-line test.** *Can I create a record with nested typed metadata, and
+fetch it back by nimbus's identifier, exactly, and by nothing else?* If yes,
+the rest is detail. Kadi4Mat can, taking the identifier as the record's own.
+Dataerai can, though it assigns every asset an ID of its own: the identifier
+is the asset's title, and an exact lookup by title across the project is the
+mapping, kept in the catalogue and not in a table here. openBIS can. An ELN
+that can be searched by nothing exact cannot, without a local mapping layer —
+and that layer is precisely the coupling this seam exists to avoid.
 
 **Required — a system lacking any of these needs more than a new backend:**
 
-1. **Client-supplied identifiers, and lookup by them.** The sharpest
-   constraint, and the one most often missing. ``CatalogRecord.identifier`` is
-   derived from sample and run so it survives a migration; if the ELN insists
-   on owning identity, every deposit needs a local id→native-id table, that
-   table becomes a second source of truth, and losing it orphans the archive.
+1. **Exact lookup by nimbus's identifier.** The sharpest constraint, and the
+   one most often missing. ``CatalogRecord.identifier`` is derived from sample
+   and run so it survives a migration. The ELN may take it as the record's own
+   identifier, as Kadi4Mat does, or hold it where one exact query finds it, as
+   Dataerai holds it in the asset's title; either serves. Where the ELN offers
+   neither, every deposit needs a local id→native-id table, that table becomes
+   a second source of truth, and losing it orphans the archive. Where the ELN's
+   own uniqueness does not cover the identifier everywhere it can look (a
+   Dataerai title is unique inside one collection only), the backend finds
+   every record that holds it and refuses several rather than picking one.
 2. **Idempotent update at that identifier.** Repackaging a run after a schema
    fix must update in place. A create-only API yields two records describing
    one acquisition, every time.
@@ -94,7 +103,9 @@ precisely the coupling this seam exists to avoid.
 6. **Token authentication from an environment variable.**
    ``CatalogConfig.token`` assumes a bearer-style personal access token.
    Session or interactive OAuth flows need more than configuration — an
-   unattended overnight run cannot complete a browser redirect.
+   unattended overnight run cannot complete a browser redirect. (Dataerai
+   may also take the token of a sign-in its own command stored, through its
+   SDK; nimbus reads that sign-in and never runs one.)
 7. **A record-type concept and free tags.** Both are used; neither is
    load-bearing, and both can be folded into extras.
 

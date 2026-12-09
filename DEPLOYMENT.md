@@ -58,15 +58,15 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 
 | Variable | What it is |
 |---|---|
-| `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Unset or empty means `kadi`; any other value is refused |
+| `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Default: `kadi`, when unset or empty; any other value is refused |
 | `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more, the server an IP address or a name of ASCII letters, digits, hyphens, underscores and dots (an international name in its `xn--` form), or an IPv6 address in brackets without a zone, as `https://[2001:db8::1]:8443`; plain `http://` only to this machine |
-| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored. For Dataerai it may be unset: the token is then taken from the sign-in `dataerai auth login` stored on this PC, where the `dataerai` extra is installed, and only where that sign-in was made for `NIMBUS_CATALOG_HOST` |
-| `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store. Default: the system trust store. For Dataerai it is the one way to widen trust: `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read, and `SSLKEYLOGFILE` is ignored |
-| `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. The Dataerai backend refuses it |
-| `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog |
+| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored. Default: none. For Dataerai it may be unset: the token is then taken from the sign-in `dataerai auth login` stored on this PC, where the `dataerai` extra is installed, and only where that sign-in was made for `NIMBUS_CATALOG_HOST` |
+| `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store; read by both backends. Default: the system trust store. For Dataerai it is the one way to widen trust: `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read, and `SSLKEYLOGFILE` is ignored |
+| `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. Default: unset, and verification on. The Dataerai backend refuses it |
+| `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog. Default: none. Read, and used by neither backend yet: a referenced payload is named by its absolute path |
 | `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
 | `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the **parent** collection, in that project. Each sample's runs go in a collection of the sample's name under it, made at that sample's first deposit. Required |
-| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded. Default: none, for either backend: every payload is uploaded |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded; read by both backends. Default: none, for either backend: every payload is uploaded |
 | `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` | Dataerai: a file at or above this many bytes goes through Dataerai's daemon, where it can be used; a whole number from 0 to 1099511627776, in ASCII digits. Default: 1073741824 (1 GiB). The daemon is used only with the `dataerai` extra, reached or started, and signed in (`dataerai auth login`) to this host as the token's user; otherwise the file goes by one presigned `PUT` and a warning says why |
 | `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. One answer is given four times it, and one operation ten times it. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
@@ -94,88 +94,202 @@ installation keeps working. Set it. It is validated at import, so a malformed
 one fails immediately rather than after a run has minted identifiers the
 catalog will refuse.
 
-**Choosing Dataerai.** Set `NIMBUS_CATALOG_BACKEND=dataerai`, the host and
-the token, then run `nimbus check-catalog --places` to list the projects the
-token can see (and, once the project is set, its collections, each with the
-collection it lies in), and set the two UUIDs. The collection is the parent:
-each sample's runs go in a collection of the sample's name under it, made at
-that sample's first deposit, and `--places` counts those rather than listing
-them once the parent is set. `nimbus check-catalog` then signs in, reads the
-project and the parent, and prints their names: where deposits will land, and
-where the token came from. It sends only reads, and says whether large files
-will go through Dataerai's daemon from this PC.
+**Installing a new microscope changes none of this** — that is a new client
+subclass (see `microscopes/tfs/themis.py` for the pattern), not configuration.
 
-**Checking a real instance before trusting it.** `nimbus check-catalog
---write` then tries what nimbus assumes of the instance, in a collection
-`nimbus-selfcheck` it makes under the parent and leaves there: two records
-titled `nimbus-selfcheck-<UTC time>` and that with `-b`, written, locked,
-linked, given two small files and, with the extra installed, one more through
-the daemon. Each assumption is printed numbered, OK or FAILED with what the
-instance sent back, and the last lines say whether every one held. The two
-records are then moved to Dataerai's Trash, where they hold their quota until
-they are deleted from it; `--keep` leaves them, named, to look at. A token
-with the read scope only, a user who has not accepted the instance's terms, a
-user who may not add a collection or upload, a project with no storage
-allocation and a storage this PC cannot reach are each said with who must do
-what.
+### Depositing into Dataerai
 
-**Signing in without a token in the environment.** Install the extra
-(`pip install 'nimbus[dataerai]'`, which brings Dataerai's SDK and its
-`dataerai` command), run `dataerai auth login` on the control PC, and leave
-`NIMBUS_CATALOG_PAT` unset. nimbus then asks Dataerai's SDK for that sign-in's
-token at each operation and keeps it no longer. It uses it only where the
-sign-in was made for `NIMBUS_CATALOG_HOST`, the same scheme, server and port:
+Dataerai is the second catalogue behind the same seam, chosen with
+`NIMBUS_CATALOG_BACKEND=dataerai`. nimbus speaks to it over its REST API with
+Python's standard library, so depositing into Dataerai needs no extra. The
+`dataerai` extra (`pip install 'nimbus[dataerai]'`) adds two things: Dataerai's
+stored sign-in, and large uploads through Dataerai's daemon. What follows is
+in the order a site does it.
+
+#### 1. What an administrator of the instance must have done
+
+A token cannot write until an administrator of the instance has done all of
+this. nimbus can do none of it, and `nimbus check-catalog --write` says which
+is missing, with who must do what.
+
+- API tokens are switched on in both places: the setting
+  `PAT_MANAGEMENT_ENABLED` and the platform feature `personal_access_tokens`.
+- The user is a member of an organisation, with a project they may write to
+  and a default storage allocation for that project.
+- The user may, on a parent collection in that project, add collections and
+  assets and upload content to them.
+- Measured: the collection role "Write" lets a user make a collection and an
+  asset and does not let them upload content to another user's asset, so
+  uploading has to be granted beyond it.
+- A storage endpoint the control PC can reach, `REPO_AGENT_PUBLIC_ENDPOINT`.
+  It must be served over `https` where the daemon is used, since the daemon
+  refuses plain-`http` storage.
+- The instance's terms, accepted by the user in a browser.
+- The electron-microscopy record types (Dataerai's own requirement DSS-6870:
+  `experiment`, `electron_microscopy`, `stem_imaging`, `tem_imaging`, `eds`,
+  `eels`, `electron_diffraction`, `four_d_stem`, `electron_tomography`).
+  Until the instance has them, nimbus writes each run's record type as
+  `measurement`, with a warning, keeps the run's own type in the record's
+  metadata, and writes the finer type at the first deposit after the instance
+  gains them.
+
+#### 2. Signing in
+
+There are two ways, and the first that is set is used.
+
+- **A token in `NIMBUS_CATALOG_PAT`.** Make the token in Dataerai's web app
+  (Settings, then API tokens) with read and write, for 30, 90 or 365 days. A
+  token is not renewed: make a new one before the old one expires, set it,
+  and revoke the old one.
+- **Dataerai's own stored sign-in.** Install the extra,
+  `pip install 'nimbus[dataerai]'`, which brings Dataerai's SDK and its
+  `dataerai` command; run `dataerai auth login` on the control PC; and leave
+  `NIMBUS_CATALOG_PAT` unset. nimbus then asks the SDK for that sign-in's
+  token at each operation and keeps it no longer.
+
+`NIMBUS_CATALOG_PAT` always wins over a stored sign-in: where it is set, the
+SDK is not imported at all. A stored sign-in is used only for the server it
+was made for, the same scheme, server and port as `NIMBUS_CATALOG_HOST`, so
 `http://localhost:<port>` and `http://127.0.0.1:<port>` are two servers here.
 `DATAERAI_TOKEN` or `DATAERAI_SERVER` set without the other is refused, since
-the SDK would then pair a token with a server it was not made for. A token in
-`NIMBUS_CATALOG_PAT` always wins, and the SDK is then not imported at all. Each fault is named by the variable that fixes it, before anything is
-sent, and the value is never repeated: a person may have pasted a password or
-the token into it. A listing is read in pages of at most 100 items, and 100
-pages and 10000 items at most; of each item nimbus keeps its ID, which must be
-a UUID, and 255 characters of its name. A page that holds more than was asked,
-does not say once, as `X-Has-More` `true` or `false`, whether more follow,
-gives a cursor twice, again, or when it says no more follow, adds no item not
-listed already, or lists a collection the project does not own is reported as
-not answering what its API documents, rather than believed. A listing that
-stops before its end, for that or because it is too long or too slow, is
-printed by `--places` as far as it was read and said to be cut, not all the
-token can see, and the check exits 1.
+the SDK would then pair a token with a server it was not made for. An
+unattended control PC should sign in with a token, by
+`printf %s "$TOKEN" | dataerai auth login --pat-stdin`, since a sign-in made
+through the browser needs a person at the screen to make it again.
 
-**How nimbus treats a Dataerai instance.** The token goes only in the
-`Authorization` header, to the host configured; it is never printed, written
-or put in a URL, however an instance hands it back: split by a control or
-invisible character, in another letter case, or a part of 12 of its
-characters or more. A control character in what an instance says is dropped
-by itself, so what followed an escape's `ESC` is shown as plain text, `[31m`
-for example. TLS is verified
-against the system trust store or `NIMBUS_CATALOG_CA_BUNDLE` alone, and a
-redirect is reported, never followed. A request is tried at most four times,
-on a connection that failed or timed out before the answer began and on 429,
-502, 503 and 504 (an answer that began and then stopped is reported, not
-asked for again), waiting at
-least 0.5 s, 1 s and 2 s, or longer where `Retry-After` asks; one that asks
-more than 60 s, or more than the operation has left, fails at once; one that
-cannot be read (more than nine digits among it) changes nothing. Every wait,
-and the connection with its TLS handshake, is bounded by
-`NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`; a whole answer, from the request sent to
-its last byte, by four times it; and one operation (a step of the check, a
-listing) by ten times it, its waits included. An answer must be JSON of at
-most 8 MiB and a million values, whole as announced; anything else is
-reported as not what the API documents, and at most 300 characters of what
-the instance said are shown, with no control character. A character the
-output cannot write is printed as `?`.
+#### 3. What the daemon needs
+
+The daemon has its own stored sign-in, and does not read a token from the
+environment: neither `NIMBUS_CATALOG_PAT` nor `DATAERAI_TOKEN` reaches it, and
+nimbus never gives it one. So it needs `dataerai auth login` on this PC
+whichever way nimbus signs in, to the same server, as the user of nimbus's
+token; nimbus uses it only where it is signed in so. It refuses to start
+where any directory above its configuration folder is writable by group or
+others: a home directory made with umask `0002` is enough to stop it.
+`nimbus check-catalog` says whether the daemon will be used from this PC, and
+if not, why.
+
+#### 4. Finding the project and the parent collection
+
+Set the backend, the host and the token, then find the project and the parent
+collection with `nimbus check-catalog --places`. It lists the projects the token can see and,
+once `NIMBUS_CATALOG_DATAERAI_PROJECT` is set, that project's collections,
+each with the collection it lies in. Set the two UUIDs. The collection is the
+parent: each sample's runs go in a collection of the sample's name under it,
+made at that sample's first deposit, and `--places` counts those rather than
+listing them once the parent is set.
+
+#### 5. Checking the instance
+
+`nimbus check-catalog` signs in, reads the project and the parent, and prints
+their names: where deposits will land, and where the token came from. It
+sends only reads. Then run `nimbus check-catalog --write`. Only `--write`
+shows whether the token may write records and upload content, since a read
+cannot tell. It tries what nimbus assumes of the instance on two records
+titled `nimbus-selfcheck-<UTC time>` and that with `-b`, in a collection
+`nimbus-selfcheck` it makes under the parent: written, locked, linked, given
+two small files and, with the extra installed, one more through the daemon.
+Each assumption is printed numbered, OK or FAILED with what the instance sent
+back, and the last lines say whether every one held. Until it has passed
+against the instance a site will use, the backend is not to be trusted,
+whatever the tests say.
+
+The check leaves two things behind. Without `--keep`, it moves its two
+records to Dataerai's Trash at its end, and in Trash they still hold their
+quota until they are deleted there, in the web app. The collection
+`nimbus-selfcheck` is left under the parent for the next check. `--keep`
+leaves the two records where they are, and prints them.
+
+#### 6. Depositing a run
 
 With `dataerai` chosen, a finished run deposits itself into Dataerai, and
 never into Kadi instead: one asset in the collection of its sample under the
 parent, typed by its experiment, with the archive and the preview. A deposit
-that fails is recorded in the run's manifest, costs nothing of the run, and is
-redone with `nimbus deposit <the run directory>`. Where
-`NIMBUS_CATALOG_UPLOAD_MAX_BYTES` is set, a payload at or above it is
-referenced by its absolute path, size and SHA-256 instead of uploaded; a Kadi
-deposit uploads whatever it is set to, as before.
+that fails is recorded in the run's manifest and costs nothing of the run.
+Redo it with `nimbus deposit <the run directory>`, as often as needed: run
+again where nothing changed, it sends only reads.
 
-**Installing a new microscope changes none of this** — that is a new client
-subclass (see `microscopes/tfs/themis.py` for the pattern), not configuration.
+#### 7. The limits
+
+- There is no size limit unless `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` is set.
+  Where it is set, a payload at or above it is referenced and not uploaded:
+  the record's `nimbus_external_payloads` holds its absolute path as its URI,
+  its size and its SHA-256.
+- A file at or above `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` (1 GiB unless
+  set) goes through the daemon, where the daemon can be used, with the
+  record's other files sent again with it. Without the daemon, a file of any
+  size goes by one presigned `PUT`, which the storage may refuse for its size;
+  nimbus reports that refusal and says the `dataerai` extra allows larger
+  files.
+- An upload's address lives under an hour. An upload that was killed blocks
+  the record's next upload until it can be shown dead, and nimbus clears it at
+  the latest an hour after it was begun; an upload it cannot show dead is left
+  alone, and the deposit fails, naming it.
+- Quota is the instance's, and a deposit the instance refuses for it says
+  quota. Trash does not free quota: an asset there holds it until it is
+  deleted from Trash.
+- A record is found by its title, the run's identifier, across the whole
+  project. An asset a person renamed is not found, and the run is deposited
+  afresh. An asset in Trash is not looked for either, and its identifier is
+  deposited afresh. Two assets of one title are refused, by every operation,
+  until a person renames or removes one; nimbus never chooses between them.
+- A record a person made by hand with a run's identifier as its title can be
+  linked to, and is never overwritten: a deposit to it is refused, naming it.
+- An asset stays in the collection it was made in: nimbus never moves or
+  renames one, and one a person moves within the project is still found.
+- A record's metadata cannot make a request larger than 2621440 bytes, the
+  most the instance takes; such a record is refused before anything is sent.
+- A string that is JSON text of an object or an array shows in Dataerai as
+  that structure. A float of 1e16 or more shows as an integer of the same
+  value, and −0.0 as 0.0. A NUL (U+0000) or a lone surrogate in a string is
+  written as U+FFFD, with a warning; the archive on disk keeps the exact text.
+- The record's metadata holds the path each file was uploaded from, as the
+  `source` of its entry in `nimbus_payloads`; anyone who can read the record
+  can read it.
+- Description, type and tags are last-write-wins, since Dataerai holds no
+  lock for them; the metadata is not, being written under Dataerai's lock.
+- Links past a record's 500th outgoing one cannot be read back, and nimbus
+  warns where Dataerai cut the listing.
+- A token expires: deposits then fail, saying the token was refused or has
+  expired, until a new one is set.
+
+#### How nimbus treats a Dataerai instance
+
+The token goes only in the `Authorization` header, to the host configured; it
+is never printed, written or put in a URL, however an instance hands it back:
+split by a control or invisible character, in another letter case, or a part
+of 12 of its characters or more. A control character in what an instance says
+is dropped by itself, so what followed an escape's `ESC` is shown as plain
+text, `[31m` for example. TLS is verified against the system trust store or
+`NIMBUS_CATALOG_CA_BUNDLE` alone, and a redirect is reported, never followed.
+A request is tried at most four times, on a connection that failed or timed
+out before the answer began and on 429, 502, 503 and 504 (an answer that
+began and then stopped is reported, not asked for again), waiting at least
+0.5 s, 1 s and 2 s, or longer where `Retry-After` asks; one that asks more
+than 60 s, or more than the operation has left, fails at once; one that
+cannot be read (more than nine digits among it) changes nothing. Every wait,
+and the connection with its TLS handshake, is bounded by
+`NIMBUS_CATALOG_DATAERAI_TIMEOUT_S`; a whole answer, from the request sent to
+its last byte, by four times it; and one operation (a step of the check, a
+listing, a backend method) by ten times it, its waits included, the bytes of
+a file on their way aside. An answer must be JSON of at most 8 MiB and a
+million values, whole as announced; anything else is reported as not what
+the API documents, and at most 300 characters of what the instance said are
+shown, with no control character. A character the output cannot write is
+printed as `?`.
+
+A listing is read in pages of at most 100 items, and 100 pages and 10000
+items at most; of each item nimbus keeps its ID, which must be a UUID, and
+255 characters of its name. A page that holds more than was asked, does not
+say once, as `X-Has-More` `true` or `false`, whether more follow, gives a
+cursor twice, again, or when it says no more follow, adds no item not listed
+already, or lists a collection the project does not own is reported as not
+answering what its API documents, rather than believed. A listing that stops
+before its end, for that or because it is too long or too slow, is printed by
+`--places` as far as it was read and said to be cut, not all the token can
+see, and the check exits 1. Each fault of the configuration is named by the
+variable that fixes it, before anything is sent, and the value is never
+repeated: a person may have pasted a password or the token into it.
 
 ### Where a sample was prepared, and where it was measured
 

@@ -268,6 +268,16 @@
   deposit still uploads whatever is set, as it always has. A failure of the
   instance, its storage or its configuration is recorded in the manifest and
   costs nothing of the run.
+- **The documentation says how to deposit into Dataerai.** `DEPLOYMENT.md`
+  gives every catalogue variable with its default and which backends read it,
+  and a part on Dataerai, in the order a site does it: what an administrator
+  of the instance must have done before a token can write, the two ways to
+  sign in, what the daemon needs, finding the project and the parent
+  collection, checking the instance, depositing and redoing a deposit, and
+  the limits a person meets. `README.md` says Dataerai needs no extra and
+  what the `dataerai` extra adds. The porting note in `backends/base.py` no
+  longer asks that an ELN take nimbus's identifier as its own ID: an exact
+  lookup by it serves, as Dataerai's by title does.
 
 ### Fixed
 
