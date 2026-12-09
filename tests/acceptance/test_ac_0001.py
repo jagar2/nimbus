@@ -4257,3 +4257,327 @@ def test_ac_0001_89_the_metadata_is_written_only_over_the_document_that_was_read
         assert again == [f"PATCH {_asset_path(asset)}"], again
         assert dataerai.assets[asset]["description"] == "revised title"
     assert not _patches_carrying_metadata(dataerai), _patches_carrying_metadata(dataerai)
+
+
+# === S-0001-14: one identifier stays one asset ==================================
+#
+# The server keeps assets as ``dataerai_server`` says. Its same-title create
+# is a find-or-create inside one collection (second live report, section A:
+# eight parallel creates gave one asset) and not across collections; an
+# asset in Trash is in no listing and does not hold its title (first live
+# report, item 7). Links are made as item 8 of that report measured.
+
+from .dataerai_server import rendezvous  # noqa: E402 - kept beside the tests that use it
+from .outside import run_all  # noqa: E402
+
+#: ``J``, a record nimbus wrote, and its asset.
+IDENT_J = f"{SAMPLE_S}-run-2"
+ASSET_J = "8c9d0e1f-2a3b-4c4d-9e5f-6a7b8c9d0e1f"
+#: The asset a person made by hand, titled ``I`` (AC-0001-90).
+HAND_ASSET = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"
+#: "a person must rename or remove one" (AC-0001-28 (a)).
+RENAME = re.compile(r"renam", re.I)
+REMOVE = re.compile(r"remov|delet|trash", re.I)
+#: "nimbus did not write this asset and will not write to it" (AC-0001-90).
+NOT_WRITTEN_BY_NIMBUS = re.compile(
+    r"(did not|didn't|was not|wasn't|never)\s+(write|written|wr[io]te)|not written by nimbus"
+    r"|not made by nimbus|not nimbus's", re.I)
+WILL_NOT_WRITE = re.compile(r"will not|won't|refus|does not write|do not write", re.I)
+
+
+def _asset_of_j(server: DataeraiServer) -> str:
+    """The asset of ``J``, as nimbus wrote it, in the child of ``S``."""
+    return server.add_asset(IDENT_J, PROJECT_P, CHILD_S, _nimbus_metadata(IDENT_J, LEAVES_17),
+                            asset_id=ASSET_J, description="T", record_type="experiment",
+                            tags=list(TAGS_17))
+
+
+def _forced(server: DataeraiServer) -> list[str]:
+    """Every request to Trash, or that deletes, restores or purges: nimbus forces nothing."""
+    return [f"{r.method} {r.target}" for r in server.requests()
+            if r.path.startswith("/api/trash/") or r.method == "DELETE"
+            or re.search(r"restore|purge", r.path, re.I)]
+
+
+def _kept(server: DataeraiServer, asset: str) -> dict:
+    """What a person may have left in an asset: its description, tags, metadata and content."""
+    held = server.assets[asset]
+    return json.loads(json.dumps({k: held.get(k) for k in (
+        "description", "tags", "metadata", "current_content")}))
+
+
+# --- AC-0001-27 ---------------------------------------------------------------
+
+#: The eight identifiers, all of sample ``S``.
+IDENTS_27 = [f"{SAMPLE_S}-run-{n}" for n in range(11, 19)]
+
+
+def _lookup_title(req: Received) -> str | None:
+    titles = req.query.get("title") if is_lookup(req) else None
+    return titles[0] if titles else None
+
+
+def test_ac_0001_27_two_creates_of_one_identifier_at_once_end_as_one_asset(
+        dataerai, catalog_env):
+    """Two backends upsert each of eight identifiers at once; one 201 and one 200 for each.
+
+    "At the same moment" is made certain: the server holds the first lookup
+    of each identifier until the other backend's has arrived (at most 5 s),
+    so both find nothing and both create. The server answers the second
+    create of a title, owner and collection 200 with the asset it holds,
+    writing nothing, as measured (first live report, item 3.5c; second live
+    report, section A, "8 parallel creates gave exactly 1 asset"), and both
+    find-or-create the child of ``S`` by ``folder-tree``, which is atomic
+    (second live report, section B).
+    """
+    _microscopy_server(dataerai)
+    together = rendezvous(_lookup_title, 2, within=5.0)
+    dataerai.respond(together)
+    catalog_env(dataerai_env(dataerai.url))
+    from nimbus.catalog import CatalogConfig, DataeraiCatalog
+
+    backends = [DataeraiCatalog(CatalogConfig.from_env()) for _ in range(2)]
+    records = {ident: _record_17(identifier=ident) for ident in IDENTS_27}
+
+    def _upsert(n: int, ident: str):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return backends[n].upsert(records[ident])
+
+    results = run_all({f"{n} {ident}": (lambda n=n, ident=ident: _upsert(n, ident))
+                       for ident in IDENTS_27 for n in (0, 1)})
+
+    wrong = {name: (_exception_text(got)[:300] if isinstance(got, BaseException) else got)
+             for name, got in results.items() if got != name.split(" ", 1)[1]}
+    assert not wrong, wrong
+    creates = dataerai.requests_to("POST", "/api/assets/")
+    for ident in IDENTS_27:
+        held = dataerai.assets_titled(ident)
+        assert len(held) == 1, (ident, held)
+        statuses = sorted(r.status for r in creates if (r.json() or {}).get("title") == ident)
+        assert statuses == [200, 201], (ident, statuses, "lookups not met in time:",
+                                        together.timed_out)
+    assert not _forced(dataerai), _forced(dataerai)
+
+
+# --- AC-0001-28 ---------------------------------------------------------------
+
+#: The calls of (a), each on the backend and a file.
+CALLS_28A = {
+    "upsert": lambda backend, path: backend.upsert(_record_17()),
+    "get": lambda backend, path: backend.get(IDENT),
+    "link-from-i": lambda backend, path: backend.link(IDENT, IDENT_J, "parent"),
+    "link-to-i": lambda backend, path: backend.link(IDENT_J, IDENT, "parent"),
+    "relations": lambda backend, path: backend.relations(IDENT),
+    "attach": lambda backend, path: backend.attach(IDENT, str(path)),
+}
+CASES_28 = [*(f"a-{call}" for call in CALLS_28A), "b-trashed", "c-two-after-the-create",
+            "d-409", "d-500"]
+
+
+def _two_assets_of_i(server: DataeraiServer) -> None:
+    """(a): ``I`` at ``A`` in the child of ``S`` and at another ID in ``C``; ``J`` beside them."""
+    _nimbus_asset_of_i(server)
+    server.add_asset(IDENT, PROJECT_P, COLLECTION_C, _nimbus_metadata(IDENT, LEAVES_17),
+                     asset_id=OTHER_ASSET, description="T", record_type="experiment",
+                     tags=list(TAGS_17))
+    _asset_of_j(server)
+
+
+@pytest.mark.parametrize("case", CASES_28)
+def test_ac_0001_28_several_assets_of_one_identifier_are_refused_and_a_trashed_one_is_not_looked_for(
+        case, dataerai, catalog_env, tmp_path):
+    """Two assets of ``I``, one in Trash, a second appearing at the create, a create refused.
+
+    (a) Two assets titled ``I`` in two collections of the project: the
+    measured lookup across the project lists both (second live report,
+    section A). (b) The asset of ``I`` in Trash: the lookup does not list it
+    and a create of its title is 201 (first live report, item 7; second live
+    report, "Trashed gives 201 fresh"). (c) The first lookup answers ``[]``
+    while another asset titled ``I`` lies in ``C``, as another control PC
+    would have made it a moment before: the create in the child of ``S`` is
+    201, since the same-title upsert holds inside one collection only, and
+    the lookup after it lists both. (d) The server answers the create 409
+    with a JSON ``detail`` (the report says a 409 on create does not say why;
+    its body was not recorded, so this one stands for it), and 500 with an
+    HTML page, as the measured instance gives a 500.
+    """
+    a_file = tmp_path / "payload.bin"
+    a_file.write_bytes(b"payload of the run\n" * 64)
+    _with_child_of_s(dataerai)
+
+    if case.startswith("a-"):
+        _two_assets_of_i(dataerai)
+        backend = _dataerai_backend(dataerai, catalog_env)
+        with pytest.raises(Exception) as raised:
+            CALLS_28A[case[2:]](backend, a_file)
+        message = str(raised.value)
+        assert IDENT in message and ASSET_A in message and OTHER_ASSET in message, message
+        assert RENAME.search(message) and REMOVE.search(message), message
+        assert _writes(dataerai.requests()) == [], _writes(dataerai.requests())
+
+    elif case == "b-trashed":
+        old = _nimbus_asset_of_i(dataerai, title="old")
+        dataerai.trash_asset(old)
+        as_it_was = json.loads(json.dumps(dataerai.assets[old]))
+        backend = _dataerai_backend(dataerai, catalog_env)
+
+        assert backend.upsert(_record_17()) == IDENT
+
+        creates = dataerai.requests_to("POST", "/api/assets/")
+        assert [r.status for r in creates] == [201], _writes(dataerai.requests())
+        fresh = dataerai.assets_titled(IDENT)
+        assert len(fresh) == 1 and fresh[0] != old, fresh
+        assert dataerai.assets[old] == as_it_was and old in dataerai.trashed
+        assert not [r.target for r in dataerai.requests() if old in r.target]
+
+    elif case == "c-two-after-the-create":
+        dataerai.add_asset(IDENT, PROJECT_P, COLLECTION_C, _nimbus_metadata(IDENT, LEAVES_17),
+                           asset_id=OTHER_ASSET, description="T", record_type="experiment",
+                           tags=list(TAGS_17))
+        first = [True]
+
+        def _first_lookup_empty(req: Received) -> Canned | None:
+            if is_lookup(req, IDENT) and first:
+                first.clear()
+                return asset_page([])
+            return None
+
+        dataerai.respond(_first_lookup_empty)
+        backend = _dataerai_backend(dataerai, catalog_env)
+
+        with pytest.raises(Exception) as raised:
+            backend.upsert(_record_17())
+
+        received = dataerai.requests()
+        creates = [n for n, r in enumerate(received) if (r.method, r.path) == ("POST", "/api/assets/")]
+        assert len(creates) == 1 and received[creates[0]].status == 201, _writes(received)
+        made = [i for i in dataerai.assets_titled(IDENT) if i != OTHER_ASSET]
+        assert len(made) == 1, dataerai.assets_titled(IDENT)
+        message = str(raised.value)
+        assert IDENT in message and made[0] in message and OTHER_ASSET in message, message
+        assert _writes(received[creates[0] + 1:]) == [], _writes(received)
+        assert sorted(dataerai.assets_titled(IDENT)) == sorted([made[0], OTHER_ASSET])
+        assert not dataerai.trashed, dataerai.trashed
+
+    else:
+        status = int(case[2:])
+        refusal = (Canned(409, {"detail": "Conflict."}) if status == 409 else
+                   Canned(500, b"<!doctype html><title>Server Error (500)</title>"
+                               b"<h1>Server Error (500)</h1>",
+                          {"Content-Type": "text/html; charset=utf-8"}))
+        dataerai.respond(lambda r: refusal if (r.method, r.path) == ("POST", "/api/assets/")
+                         else None)
+        backend = _dataerai_backend(dataerai, catalog_env)
+
+        with pytest.raises(Exception) as raised:
+            backend.upsert(_record_17())
+
+        assert str(status) in str(raised.value), str(raised.value)
+        assert len(dataerai.requests_to("POST", "/api/assets/")) == 1, _writes(dataerai.requests())
+
+    assert not _forced(dataerai), _forced(dataerai)
+
+
+# --- AC-0001-30 ---------------------------------------------------------------
+
+
+def test_ac_0001_30_a_create_whose_answer_is_lost_is_safe_to_send_again(dataerai, catalog_env):
+    """The first create is stored and its connection closed unanswered; the same create is then 200.
+
+    Closing without a byte stands for an answer lost on the way. The 200,
+    with the asset held and nothing written, to a create of a title, owner
+    and collection the instance holds is measured (first live report, item
+    3.5c; second live report, section A).
+    """
+    _microscopy_server(dataerai)
+    lost = [True]
+
+    def _lose_the_first_answer(req: Received, canned: Canned) -> Canned:
+        if (req.method, req.path) == ("POST", "/api/assets/") and canned.status == 201 and lost:
+            lost.clear()
+            return Canned(201, raw=b"")
+        return canned
+
+    dataerai.decorate(_lose_the_first_answer)
+    backend = _dataerai_backend(dataerai, catalog_env)
+
+    assert backend.upsert(_record_17()) == IDENT
+
+    assert not lost, "the first create never reached the server"
+    assert len(dataerai.assets_titled(IDENT)) == 1, dataerai.assets_titled(IDENT)
+    written_again = [f"{r.method} {r.path}" for r in dataerai.requests()
+                     if r.method == "PATCH" or r.path.endswith("/merge-metadata/")]
+    assert written_again == [], _writes(dataerai.requests())
+    assert not _forced(dataerai), _forced(dataerai)
+
+
+# --- AC-0001-90 ---------------------------------------------------------------
+
+
+def test_ac_0001_90_an_asset_nimbus_did_not_write_is_found_and_linked_and_never_overwritten(
+        dataerai, catalog_env, tmp_path):
+    """The asset of ``I`` made by hand is read and linked to; nothing of nimbus's is written to it.
+
+    The hand-made asset lies in ``C``, with no ``nimbus_identifier``. The link
+    is made as measured (first live report, item 8): ``POST
+    /api/assets/J/relationships/`` gives the outgoing edge, which is listed
+    under ``J``.
+    """
+    _with_child_of_s(dataerai)
+    hand = dataerai.add_asset(IDENT, PROJECT_P, COLLECTION_C, {"note": "keep"},
+                              asset_id=HAND_ASSET, description="by hand", tags=["mine"])
+    _asset_of_j(dataerai)
+    as_left = _kept(dataerai, hand)
+    a_file = tmp_path / "payload.bin"
+    a_file.write_bytes(b"payload of the run\n" * 64)
+    backend = _dataerai_backend(dataerai, catalog_env)
+    wrong: dict[str, str] = {}
+
+    try:
+        got = backend.get(IDENT)
+        if got is None or (got.identifier, got.title) != (IDENT, "by hand") or (
+                "mine" not in got.tags or "note" not in got.extras):
+            wrong["get"] = f"returned {got!r}"
+    except Exception as exc:  # noqa: BLE001 - reported by step
+        wrong["get"] = f"raised {_exception_text(exc)[:300]}"
+    try:
+        backend.link(IDENT_J, IDENT, "parent")
+    except Exception as exc:  # noqa: BLE001
+        wrong["link"] = f"raised {_exception_text(exc)[:300]}"
+    edges = [(e["type"], e["related_asset"]["id"]) for e in dataerai.edges.get(ASSET_J, [])
+             if e["direction"] == "outgoing"]
+    if edges != [("parent", hand)]:
+        wrong["link-made"] = f"J's outgoing edges are {edges}"
+    try:
+        out = backend.relations(IDENT_J)
+        if ("parent", IDENT) not in [tuple(e) for e in out]:
+            wrong["relations"] = f"returned {out!r}"
+    except Exception as exc:  # noqa: BLE001
+        wrong["relations"] = f"raised {_exception_text(exc)[:300]}"
+
+    refusals = {
+        "upsert": lambda: backend.upsert(_record_17()),
+        "attach": lambda: backend.attach(IDENT, str(a_file)),
+        "attach-external": lambda: backend.attach(IDENT, str(a_file), external=True),
+    }
+    for name, call in refusals.items():
+        try:
+            call()
+        except ValueError as exc:
+            message = str(exc)
+            if not (IDENT in message and hand in message and NOT_WRITTEN_BY_NIMBUS.search(message)
+                    and WILL_NOT_WRITE.search(message)):
+                wrong[name] = f"ValueError that does not say it: {message[:300]}"
+        except Exception as exc:  # noqa: BLE001
+            wrong[name] = f"raised {_exception_text(exc)[:300]}, not ValueError"
+        else:
+            wrong[name] = "did not raise"
+
+    assert not wrong, wrong
+    assert _kept(dataerai, hand) == as_left, (as_left, _kept(dataerai, hand))
+    to_hand = [f"{r.method} {r.target}" for r in dataerai.requests()
+               if r.method != "GET" and (r.path.startswith(f"/api/assets/{hand}/")
+                                         or r.path.startswith("/api/transfers/"))]
+    assert to_hand == [], to_hand
+    assert not _forced(dataerai), _forced(dataerai)

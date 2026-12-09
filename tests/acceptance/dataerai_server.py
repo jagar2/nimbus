@@ -85,7 +85,18 @@ it is sent" say. Each behaviour, and where it comes from:
 * ``GET /api/assets/{id}/`` answers the asset; ``GET
   /api/assets/{id}/relationships/`` a bare array of its edges (documented as
   an array of ``AssetRelationship``; measured, first live report, item 8). An
-  unknown asset is 404 ``{"detail": "Not found."}``.
+  unknown asset is 404 ``{"detail": "Not found."}``. ``POST
+  /api/assets/{id}/relationships/`` makes an outgoing edge, which the target
+  lists as incoming (documented as ``AssetRelationshipWrite``; answers as
+  measured, item 8: see ``_relate``). An edge to an asset in Trash is in no
+  listing (same item).
+* ``trash_asset`` puts an asset in Trash as a person would; it is kept as it
+  was, and its title is free (first live report, item 7). Trash's own paths
+  are not modelled (a ``GET`` there is 404, any other method 405), since no
+  criterion lets nimbus send there.
+* Every request keeps the status it was answered with (``Received.status``),
+  and ``rendezvous`` holds requests until several have arrived, for the
+  criteria about what happens when two clients write at once.
 * ``POST /api/assets/`` with no ``client_asset_id`` answers 201 with a new
   asset at an ID of the server's choosing; where an asset of that title, owner
   and collection is held (in no Trash), 200 with it, writing nothing
@@ -193,6 +204,10 @@ class Received:
     wall: float = 0.0
     #: True when the body was above ``BODY_LIMIT`` and was refused unread.
     oversize: bool = False
+    #: The status the server chose to answer with, once it chose one. An
+    #: answer of raw bytes or a script is given its ``Canned.status`` all the
+    #: same, which says nothing of what reached the client.
+    status: int | None = None
 
     def header_values(self, name: str) -> list[str]:
         return [v for k, v in self.headers if k.lower() == name.lower()]
@@ -432,6 +447,43 @@ def sequence(*answers: Canned | None) -> Callable[[], Canned | None]:
             return remaining.pop(0) if len(remaining) > 1 else remaining[0]
 
     return _next
+
+
+def rendezvous(key: Callable[[Received], "str | None"], count: int,
+               within: float = 5.0) -> Callable[[Received], None]:
+    """A ``respond`` function that holds requests until ``count`` of one key have arrived.
+
+    ``key`` gives a request's key, or ``None`` for a request that is not held.
+    The first ``count`` requests of each key wait for one another, at most
+    ``within`` seconds, and are then routed as usual; later ones are not held.
+    It answers nothing itself, so it puts no request ahead of another: it
+    makes "at the same moment" certain where threads alone would make it
+    likely. ``rendezvous.timed_out`` lists the keys whose wait ran out.
+    """
+    lock = threading.Lock()
+    arrived: dict[str, int] = {}
+    events: dict[str, threading.Event] = {}
+    timed_out: list[str] = []
+
+    def _hold(req: Received) -> None:
+        name = key(req)
+        if name is None:
+            return None
+        with lock:
+            seen = arrived.get(name, 0)
+            if seen >= count:
+                return None
+            arrived[name] = seen + 1
+            event = events.setdefault(name, threading.Event())
+            if seen + 1 == count:
+                event.set()
+        if not event.wait(within):
+            with lock:
+                timed_out.append(name)
+        return None
+
+    _hold.timed_out = timed_out  # type: ignore[attr-defined]
+    return _hold
 
 
 #: Dataerai's largest page, measured: ``limit=5000`` gives ``X-Page-Limit: 500``.
@@ -762,6 +814,17 @@ class DataeraiServer:
             return [i for i, a in self.assets.items()
                     if a.get("title") == title and i not in self.trashed]
 
+    def trash_asset(self, asset_id: str) -> None:
+        """Put a held asset in Trash, as a person does in the web app; it is kept unchanged.
+
+        Measured (first live report, item 7; second live report, "Trashed gives
+        201 fresh"): it is in no listing, 404 on its own paths, its edges are
+        in no listing, and its title is free for a new asset.
+        """
+        with self._lock:
+            assert asset_id in self.assets, asset_id
+            self.trashed.add(asset_id)
+
     def _next_stamp(self) -> str:
         """A new ``updated_at``, later than every earlier one, to the microsecond."""
         now = datetime.now(_STAMP_ZONE)
@@ -868,6 +931,7 @@ class DataeraiServer:
         canned = self._choose(req)
         if self._decorator is not None:
             canned = self._decorator(req, canned)
+        req.status = canned.status
         return canned
 
     def _choose(self, req: Received) -> Canned:
@@ -964,7 +1028,11 @@ class DataeraiServer:
                 return body if isinstance(body, Canned) else self._patch_asset(asset_id, body)
             return Canned(405, {"detail": f'Method "{method}" not allowed.'})
         if parts[3] == "relationships" and len(parts) == 4 and method == "GET":
-            return Canned(200, list(self.edges.get(asset_id, [])))
+            return Canned(200, [json.loads(json.dumps(e)) for e in self.edges.get(asset_id, [])
+                                if e["related_asset"]["id"] not in self.trashed])
+        if parts[3] == "relationships" and len(parts) == 4 and method == "POST":
+            body = _json_body(req)
+            return body if isinstance(body, Canned) else self._relate(asset_id, body)
         if parts[3] == "merge-metadata" and len(parts) == 4:
             if method != "POST":
                 return Canned(405, {"detail": f'Method "{method}" not allowed.'})
@@ -1099,6 +1167,44 @@ class DataeraiServer:
             asset["metadata"] = {**asset["metadata"], **kept["metadata"]}
         asset["updated_at"] = self._next_stamp()
         return Canned(200, json.loads(json.dumps(asset)))
+
+    def _relate(self, source: str, body: dict[str, Any]) -> Canned:
+        """``POST /api/assets/{source}/relationships/``, as the first live report's item 8 measured.
+
+        201 with the outgoing edge; the target lists it as incoming. A type is
+        kept verbatim and compared trimmed and case-sensitive; an identical
+        edge is 409; an unknown or trashed target 404 ``to_asset_id not
+        found.``; a self-link 400; a blank or missing type 400, one over 255
+        characters 400.
+        """
+        target = body.get("to_asset_id")
+        kind = body.get("type")
+        if not isinstance(kind, str):
+            return Canned(400, {"type": ["This field is required."]})
+        if not kind.strip():
+            return Canned(400, {"type": ["This field may not be blank."]})
+        if len(kind) > 255:
+            return Canned(400, {"type": ["Ensure this field has no more than 255 characters."]})
+        if not isinstance(target, str) or target not in self.assets or target in self.trashed:
+            return Canned(404, {"detail": "to_asset_id not found."})
+        if target == source:
+            return Canned(400, {"detail": "An asset cannot be related to itself."})
+        if any(e["direction"] == "outgoing" and e["related_asset"]["id"] == target
+               and e["type"].strip() == kind.strip() for e in self.edges.get(source, [])):
+            return Canned(409, {"detail": "An identical relationship already exists."})
+        edge_id = str(uuid.uuid4())
+
+        def _edge(direction: str, other: str) -> dict[str, Any]:
+            held = self.assets[other]
+            return {"id": edge_id, "type": kind, "direction": direction,
+                    "related_asset": {"id": other, "title": held.get("title"),
+                                      "alias": held.get("alias")},
+                    "analysis_mode": None, "qualifier_note": ""}
+
+        outgoing = _edge("outgoing", target)
+        self.edges.setdefault(source, []).append(outgoing)
+        self.edges.setdefault(target, []).append(_edge("incoming", source))
+        return Canned(201, json.loads(json.dumps(outgoing)))
 
     def _folder_tree(self, parent_id: str, body: dict[str, Any]) -> Canned:
         parent = self.collections.get(parent_id)
