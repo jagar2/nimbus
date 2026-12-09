@@ -187,7 +187,9 @@ own same-title create holds inside one collection only; an asset with no
 `nimbus_identifier` (made by a person) is found and linkable and never
 written to. A link is an outgoing relationship whose type is the relation
 verbatim, and `relations` believes a target only when the lookup of its
-title gives that asset.
+title gives that asset. An upsert makes the record's links after writing it;
+a target that is not yet one record of the project warns rather than costing
+the deposit.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.

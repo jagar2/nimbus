@@ -166,8 +166,19 @@
   `relations` and `get` read a record's outgoing links, each target believed
   only when the lookup of its title gives that asset, with a warning for the
   edges that are not, and for a listing Dataerai cut where outgoing edges may
-  lie past the cut. Uploading a payload is not built yet, and an upsert does
-  not yet make the record's own links; it warns.
+  lie past the cut. Uploading a payload, and the links an upsert makes, were
+  not built then.
+- **A Dataerai record's links go with it.** An upsert makes the links the
+  record carries, from the asset it wrote, as the Kadi backend does: one edge
+  for each pair, an edge listed already not sent again and a 409 taken as the
+  edge already there. A link to a record not yet in the project, to an
+  identifier several assets hold, or to one gone to Trash meanwhile warns,
+  naming the record and the target, and the record is deposited all the same;
+  a later deposit makes the link. A link the record cannot carry (an empty
+  relation, one with white space at either end or over 255 characters, a
+  target that is no identifier, the record itself) refuses the upsert before
+  anything is sent. Any other failure while linking fails the upsert, saying
+  the record was written and that depositing it again finishes the work.
 
 ### Fixed
 

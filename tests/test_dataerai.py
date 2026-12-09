@@ -2102,13 +2102,6 @@ def test_a_record_too_large_for_the_instance_is_refused_before_the_lookup(fake, 
     assert fake.seen == []
 
 
-def test_links_a_record_carries_are_warned_of_and_do_not_cost_the_deposit(fake, token):
-    fake.script("GET", ASSETS, _asset_page(_asset()))
-    record = _record(links=[("parent", "fkf-tio2-20260808-01")])
-    with pytest.warns(RuntimeWarning, match="did not link it to 'fkf-tio2-20260808-01'"):
-        assert DataeraiCatalog(_config(fake.url)).upsert(record) == IDENT
-
-
 # --- the record's type, and text the instance cannot store ------------------------------
 
 
@@ -2792,6 +2785,122 @@ def test_a_listing_of_edges_is_believed_only_of_its_documented_shape(fake, token
     fake.script("GET", RELS, answer)
     with pytest.raises(DataeraiError, match="not what the API documents"):
         DataeraiCatalog(_config(fake.url)).relations(IDENT)
+
+
+# --- the links an upsert makes ------------------------------------------------------
+
+
+def _upsert_caught(fake, record):
+    """``upsert(record)``'s result and the text of every ``RuntimeWarning`` it gave."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = DataeraiCatalog(_config(fake.url)).upsert(record)
+    return got, [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_an_upsert_makes_the_records_links_from_the_asset_it_wrote(fake, token):
+    """The record held already, so no write; then the target's lookup, the edges once, one POST."""
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, Scripted(201, _edge()))
+    got, said = _upsert_caught(fake, _record(links=[("parent", J)]))
+    assert got == IDENT and said == []
+    assert _sent(fake) == [("GET", ASSETS), ("GET", ASSETS), ("GET", RELS), ("POST", RELS)]
+    assert [s.query["title"] for s in fake.seen[:2]] == [[IDENT], [J]]
+    assert json.loads(fake.seen[3].body) == {"to_asset_id": OTHER, "type": "parent"}
+
+
+def test_a_new_records_links_go_from_the_asset_the_create_made(fake, token):
+    """The links go from the asset the create answered, after the lookup made again, not before it."""
+    record = _record(links=[("parent", J)])
+    fake.script("GET", ASSETS, _asset_page(), _asset_page(_asset(record)), _asset_page(_of_j()))
+    fake.script("POST", TREE, _tree_answer())
+    fake.script("POST", ASSETS, Scripted(201, _asset(record)))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, Scripted(201, _edge()))
+    got, said = _upsert_caught(fake, record)
+    assert got == IDENT and said == []
+    assert _sent(fake)[-3:] == [("GET", ASSETS), ("GET", RELS), ("POST", RELS)]
+    assert fake.seen[-3].query["title"] == [J]
+
+
+@pytest.mark.parametrize("listed, posted", [
+    ([_edge()], None),
+    ([_edge(kind="parent ")], None),
+    ([], Scripted(409, {"detail": "An identical relationship already exists."})),
+])
+def test_a_link_an_upsert_finds_made_already_is_one_edge(fake, token, listed, posted):
+    """Repeating a deposit sends no second edge: listed (its type compared trimmed), or a 409."""
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, listed))
+    if posted is not None:
+        fake.script("POST", RELS, posted)
+    got, said = _upsert_caught(fake, _record(links=[("parent", J)]))
+    assert got == IDENT and said == []
+    assert [m for m, _ in _sent(fake)].count("POST") == (0 if posted is None else 1)
+
+
+def test_a_pair_a_record_carries_twice_is_made_once_and_the_edges_are_listed_once(fake, token):
+    """A pair given twice is one link, and the record's edges are read once for all its links."""
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(200, []))
+    fake.script("POST", RELS, Scripted(201, _edge()))
+    _upsert_caught(fake, _record(links=[("parent", J), ("parent", J)]))
+    assert _sent(fake).count(("GET", RELS)) == 1 and _sent(fake).count(("POST", RELS)) == 1
+
+
+@pytest.mark.parametrize("target_page, posted, says", [
+    (_asset_page(), None, "there is no record"),
+    (_asset_page(_of_j(), _asset(_record(identifier=J), id=CHILD)), None, "rename or remove"),
+    (_asset_page(_of_j(metadata={"nimbus_identifier": IDENT})), None, "names another record"),
+    (_asset_page(_of_j()), Scripted(404, {"detail": "to_asset_id not found."}), "404"),
+])
+def test_a_link_whose_target_is_not_one_record_warns_and_does_not_cost_the_deposit(
+        fake, token, target_page, posted, says):
+    """A run's parent may not be registered yet; the record is written whole all the same."""
+    fake.script("GET", ASSETS, _asset_page(_asset()), target_page)
+    fake.script("GET", RELS, Scripted(200, []))
+    if posted is not None:
+        fake.script("POST", RELS, posted)
+    got, said = _upsert_caught(fake, _record(links=[("parent", J)]))
+    assert got == IDENT
+    linked = [w for w in said if "did not link" in w and IDENT in w and J in w and says in w]
+    assert len(linked) == 1, said
+    assert [m for m, _ in _sent(fake)].count("POST") == (0 if posted is None else 1)
+
+
+def test_a_link_an_upsert_cannot_make_for_the_instance_fails_saying_the_record_was_written(
+        fake, token):
+    """An instance that answers wrongly is not a link waiting for its target: the upsert fails."""
+    fake.script("GET", ASSETS, _asset_page(_asset()), _asset_page(_of_j()))
+    fake.script("GET", RELS, Scripted(500, {"detail": "boom"}))
+    with pytest.raises(DataeraiError, match="wrote the record .* could not make all of its links") \
+            as excinfo:
+        DataeraiCatalog(_config(fake.url)).upsert(_record(links=[("parent", J)]))
+    assert excinfo.value.status == 500 and "Deposit it again" in str(excinfo.value)
+    assert ("POST", RELS) not in _sent(fake)
+
+
+@pytest.mark.parametrize("links, says", [
+    ([("", J)], "empty"),
+    ([(" parent", J)], "white space"),
+    ([("x" * 256, J)], "255"),
+    ([("pa\x00rent", J)], "U\\+0000"),
+    ([("parent", IDENT)], "itself"),
+    ([("parent", "Not An Identifier")], "not an identifier"),
+    ([("parent", None)], "not an identifier"),
+    ([("parent", J, "extra")], "pairs"),
+    ("parent", "pairs"),
+])
+def test_a_link_a_record_cannot_carry_refuses_the_upsert_before_anything_is_sent(
+        fake, token, links, says):
+    """Refused where link would refuse it, before the record is written: nothing is sent."""
+    with pytest.raises(ValueError, match=says) as excinfo:
+        DataeraiCatalog(_config(fake.url)).upsert(_record(links=links))
+    assert IDENT in str(excinfo.value)
+    assert fake.seen == []
 
 
 def test_an_asset_a_person_made_is_read_and_never_written_by_upsert_or_attach(fake, token, tmp_path):

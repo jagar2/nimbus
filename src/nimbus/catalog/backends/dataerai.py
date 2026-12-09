@@ -42,14 +42,21 @@ its identifier is deposited afresh (D7). An asset a person made with an
 identifier for its title is found and may be linked, and is never written
 to (Q21).
 
+**A record's links go with it.** A link is an outgoing relationship of the
+source's asset whose type is the relation, verbatim (D11); one edge is one
+edge, however often it is asked for. An upsert makes the links the record
+carries, and a target that is not yet one record of the project warns and
+does not cost the deposit. ``relations`` believes a target only when the
+lookup of its title gives that asset, and says when Dataerai cut the listing
+where outgoing edges may lie past the cut (D9).
+
 **Built so far: choosing, configuring and reaching the instance; creating a
-record where it belongs, of the type the rule gives it; writing it again;
-referencing a payload; reading it back; and linking records and reading
-their links.** Uploading a payload is not built in this version, and an
-upsert does not yet make the record's own links: the first looks the record
-up, refuses it as any attach would, and then says so, writing nothing; the
-second warns. ``deposit_run`` refuses a Dataerai deposit before it starts.
-Neither ever falls back to Kadi.
+record where it belongs, of the type the rule gives it; writing it again,
+with its links; referencing a payload; reading it back; and linking records
+and reading their links.** Uploading a payload is not built in this version:
+an attach that would upload looks the record up, refuses it as any attach
+would, and then says so, writing nothing. ``deposit_run`` refuses a Dataerai
+deposit before it starts. Neither ever falls back to Kadi.
 """
 
 from __future__ import annotations
@@ -582,6 +589,12 @@ class DataeraiCatalog:
         nothing. The asset is never moved: it stays in the collection it was
         made in, whatever the record's sample now says.
 
+        **Then the record's links** (``_make_links``), each checked with the
+        rest of the record before anything was sent: a link to a target that
+        is not one record of the project warns and does not cost the
+        deposit; any other failure fails the upsert, saying the record was
+        written.
+
         **The asset's type goes by the rule** (``dataerai_record.asset_type``),
         and an instance that has not got the nine types of DSS-6870 takes
         the record as ``measurement``, with a warning (Q16); a later upsert,
@@ -592,6 +605,7 @@ class DataeraiCatalog:
         """
         record, changed = replaced(record)
         checked(record)
+        _check_links(record)
         if changed:
             warnings.warn(
                 "Dataerai does not store U+0000 or a lone surrogate in a text, so "
@@ -616,17 +630,12 @@ class DataeraiCatalog:
         with self._http.operation():
             asset = self._lookup(record.identifier)
             if asset is None:
-                self._create(record, sent, body)
+                source_id = self._create(record, sent, body)
             else:
                 self._write_again(record, sent, asset)
-        if record.links:
-            warnings.warn(
-                f"deposited {record.identifier!r} but did not link it to "
-                + ", ".join(f"{target!r} ({relation!r})" for relation, target in record.links[:10])
-                + ": an upsert does not yet make a record's links in Dataerai in this "
-                "version of nimbus. Make them with link, or deposit it again once it does.",
-                RuntimeWarning, stacklevel=2,
-            )
+                source_id = asset["id"]
+            if record.links:
+                self._make_links(record, source_id)
         return record.identifier
 
     def get(self, identifier: str) -> CatalogRecord | None:
@@ -939,8 +948,11 @@ class DataeraiCatalog:
         return collection.lower()
 
     def _create(self, record: CatalogRecord, sent: dict[str, Any],
-                body: dict[str, Any]) -> None:
-        """Make the record's asset, believe the answer only as the asset asked for, look it up again."""
+                body: dict[str, Any]) -> str:
+        """Make the record's asset, believe the answer only as the asset asked for, look it up again.
+
+        Returns the asset's ID, which the record's links go from.
+        """
         identifier = record.identifier
         body = dict(body, collection_id=self._place_of(record))
         what = "POST /api/assets/"
@@ -955,7 +967,7 @@ class DataeraiCatalog:
             if not isinstance(asset.get("metadata"), dict):
                 asset = self._read_again(identifier, asset["id"])
             self._write_again(record, sent, asset)
-            return
+            return asset["id"]
         if answer.status != 201:
             raise _not_documented(self.host, what, f"{answer.status}, where 201 or 200 was expected")
         metadata = self._stored_metadata(identifier, asset, what)
@@ -966,6 +978,7 @@ class DataeraiCatalog:
                 f"{asset['id']} it made differs in "
                 + ", ".join(self._http.shown(p, 120) for p in differ) + ".")
         self._found_alone(identifier, asset["id"])
+        return asset["id"]
 
     def _found_alone(self, identifier: str, made: str) -> None:
         """The lookup again, after a create answered 201: the asset ``made`` must be the one it finds.
@@ -1404,26 +1417,7 @@ class DataeraiCatalog:
         before the edge would be is no matter, for the same reason.
         """
         who = f"{source!r} to {target!r}"
-        for name in (source, target):
-            if not is_catalog_identifier(name):
-                raise ValueError(shown(
-                    f"cannot link {who}: {name!r} is not an identifier by nimbus's "
-                    "policy. Nothing was sent.", 2000))
-        if not isinstance(relation, str) or not relation.strip():
-            raise ValueError(f"cannot link {who}: the relation is empty. Nothing was sent.")
-        if relation != relation.strip() or len(relation) > MAX_RELATION_CHARS:
-            raise ValueError(shown(
-                f"cannot link {who} as {relation!r}: a relation has no white space at "
-                f"either end and is at most {MAX_RELATION_CHARS} characters, which "
-                "Dataerai takes as written. Nothing was sent.", 2000))
-        bad = unstorable(relation)
-        if bad:
-            raise ValueError(shown(
-                f"cannot link {who}: the relation holds {bad}, which Dataerai does not "
-                "store. Nothing was sent.", 2000))
-        if source == target:
-            raise ValueError(f"cannot link {who}: a record is not linked to itself. "
-                             "Nothing was sent.")
+        _check_link(source, target, relation)
         with self._http.operation():
             ends: list[str] = []
             for name in (source, target):
@@ -1435,10 +1429,79 @@ class DataeraiCatalog:
                 ends.append(asset["id"])
             source_id, target_id = ends
             edges, _ = self._edges(source, source_id)
-            if any(edge.outgoing and edge.other == target_id and edge.kind.strip() == relation
-                   for edge in edges):
-                return
-            self._relate(who, source_id, target_id, relation)
+            if not _listed(edges, target_id, relation):
+                self._relate(who, source_id, target_id, relation)
+
+    def _make_links(self, record: CatalogRecord, source_id: str) -> None:
+        """Make the record's links from the asset ``source_id`` it was just written to.
+
+        A record's links are part of the record, so depositing it deposits
+        them, as the Kadi backend does: a caller need not make a second call
+        to build the provenance chain it already described. Each pair is
+        made as ``link`` makes one (each was checked by ``_check_link``
+        before anything was sent), within the upsert's operation, the
+        record's own lookup not made again: **one edge is one edge**, the
+        record's edges listed once and an edge listed already not sent, and
+        a 409 the edge already there.
+
+        **A target that is not one record of the project warns, and does
+        not cost the deposit**: one not there (the parent of a run is a
+        sample's record a person registers, which may not be there yet),
+        one several assets hold (D7: a person's to put right), and one gone
+        to Trash, or out of the token's sight, between its lookup and the
+        link (404). The record is written whole; the warning names it and
+        each link not made, and a later deposit makes them, an upsert being
+        safe to repeat. **Any other failure fails the upsert**, saying the
+        record was written and its links not all made: an instance that
+        answers wrongly is not a link that is waiting for its target.
+        """
+        identifier = record.identifier
+        wanted = list(dict.fromkeys((relation, target) for relation, target in record.links))
+        edges: list[Edge] | None = None
+        missed: list[str] = []
+        failure: DataeraiError | None = None
+        try:
+            for relation, target in wanted:
+                why: str | None = None
+                found: dict[str, Any] | None = None
+                try:
+                    found = self._lookup(target)
+                except SeveralAssets as exc:
+                    why = _several(target, exc.ids, exc.more)
+                except NotOneRecord as exc:
+                    why = (f"the asset {', '.join(exc.ids)} titled {target!r} names another "
+                           "record in its metadata")
+                if found is None:
+                    missed.append(f"{target!r} as {relation!r} ("
+                                  + (why or f"there is no record {target!r}") + ")")
+                    continue
+                if edges is None:
+                    edges, _ = self._edges(identifier, source_id)
+                if _listed(edges, found["id"], relation):
+                    continue
+                try:
+                    self._relate(f"{identifier!r} to {target!r}", source_id, found["id"],
+                                 relation)
+                except ValueError:
+                    missed.append(f"{target!r} as {relation!r} (it went to Trash, or out of "
+                                  "this token's sight, after it was found: the instance "
+                                  "answered 404)")
+        except DataeraiError as exc:
+            failure = DataeraiError(
+                f"wrote the record {identifier!r}, and then could not make all of its "
+                f"links: {exc} Deposit it again to finish; what is made already is not "
+                "made twice.", status=exc.status, detail=exc.detail, fields=exc.fields)
+        if failure is not None:
+            raise failure
+        if missed:
+            warnings.warn(
+                shown(f"deposited {identifier!r} but did not link it to "
+                      + "; ".join(missed[:10]) + ("; ..." if len(missed) > 10 else "")
+                      + f" in {self.host}. The record is written; deposit it again once "
+                      "each target is one record of the project, and the link is made "
+                      "then.", 4000),
+                RuntimeWarning, stacklevel=3,
+            )
 
     def _relate(self, who: str, source_id: str, target_id: str, relation: str) -> None:
         """``POST /api/assets/<source>/relationships/``: the edge, believed only as the one asked for."""
@@ -1585,6 +1648,68 @@ def _several(identifier: str, ids: list[str], more: bool) -> str:
             f"{'; the listing says more pages follow' if more else ''}). nimbus "
             "never chooses between them: a person must rename or remove all but "
             "one in Dataerai.")
+
+
+def _check_link(source: object, target: object, relation: object) -> None:
+    """Raise ``ValueError`` naming both ends, unless Dataerai can carry this link as written.
+
+    Both ends identifiers by nimbus's policy; the relation text, not empty,
+    with no white space at either end (the instance trims a type before it
+    compares one), at most ``MAX_RELATION_CHARS`` and with no character the
+    instance cannot store; and the ends two records, the instance refusing
+    an edge of an asset to itself (measured, first live report of
+    2026-12-08, item 8). One check for ``link`` and for the links an upsert
+    makes, so a record's link is refused before anything is sent exactly
+    where ``link`` would refuse it.
+    """
+    who = f"{source!r} to {target!r}"
+    for name in (source, target):
+        if not is_catalog_identifier(name):
+            raise ValueError(shown(
+                f"cannot link {who}: {name!r} is not an identifier by nimbus's "
+                "policy. Nothing was sent.", 2000))
+    if not isinstance(relation, str) or not relation.strip():
+        raise ValueError(shown(f"cannot link {who}: the relation is empty. Nothing was sent.",
+                               2000))
+    if relation != relation.strip() or len(relation) > MAX_RELATION_CHARS:
+        raise ValueError(shown(
+            f"cannot link {who} as {relation!r}: a relation has no white space at "
+            f"either end and is at most {MAX_RELATION_CHARS} characters, which "
+            "Dataerai takes as written. Nothing was sent.", 2000))
+    bad = unstorable(relation)
+    if bad:
+        raise ValueError(shown(
+            f"cannot link {who}: the relation holds {bad}, which Dataerai does not "
+            "store. Nothing was sent.", 2000))
+    if source == target:
+        raise ValueError(shown(f"cannot link {who}: a record is not linked to itself. "
+                               "Nothing was sent.", 2000))
+
+
+def _check_links(record: CatalogRecord) -> None:
+    """Raise ``ValueError`` naming the record, unless every link it carries can be made as written.
+
+    Before anything is sent, as every other part of a record is checked
+    (``dataerai_record.checked``): a link that can never be made is the
+    caller's to put right, and finding so after the record was written
+    would leave a deposit that looks whole and is not.
+    """
+    links = record.links
+    if not isinstance(links, (list, tuple)) or not all(
+            isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in links):
+        raise ValueError(f"the record {record.identifier!r}: its links are not a list of "
+                         "(relation, target) pairs. Nothing was sent.")
+    for relation, target in links:
+        _check_link(record.identifier, target, relation)
+
+
+def _listed(edges: list[Edge], target_id: str, relation: str) -> bool:
+    """Whether ``edges`` hold the outgoing edge of ``relation`` to the asset ``target_id``.
+
+    A listed type is compared trimmed, as the instance compares one.
+    """
+    return any(edge.outgoing and edge.other == target_id and edge.kind.strip() == relation
+               for edge in edges)
 
 
 def _whole(sent: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
