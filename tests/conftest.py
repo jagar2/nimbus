@@ -75,6 +75,24 @@ def _no_catalog(monkeypatch):
             monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_token_remembered_from_another_test():
+    """Each test starts with no token remembered for hiding (``config.remember_secret``).
+
+    The backend names every token a request was given, so that anything
+    shown later in the process hides it. Tests share a process, and one
+    test's token is no secret of the next: left remembered, a fixture's
+    token that shares twelve characters with a bucket's or a path's name in
+    another test would be hidden there, and that test would fail for what an
+    earlier one did.
+    """
+    from nimbus.catalog import config
+
+    config.forget_secrets()
+    yield
+    config.forget_secrets()
+
+
 class _NoDataeraiSdk(importlib.abc.MetaPathFinder):
     """Makes ``import dataerai`` fail, whatever is installed or on the path."""
 

@@ -30,6 +30,7 @@ import math
 import os
 import re
 import socket
+import threading
 import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -252,16 +253,61 @@ def _as_text(value: object) -> str:
     return str(value)
 
 
+#: The most tokens kept by ``remember_secret``. A stored sign-in is refreshed
+#: now and then, and each token it gave is looked for as long as text read
+#: with it may still be shown; a process that deposits for days is given a
+#: handful, not a list without end.
+MAX_REMEMBERED_SECRETS = 16
+
+_remembered: list[str] = []
+_remembered_lock = threading.Lock()
+
+
+def remember_secret(secret: object) -> None:
+    """Have ``shown``, ``hidden`` and ``holds_secret`` look for ``secret`` from now on, whoever calls them.
+
+    **What makes showing a token by mistake a thing one call cannot do.** A
+    token from Dataerai's stored sign-in is in no environment variable, so
+    ``shown`` called without it could not find it: a header's value, a path,
+    a storage's error or a file's name that repeated it was printed whole
+    wherever one call among dozens left the argument out. So whatever hands
+    a request its token (``DataeraiHttp``, ``dataerai_signin.bearer_token``)
+    names it here first, and every ``shown`` in the process, with or without
+    a token given, hides it and every run of it.
+
+    Kept for the life of the process, the last ``MAX_REMEMBERED_SECRETS``
+    of them, and used for nothing but to be looked for: a request still asks
+    for its token each operation, since a stored sign-in may be refreshed or
+    revoked meanwhile. A message is often made after the operation that read
+    its text has ended, which is why this is not forgotten with it.
+    """
+    if not isinstance(secret, str) or not secret:
+        return
+    with _remembered_lock:
+        if secret in _remembered:
+            _remembered.remove(secret)
+        _remembered.append(secret)
+        del _remembered[:-MAX_REMEMBERED_SECRETS]
+
+
+def forget_secrets() -> None:
+    """Forget what ``remember_secret`` was told. For tests, which each start knowing none."""
+    with _remembered_lock:
+        _remembered.clear()
+
+
 def _secrets(token: str | None) -> list[str]:
-    """The texts never to show: the token given, the environment's, and their ``repr`` forms.
+    """The texts never to show: the token given, the environment's, those remembered, and their ``repr`` forms.
 
     The ``repr`` form is what ``str`` of an exception or a container makes
     of a token holding a backslash or a quote; ``_as_text`` avoids it where
     it can, and this catches it where it cannot. Longest first, so a token
     that holds another is replaced whole.
     """
+    with _remembered_lock:
+        remembered = tuple(_remembered)
     found = set()
-    for secret in (token, os.environ.get(PAT_ENV_VAR)):
+    for secret in (token, os.environ.get(PAT_ENV_VAR), *remembered):
         if secret:
             found.add(secret)
             found.add(repr(secret)[1:-1])
@@ -299,18 +345,38 @@ def _secret_pattern(secrets: list[str]) -> re.Pattern[str] | None:
     return re.compile(f"(?=({alternatives}))", re.IGNORECASE)
 
 
+def _runs_in(text: str, pattern: re.Pattern[str]) -> list[tuple[int, int]]:
+    """Where each run of a secret stands in ``text``, as written and **with its white space taken out**.
+
+    A token given back in pieces, a space or a folded header line between
+    them, is no run of twelve as written, and every piece of it is the
+    token's all the same. So the text is searched a second time with every
+    white-space character left out, and a run found there is given as the
+    whole stretch it covers in ``text``, the white space inside it included.
+    """
+    found = [match.span(1) for match in pattern.finditer(text)]
+    places = [i for i, ch in enumerate(text) if not ch.isspace()]
+    if len(places) != len(text):
+        packed = "".join(text[i] for i in places)
+        for match in pattern.finditer(packed):
+            start, end = match.span(1)
+            if end > start:
+                found.append((places[start], places[end - 1] + 1))
+    return found
+
+
 def _marked(text: str, secrets: list[str]) -> str:
     """``text`` with every character of a run of a secret in it turned to ``\\x00``.
 
     The length is kept, so a cut after this can neither leave a part of a
-    secret nor let a later one slide forward into what is shown.
+    secret nor let a later one slide forward into what is shown. A run is
+    found across white space too (``_runs_in``).
     """
     pattern = _secret_pattern(secrets)
     if pattern is None:
         return text
     hidden = bytearray(len(text))
-    for match in pattern.finditer(text):
-        start, end = match.span(1)
+    for start, end in _runs_in(text, pattern):
         hidden[start:end] = b"\x01" * (end - start)
     if not any(hidden):
         return text
@@ -321,10 +387,11 @@ def holds_secret(text: str, *, token: str | None = None) -> bool:
     """Whether ``text`` holds a secret, or a run of ``SECRET_RUN_CHARS`` of one, in any case.
 
     For text that is not shown but sent, as an address is: what is sent is
-    refused, not changed.
+    refused, not changed. White space between the pieces of a run does not
+    hide it (``_runs_in``).
     """
     pattern = _secret_pattern(_secrets(token))
-    return pattern is not None and pattern.search(text) is not None
+    return pattern is not None and bool(_runs_in(text, pattern))
 
 
 def hidden(text: str, *, token: str | None = None) -> str:
@@ -346,7 +413,9 @@ def shown(text: object, limit: int = 300, *, token: str | None = None) -> str:
     message, an exception, a warning or a file through this, and nothing
     reaches one any other way. The instance holds the token and may repeat
     it anywhere; a person may paste it into the wrong variable. ``token`` is
-    the one a request sent; the environment's is looked for as well.
+    the one a request sent; the environment's is looked for as well, and so
+    is every token a request of this process was given (``remember_secret``),
+    so that a call that names no token still hides a stored sign-in's.
 
     **The secret is looked for before the text is changed in any way.**
     Lowering it, cutting it, decoding it or making it printable could each
@@ -361,7 +430,9 @@ def shown(text: object, limit: int = 300, *, token: str | None = None) -> str:
        a token in the text is whole here;
     3. this second search is of every run of ``SECRET_RUN_CHARS`` of a
        token, in any case, and not only of the token whole: a token with a
-       character put into it or taken out of it is still hidden;
+       character put into it or taken out of it is still hidden; and it is
+       made with the white space left out as well, so one given back in
+       pieces, a space or a folded line between them, is hidden too;
     4. what was found is held at its own length while the text is cut at
        ``limit``, so a cut can neither leave a part of one nor let a later
        one slide forward into what is shown; then it is named.
