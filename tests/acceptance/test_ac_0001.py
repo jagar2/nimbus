@@ -670,7 +670,11 @@ def test_ac_0001_14_retries_back_off_and_stop_at_four(dataerai, catalog_env, cap
     asked = dataerai.requests_to("GET", ME)
     assert len(asked) == 4, [(r.method, r.path) for r in dataerai.requests()]
     gaps = _gaps(asked)
-    for gap, least, most in zip(gaps, (0.5, 1.0, 2.0), (2.0, 3.0, 5.0)):
+    # The least of each gap is the property (the back-off). The most only
+    # shows the tries do not stall: it is wide, about 10 s, because a gap also
+    # holds however long a busy host takes to send a request and answer it
+    # (one run measured 2.01 s where 2.0 s was allowed).
+    for gap, least, most in zip(gaps, (0.5, 1.0, 2.0), (10.0, 10.0, 10.0)):
         assert least <= gap <= most, gaps
     assert code == 1, out + err
     assert "503" in out + err, out + err
@@ -689,7 +693,9 @@ def test_ac_0001_14_a_wait_over_60_s_fails_at_once(dataerai, catalog_env, capsys
 
     assert len(dataerai.requests_to("GET", ME)) == 1, dataerai.paths()
     assert code == 1, out + err
-    assert took <= 2.0, f"the check took {took:.1f} s"
+    # One request and no wait is the property; the time only shows the 3600 s
+    # were not waited for, and is wide (10 s) so a busy host does not fail it.
+    assert took <= 10.0, f"the check took {took:.1f} s"
     assert re.search(r"3600|\b1 ?h(ou)?r?\b|\b60 ?min", out + err, re.I), out + err
 
 
