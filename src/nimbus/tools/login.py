@@ -27,16 +27,37 @@ their runs go into::
     nimbus login username=tpm walltime=4h project=battery signin=pat  # a token of their own, on stdin
     nimbus login                      # who, which project, how long, and whether the sign-in holds
     nimbus logout                     # sign out of Dataerai on this PC, and end the session
+    nimbus logout --expired           # sign out whatever no live session is using (the scheduled job)
     nimbus login unbind=tpm           # an administrator's: forget which Dataerai account tpm is
+    nimbus login username=adm walltime=30m   # an administrator's, before the site's list exists
 
 In order, and a failure at any step starts no session: the project must be
-one of the site's list; everyone else's sign-in on this PC is signed out; the
+one of the site's list; everyone else's sign-in on this PC is signed out,
+**and the login is refused while any of it could not be removed**; the
 person is signed in with Dataerai's own ``dataerai auth login --server
-<host>`` into a store of their own, unless a sign-in that still holds is
-there; the instance is asked whose the sign-in is, and that account must be
-the one the registry binds the person to, or, the first time, the person
-confirms the binding by typing ``yes``; then the session starts. See
-``catalog/backends/dataerai_personal.py``. Off, this module does what it
+<host>`` into a store of their own; the instance is asked whose the sign-in
+is, and that account must be the one the registry binds the person to, or,
+the first time, the person confirms the binding by typing ``yes``; then the
+session starts, and the sign-out is scheduled for the booking's end.
+
+**A stored sign-in is used again without a new one only by a login that
+extends the same person's session while it is still live.** Any other login
+signs the store out and signs in afresh: a sign-in left behind by a logout
+that could not remove it, by an ended booking, or with no session at all is
+nobody's to pick up by typing a username.
+
+**A logout that could not remove a sign-in says so and ends with status
+1**: the session is ended, the credential is named with where it lies, and
+no login is taken on this PC until it is gone.
+
+**Before the site's list of projects exists** an administrator cannot name
+a project, and needs to be signed in to list the instance's projects and
+collections for it: so while that file does not exist, and only then, a
+login without ``project=`` signs them in and starts a session that names
+none, with which ``nimbus check-catalog --places`` lists and nothing can be
+deposited.
+
+See ``catalog/backends/dataerai_personal.py``. Off, this module does what it
 always did, and ``project=`` is an unknown setting.
 """
 
@@ -177,21 +198,25 @@ def _personal_config():
     return config
 
 
-def _sign_out_leftovers(keep: str | None, *, keep_live: bool = False) -> None:
+def _sign_out_leftovers(keep: str | None, *, keep_live: bool = False) -> list:
     """Sign out whoever else holds a Dataerai sign-in on this PC, and an ended session's own.
 
-    Only where a store exists at all, so a site that never turned personal
-    sign-in on imports nothing here.
+    What was done, for each (``dataerai_personal.SignedOut``), said as it is
+    done; the caller looks at ``clean`` to know whether anything is still
+    there. Only where a store exists at all, so a site that never turned
+    personal sign-in on imports nothing here.
     """
     from ..metadata import operator
 
     if not (operator.SESSION_PATH.parent / "dataerai").is_dir():
-        return
+        return []
     from ..catalog.backends import dataerai_personal
 
+    results = []
     ended = dataerai_personal.end_expired_session()
     if ended is not None:
         print(f"The earlier session had ended. {ended.said()}")
+        results.append(ended)
     if keep is None and keep_live:
         # A live session's own sign-in is that session's, and stays.
         session = read_session()
@@ -199,6 +224,24 @@ def _sign_out_leftovers(keep: str | None, *, keep_live: bool = False) -> None:
             keep = session.get("username")
     for done in dataerai_personal.sign_out_others(keep):
         print(done.said())
+        results.append(done)
+    return results
+
+
+def _still_there(results: list) -> list:
+    """Those of ``results`` whose sign-in is still on this PC: a file, or a daemon holding it."""
+    return [done for done in results if not done.clean]
+
+
+def _say_still_there(left: list, then: str) -> None:
+    from ..catalog.backends import dataerai_personal
+
+    print(f"\n{then}")
+    for done in left:
+        where = dataerai_personal.stores_root() / done.username
+        what = ("its stored sign-in" if not done.removed else "a Dataerai daemon holding it"
+                + (f" (PID {done.daemon_pid})" if done.daemon_pid is not None else ""))
+        print(f"  {done.username}: {what} is STILL on this PC, in {where}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -246,13 +289,16 @@ def main(argv: list[str] | None = None) -> int:
 
     project = None
     config = None
+    setting_up = False
     if personal:
         config = _personal_config()
         if config is None:
             return 2
-        project = _chosen_project(pairs)
-        if project is None:
-            return 2
+        setting_up = _setting_up(pairs)
+        if not setting_up:
+            project = _chosen_project(pairs)
+            if project is None:
+                return 2
     # Whoever was here before is signed out of Dataerai before anything
     # else is done, whether or not this login then succeeds. A person's own
     # stored sign-in is kept only where their own session is still live (a
@@ -261,7 +307,14 @@ def main(argv: list[str] | None = None) -> int:
     current = read_session()
     extends = (current is not None and not current["expired"]
                and current.get("username") == username)
-    _sign_out_leftovers(username if extends else None)
+    left = _still_there(_sign_out_leftovers(username if extends else None))
+    if left and personal:
+        # Somebody's credential is still on this PC and nimbus could not
+        # remove it: nobody is logged in beside it.
+        _say_still_there(left, "not logged in: a Dataerai sign-in that is not this "
+                               "login's could not be removed from this PC.")
+        print("  Remove what is named above by hand, and log in again.")
+        return 1
 
     users = read_users()
     entry = users.get(username)
@@ -279,24 +332,53 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, EOFError, KeyboardInterrupt) as exc:
             print(f"\nnot created: {exc or 'cancelled'}")
             return 1
-        where = write_user(username, entry)
+        try:
+            where = write_user(username, entry)
+        except OSError as exc:
+            # A registry that cannot be written is said for what it is: the
+            # file, and the system's own reason, never a traceback.
+            print(f"not created: the user registry {users_path()} could not be written "
+                  f"({type(exc).__name__}: {exc.strerror or exc}). Nothing was changed.")
+            return 1
         print(f"registered in {where}")
 
     if personal:
-        account = _sign_in_personal(config, username, entry, pairs.get("signin", "device"))
+        account = _sign_in_personal(config, username, entry, pairs.get("signin", "device"),
+                                    extends=extends)
         if account is None:
             return 1
-        session = start_session(username, walltime, project=project.name)
+        session = start_session(username, walltime,
+                                project=None if setting_up else project.name)
     else:
         session = start_session(username, walltime)
     print(f"\nlogged in for {timedelta(seconds=session['walltime_s'])}")
     _describe(username, entry)
     if personal:
-        from ..catalog.config import shown
+        from ..catalog.backends import dataerai_personal
+        from ..catalog.config import dataerai_projects_path, shown
 
         print(f"  Dataerai: signed in as {shown(account.said(), 200)}")
-        print(f"  project → {project.name} (project {project.project}, parent "
-              f"collection {project.collection})")
+        if setting_up:
+            print("  project → none: the site's list of projects "
+                  f"({shown(str(dataerai_projects_path()), 300)}) does not exist yet. This "
+                  "session is for writing it: `nimbus check-catalog --places` lists the "
+                  "projects you can see, and `--places --project <ID>` a project's "
+                  "collections. Nothing can be deposited with it.")
+        else:
+            print(f"  project → {project.name} (project {project.project}, parent "
+                  f"collection {project.collection})")
+        # D15: signed out when the booking ends, whether or not anybody runs
+        # nimbus then.
+        why_not = dataerai_personal.schedule_sign_out(session["walltime_s"])
+        if why_not is None:
+            print("  sign-out → scheduled for the end of the booking, in "
+                  f"{timedelta(seconds=session['walltime_s'])} (a timer of this OS account's "
+                  f"systemd, {dataerai_personal.SIGN_OUT_UNIT})")
+        else:
+            print(f"  sign-out → NOT scheduled for the end of the booking: {why_not}. The "
+                  "sign-in stays on this PC after the booking ends until the next nimbus "
+                  "command, which removes it before doing anything else; it is not used "
+                  "meanwhile. Run `nimbus logout` when you leave.")
 
     from ..runs.storage import DATA_ROOT_ENV_VAR
     import os
@@ -308,6 +390,26 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # --- personal sign-in ----------------------------------------------------------------
+
+
+def _setting_up(pairs: dict[str, str]) -> bool:
+    """Whether this login is an administrator's before the site's list of projects exists.
+
+    Only where no ``project=`` was given **and the file is not there**: a
+    list that exists, right or wrong, is the site's, and a login then names
+    a project of it.
+    """
+    import os
+
+    from ..catalog.config import CatalogConfigError, dataerai_projects_path
+
+    if "project" in pairs:
+        return False
+    try:
+        path = dataerai_projects_path()
+    except CatalogConfigError:  # _chosen_project says what is wrong with it
+        return False
+    return not os.path.lexists(path)
 
 
 def _chosen_project(pairs: dict[str, str]):
@@ -351,12 +453,18 @@ def _read_pat() -> str:
     return (sys.stdin.readline() if sys.stdin is not None else "").strip()
 
 
-def _sign_in_personal(config, username: str, entry: dict, method: str):
+def _sign_in_personal(config, username: str, entry: dict, method: str, *,
+                      extends: bool = False):
     """Sign ``username`` in to Dataerai as themselves, and hold the sign-in to their binding.
 
     The account the sign-in is (``dataerai_personal.Account``), or ``None``
     with the reason said and no session to be started. A sign-in refused
     here is signed out of the store again before this returns.
+
+    ``extends`` is whether this login extends the same person's session
+    while it is still live; only then may a sign-in already in the store be
+    used again. Without it the store was signed out before this was called,
+    and anything found in it now is refused, not used.
     """
     from ..catalog.backends import dataerai_personal as personal
     from ..catalog.backends.dataerai_http import DataeraiError
@@ -377,9 +485,15 @@ def _sign_in_personal(config, username: str, entry: dict, method: str):
         refused(exc, sign_out=False)
         return None
 
-    # A sign-in that still holds is kept: the person is not asked again.
+    # A sign-in that still holds is kept, for a login that extends the
+    # person's own live session and for no other: the person is not asked
+    # again. Any other login found the store signed out, or was refused.
     account = None
-    if personal.holds_sign_in(username):
+    if not extends and personal.holds_anything(username):
+        refused(f"a Dataerai sign-in is still in the store of {username!r} "
+                f"({store.path}) that this login did not make", sign_out=True)
+        return None
+    if extends and personal.holds_sign_in(username):
         try:
             account = personal.account_of(config, personal.store_token(store, config.host))
         except (SignInError, DataeraiError, CatalogConfigError):
@@ -413,7 +527,8 @@ def _sign_in_personal(config, username: str, entry: dict, method: str):
         return account
 
     # The first sign-in: trust on first use, in the open, and never two
-    # nimbus users for one Dataerai account.
+    # nimbus users for one Dataerai account (said here before the person is
+    # asked; bind_dataerai judges it again under the registry's lock).
     for other, theirs in read_users().items():
         held = dataerai_binding(theirs, origin)
         if other != username and held is not None and held["user_id"] == account.id:
@@ -436,7 +551,10 @@ def _sign_in_personal(config, username: str, entry: dict, method: str):
         return None
     try:
         where = bind_dataerai(username, origin, account.id, account.name)
-    except (RuntimeError, OSError) as exc:
+    except RuntimeError as exc:
+        refused(f"the binding was not written: {exc}.", sign_out=True)
+        return None
+    except OSError as exc:
         refused(f"the binding could not be written ({type(exc).__name__}).", sign_out=True)
         return None
     print(f"  bound, in {where}")
@@ -455,8 +573,12 @@ def _show_current_personal() -> int:
     from ..catalog.backends.dataerai_signin import SignInError
     from ..catalog.config import CatalogConfigError, shown
 
-    _sign_out_leftovers(None, keep_live=True)
+    left = _still_there(_sign_out_leftovers(None, keep_live=True))
     code = _show_current()
+    if left:
+        _say_still_there(left, "A Dataerai sign-in that no live session is using could "
+                               "not be removed from this PC.")
+        code = 1
     session = read_session()
     if session is None:
         return code
@@ -467,15 +589,21 @@ def _show_current_personal() -> int:
     if session["expired"]:
         print("  Dataerai: signed out, as the session has ended.")
         return 1
+    mismatched = None
     try:
-        person = personal.person_for(config)
+        person = personal.person_for(config, need_project=False)
         account = personal.account_of(config, personal.store_token(person.store, config.host))
         if account.id != person.user_id:
-            raise SignInError(personal.mismatch(
+            # D17: another account's sign-in is signed out wherever it is
+            # met, and this is one of the places.
+            mismatched = personal.mismatch(
                 person.username, {"user_id": person.user_id, "name": person.account_name},
-                account, person.origin))
+                account, person.origin) + " " + personal.sign_out(person.username).said()
     except (SignInError, DataeraiError, CatalogConfigError) as exc:
         print(f"  Dataerai: the sign-in is NOT valid: {shown(str(exc), 2000)}")
+        return 1
+    if mismatched is not None:
+        print(f"  Dataerai: the sign-in is NOT valid: {shown(mismatched, 3000)}")
         return 1
     print(f"  Dataerai: signed in at {person.origin} as {shown(account.said(), 200)}, the "
           f"account {person.username} is bound to")
@@ -514,51 +642,107 @@ def _unbind(username: str) -> int:
     if answer != username:
         print("not unbound.")
         return 1
-    unbind_dataerai(username, origin)
+    try:
+        unbind_dataerai(username, origin)
+    except OSError as exc:
+        print(f"not unbound: the user registry could not be written ({type(exc).__name__}).")
+        return 1
     print(f"unbound {username} at {origin}.")
-    print(personal.sign_out(username).said())
+    done = personal.sign_out(username)
+    print(done.said())
     session = read_session()
     if session is not None and session.get("username") == username:
         end_session()
+        personal.cancel_scheduled_sign_out()
         print(f"logged out {username}")
-    return 0
+    return 0 if done.clean else 1
 
 
 def logout(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="End the current session. With personal sign-in, sign the person "
-        "out of Dataerai on this PC first."
+        "out of Dataerai on this PC first. Status 1 where a sign-in could not be removed."
     )
-    parser.parse_args(argv)
+    parser.add_argument(
+        "--expired", action="store_true",
+        help="sign out of Dataerai whatever no live session is using, and end nothing "
+        "that is live: what the job scheduled at login runs when the booking ends",
+    )
+    args = parser.parse_args(argv)
+    if args.expired:
+        return _sign_out_expired()
 
     session = read_session()
-    _sign_out_at_logout(session)
+    left = _still_there(_sign_out_at_logout(session))
     if end_session():
         print(f"logged out {session['username'] if session else ''}".strip())
-        return 0
-    print("nobody was logged in")
+    else:
+        print("nobody was logged in")
+    if left:
+        # The session is ended; the credential is not gone, and that is
+        # said as what it is, with where it lies, and by the status.
+        _say_still_there(left, "NOT signed out of Dataerai: the session is ended, but a "
+                               "sign-in could not be removed from this PC.")
+        print("  Remove what is named above by hand. No login is taken on this PC until it "
+              "is gone.")
+        return 1
     return 0
 
 
-def _sign_out_at_logout(session: dict | None) -> None:
+def _stores_exist() -> bool:
+    from ..metadata import operator
+
+    return (operator.SESSION_PATH.parent / "dataerai").is_dir()
+
+
+def _sign_out_at_logout(session: dict | None) -> list:
     """Sign out of Dataerai whoever holds a sign-in on this PC: the session's person, and any left over.
 
     Whatever the configuration says now, and whether or not the instance
-    can be reached: a sign-in made for a session does not outlive it. Only
-    where a store exists, so a site without personal sign-in imports
-    nothing here.
+    can be reached: a sign-in made for a session does not outlive it. The
+    session's person is signed out whether or not a sign-in file is in
+    their store: a daemon left running for them holds the sign-in too. The
+    sign-out scheduled for the booking's end is taken back. What was done,
+    for each. Only where a store exists, so a site without personal sign-in
+    imports nothing here.
     """
-    from ..metadata import operator
-
-    if not (operator.SESSION_PATH.parent / "dataerai").is_dir():
-        return
+    if not _stores_exist():
+        return []
     from ..catalog.backends import dataerai_personal
 
+    results = []
     username = session.get("username") if session else None
-    if isinstance(username, str) and dataerai_personal.holds_sign_in(username):
-        print(dataerai_personal.sign_out(username).said())
+    if isinstance(username, str):
+        results.append(dataerai_personal.sign_out(username))
+        if results[-1].held or not results[-1].clean or results[-1].daemon != "none":
+            print(results[-1].said())
     for done in dataerai_personal.sign_out_others(None):
         print(done.said())
+        results.append(done)
+    dataerai_personal.cancel_scheduled_sign_out()
+    return results
+
+
+def _sign_out_expired() -> int:
+    """``nimbus logout --expired``: sign out every store no live session is using. 1 where one could not be.
+
+    Ends no session and touches no live one's sign-in, so it is safe
+    whenever it runs: after the booking it was scheduled for was extended,
+    or after another person logged in, it finds nothing of theirs to do.
+    """
+    if not _stores_exist():
+        return 0
+    from ..catalog.backends import dataerai_personal
+
+    results = dataerai_personal.sign_out_expired()
+    for done in results:
+        print(done.said())
+    left = _still_there(results)
+    if left:
+        _say_still_there(left, "A Dataerai sign-in that no live session is using could "
+                               "not be removed from this PC.")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -119,6 +119,7 @@ from urllib.parse import quote, unquote_plus, urlencode, urlsplit
 from ... import __version__
 from ..config import (
     CA_BUNDLE_ENV_VAR,
+    DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
     DATAERAI_TIMEOUT_ENV_VAR,
     DATAERAI_TIMEOUT_RANGE_S,
     HOST_ENV_VAR,
@@ -563,6 +564,18 @@ class DataeraiHttp:
                 f"{shown(repr(timeout), 40)} is not a number of seconds above 0 "
                 f"and at most {DATAERAI_TIMEOUT_RANGE_S[1]:g}.",
             )
+        if getattr(config, "dataerai_personal", False) and token_for is bearer_token:
+            # With personal sign-in the only token is the logged-in person's,
+            # handed in by dataerai_personal. The default source is the OS
+            # account's own sign-in, which everyone at the PC shares: it is
+            # refused here, where the token is asked for, so nothing built
+            # on this class (DataeraiInstance, DataeraiCatalog, a probe) can
+            # fall back to it by leaving the argument out.
+            raise CatalogConfigError(
+                DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
+                "is 1, so a request to Dataerai carries the logged-in person's own "
+                "sign-in, which nimbus.catalog.backends.dataerai_personal hands it. "
+                "Nothing was sent.")
         self._config = config
         self._scheme = server.scheme
         self._hostname = server.hostname

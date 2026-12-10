@@ -42,15 +42,30 @@ explicit argument, then ``DATAERAI_TOKEN``, then ``DATAERAI_CREDENTIALS_JSON``,
 then the OS keyring, then the file (D.5f to D.5h, D.20); the command and the
 daemon take ``DATAERAI_CREDENTIALS_JSON``, the keyring, then the file. A
 keyring is one for the OS account, which is to say shared, so it must not be
-used. Whatever of Dataerai's runs for a person runs in ``Store.environment``:
-every ``DATAERAI_*`` variable removed but the one that allows plain HTTP,
-``XDG_CONFIG_HOME`` the store, and the keyring out of reach, for the command
-and the daemon by a session-bus address that names a socket inside the
-store that is never made (measured 2026-12-10 with the binary of gamma
-7f2045424af: with the bus unreachable ``auth login`` and ``auth status`` use
-the file, and ``auth logout`` removes it), and in this process by Python's
-null keyring. Before the token is asked for, the SDK is asked where its
-credentials file is (``credentials_path()``), and that must be the store's.
+used. Whatever of Dataerai's runs for a person runs **in a process of its
+own, given ``Store.child_env`` outright** (``env=``): every ``DATAERAI_*``
+variable removed but the one that allows plain HTTP, ``XDG_CONFIG_HOME`` the
+store, and the keyring out of reach, for the command and the daemon by a
+session-bus address that names a socket inside the store that is never made
+(measured 2026-12-10 with the binary of gamma 7f2045424af: with the bus
+unreachable ``auth login`` and ``auth status`` use the file, and ``auth
+logout`` removes it), and for the SDK by Python's null keyring. Before the
+token is asked for, the SDK is asked where its credentials file is
+(``credentials_path()``), and that must be the store's.
+
+**This process's own environment is never changed.** The SDK reads the
+environment of the process it is imported into, and until 2026-12-10 nimbus
+swapped ``os.environ`` for the person's while it asked. A call of the SDK
+that never answers is given up on, though, and a thread given up on inside
+such a swap held it for ever, or woke later and read, or refreshed, the OS
+account's own sign-in. So the SDK is asked in a child process
+(``_sdk_child``) that has the person's environment from its first instruction
+and is killed, with its whole process group, when its time is up; the
+daemon is started by nimbus itself with that environment
+(``start_daemon``), never left to the SDK to start from this process's; and
+one lock a store (``_store_lock``) lets one such child at a time ask for a
+token, so two never refresh one sign-in at once (measured: a refresh token
+used twice revokes every token of that sign-in, D.8d to D.8g).
 
 **Every token is shown to be the bound account's before it is used for
 anything else** (``PersonTokens``): the first request of each token is
@@ -73,10 +88,15 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import json
 import os
+import select
 import shlex
 import shutil
+import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -105,7 +125,6 @@ from .dataerai_signin import (
     SDK_CALL_TIMEOUT_S,
     SDK_EXTRA,
     SignInError,
-    bounded,
     named_origin,
     origin,
     origin_text,
@@ -143,7 +162,20 @@ _KEPT_VARIABLES = frozenset({"DATAERAI_ALLOW_INSECURE_HTTP"})
 #: hold the daemon's.
 _MAX_SOCKET_PATH = 100
 
-_ENVIRONMENT_LOCK = threading.RLock()
+#: How long a daemon nimbus starts for a person is given to listen: the
+#: SDK's own ``start_timeout_s``.
+DAEMON_START_TIMEOUT_S = 10.0
+
+#: How long a sign-out waits for another nimbus that is asking the person's
+#: SDK for a token, before it removes the sign-in all the same.
+SIGN_OUT_LOCK_WAIT_S = 5.0
+
+#: The systemd user unit that signs a person out when their booking ends,
+#: and how long after the booking's end it runs: the session must have
+#: ended by nimbus's own clock when it looks.
+SIGN_OUT_UNIT = "nimbus-dataerai-sign-out"
+SIGN_OUT_AFTER_S = 5
+SCHEDULER_TIMEOUT_S = 15.0
 
 
 class PersonalSignInError(SignInError):
@@ -201,6 +233,16 @@ class Store:
         """Where this person's daemon listens: inside the store, never the account's shared socket."""
         return self.path / "daemon.sock"
 
+    @property
+    def pid_path(self) -> Path:
+        """Where nimbus records the daemon it started for this person: its PID and when it began."""
+        return self.path / "daemon.pid"
+
+    @property
+    def lock_path(self) -> Path:
+        """The file whose lock lets one process at a time ask the SDK for this person's token."""
+        return self.path / "sdk.lock"
+
     def child_env(self) -> dict[str, str]:
         """The environment one of Dataerai's tools is run in for this person.
 
@@ -209,7 +251,9 @@ class Store:
         not reach it, nor a server other than the one it is told),
         ``XDG_CONFIG_HOME`` the store, and no keyring: the session bus is
         named as a socket in the store that does not exist, and Python's
-        keyring library is told to use its null backend.
+        keyring library is told to use its null backend. **Given to a child
+        process as its ``env``; this process's own environment is never made
+        this.**
         """
         env = {k: v for k, v in os.environ.items()
                if not (k.startswith("DATAERAI_") and k not in _KEPT_VARIABLES)
@@ -219,64 +263,106 @@ class Store:
         env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
         return env
 
-    @contextlib.contextmanager
-    def environment(self) -> Iterator[None]:
-        """This process's environment made ``child_env`` for as long as the block runs.
-
-        Dataerai's SDK reads the environment of the process it is imported
-        into, and a daemon it starts inherits it, so for the SDK's answer
-        the process's own environment is the person's; it is put back at the
-        end. One at a time, process-wide. Python's keyring is set to its
-        null backend and left so: with personal sign-in on, nothing of
-        nimbus's wants the OS account's keyring.
-        """
-        wanted = self.child_env()
-        with _ENVIRONMENT_LOCK:
-            touched = {k for k in os.environ if k not in wanted} | {
-                k for k, v in wanted.items() if os.environ.get(k) != v}
-            saved = {k: os.environ.get(k) for k in touched}
-            try:
-                for name in touched:
-                    if name in wanted:
-                        os.environ[name] = wanted[name]
-                    else:
-                        os.environ.pop(name, None)
-                _without_keyring()
-                yield
-            finally:
-                for name, value in saved.items():
-                    if value is None:
-                        os.environ.pop(name, None)
-                    else:
-                        os.environ[name] = value
+    def daemon_env(self) -> dict[str, str]:
+        """``child_env`` for this person's daemon: with the socket it listens on, as the SDK names it."""
+        return {**self.child_env(), "DATAERAI_SOCKET": str(self.socket_path)}
 
 
-def _without_keyring() -> None:
-    """Make Python's keyring library, where it is installed, hold nothing: its null backend.
+# --- a process of Dataerai's, run for a person -------------------------------------------
 
-    The SDK asks the keyring before the file (D.20), and a keyring is the OS
-    account's. Without the library the SDK has no keyring to ask.
+
+#: What stands between nimbus and one of Dataerai's tools for a moment: it
+#: asks the kernel to end this process when nimbus ends (``PR_SET_PDEATHSIG``
+#: with ``SIGKILL``, which a program keeps when it becomes another), sees
+#: that nimbus is still there, and then becomes the tool. So a nimbus that is
+#: killed outright, where no ``finally`` runs, leaves no sign-in under way
+#: that could write a credential after nobody is there to sign it out. Run
+#: by this Python with ``-I -S``: nothing of a person's environment or
+#: folder is imported by it. Where the kernel cannot be asked, the tool is
+#: run all the same; whatever started it still ends it.
+_DIE_WITH_NIMBUS = (
+    "import os, sys\n"
+    "try:\n"
+    "    import ctypes\n"
+    "    ctypes.CDLL(None).prctl(1, 9, 0, 0, 0)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "if os.getppid() != int(sys.argv[1]):\n"
+    "    os._exit(1)\n"
+    "try:\n"
+    "    os.execv(sys.argv[2], sys.argv[2:])\n"
+    "except OSError:\n"
+    "    os._exit(127)\n"
+)
+
+
+def _spawn(argv: list[str], env: dict[str, str], cwd: Path, **pipes: Any) -> subprocess.Popen:
+    """Start one of Dataerai's tools for a person: its environment given outright, in a group of its own.
+
+    ``argv[0]`` is a whole path. A session and process group of its own, so
+    the whole of it (a helper it starts, a browser opener) is ended together
+    by ``_end``, and a Ctrl-C at the terminal reaches nimbus alone, which
+    then ends it; and it dies with nimbus (``_DIE_WITH_NIMBUS``). Status 127
+    is a tool that could not be run.
     """
-    failure: str | None = None
+    return subprocess.Popen(  # Dataerai's own tool, arguments nimbus made
+        [sys.executable, "-I", "-S", "-c", _DIE_WITH_NIMBUS, str(os.getpid()), *argv],
+        env=env, cwd=str(cwd), start_new_session=True, **pipes)
+
+
+def _end(child: subprocess.Popen, grace: float = 0.0) -> None:
+    """End ``child`` and its whole process group, and wait for it. Raises nothing.
+
+    ``SIGTERM`` first where ``grace`` is given, then ``SIGKILL``. Its group
+    is its PID (``_spawn`` starts it in a session of its own); once it has
+    been waited for, nothing is signalled, since the number may be another
+    process's by then.
+    """
+    def signalled(sig: int) -> None:
+        if child.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(child.pid, sig)
+
+    if grace > 0:
+        signalled(signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            child.wait(timeout=grace)
+    signalled(signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        child.wait(timeout=10.0)
+    for pipe in (child.stdin, child.stdout, child.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError, ValueError):
+                pipe.close()
+
+
+@contextlib.contextmanager
+def _ended_when_told() -> Iterator[None]:
+    """Within the block, being told to end (``SIGTERM``) or losing the terminal (``SIGHUP``) is a ``KeyboardInterrupt``.
+
+    Left to their default those two end the process at once, and no
+    ``finally`` runs: a tool started for a person would be ended by the
+    kernel alone (``_DIE_WITH_NIMBUS``) and whatever it had started left
+    running. As an exception they unwind like Ctrl-C, so whoever started a
+    tool ends its whole group. Only in the main thread, only where nothing
+    else has claimed the signal, and put back as the block is left.
+    """
+    claimed: dict[int, Any] = {}
+
+    def told(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with contextlib.suppress(OSError, ValueError):
+                if signal.getsignal(sig) is signal.SIG_DFL:
+                    claimed[sig] = signal.signal(sig, told)
     try:
-        import keyring
-        from keyring.backends import null
-    except ImportError:
-        return
-    except Exception as exc:  # noqa: BLE001 - a keyring that will not load is not trusted
-        failure = type(exc).__name__
-    if failure is None:
-        try:
-            keyring.set_keyring(null.Keyring())
-            if not isinstance(keyring.get_keyring(), null.Keyring):
-                failure = "it kept another backend"
-        except Exception as exc:  # noqa: BLE001
-            failure = type(exc).__name__
-    if failure is not None:
-        raise PersonalSignInError(
-            "Python's keyring library could not be set to hold nothing "
-            f"({failure}), so Dataerai's SDK could take a sign-in from the OS "
-            "account's keyring, which everyone at this PC shares. Nothing was sent.")
+        yield
+    finally:
+        for sig, before in claimed.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, before)
 
 
 def _refuse_unless_measured() -> None:
@@ -434,6 +520,28 @@ def holds_sign_in(username: str) -> bool:
     return os.path.lexists(path / "dataerai" / "credentials")
 
 
+def holds_anything(username: str) -> bool:
+    """Whether anything of a sign-in lies in ``username``'s store: the file, or what a daemon left.
+
+    A sign-in file, a file a refresh left half written beside it, a daemon's
+    socket or the record of a daemon nimbus started: a daemon holds the
+    sign-in in its memory whether or not the file is still there, so a store
+    with only a socket in it is not a store with nothing to sign out.
+    Raises nothing.
+    """
+    try:
+        _, path = _store_path(username)
+    except PersonalSignInError:
+        return False
+    if os.path.lexists(path / "daemon.sock") or os.path.lexists(path / "daemon.pid"):
+        return True
+    try:
+        return any(n == "credentials" or n.startswith(".credentials.")
+                   for n in os.listdir(path / "dataerai"))
+    except OSError:
+        return os.path.lexists(path / "dataerai" / "credentials")
+
+
 def stored_usernames() -> list[str]:
     """The names of the stores on this PC, sorted. Raises nothing."""
     try:
@@ -497,8 +605,8 @@ def sign_in(store: Store, host: str, method: str, *, pat: str | None = None,
     failure: str | None = None
     code: int | None = None
     try:
-        child = subprocess.Popen(  # Dataerai's own command, arguments nimbus made
-            argv, env=store.child_env(), cwd=str(store.path),
+        child = _spawn(
+            argv, store.child_env(), store.path,
             stdin=subprocess.PIPE if method == "pat" else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             encoding="utf-8", errors="replace")
@@ -510,28 +618,35 @@ def sign_in(store: Store, host: str, method: str, *, pat: str | None = None,
 
         def relay() -> None:
             assert child.stdout is not None
-            for line in child.stdout:
-                text = shown(line.rstrip("\r\n"), 500)
-                lines.append(text)
-                if method == "device" and text:
-                    say(f"  {text}")
+            with contextlib.suppress(OSError, ValueError):
+                for line in child.stdout:
+                    text = shown(line.rstrip("\r\n"), 500)
+                    lines.append(text)
+                    if method == "device" and text:
+                        say(f"  {text}")
 
         reader = threading.Thread(target=relay, name="nimbus-dataerai-sign-in", daemon=True)
         reader.start()
+        # However this block is left (its time is up, Ctrl-C, nimbus told
+        # to end), the command and everything it started is ended and
+        # waited for before anything else is done: a sign-in still under
+        # way could otherwise write a credential after the store was
+        # signed out, with no session it belongs to.
         try:
-            if method == "pat":
-                assert child.stdin is not None
-                try:
-                    child.stdin.write(pat or "")
-                    child.stdin.close()
-                except OSError:
-                    pass
-            code = child.wait(timeout=limit)
+            with _ended_when_told():
+                if method == "pat":
+                    assert child.stdin is not None
+                    try:
+                        child.stdin.write(pat or "")
+                        child.stdin.close()
+                    except OSError:
+                        pass
+                code = child.wait(timeout=limit)
         except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
             failure = f"it did not end within {limit:.0f} s, and was stopped"
-        reader.join(timeout=5.0)
+        finally:
+            reader.join(timeout=5.0 if child.poll() is not None else 0.0)
+            _end(child)
         if failure is None and code != 0:
             said = signin_said(lines)
             failure = f"it ended with status {code}" + (f": {said}" if said else "")
@@ -563,19 +678,46 @@ class SignedOut:
     command: str = "not run"
     #: Whether no sign-in lies in the store now.
     removed: bool = True
-    #: Whether a daemon was found listening on the person's socket and asked to stop.
+    #: The person's daemon: ``"none"`` (none was found), ``"stopped"`` (its
+    #: process was ended and seen to be gone), ``"stale"`` (a socket or a
+    #: record with no process behind it, removed) or ``"left"`` (a process
+    #: nimbus could not end, which still holds the sign-in in its memory).
     daemon: str = "none"
+    #: The daemon's process, where one was found.
+    daemon_pid: int | None = None
     #: Why the store could not be cleared, where it could not.
     fault: str | None = None
 
+    @property
+    def clean(self) -> bool:
+        """Whether nothing of the person's sign-in is left on this PC: no file, and no daemon holding it."""
+        return self.removed and self.daemon != "left"
+
+    def _daemon_said(self) -> str:
+        pid = f" (PID {self.daemon_pid})" if self.daemon_pid is not None else ""
+        return {
+            "none": "",
+            "stopped": f" A Dataerai daemon left running for them{pid} was stopped, and is "
+                       "gone.",
+            "stale": " A Dataerai daemon had left its socket in their store with no process "
+                     "behind it; it was removed.",
+            "left": f" A Dataerai daemon of theirs{pid} is STILL RUNNING and holds their "
+                    "sign-in in its memory: nimbus could not stop it. Stop it by hand"
+                    + (f" (kill {self.daemon_pid})." if self.daemon_pid is not None else "."),
+        }[self.daemon]
+
     def said(self) -> str:
-        """One sentence for a person: what was done of the two, and what was not."""
-        if not self.held and self.fault is None:
+        """One sentence or two for a person: what was done, and what is still there, each said for what it is."""
+        if not self.held and self.fault is None and self.daemon == "none":
             return f"{self.username}: no Dataerai sign-in was stored on this PC."
         if not self.removed:
             return (f"{self.username}: the Dataerai sign-in could NOT be removed from this PC "
-                    f"({self.fault or 'it is still there'}). Remove the folder "
-                    f"{stores_root() / self.username} by hand.")
+                    f"({self.fault or 'it is still there'}). It is still in "
+                    f"{stores_root() / self.username}: remove that folder by hand."
+                    + self._daemon_said())
+        if not self.held:
+            return (f"{self.username}: no Dataerai sign-in file was stored on this PC."
+                    + self._daemon_said())
         how = {
             "ran": "Dataerai's own sign-out (`dataerai auth logout`) ran",
             "failed": "Dataerai's own sign-out (`dataerai auth logout`) reported a failure, "
@@ -586,18 +728,15 @@ class SignedOut:
                          "the stored sign-in itself",
             "not run": "nimbus removed the stored sign-in itself",
         }[self.command]
-        daemon = {"none": "", "stopped": " A Dataerai daemon left running for them was stopped.",
-                  "left": " A Dataerai daemon left running for them did not answer; its "
-                          "socket was removed, and nimbus will not use it."}[self.daemon]
         return (f"{self.username}: signed out of Dataerai on this PC: {how}; the sign-in is "
                 "gone from this PC. It was not revoked on the server: Dataerai's sign-out "
                 "removes the stored sign-in only, so a token copied elsewhere works until it "
                 "expires or is revoked in Dataerai's web app (Settings, Security)."
-                + daemon)
+                + self._daemon_said())
 
 
 def sign_out(username: str) -> SignedOut:
-    """Sign ``username`` out of Dataerai on this PC: Dataerai's own sign-out, then the file itself.
+    """Sign ``username`` out of Dataerai on this PC: their daemon, Dataerai's own sign-out, then the file itself.
 
     **The stored sign-in is removed whatever else fails**: without the
     command, with the instance unreachable, with the command's failing
@@ -607,9 +746,17 @@ def sign_out(username: str) -> SignedOut:
     server and revokes nothing there. So ``removed`` is what nimbus checks
     by looking, and what ``said`` reports.
 
-    A daemon found listening on the person's socket is asked to stop
-    (the SDK's ``shutdown_daemon``, read in its code, not measured) and the
-    socket removed. Raises nothing: a sign-out is asked for in places that
+    **A daemon of the person's is ended first, and seen to be gone**
+    (``_stop_daemon``): it holds the sign-in in its memory, so a store with
+    no file and a daemon still running is not signed out. That is done
+    whether or not a sign-in file is there and whether or not the store
+    passes for private, and what could not be ended is said (``daemon ==
+    "left"``, and ``clean`` is then false).
+
+    The store's lock is taken for the removal where it is free within
+    ``SIGN_OUT_LOCK_WAIT_S``, so another nimbus is not refreshing the
+    sign-in while it is removed; where it is not free the sign-in is removed
+    all the same. Raises nothing: a sign-out is asked for in places that
     must go on.
     """
     done = SignedOut(username=str(username))
@@ -638,11 +785,11 @@ def sign_out(username: str) -> SignedOut:
         store = store_for(name)
     except (PersonalSignInError, OSError):
         store = None
-    if store is not None:
-        done.daemon = _stop_daemon(store)
-    if done.held and store is not None:
-        done.command = _run_sign_out(store)
-    done.removed, fault = _remove_credentials(path / "dataerai")
+    done.daemon, done.daemon_pid = _stop_daemon(path)
+    with _store_lock(path, time.monotonic() + SIGN_OUT_LOCK_WAIT_S):
+        if done.held and store is not None:
+            done.command = _run_sign_out(store)
+        done.removed, fault = _remove_credentials(path / "dataerai")
     if fault is not None:
         done.fault = fault
     return done
@@ -654,15 +801,18 @@ def _run_sign_out(store: Store) -> str:
     if not binary:
         return "not installed"
     try:
-        ended = subprocess.run(  # Dataerai's own command, no argument of a person's
-            [binary, "auth", "logout"], env=store.child_env(), cwd=str(store.path),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=SIGN_OUT_TIMEOUT_S, check=False)
-    except subprocess.TimeoutExpired:
-        return "no answer"
+        child = _spawn([binary, "auth", "logout"], store.child_env(), store.path,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
     except OSError:
         return "failed"
-    return "ran" if ended.returncode == 0 else "failed"
+    try:
+        code = child.wait(timeout=SIGN_OUT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return "no answer"
+    finally:
+        _end(child)
+    return "ran" if code == 0 else "failed"
 
 
 def _remove_credentials(folder: Path) -> tuple[bool, str | None]:
@@ -687,41 +837,231 @@ def _remove_credentials(folder: Path) -> tuple[bool, str | None]:
     return not os.path.lexists(folder / "credentials"), fault
 
 
-def _stop_daemon(store: Store) -> str:
-    """Ask a daemon listening on the person's socket to stop, and remove the socket."""
-    if not os.path.lexists(store.socket_path):
-        return "none"
-    outcome = "left"
-    try:
-        from . import dataerai_daemon
+# --- the person's daemon: started by nimbus, recorded, and ended at sign-out -------------------
 
-        sdk = dataerai_daemon._sdk()
-        client_type = getattr(sdk, "DataeraiClient", None)
-        if callable(client_type):
-            def stop() -> None:
-                with store.environment():
-                    client = client_type(socket_path=str(store.socket_path), auto_start=False)
-                stopper = getattr(client, "shutdown_daemon", None) or client.close
-                stopper()
 
-            asked = bounded(stop, DAEMON_STOP_TIMEOUT_S, name="nimbus-dataerai-daemon-stop")
-            if asked.answered and asked.error is None:
-                outcome = "stopped"
-    except Exception:  # noqa: BLE001 - a sign-out goes on
-        outcome = "left"
+def _process_began(pid: int) -> str | None:
+    """When the process ``pid`` began, as the kernel counts it; ``None`` where it does not run.
+
+    Field 22 of ``/proc/<pid>/stat``, which with the PID names one process
+    and no later one that was given the same number. A process that has
+    ended and not yet been waited for (state ``Z``) does not run.
+    """
     try:
-        if stat.S_ISSOCK(os.lstat(store.socket_path).st_mode):
-            os.unlink(store.socket_path)
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            fields = handle.read().rpartition(b")")[2].split()
     except OSError:
-        pass
-    return outcome
+        return None
+    if len(fields) < 20 or fields[0] == b"Z":
+        return None
+    return fields[19].decode("ascii", "replace")
+
+
+def _recorded_daemon(store_path: Path) -> int | None:
+    """The daemon nimbus recorded for this store, where that very process still runs as this OS user."""
+    try:
+        record = json.loads((store_path / "daemon.pid").read_text(encoding="utf-8"))
+        pid, began = int(record["pid"]), str(record["began"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if pid <= 1 or pid == os.getpid() or _process_began(pid) != began:
+        return None
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return None
+    except OSError:
+        return None
+    return pid
+
+
+def _listening_daemon(store_path: Path) -> int | None:
+    """The process listening on the store's socket, asked of the kernel (``SO_PEERCRED``); ``None`` where none is.
+
+    For a daemon nimbus has no record of. Only a process of this OS user's
+    is named.
+    """
+    path = store_path / "daemon.sock"
+    try:
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            return None
+    except OSError:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as asked:
+            asked.settimeout(1.0)
+            asked.connect(str(path))
+            pid, uid, _ = struct.unpack("3i", asked.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    except (OSError, struct.error, AttributeError):
+        return None
+    if pid <= 1 or pid == os.getpid() or uid != os.getuid():
+        return None
+    return pid
+
+
+def live_daemon(store_path: Path) -> int | None:
+    """The PID of the daemon serving this store, by nimbus's record or else by who listens; ``None`` where none runs."""
+    return _recorded_daemon(store_path) or _listening_daemon(store_path)
+
+
+def _ended(pid: int, began: str | None, within: float) -> bool:
+    """Whether the process ``pid`` that began at ``began`` is gone by ``within`` seconds from now."""
+    deadline = time.monotonic() + within
+    while True:
+        now = _process_began(pid)
+        if now is None or (began is not None and now != began):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _stop_daemon(store_path: Path) -> tuple[str, int | None]:
+    """End the daemon of this store and see that it is gone; how it went, and its PID where one ran.
+
+    The process is the one nimbus recorded when it started it
+    (``daemon.pid``: the PID, and when that process began, so a number
+    since given to another process is never signalled), or else the one the
+    kernel says listens on the store's socket. It is sent ``SIGTERM``,
+    given ``DAEMON_STOP_TIMEOUT_S``, then ``SIGKILL``, and **reported
+    stopped only once it no longer runs**. The socket and the record are
+    removed. ``"none"`` where there was neither, ``"stale"`` where they
+    were there with no process behind them, ``"left"`` where a process
+    could not be ended.
+    """
+    socket_path, record = store_path / "daemon.sock", store_path / "daemon.pid"
+    if not os.path.lexists(socket_path) and not os.path.lexists(record):
+        return "none", None
+    outcome, found = "stale", None
+    for _ in range(4):  # a daemon recorded, and another that listens: each in its turn
+        pid = live_daemon(store_path)
+        if pid is None:
+            break
+        found = pid
+        began = _process_began(pid)
+        gone = began is None
+        for sig, wait in ((signal.SIGTERM, DAEMON_STOP_TIMEOUT_S), (signal.SIGKILL, 2.0)):
+            if gone:
+                break
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                gone = True
+                break
+            except OSError:
+                break
+            gone = _ended(pid, began, wait)
+        if not gone:
+            return "left", pid
+        outcome = "stopped"
+    for left, is_kind in ((socket_path, stat.S_ISSOCK), (record, stat.S_ISREG)):
+        try:
+            if is_kind(os.lstat(left).st_mode):
+                os.unlink(left)
+        except OSError:
+            pass
+    return outcome, found
+
+
+@dataclass
+class StartedDaemon:
+    """What ``start_daemon`` gives: the process nimbus started, or ``None`` with one already running, or why not."""
+
+    process: subprocess.Popen | None = None
+    why_not: str | None = None
+
+
+def start_daemon(store: Store, binary: str | None) -> StartedDaemon:
+    """See that a daemon of ``store``'s person listens on their socket, starting one where none does.
+
+    **nimbus starts it itself, with the person's environment given
+    outright** (``Store.daemon_env``): as Dataerai's SDK starts one (read in
+    ``dataerai-sdk`` 0.3.1, ``_daemon.spawn_daemon``: the command with
+    ``--socket <path>`` and ``DATAERAI_SOCKET``), but never from this
+    process's environment, which is the OS account's and may hold its
+    credentials; the SDK's client is then made with ``auto_start=False``, so
+    it starts nothing. The PID, and when that process began, is recorded in
+    the store (``daemon.pid``), so a sign-out can end that very process.
+
+    A daemon already running for the store (recorded, or listening) is
+    left to serve: the caller still asks it whom it is signed in as. A
+    socket or record with no process behind it is cleared first. The daemon
+    is started in a group of its own and dies with nimbus
+    (``_DIE_WITH_NIMBUS``); whoever started it ends it (``stop_started``).
+    """
+    if live_daemon(store.path) is not None:
+        return StartedDaemon()
+    _stop_daemon(store.path)  # clears a socket or a record nothing stands behind
+    if not binary:
+        return StartedDaemon(why_not=f"the `{COMMAND}` command is not installed")
+    try:
+        process = _spawn([binary, "--socket", str(store.socket_path)], store.daemon_env(),
+                         store.path, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        return StartedDaemon(why_not=f"it could not be started ({type(exc).__name__})")
+    why: str | None = None
+    try:
+        _write_private(store.pid_path, json.dumps(
+            {"pid": process.pid, "began": _process_began(process.pid) or ""}))
+        deadline = time.monotonic() + DAEMON_START_TIMEOUT_S
+        while not os.path.lexists(store.socket_path):
+            code = process.poll()
+            if code is not None:
+                why = f"it ended as it was started (status {code})"
+                break
+            if time.monotonic() >= deadline:
+                why = f"it did not listen within {DAEMON_START_TIMEOUT_S:.0f} s"
+                break
+            time.sleep(0.05)
+    except OSError as exc:
+        why = f"it could not be recorded in the store ({type(exc).__name__})"
+    if why is not None:
+        stop_started(store, process)
+        return StartedDaemon(why_not=why)
+    return StartedDaemon(process=process)
+
+
+def stop_started(store: Store, process: subprocess.Popen) -> None:
+    """End a daemon ``start_daemon`` started, and remove its socket and its record. Raises nothing."""
+    _end(process, grace=DAEMON_STOP_TIMEOUT_S)
+    try:
+        record = json.loads(store.pid_path.read_text(encoding="utf-8"))
+        ours = int(record["pid"]) == process.pid
+    except (OSError, ValueError, TypeError, KeyError):
+        ours = False
+    if ours:
+        for left in (store.socket_path, store.pid_path):
+            with contextlib.suppress(OSError):
+                os.unlink(left)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write ``text`` as ``path``, a file of this user's alone, replacing whatever is there."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+# --- who is signed out, and when ---------------------------------------------------------------
 
 
 def sign_out_others(keep: str | None) -> list[SignedOut]:
-    """Sign out every store on this PC but ``keep``'s that holds a sign-in. What was done, for each."""
+    """Sign out every store on this PC but ``keep``'s that holds anything of a sign-in. What was done, for each.
+
+    A store with no sign-in file and a daemon's socket in it is signed out
+    too (``holds_anything``): the daemon holds the sign-in.
+    """
     done = []
     for name in stored_usernames():
-        if name != keep and holds_sign_in(name):
+        if name != keep and holds_anything(name):
             done.append(sign_out(name))
     return done
 
@@ -731,31 +1071,310 @@ def end_expired_session() -> SignedOut | None:
 
     Called before anything that would use the session, so an ended
     booking's sign-in is never used. ``None`` where there is no session, it
-    is live, or its store holds no sign-in already.
+    is live, or its store holds nothing of a sign-in already.
     """
     session = operator.read_session()
     if session is None or not session.get("expired"):
         return None
     username = session.get("username")
-    if not isinstance(username, str) or not holds_sign_in(username):
+    if not isinstance(username, str) or not holds_anything(username):
         return None
     return sign_out(username)
+
+
+def sign_out_expired() -> list[SignedOut]:
+    """Sign out every store on this PC that no live session is using. What was done, for each.
+
+    What the job scheduled for a booking's end runs (``nimbus logout
+    --expired``), and safe to run at any time by anyone: the store of a
+    session that is still live is left alone, whoever's it is, so a job
+    that fires after its booking was extended, or after another person
+    logged in, signs out only what has really ended.
+    """
+    session = operator.read_session()
+    keep: str | None = None
+    if session is not None and not session.get("expired"):
+        username = session.get("username")
+        if isinstance(username, str):
+            with contextlib.suppress(PersonalSignInError):
+                keep = _store_path(username)[0]
+    return sign_out_others(keep)
+
+
+def _scheduler(command: str) -> str | None:
+    return shutil.which(command)
+
+
+def _run_scheduler(argv: list[str]) -> int | None:
+    """One command of systemd's, bounded and with nothing of it shown; its status, or ``None`` where it gave none."""
+    try:
+        return subprocess.run(  # systemd's own command, arguments nimbus made
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=SCHEDULER_TIMEOUT_S, check=False).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def expiry_command() -> list[str]:
+    """What the scheduled job runs: nimbus's own sign-out of whatever has ended, by this Python."""
+    return [sys.executable, "-m", "nimbus.tools", "logout", "--expired"]
+
+
+def schedule_argv(seconds: float) -> list[str]:
+    """``systemd-run`` as nimbus runs it to sign a person out ``seconds`` from now, less the program's own path.
+
+    A transient timer of the OS account's own systemd (``--user``), named
+    ``SIGN_OUT_UNIT`` so there is one at a time and a new login replaces
+    it; it runs ``expiry_command`` once, ``SIGN_OUT_AFTER_S`` after the
+    booking's end, and is forgotten whether that succeeds or not
+    (``--collect``). The job is given this process's ``HOME`` and ``PATH``,
+    which is all it needs to find the session, the stores and Dataerai's
+    command; no credential and no ``NIMBUS_*`` variable is passed.
+    """
+    after = max(1, int(seconds) + SIGN_OUT_AFTER_S)
+    argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={SIGN_OUT_UNIT}",
+            f"--on-active={after}s", "--timer-property=AccuracySec=1s",
+            "--description=nimbus: sign out of Dataerai at the booking's end"]
+    for name in ("HOME", "PATH"):
+        if os.environ.get(name):
+            argv.append(f"--setenv={name}={os.environ[name]}")
+    return [*argv, "--", *expiry_command()]
+
+
+def cancel_scheduled_sign_out() -> None:
+    """Take back the sign-out scheduled for a booking's end, where one is. Raises nothing."""
+    systemctl = _scheduler("systemctl")
+    if systemctl:
+        _run_scheduler([systemctl, "--user", "--quiet", "stop", f"{SIGN_OUT_UNIT}.timer"])
+
+
+def schedule_sign_out(seconds: float) -> str | None:
+    """Schedule the sign-out for the booking's end, ``seconds`` from now; ``None``, or why it is not scheduled.
+
+    D15 says a person is signed out when the booking ends, and nimbus is
+    not running then: so the OS account's own systemd is asked to run
+    nimbus's sign-out of whatever has ended (``schedule_argv``). One
+    already scheduled is taken back first, so a login that extends a
+    booking moves the sign-out to the new end. Where there is no
+    ``systemd-run``, or the account has no systemd of its own to ask (no
+    user session), the reason is returned for the login to say, and the
+    sign-out is what it was before: made by the next nimbus command after
+    the booking's end.
+    """
+    program = _scheduler("systemd-run")
+    if not program:
+        return "this PC has no systemd-run to schedule it with"
+    cancel_scheduled_sign_out()
+    argv = schedule_argv(seconds)
+    code = _run_scheduler([program, *argv[1:]])
+    if code != 0:
+        return ("the OS account's systemd did not take the job (systemd-run --user "
+                + ("gave no answer" if code is None else f"ended with status {code}")
+                + "; it needs a systemd user session)")
+    return None
 
 
 # --- the token of a store, and whose it is ----------------------------------------------
 
 
+#: What the child that asks Dataerai's SDK runs (``python -c``). It is given
+#: this process's import path, so it finds the SDK this process would; its
+#: environment is the person's from its first instruction; and it answers one
+#: JSON line for each word it is sent on its standard input (``where``,
+#: ``server``, ``token``). Whatever the SDK prints goes nowhere: the answers
+#: are written to a copy of standard output made before the SDK is imported.
+#: Of a failure only the exception's type is said, never its words.
+_SDK_CHILD = r"""
+import json, os, sys
+sys.path[:] = json.loads(sys.argv[1])
+answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
+os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+
+
+def say(**answer):
+    answers.write(json.dumps(answer) + "\n")
+    answers.flush()
+
+
+try:
+    try:
+        import keyring
+        from keyring.backends import null
+    except ImportError:
+        keyring = None
+    if keyring is not None:
+        keyring.set_keyring(null.Keyring())
+        if not isinstance(keyring.get_keyring(), null.Keyring):
+            raise RuntimeError("it kept another backend")
+except Exception as exc:
+    say(ready=False, keyring=type(exc).__name__)
+    sys.exit(0)
+try:
+    import importlib
+    rest = importlib.import_module("dataerai.rest")
+except ImportError:
+    say(ready=False, missing=True)
+    sys.exit(0)
+except Exception as exc:
+    say(ready=False, error=type(exc).__name__)
+    sys.exit(0)
+calls = {"where": getattr(rest, "credentials_path", None),
+         "server": getattr(rest, "resolve_server_url", None),
+         "token": getattr(rest, "resolve_token", None)}
+say(ready=True, says_where=callable(calls["where"]))
+for line in sys.stdin:
+    call = calls.get(line.strip())
+    if not callable(call):
+        say(error="AttributeError")
+        continue
+    try:
+        value = call()
+    except BaseException as exc:
+        say(error=type(exc).__name__)
+        continue
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    say(value=value if isinstance(value, str) else None)
+"""
+
+#: The longest answer of the child that is read: a token is some hundreds of
+#: characters, a path fewer.
+_MAX_SDK_ANSWER_BYTES = 65536
+
+
+class _NoAnswer(Exception):
+    """The child that asks the SDK gave no answer in the time it had, or ended without one."""
+
+
+class _SdkChild:
+    """A child process in which Dataerai's SDK is asked for one person's sign-in.
+
+    ``with _sdk_child(store) as sdk``: the child is started with
+    ``store.child_env()`` as its environment and the store as its working
+    folder, and **is killed, with its process group, when the block is
+    left**, answered or not. So a call of the SDK that never returns ends
+    with the block that asked, holding nothing of this process's, and can
+    neither read nor refresh any sign-in afterwards; and nothing of this
+    process's environment is changed for it.
+    """
+
+    def __init__(self, store: Store):
+        self._store = store
+        self._child: subprocess.Popen | None = None
+        self._buffer = b""
+
+    def start(self) -> None:
+        path = [os.getcwd() if entry == "" else entry for entry in sys.path]
+        self._child = _spawn(
+            [sys.executable, "-c", _SDK_CHILD, json.dumps(path)],
+            {**self._store.child_env(), "PYTHONDONTWRITEBYTECODE": "1"}, self._store.path,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def end(self) -> None:
+        if self._child is not None:
+            _end(self._child)
+            self._child = None
+
+    def read(self, deadline: float) -> dict[str, Any]:
+        """The child's next answer, one JSON object; ``_NoAnswer`` where none comes by ``deadline``."""
+        child = self._child
+        assert child is not None and child.stdout is not None
+        descriptor = child.stdout.fileno()
+        while b"\n" not in self._buffer:
+            left = deadline - time.monotonic()
+            if left <= 0 or len(self._buffer) > _MAX_SDK_ANSWER_BYTES:
+                raise _NoAnswer
+            ready, _, _ = select.select([descriptor], [], [], left)
+            if not ready:
+                raise _NoAnswer
+            piece = os.read(descriptor, 65536)
+            if not piece:
+                raise _NoAnswer
+            self._buffer += piece
+        line, _, self._buffer = self._buffer.partition(b"\n")
+        try:
+            answer = json.loads(line.decode("utf-8"))
+        except ValueError:
+            raise _NoAnswer from None
+        if not isinstance(answer, dict):
+            raise _NoAnswer
+        return answer
+
+    def ask(self, what: str, deadline: float) -> dict[str, Any]:
+        """Send the child one word and read its answer."""
+        child = self._child
+        assert child is not None and child.stdin is not None
+        try:
+            child.stdin.write(f"{what}\n".encode())
+            child.stdin.flush()
+        except (OSError, ValueError):
+            raise _NoAnswer from None
+        return self.read(deadline)
+
+
+@contextlib.contextmanager
+def _sdk_child(store: Store) -> Iterator[_SdkChild]:
+    """A started ``_SdkChild``, ended however the block is left."""
+    child = _SdkChild(store)
+    try:
+        child.start()
+        yield child
+    finally:
+        child.end()
+
+
+@contextlib.contextmanager
+def _store_lock(store_path: Path, deadline: float) -> Iterator[bool]:
+    """Hold the store's lock for the block; whether it was got by ``deadline``.
+
+    An exclusive ``flock`` on ``sdk.lock`` in the store. Whoever asks the
+    SDK for the person's token holds it while the SDK answers, so **one
+    process at a time, on this PC, can refresh that sign-in**: two refreshes
+    at once would each send the same refresh token, and the instance, which
+    was measured to revoke every token of a sign-in whose refresh token is
+    used twice, would sign the person out everywhere. A sign-out takes it
+    too, so no refresh is under way when the sign-in is removed. Yields
+    ``False``, with nothing held, where it was not free in time or cannot be
+    taken at all; the caller decides what that means.
+    """
+    import fcntl
+
+    descriptor: int | None = None
+    held = False
+    try:
+        descriptor = os.open(store_path / "sdk.lock",
+                             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+    except OSError:
+        held = False
+    try:
+        yield held
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def store_token(store: Store, host: str, within: float = SDK_CALL_TIMEOUT_S) -> str:
     """The token of the sign-in in ``store``, once the SDK is shown to read that store and it is for ``host``.
 
-    Asked of Dataerai's SDK in ``store.environment``. In order: the sign-in
-    file must be a private regular file (not opened); the SDK must say its
-    credentials file is the store's (``credentials_path``); the server it
-    is signed in to must be ``host``, by origin; only then is the token
-    asked for, and named to ``config.remember_secret`` before it is
-    returned. Each call of the SDK is bounded by what is left of ``within``.
-    Every failure is nimbus's own words, the SDK's exception named by its
-    type only.
+    Asked of Dataerai's SDK **in a child process that has the person's
+    environment** (``_sdk_child``), under the store's lock (``_store_lock``).
+    In order: the sign-in file must be a private regular file (not opened);
+    the SDK must say its credentials file is the store's
+    (``credentials_path``); the server it is signed in to must be ``host``,
+    by origin; only then is the token asked for, and named to
+    ``config.remember_secret`` before it is returned. All of it is given
+    ``within`` seconds, and the child is killed when they are up or the
+    token is had, whichever is first. Every failure is nimbus's own words,
+    the SDK's exception named by its type only.
     """
     deadline = time.monotonic() + max(0.0, float(within))
     username = store.username
@@ -771,64 +1390,90 @@ def store_token(store: Store, host: str, within: float = SDK_CALL_TIMEOUT_S) -> 
                  "signed out)")
     if fault is not None:
         raise no(f"the stored sign-in is not a private file of this OS user ({fault})")
+    env = store.child_env()
+    ambient = [name for name in (*SDK_CREDENTIAL_ENV_VARS, signin.SDK_SERVER_ENV_VAR,
+                                 "DATAERAI_AUTH_MODE") if env.get(name)]
+    if ambient:
+        raise no(f"{ambient[0]} is set, and would be taken before the store")
+
+    def unanswered(what: str) -> PersonalSignInError:
+        return no(f"Dataerai's SDK did not {what} within the {within:g} s nimbus gives it")
 
     failure: PersonalSignInError | None = None
-    rest = None
-    try:
-        rest = signin._sdk_rest()
-    except ImportError:
-        failure = no(f"the '{SDK_EXTRA}' extra, whose SDK reads a stored sign-in, is not "
-                     f"installed (pip install 'nimbus[{SDK_EXTRA}]')")
-    except Exception as exc:  # noqa: BLE001 - an SDK that will not load is reported
-        failure = no(f"Dataerai's SDK could not be loaded ({type(exc).__name__})")
+    token: object = None
+    with _store_lock(store.path, deadline) as locked:
+        if not locked:
+            raise no("another nimbus on this PC is asking Dataerai's SDK for their token, and "
+                     f"did not finish within the {within:g} s nimbus gives it; two at once "
+                     "could spend one refresh token twice")
+        asking = "start"
+        try:
+            with _sdk_child(store) as sdk:
+                ready = sdk.read(deadline)
+                if ready.get("missing"):
+                    failure = no(f"the '{SDK_EXTRA}' extra, whose SDK reads a stored sign-in, "
+                                 f"is not installed (pip install 'nimbus[{SDK_EXTRA}]')")
+                elif isinstance(ready.get("keyring"), str):
+                    failure = no("Python's keyring library could not be set to hold nothing "
+                                 f"({shown(ready['keyring'], 60)}), so Dataerai's SDK could "
+                                 "take a sign-in from the OS account's keyring, which everyone "
+                                 "at this PC shares")
+                elif ready.get("ready") is not True:
+                    failure = no("Dataerai's SDK could not be loaded "
+                                 f"({shown(str(ready.get('error')), 60)})")
+                elif ready.get("says_where") is not True:
+                    failure = no("this version of Dataerai's SDK does not say where it reads a "
+                                 "sign-in from (credentials_path), so it cannot be shown to read "
+                                 "the person's own store")
+                if failure is None:
+                    asking = "say where it reads a sign-in from"
+                    said = sdk.ask("where", deadline).get("value")
+                    same = False
+                    if isinstance(said, str):
+                        try:
+                            same = os.path.realpath(said) == os.path.realpath(store.credentials)
+                        except (OSError, ValueError):
+                            same = False
+                    if not same:
+                        failure = no("Dataerai's SDK does not read its sign-in from the "
+                                     "person's own store, so whose token it would give is not "
+                                     "known")
+                if failure is None:
+                    asking = "say which server it is signed in to"
+                    answer = sdk.ask("server", deadline)
+                    if isinstance(answer.get("error"), str):
+                        failure = no("Dataerai's SDK found no sign-in in their store "
+                                     f"({shown(answer['error'], 60)})")
+                    else:
+                        server = answer.get("value")
+                        configured = dataerai_server(host)
+                        want = (configured.scheme, configured.hostname.lower(), configured.port)
+                        if not isinstance(server, str) or origin(server) != want:
+                            made_for = (named_origin(server)
+                                        or "a server it does not name as an origin")
+                            failure = no(
+                                f"the sign-in in their store is for another server ({made_for}), "
+                                "and nimbus sends a sign-in's token only to the server it was "
+                                "made for")
+                if failure is None:
+                    asking = "give the sign-in's token"
+                    answer = sdk.ask("token", deadline)
+                    token = answer.get("value")
+                    if isinstance(token, str) and token:
+                        remember_secret(token)
+                    if isinstance(answer.get("error"), str):
+                        failure = no("Dataerai's SDK could not give the sign-in's token "
+                                     f"({shown(answer['error'], 60)}); it may have expired")
+        except _NoAnswer:
+            if time.monotonic() < deadline:
+                failure = no("the process nimbus asks Dataerai's SDK in ended without an "
+                             "answer" + ("" if asking == "start" else f" when asked to {asking}"))
+            else:
+                failure = unanswered("answer" if asking == "start" else asking)
+        except OSError as exc:
+            failure = no(f"Dataerai's SDK could not be asked ({type(exc).__name__})")
     if failure is not None:
         raise failure
-
-    def asked(call: Any, what: str) -> Any:
-        answer = bounded(call, deadline - time.monotonic())
-        if not answer.answered:
-            raise no(f"Dataerai's SDK did not {what} within the {within:g} s nimbus gives it")
-        return answer
-
-    with store.environment():
-        ambient = [name for name in (*SDK_CREDENTIAL_ENV_VARS, signin.SDK_SERVER_ENV_VAR,
-                                     "DATAERAI_AUTH_MODE") if os.environ.get(name)]
-        if ambient:
-            raise no(f"{ambient[0]} is set, and would be taken before the store")
-        where = getattr(rest, "credentials_path", None)
-        if not callable(where):
-            raise no("this version of Dataerai's SDK does not say where it reads a "
-                     "sign-in from (credentials_path), so it cannot be shown to read "
-                     "the person's own store")
-        answer = asked(where, "say where it reads a sign-in from")
-        said: object = answer.value
-        same = False
-        if answer.error is None and isinstance(said, (str, os.PathLike)):
-            try:
-                same = os.path.realpath(said) == os.path.realpath(store.credentials)
-            except (OSError, ValueError):
-                same = False
-        if not same:
-            raise no("Dataerai's SDK does not read its sign-in from the person's own "
-                     "store, so whose token it would give is not known")
-
-        answer = asked(rest.resolve_server_url, "say which server it is signed in to")
-        if answer.error is not None:
-            raise no(f"Dataerai's SDK found no sign-in in their store "
-                     f"({type(answer.error).__name__})")
-        server: object = answer.value
-        configured = dataerai_server(host)
-        want = (configured.scheme, configured.hostname.lower(), configured.port)
-        if not isinstance(server, str) or origin(server) != want:
-            made_for = named_origin(server) or "a server it does not name as an origin"
-            raise no(f"the sign-in in their store is for another server ({made_for}), and "
-                     "nimbus sends a sign-in's token only to the server it was made for")
-
-        answer = asked(rest.resolve_token, "give the sign-in's token")
-        if answer.error is not None:
-            raise no(f"Dataerai's SDK could not give the sign-in's token "
-                     f"({type(answer.error).__name__}); it may have expired")
-        token: object = answer.value
     if not isinstance(token, str) or not token:
         raise no("Dataerai's SDK gave no token for it")
     remember_secret(token)
@@ -881,7 +1526,10 @@ class Person:
     origin: str
     store: Store
     #: Where the deposit goes: the manifest's place, or the session's.
-    project: DataeraiProject
+    #: ``None`` only for a person asked for without a project
+    #: (``person_for(..., need_project=False)``), who can list places and
+    #: deposit nothing.
+    project: DataeraiProject | None
     #: The session's own project, where it names one in the site's list.
     session_project: DataeraiProject | None = None
     #: The nimbus username that acquired the run, where the manifest says.
@@ -894,13 +1542,27 @@ class Person:
     def socket_path(self) -> str:
         return str(self.store.socket_path)
 
-    def environment(self) -> contextlib.AbstractContextManager[None]:
-        return self.store.environment()
+    def start_daemon(self, binary: str | None) -> StartedDaemon:
+        """See that this person's own daemon listens, started with their environment (``start_daemon``)."""
+        return start_daemon(self.store, binary)
+
+    def stop_daemon(self, process: subprocess.Popen) -> None:
+        """End a daemon ``start_daemon`` started for them."""
+        stop_started(self.store, process)
+
+    def _placed(self) -> DataeraiProject:
+        if self.project is None:
+            raise PersonalSignInError(
+                f"the session of {self.username!r} names no Dataerai project of the site's "
+                f"list ({DATAERAI_PROJECTS_FILE_ENV_VAR}), so there is nowhere to deposit. "
+                f"{_how_to_log_in_bare(self.username)}. Nothing was sent.")
+        return self.project
 
     def place(self) -> dict[str, str]:
         """Where this deposit goes, as a manifest records it."""
-        return {"host": self.origin, "project_name": self.project.name,
-                "project": self.project.project, "collection": self.project.collection}
+        project = self._placed()
+        return {"host": self.origin, "project_name": project.name,
+                "project": project.project, "collection": project.collection}
 
     def deposit_block(self, extras: dict[str, Any]) -> dict[str, Any]:
         """What the asset's metadata records of who deposited and who acquired (``nimbus_deposit``).
@@ -920,11 +1582,21 @@ class Person:
 
         acquired = {"username": self.acquired_by, "name": of("name"),
                     "orcid": of("identifier_orcid")}
+        depositor = {"username": self.username, "dataerai_user_id": self.user_id}
         return {
-            "deposited_by": {"username": self.username, "dataerai_user_id": self.user_id},
+            "deposited_by": depositor,
+            # Everyone who deposited this record, in order; the backend
+            # carries the earlier ones over from the asset (N21).
+            "depositors": [{**depositor, "utc": _now_utc()}],
             "acquired_by": {k: v for k, v in acquired.items() if v},
-            "project": self.project.name,
+            "project": self._placed().name,
         }
+
+
+def _now_utc() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _session_person() -> tuple[dict[str, Any], str]:
@@ -939,7 +1611,7 @@ def _session_person() -> tuple[dict[str, Any], str]:
     if not isinstance(username, str):
         raise PersonalSignInError("the session names no user. Nothing was sent.")
     if session.get("expired"):
-        done = sign_out(username) if holds_sign_in(username) else None
+        done = sign_out(username) if holds_anything(username) else None
         over = int(-float(session.get("remaining_s", 0)) // 60)
         raise PersonalSignInError(
             f"the session of {username!r} ended {over} minutes ago, and an ended "
@@ -985,8 +1657,16 @@ def _place_of_manifest(placement: dict[str, Any] | None, origin_now: str,
         "project back to the list. Nothing was sent.")
 
 
-def person_for(config: CatalogConfig, placement: dict[str, Any] | None = None) -> Person:
+def person_for(config: CatalogConfig, placement: dict[str, Any] | None = None, *,
+               need_project: bool = True) -> Person:
     """The logged-in person and where their deposit goes, every check short of the network made.
+
+    ``need_project=False`` is for what only reads the instance as the
+    person (``nimbus check-catalog --places``, which an administrator runs
+    to write the site's list of projects before there is one): a session
+    that names no project of the list, or a list that does not exist yet,
+    then gives a person whose ``project`` is ``None``, who can deposit
+    nothing.
 
     ``placement`` is what a run's manifest records (``acquired_by`` and
     ``dataerai``); its place wins over the session's, and a difference is
@@ -1007,12 +1687,19 @@ def person_for(config: CatalogConfig, placement: dict[str, Any] | None = None) -
             f"{origin_now}: they have not signed in to it through nimbus login. "
             f"{_how_to_log_in(config.host, username)}. Nothing was sent.")
     store = store_for(username)
-    projects = read_dataerai_projects()
+    try:
+        projects = read_dataerai_projects()
+    except CatalogConfigError:
+        if need_project:
+            raise
+        projects = {}
     named = session.get("project")
     session_project = projects.get(named) if isinstance(named, str) else None
     notes: list[str] = []
     project = _place_of_manifest(placement, origin_now, projects)
-    if project is None:
+    if project is None and session_project is None and not need_project:
+        pass
+    elif project is None:
         if session_project is None:
             raise PersonalSignInError(
                 f"the session of {username!r} names no Dataerai project of the site's "
@@ -1083,7 +1770,9 @@ class PersonTokens:
 
 
 def placed(config: CatalogConfig, person: Person) -> CatalogConfig:
-    """``config`` with the person's project and parent collection as its place."""
+    """``config`` with the person's project and parent collection as its place; as it is where they have none."""
+    if person.project is None:
+        return config
     return dataclasses.replace(config, dataerai_project=person.project.project,
                                dataerai_collection=person.project.collection)
 
@@ -1100,6 +1789,7 @@ def backend(config: CatalogConfig, placement: dict[str, Any] | None = None,
 
     if person is None:
         person = person_for(config, placement)
+    person.place()  # a person with no project deposits nothing
     where = placed(config, person)
     http = DataeraiHttp(where, token_for=PersonTokens(where, person))
     return DataeraiCatalog(where, http, person=person)
@@ -1140,10 +1830,15 @@ def placement_now() -> dict[str, Any] | None:
     except ValueError:
         return None
     found: dict[str, Any] = {"acquired_by": username}
-    try:
-        project = read_dataerai_projects().get(session.get("project") or "")
-    except CatalogConfigError:
-        project = None
+    # A session is a file a person can edit: a project that is not text
+    # names none, and is never used as a key.
+    named = session.get("project")
+    project = None
+    if isinstance(named, str) and named:
+        try:
+            project = read_dataerai_projects().get(named)
+        except (CatalogConfigError, OSError, ValueError):
+            project = None
     if project is not None:
         found["dataerai"] = {"host": host_origin(config.host), "project_name": project.name,
                              "project": project.project, "collection": project.collection}

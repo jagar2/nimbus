@@ -22,11 +22,24 @@ live report of 2026-12-08, transcript D.2 to D.7, and the measurements of
   "dataerai-cli"`` (D.7f). The person's approval in a browser is stood in
   for by the settings: ``device`` holds the tokens the approval gives;
   without it nobody approves and the command times out with status 1
-  (D.7a).
+  (D.7a). With ``device_waits`` it waits as the real one does while nobody
+  has approved, a helper process beside it, and records both PIDs.
 * ``auth logout`` removes the stored file. Measured 2026-12-10: with no
   keyring to reach, the file is removed and the command still ends with
   status 1 (``error: delete credentials: [dial unix ...]``); it speaks to no
-  server.
+  server. With ``logout_succeeds`` in the settings it ends with status 0
+  and ``Logged out.``, as the command does where it could clear every place
+  it keeps a sign-in (its documented success; not provoked on the headless
+  box of the measurements, where no keyring answers).
+* ``--socket <path>`` is the daemon, as Dataerai's SDK starts it (read in
+  ``dataerai-sdk`` 0.3.1, ``_daemon.spawn_daemon``: the command with
+  ``--socket <path>`` and ``DATAERAI_SOCKET`` in its environment). The
+  stand-in listens on the socket and does nothing else, until it is told to
+  end; what a daemon does for a client is the stand-in SDK's to model
+  (``tests/acceptance/stand_in_sdk.py``). ``daemon_start`` in the settings
+  makes it ``"exit"`` at once with status 3, never make its socket
+  (``"silent"``), or not end when asked politely (``"ignore-term"``). It
+  ends by itself after ten minutes, so none outlives the suite.
 * Without ``--server`` a login would go to Dataerai's development server
   (D.2c). The stand-in sends nothing there: it ends with status 9.
 
@@ -166,6 +179,14 @@ def login():
         print("  Enter code: O5Z5-NTPM\n")
         print("Waiting for authorization...", flush=True)
         approved = settings().get("device")
+        if settings().get("device_waits"):
+            # A person who has not approved yet: the command waits, as the
+            # real one does until its --timeout, with a helper of its own
+            # beside it (as a browser opener would be).
+            import subprocess
+            helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+            record(outcome="waiting", pid=os.getpid(), helper=helper.pid)
+            time.sleep(600)
         if not approved:
             record(outcome="nobody approved")
             print("error: timed out waiting for device authorization", file=sys.stderr)
@@ -202,13 +223,40 @@ def logout():
     except FileNotFoundError:
         pass
     record(outcome="logged out", held=held)
+    if settings().get("logout_succeeds"):
+        print("Logged out.")
+        return 0
     print("error: delete credentials: [dial unix: connect: no such file or directory]",
           file=sys.stderr)
     return 1
 
 
+def daemon():
+    import signal, socket
+    path = value("socket")
+    how = settings().get("daemon_start")
+    record(outcome="daemon", socket=path, pid=os.getpid(), ppid=os.getppid(),
+           socket_env=os.environ.get("DATAERAI_SOCKET"),
+           keyring_out_of_reach=keyring_out_of_reach())
+    if how == "exit":
+        return 3
+    if how == "ignore-term":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    listening = None
+    if how != "silent":
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listening.bind(path)
+        listening.listen(16)
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        time.sleep(0.2)
+    return 0
+
+
 def main():
     args = sys.argv[1:]
+    if args[:1] == ["--socket"]:
+        return daemon()
     if args[:2] == ["auth", "login"]:
         return login()
     if args[:2] == ["auth", "logout"]:
@@ -219,6 +267,36 @@ def main():
 
 
 sys.exit(main())
+'''
+
+
+#: Stand-ins for ``systemd-run`` and ``systemctl``, beside the stand-in command
+#: and so before the real ones on a child's ``PATH``: no test asks this
+#: machine's systemd for anything. Each run is recorded, one JSON line, in
+#: ``scheduler-calls.jsonl``: the program, its arguments, and the names of the
+#: environment variables and the indices of the arguments that hold a watched
+#: text. ``scheduler`` in the settings is the status they end with (0 unless
+#: given), so a PC whose OS account has no systemd of its own is one where it
+#: is 1.
+_SCHEDULER = r'''#!{python}
+import json, os, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+try:
+    settings = json.loads((HERE / "cli.json").read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    settings = {}
+watch = [w.lower() for w in settings.get("watch") or [] if w]
+entry = {
+    "program": Path(sys.argv[0]).name, "argv": sys.argv[1:], "at": time.time(),
+    "env_holds": sorted(k for k, v in os.environ.items()
+                        if any(w in f"{k}={v}".lower() for w in watch)),
+    "argv_holds": [i for i, a in enumerate(sys.argv) if any(w in a.lower() for w in watch)],
+}
+with open(HERE / "scheduler-calls.jsonl", "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+sys.exit(int(settings.get("scheduler", 0)))
 '''
 
 
@@ -241,6 +319,15 @@ class StandInCli:
                 if line.strip()]
         return [c for c in seen if c["argv"][:len(prefix)] == list(prefix)]
 
+    def scheduled(self, program: str | None = None) -> list[dict[str, Any]]:
+        """Every run of the stand-in ``systemd-run`` and ``systemctl``, or those of ``program``."""
+        path = self.bin / "scheduler-calls.jsonl"
+        if not path.exists():
+            return []
+        seen = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+        return [c for c in seen if program is None or c["program"] == program]
+
 
 def install(bin_dir: Path, python: str, **settings: Any) -> StandInCli:
     """Write the executable ``dataerai`` into ``bin_dir``, run by ``python``, with ``settings``."""
@@ -248,6 +335,10 @@ def install(bin_dir: Path, python: str, **settings: Any) -> StandInCli:
     script = bin_dir / "dataerai"
     script.write_text(_SCRIPT.replace("{python}", python), encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    for name in ("systemd-run", "systemctl"):
+        scheduler = bin_dir / name
+        scheduler.write_text(_SCHEDULER.replace("{python}", python), encoding="utf-8")
+        scheduler.chmod(scheduler.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return StandInCli(bin_dir).configure(**settings)
 
 

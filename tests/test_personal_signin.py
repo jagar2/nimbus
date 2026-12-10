@@ -1,8 +1,12 @@
 """Personal sign-in, piece by piece: the switch, the site's projects, the store, the binding, the token.
 
 The commands as a person runs them are in ``tests/test_personal_signin_e2e.py``.
-Here each piece is held alone, with Dataerai's SDK stood in for by an object
-that answers what the SDK was measured to answer, and no child process.
+Here each piece is held alone. Dataerai's SDK is stood in for by a module
+``dataerai.rest`` written into a folder on the import path (``Rest``), which
+answers what the SDK was measured to answer: nimbus asks the SDK in a child
+process that has the person's environment, never in this one, so the
+stand-in is one a child can import, and it writes down which process asked
+it and with what environment.
 """
 
 from __future__ import annotations
@@ -19,7 +23,6 @@ import pytest
 
 from nimbus.catalog import config as catalog_config
 from nimbus.catalog.backends import dataerai_personal as personal
-from nimbus.catalog.backends import dataerai_signin as signin
 from nimbus.catalog.config import CatalogConfig, CatalogConfigError
 from nimbus.metadata import operator
 
@@ -57,6 +60,8 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             monkeypatch.delenv(name)
     # The session's folder is the home of the stores; it must be private.
     os.chmod(operator.SESSION_PATH.parent, 0o700)
+    # No test here asks this machine's systemd for anything.
+    monkeypatch.setattr(personal, "_scheduler", lambda command: None)
     return folder
 
 
@@ -364,18 +369,29 @@ def test_what_dataerais_tools_are_run_with_holds_no_credential_and_no_keyring(
     assert env["PYTHON_KEYRING_BACKEND"] == "keyring.backends.null.Keyring"
 
 
-def test_the_environment_is_put_back_after_the_sdk_was_asked(site, monkeypatch):
-    monkeypatch.setenv("DATAERAI_TOKEN", TOKEN)
+def test_this_process_environment_is_never_changed_to_ask_the_sdk(site, monkeypatch, rest):
+    """S2: the SDK is asked in a child given the person's environment; ``os.environ`` is not
+    swapped, so a call given up on can neither hold a swap nor wake in the OS account's."""
     monkeypatch.setenv("XDG_CONFIG_HOME", "/somewhere/else")
-    store = personal.store_for("ada", create=True)
+    monkeypatch.setenv("DATAERAI_SERVER_URL", "https://elsewhere.example.org")
+    sdk = rest()
+    store = _signed_in()
     before = dict(os.environ)
-    with store.environment():
-        assert os.environ["XDG_CONFIG_HOME"] == str(store.path)
-        assert "DATAERAI_TOKEN" not in os.environ
-    assert dict(os.environ) == before
-    with pytest.raises(RuntimeError), store.environment():
-        raise RuntimeError("inside")
-    assert dict(os.environ) == before
+    seen: list[dict[str, str]] = []
+    real = personal._spawn
+
+    def watched(argv, env, cwd, **pipes):
+        seen.append(dict(os.environ))
+        return real(argv, env, cwd, **pipes)
+
+    monkeypatch.setattr(personal, "_spawn", watched)
+    assert personal.store_token(store, HOST) == TOKEN
+    assert seen == [before] and dict(os.environ) == before
+    assert not hasattr(personal.Store, "environment")
+    # The SDK saw the person's environment all the same, in another process.
+    assert {a["xdg"] for a in sdk.asked} == {str(store.path)}
+    assert {a["pid"] for a in sdk.asked}.isdisjoint({os.getpid()})
+    assert all(a["dataerai_env"] == [] for a in sdk.asked)
 
 
 def test_the_sign_in_command_is_dataerais_and_names_the_server_and_no_token(site):
@@ -391,26 +407,99 @@ def test_the_sign_in_command_is_dataerais_and_names_the_server_and_no_token(site
 # --- the token: from the person's own store, or not at all ---------------------------------------
 
 
-class Rest:
-    """Dataerai's ``dataerai.rest`` as nimbus uses it, reading the environment as the SDK does."""
+_REST = r"""
+import json, os, time
+from pathlib import Path
 
-    def __init__(self, server: str = HOST, token: str = TOKEN, path: Any = None):
-        self.server, self.token, self.path = server, token, path
-        self.asked: list[tuple[str, str | None]] = []
+HERE = Path(__file__).resolve().parent.parent
+conf = json.loads((HERE / "rest.json").read_text(encoding="utf-8"))
+if conf.get("import_error"):
+    raise ImportError("No module named 'dataerai'")
 
-    def credentials_path(self):
-        self.asked.append(("credentials_path", os.environ.get("XDG_CONFIG_HOME")))
-        if self.path is not None:
-            return self.path
+
+def _asked(what):
+    with open(HERE / "asked.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "what": what, "pid": os.getpid(), "xdg": os.environ.get("XDG_CONFIG_HOME"),
+            "dataerai_env": sorted(k for k in os.environ if k.startswith("DATAERAI_")
+                                   and k != "DATAERAI_ALLOW_INSECURE_HTTP"),
+            "keyring": os.environ.get("PYTHON_KEYRING_BACKEND")}) + "\n")
+
+
+if not conf.get("no_where"):
+    def credentials_path():
+        _asked("credentials_path")
+        if conf.get("path") is not None:
+            return Path(conf["path"])
         return Path(os.environ["XDG_CONFIG_HOME"]) / "dataerai" / "credentials"
 
-    def resolve_server_url(self):
-        self.asked.append(("resolve_server_url", os.environ.get("XDG_CONFIG_HOME")))
-        return self.server
 
-    def resolve_token(self):
-        self.asked.append(("resolve_token", os.environ.get("XDG_CONFIG_HOME")))
-        return self.token
+def resolve_server_url():
+    _asked("resolve_server_url")
+    if conf.get("hang"):
+        time.sleep(conf["hang"])
+    return conf["server"]
+
+
+def resolve_token():
+    _asked("resolve_token")
+    if conf.get("token_raises"):
+        raise RuntimeError(conf["token_raises"])
+    if conf.get("slow_token"):
+        time.sleep(conf["slow_token"])
+    return conf["token"]
+"""
+
+
+class Rest:
+    """Dataerai's ``dataerai.rest`` as nimbus uses it, as a module a child process imports.
+
+    Written into ``folder``, which the test puts on the import path; its
+    answers are the settings given, and each call is written down with the
+    process that made it and the environment that process had.
+    """
+
+    def __init__(self, folder: Path, **settings: Any):
+        self.folder = folder
+        package = folder / "dataerai"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "rest.py").write_text(_REST, encoding="utf-8")
+        self.configure(**settings)
+
+    def configure(self, **settings: Any) -> None:
+        conf = {"server": HOST, "token": TOKEN, **settings}
+        if conf.get("path") is not None:
+            conf["path"] = str(conf["path"])
+        (self.folder / "rest.json").write_text(json.dumps(conf), encoding="utf-8")
+
+    @property
+    def asked(self) -> list[dict[str, Any]]:
+        path = self.folder / "asked.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    @property
+    def whats(self) -> list[str]:
+        return [a["what"] for a in self.asked]
+
+
+@pytest.fixture
+def rest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Put a stand-in ``dataerai.rest`` on the import path: ``rest(**settings)`` gives it."""
+    made: list[Rest] = []
+
+    def make(**settings: Any) -> Rest:
+        if made:
+            made[0].configure(**settings)
+            return made[0]
+        folder = tmp_path / "stand-in-rest"
+        made.append(Rest(folder, **settings))
+        monkeypatch.syspath_prepend(str(folder))
+        return made[0]
+
+    return make
 
 
 def _signed_in(username: str = "ada") -> personal.Store:
@@ -421,63 +510,42 @@ def _signed_in(username: str = "ada") -> personal.Store:
 
 
 def test_the_token_is_asked_of_the_sdk_in_the_persons_store_and_remembered_for_hiding(
-        site, monkeypatch):
-    rest = Rest()
-    monkeypatch.setattr(signin, "_sdk_rest", lambda: rest)
+        site, rest):
+    sdk = rest()
     store = _signed_in()
     assert personal.store_token(store, HOST) == TOKEN
-    assert [what for what, _ in rest.asked] == [
-        "credentials_path", "resolve_server_url", "resolve_token"]
-    assert {xdg for _, xdg in rest.asked} == {str(store.path)}
+    assert sdk.whats == ["credentials_path", "resolve_server_url", "resolve_token"]
+    assert {a["xdg"] for a in sdk.asked} == {str(store.path)}
+    assert {a["keyring"] for a in sdk.asked} == {"keyring.backends.null.Keyring"}
     assert TOKEN not in catalog_config.shown(f"the token is {TOKEN}", 200)
 
 
-def test_an_sdk_that_reads_another_file_is_not_asked_for_a_token(site, monkeypatch, tmp_path):
-    rest = Rest(path=tmp_path / "dataerai" / "credentials")
-    monkeypatch.setattr(signin, "_sdk_rest", lambda: rest)
+def test_an_sdk_that_reads_another_file_is_not_asked_for_a_token(site, rest, tmp_path):
+    sdk = rest(path=tmp_path / "dataerai" / "credentials")
     with pytest.raises(personal.PersonalSignInError) as refused:
         personal.store_token(_signed_in(), HOST)
     assert "does not read its sign-in from the person's own store" in str(refused.value)
-    assert [what for what, _ in rest.asked] == ["credentials_path"]
+    assert sdk.whats == ["credentials_path"]
 
 
-def test_an_sdk_that_cannot_say_where_it_reads_is_not_asked_for_a_token(site, monkeypatch):
-    class Old:
-        def __init__(self):
-            self.asked: list[str] = []
-
-        def resolve_server_url(self):
-            self.asked.append("server")
-            return HOST
-
-        def resolve_token(self):
-            self.asked.append("token")
-            return TOKEN
-
-    old = Old()
-    monkeypatch.setattr(signin, "_sdk_rest", lambda: old)
+def test_an_sdk_that_cannot_say_where_it_reads_is_not_asked_for_a_token(site, rest):
+    old = rest(no_where=True)
     with pytest.raises(personal.PersonalSignInError) as refused:
         personal.store_token(_signed_in(), HOST)
     assert "credentials_path" in str(refused.value)
     assert old.asked == []
 
 
-def test_a_sign_in_for_another_server_gives_no_token(site, monkeypatch):
-    rest = Rest(server="https://elsewhere.example.org")
-    monkeypatch.setattr(signin, "_sdk_rest", lambda: rest)
+def test_a_sign_in_for_another_server_gives_no_token(site, rest):
+    sdk = rest(server="https://elsewhere.example.org")
     with pytest.raises(personal.PersonalSignInError) as refused:
         personal.store_token(_signed_in(), HOST)
     assert "another server" in str(refused.value)
-    assert "resolve_token" not in [what for what, _ in rest.asked]
+    assert "resolve_token" not in sdk.whats
 
 
-def test_an_sdk_that_fails_is_named_by_its_type_and_its_words_are_not_repeated(
-        site, monkeypatch):
-    class Failing(Rest):
-        def resolve_token(self):
-            raise RuntimeError(f"refresh failed for {TOKEN}")
-
-    monkeypatch.setattr(signin, "_sdk_rest", Failing)
+def test_an_sdk_that_fails_is_named_by_its_type_and_its_words_are_not_repeated(site, rest):
+    rest(token_raises=f"refresh failed for {TOKEN}")
     with pytest.raises(personal.PersonalSignInError) as refused:
         personal.store_token(_signed_in(), HOST)
     assert "RuntimeError" in str(refused.value)
@@ -485,30 +553,64 @@ def test_an_sdk_that_fails_is_named_by_its_type_and_its_words_are_not_repeated(
     assert refused.value.__context__ is None and refused.value.__cause__ is None
 
 
-def test_an_sdk_that_does_not_answer_is_given_up_on(site, monkeypatch):
+def test_an_sdk_that_does_not_answer_is_given_up_on(site, rest):
+    rest(hang=30)
+    with pytest.raises(personal.PersonalSignInError) as refused:
+        personal.store_token(_signed_in(), HOST, within=0.3)
+    assert "within the 0.3 s" in str(refused.value)
+
+
+def test_an_sdk_that_does_not_answer_is_killed_and_holds_nothing(site, rest):
+    """S2: the call given up on is a process, ended with the wait: it cannot wake later and
+    read or refresh anything, and it holds no lock another asking would wait for."""
+    import time
+
+    sdk = rest(hang=60)
+    store = _signed_in()
+    before = dict(os.environ)
+    with pytest.raises(personal.PersonalSignInError) as refused:
+        personal.store_token(store, HOST, within=5)
+    assert "say which server it is signed in to within the 5 s" in str(refused.value)
+    hung = {a["pid"] for a in sdk.asked}
+    assert len(hung) == 1 and hung.isdisjoint({os.getpid()})
+    assert personal._process_began(hung.pop()) is None, "the child still runs"
+    assert dict(os.environ) == before
+    # The next asking is not held up by the one that hung.
+    sdk.configure()
+    began = time.monotonic()
+    assert personal.store_token(store, HOST, within=20) == TOKEN
+    assert time.monotonic() - began < 15
+
+
+def test_two_askings_at_once_never_ask_the_sdk_for_one_token_together(site, rest):
+    """N29, per store: one process at a time refreshes a sign-in; a second waits its turn,
+    or fails closed where the first does not finish in the time it has."""
     import threading
 
-    release = threading.Event()
+    sdk = rest(slow_token=1.5)
+    store = _signed_in()
+    results: list[object] = []
 
-    class Hanging(Rest):
-        def resolve_server_url(self):
-            release.wait(30)
-            return HOST
+    def ask(within: float) -> None:
+        try:
+            results.append(personal.store_token(store, HOST, within=within))
+        except personal.PersonalSignInError as exc:
+            results.append(exc)
 
-    monkeypatch.setattr(signin, "_sdk_rest", Hanging)
-    try:
-        with pytest.raises(personal.PersonalSignInError) as refused:
-            personal.store_token(_signed_in(), HOST, within=0.3)
-        assert "within the 0.3 s" in str(refused.value)
-    finally:
-        release.set()
+    first = threading.Thread(target=ask, args=(30,))
+    first.start()
+    while "resolve_token" not in sdk.whats:
+        first.join(0.05)
+    ask(0.5)  # the first holds the store's lock for another second and more
+    first.join(30)
+    assert results[1] == TOKEN
+    assert isinstance(results[0], personal.PersonalSignInError)
+    assert "another nimbus on this PC is asking" in str(results[0])
+    assert sdk.whats.count("resolve_token") == 1
 
 
-def test_without_the_extra_the_refusal_says_how_to_install_it(site, monkeypatch):
-    def missing():
-        raise ImportError("No module named 'dataerai'")
-
-    monkeypatch.setattr(signin, "_sdk_rest", missing)
+def test_without_the_extra_the_refusal_says_how_to_install_it(site, rest):
+    rest(import_error=True)
     with pytest.raises(personal.PersonalSignInError) as refused:
         personal.store_token(_signed_in(), HOST)
     assert "pip install 'nimbus[dataerai]'" in str(refused.value)
@@ -620,6 +722,11 @@ def test_the_deposit_block_says_who_deposited_and_who_acquired_in_nimbus_own_key
         "entry.user1.name": {"value": "Bob Burnell"},
         "entry.user1.identifier_orcid": {"value": "0000-0002-1825-0097"},
         "entry.title": {"value": "unrelated"}})
+    # N21: the block also names everyone who deposited, this one first (with the time).
+    (depositor,) = block.pop("depositors")
+    assert {k: depositor[k] for k in ("username", "dataerai_user_id")} == {
+        "username": "ada", "dataerai_user_id": ADA_ID}
+    assert depositor["utc"].endswith("+00:00")
     assert block == {
         "deposited_by": {"username": "ada", "dataerai_user_id": ADA_ID},
         "acquired_by": {"username": "bob", "name": "Bob Burnell",
@@ -632,9 +739,8 @@ def test_the_deposit_block_says_who_deposited_and_who_acquired_in_nimbus_own_key
 # --- every token is shown to be the bound account's before it is used ------------------------------
 
 
-def _tokens(monkeypatch, me: dict[str, Any], rest: Rest | None = None):
-    rest = rest or Rest()
-    monkeypatch.setattr(signin, "_sdk_rest", lambda: rest)
+def _tokens(monkeypatch, me: dict[str, Any], rest: Any):
+    rest = rest()
     asked: list[str] = []
 
     def account_of(config, token):
@@ -647,20 +753,20 @@ def _tokens(monkeypatch, me: dict[str, Any], rest: Rest | None = None):
     return personal.PersonTokens(config, person), asked, rest
 
 
-def test_a_token_is_checked_against_the_binding_once_and_then_given(site, monkeypatch):
+def test_a_token_is_checked_against_the_binding_once_and_then_given(site, monkeypatch, rest):
     _logged_in()
-    tokens, asked, _ = _tokens(monkeypatch, {"id": ADA_ID, "name": "Ada Lovelace"})
+    tokens, asked, _ = _tokens(monkeypatch, {"id": ADA_ID, "name": "Ada Lovelace"}, rest)
     assert tokens(HOST) == TOKEN
     assert tokens(HOST) == TOKEN
     assert asked == [TOKEN]
 
 
 def test_a_token_that_is_another_accounts_is_never_given_and_the_store_is_signed_out(
-        site, monkeypatch):
+        site, monkeypatch, rest):
     _logged_in()
     monkeypatch.setattr(personal, "_run_sign_out", lambda store: "not installed")
     tokens, _asked, _ = _tokens(
-        monkeypatch, {"id": "22222222-bbbb-4bbb-8bbb-222222222222", "name": "Bob Burnell"})
+        monkeypatch, {"id": "22222222-bbbb-4bbb-8bbb-222222222222", "name": "Bob Burnell"}, rest)
     with pytest.raises(personal.PersonalSignInError) as refused:
         tokens(HOST)
     said = str(refused.value)
@@ -672,10 +778,10 @@ def test_a_token_that_is_another_accounts_is_never_given_and_the_store_is_signed
 
 
 def test_a_token_is_not_given_once_the_session_has_ended_or_become_someone_elses(
-        site, monkeypatch):
+        site, monkeypatch, rest):
     _logged_in()
     monkeypatch.setattr(personal, "_run_sign_out", lambda store: "not installed")
-    tokens, _, _ = _tokens(monkeypatch, {"id": ADA_ID})
+    tokens, _, _ = _tokens(monkeypatch, {"id": ADA_ID}, rest)
     assert tokens(HOST) == TOKEN
     operator.start_session("bob", timedelta(hours=1), project="battery")
     with pytest.raises(personal.PersonalSignInError):
@@ -690,9 +796,9 @@ def test_a_token_is_not_given_once_the_session_has_ended_or_become_someone_elses
     assert not personal.store_for("ada", create=True).credentials.exists()
 
 
-def test_a_token_is_given_only_for_the_configured_host(site, monkeypatch):
+def test_a_token_is_given_only_for_the_configured_host(site, monkeypatch, rest):
     _logged_in()
-    tokens, asked, _ = _tokens(monkeypatch, {"id": ADA_ID})
+    tokens, asked, _ = _tokens(monkeypatch, {"id": ADA_ID}, rest)
     with pytest.raises(Exception) as refused:
         tokens("https://elsewhere.example.org")
     assert TOKEN not in str(refused.value)
@@ -786,3 +892,223 @@ def test_personal_sign_in_is_refused_off_linux(site, monkeypatch):
     with pytest.raises(personal.PersonalSignInError) as refused:
         personal.store_for("ada", create=True)
     assert "Linux" in str(refused.value)
+
+
+# --- review of 2026-12-10: the binding under the lock, the daemon, the guards ------------------
+
+
+def test_one_dataerai_account_is_never_bound_to_two_users_whoever_asks(site):
+    """S3: the rule was checked by the login before it asked, not where the binding is written."""
+    operator.bind_dataerai("ada", HOST, ADA_ID, "Ada Lovelace")
+    with pytest.raises(RuntimeError, match="already bound to the nimbus user 'ada'"):
+        operator.bind_dataerai("bob", HOST, ADA_ID, "Ada Lovelace")
+    assert operator.dataerai_binding(operator.read_users()["bob"], HOST) is None
+    # Another origin is another instance: its accounts are its own.
+    operator.bind_dataerai("bob", "https://other.example.org", ADA_ID, "Ada Lovelace")
+
+
+def _stand_in_command(tmp_path: Path, **settings: Any):
+    from .stand_in_dataerai_cli import install
+
+    return install(tmp_path / "bin", sys.executable, **settings)
+
+
+def _alive(pid: int) -> bool:
+    return personal._process_began(pid) is not None
+
+
+def test_nimbus_starts_the_persons_daemon_itself_and_sign_out_ends_that_process(site, tmp_path):
+    """N7, N11: the daemon gets the person's environment outright, is recorded, and is seen to be gone."""
+    cli = _stand_in_command(tmp_path, watch=[TOKEN])
+    store = _signed_in()
+    started = personal.start_daemon(store, str(cli.bin / "dataerai"))
+    try:
+        assert started.why_not is None and started.process is not None
+        pid = started.process.pid
+        (call,) = cli.calls()
+        assert call["outcome"] == "daemon" and call["xdg_config_home"] == str(store.path)
+        assert call["socket"] == call["socket_env"] == str(store.socket_path)
+        assert call["keyring_out_of_reach"] is True and call["env_holds"] == []
+        record = json.loads(store.pid_path.read_text(encoding="utf-8"))
+        assert record["pid"] == pid and record["began"] == personal._process_began(pid)
+        assert stat.S_IMODE(store.pid_path.stat().st_mode) == 0o600
+        assert personal.live_daemon(store.path) == pid
+        # One already serving the store is left to serve, and not started twice.
+        assert personal.start_daemon(store, str(cli.bin / "dataerai")).process is None
+        assert len(cli.calls()) == 1
+
+        done = personal.sign_out("ada")
+        assert (done.daemon, done.daemon_pid, done.clean) == ("stopped", pid, True)
+        assert f"(PID {pid}) was stopped, and is gone" in done.said()
+        started.process.wait(timeout=10)
+        assert not _alive(pid)
+        assert not store.socket_path.exists() and not store.pid_path.exists()
+        assert personal.holds_anything("ada") is False
+    finally:
+        if started.process is not None and started.process.poll() is None:
+            started.process.kill()
+            started.process.wait()
+
+
+def test_a_daemon_that_ignores_a_polite_request_is_killed_and_seen_gone(
+        site, tmp_path, monkeypatch):
+    cli = _stand_in_command(tmp_path, daemon_start="ignore-term")
+    monkeypatch.setattr(personal, "DAEMON_STOP_TIMEOUT_S", 0.5)
+    store = _signed_in()
+    started = personal.start_daemon(store, str(cli.bin / "dataerai"))
+    assert started.process is not None, started.why_not
+    try:
+        done = personal.sign_out("ada")
+        assert done.daemon == "stopped" and done.clean
+        started.process.wait(timeout=10)
+    finally:
+        if started.process.poll() is None:
+            started.process.kill()
+            started.process.wait()
+
+
+@pytest.mark.parametrize("how, why", [("exit", "ended as it was started (status 3)"),
+                                      ("silent", "did not listen within")])
+def test_a_daemon_that_does_not_start_is_ended_and_nothing_of_it_is_left(
+        site, tmp_path, monkeypatch, how, why):
+    cli = _stand_in_command(tmp_path, daemon_start=how)
+    monkeypatch.setattr(personal, "DAEMON_START_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(personal, "DAEMON_STOP_TIMEOUT_S", 1.0)
+    store = _signed_in()
+    started = personal.start_daemon(store, str(cli.bin / "dataerai"))
+    assert started.process is None and why in started.why_not
+    (call,) = cli.calls()
+    assert not _alive(call["pid"])
+    assert not store.pid_path.exists() and not store.socket_path.exists()
+    assert personal.start_daemon(store, None).why_not == "the `dataerai` command is not installed"
+
+
+def test_a_daemon_nimbus_cannot_end_is_said_to_be_still_running(site, monkeypatch):
+    """N7: ``the daemon was stopped`` was said where a stop had only been asked for."""
+    import subprocess
+
+    store = _signed_in()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        store.pid_path.write_text(json.dumps(
+            {"pid": other.pid, "began": personal._process_began(other.pid)}), encoding="utf-8")
+
+        def refused(pid, sig):
+            raise PermissionError(1, "Operation not permitted")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(personal.os, "kill", refused)
+            done = personal.sign_out("ada")
+        assert (done.daemon, done.daemon_pid) == ("left", other.pid)
+        assert done.removed is True and done.clean is False
+        said = done.said()
+        assert "STILL RUNNING" in said and f"kill {other.pid}" in said
+        assert "was stopped" not in said
+        assert personal.holds_anything("ada") is True, "the record of it stays, to be ended later"
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_recorded_number_that_is_another_process_by_now_is_never_signalled(site, monkeypatch):
+    import subprocess
+
+    store = _signed_in()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        store.pid_path.write_text(json.dumps({"pid": other.pid, "began": "1"}),
+                                  encoding="utf-8")
+        signalled: list[int] = []
+        with monkeypatch.context() as patched:
+            patched.setattr(personal.os, "kill", lambda pid, sig: signalled.append(pid))
+            done = personal.sign_out("ada")
+        assert done.daemon == "stale" and signalled == [] and other.poll() is None
+        assert not store.pid_path.exists()
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_store_with_no_sign_in_file_and_something_else_of_a_sign_in_is_not_empty(site):
+    """N7: ``sign_out_others`` and the login skipped a store that held a daemon's socket and no file."""
+    store = _signed_in()
+    store.credentials.unlink()
+    assert personal.holds_sign_in("ada") is False and personal.holds_anything("ada") is False
+    for left in ("daemon.sock", "daemon.pid"):
+        (store.path / left).write_text("", encoding="utf-8")
+        assert personal.holds_anything("ada") is True, left
+        assert [d.username for d in personal.sign_out_others(None)] == ["ada"]
+        assert personal.holds_anything("ada") is False or left == "daemon.sock"
+        (store.path / left).unlink(missing_ok=True)
+    (store.path / "dataerai" / ".credentials.tmp").write_text("{}", encoding="utf-8")
+    assert personal.holds_anything("ada") is True
+
+
+def test_a_sign_in_that_cannot_be_removed_is_not_clean_and_says_where_it_lies(site):
+    """S1: what ``logout`` and ``login`` judge by."""
+    store = _signed_in()
+    folder = store.credentials.parent
+    os.chmod(folder, 0o500)
+    try:
+        done = personal.sign_out("ada")
+    finally:
+        os.chmod(folder, 0o700)
+    assert done.removed is False and done.clean is False
+    said = done.said()
+    assert "could NOT be removed" in said and str(store.path) in said
+    assert "signed out of Dataerai on this PC" not in said
+    assert personal.holds_sign_in("ada") is True
+
+
+def test_a_request_with_personal_sign_in_cannot_be_made_with_the_shared_credential(site):
+    """N9: ``DataeraiHttp(config)`` and ``DataeraiInstance(config)`` fell back to the PC's own sign-in."""
+    from nimbus.catalog.backends.dataerai import DataeraiInstance
+    from nimbus.catalog.backends.dataerai_http import DataeraiHttp
+
+    config = CatalogConfig.from_env()
+    assert config.dataerai_personal is True
+    for make in (DataeraiHttp, DataeraiInstance):
+        with pytest.raises(CatalogConfigError) as refused:
+            make(config)
+        assert SWITCH in str(refused.value) and "Nothing was sent" in str(refused.value)
+    # Given whose sign-in a request carries, it is made as before.
+    assert DataeraiHttp(config, token_for=lambda host: TOKEN) is not None
+
+
+@pytest.mark.parametrize("project", [5, ["battery"], {"name": "battery"}, None, True])
+def test_a_session_whose_project_is_not_text_names_no_project_and_stops_no_run(site, project):
+    """N12: a hand-edited session with a list for its project raised ``TypeError`` as a run began."""
+    _logged_in()
+    session = json.loads(operator.SESSION_PATH.read_text(encoding="utf-8"))
+    session["project"] = project
+    operator.SESSION_PATH.write_text(json.dumps(session), encoding="utf-8")
+    assert personal.placement_now() == {"acquired_by": "ada"}
+
+
+def test_a_pc_with_nothing_to_schedule_a_sign_out_with_says_why(site, monkeypatch):
+    """S5: the reason is the login's to say; the sign-out is then made by the next command."""
+    assert "no systemd-run" in personal.schedule_sign_out(3600)
+    personal.cancel_scheduled_sign_out()  # and taking one back, where there is none, is nothing
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(personal, "_scheduler", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(personal, "_run_scheduler", lambda argv: ran.append(argv) or 1)
+    assert "did not take the job" in personal.schedule_sign_out(3600)
+    assert [argv[0] for argv in ran] == ["/usr/bin/systemctl", "/usr/bin/systemd-run"]
+    assert "--on-active=3605s" in ran[1] and ran[1][-4:] == [
+        "-m", "nimbus.tools", "logout", "--expired"]
+    assert not [a for a in ran[1] if TOKEN in a or a.startswith("--setenv=NIMBUS")]
+
+
+def test_the_scheduled_sign_out_leaves_a_live_session_alone_whoever_it_was_meant_for(site,
+                                                                                    monkeypatch):
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    _logged_in("ada")
+    _signed_in("bob")
+    assert [d.username for d in personal.sign_out_expired()] == ["bob"]
+    assert personal.holds_sign_in("ada") is True
+    session = json.loads(operator.SESSION_PATH.read_text(encoding="utf-8"))
+    session["walltime_s"] = 0
+    operator.SESSION_PATH.write_text(json.dumps(session), encoding="utf-8")
+    assert [d.username for d in personal.sign_out_expired()] == ["ada"]
+    assert personal.holds_sign_in("ada") is False

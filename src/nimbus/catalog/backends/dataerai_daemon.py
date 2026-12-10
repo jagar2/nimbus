@@ -204,11 +204,16 @@ def reach(host: str, user_id: Callable[[], str], *, personal: Any = None) -> Rea
     **With personal sign-in the daemon is the person's own** (``personal``,
     a ``dataerai_personal.Person``): the client is told the socket in their
     store (``socket_path``), never the OS account's shared one, where a
-    daemon the last person left running may listen; and it is made inside
-    their store's environment (``environment()``), which a daemon the SDK
-    starts inherits, so it reads their sign-in and no other. ``user_id``
-    then gives the account the registry binds them to, so a daemon signed in
-    as anyone else, on any socket, is refused before a file is handed over.
+    daemon the last person left running may listen. **nimbus starts that
+    daemon itself** (``personal.start_daemon``), as a process given the
+    person's environment outright, and records it in their store; the SDK's
+    client is made with ``auto_start=False``, so the SDK starts nothing: a
+    daemon it started would get this process's environment, which is the OS
+    account's, and nimbus never makes its own environment a person's (a
+    call given up on would be left holding it). ``user_id`` then gives the
+    account the registry binds them to, so a daemon signed in as anyone
+    else, on any socket, is refused before a file is handed over. A daemon
+    nimbus started is ended when the client is closed.
     """
     try:
         sdk = _sdk()
@@ -222,6 +227,22 @@ def reach(host: str, user_id: Callable[[], str], *, personal: Any = None) -> Rea
                                "daemon with; the dataerai extra may be of another version")
 
     binary = shutil.which(DAEMON_COMMAND)
+    started = None
+    if personal is not None:
+        begun = personal.start_daemon(binary)
+        if begun.why_not is not None:
+            return Reached(why_not=(
+                f"Dataerai's daemon could not be started for {personal.username} "
+                f"({begun.why_not}). It is the `{DAEMON_COMMAND}` command of "
+                f"{DAEMON_DISTRIBUTION}, which the dataerai extra installs (pip install "
+                "'nimbus[dataerai]'); it needs its own sign-in on this PC, "
+                f"{_sign_in_with(host, personal)}"))
+        started = begun.process
+
+    def stop_started() -> None:
+        if started is not None:
+            personal.stop_daemon(started)
+
     # A client that is made only after nimbus stopped waiting for it is one
     # nobody holds: it would keep its connection, and a daemon it started,
     # for the life of the process. So whichever side learns last that it was
@@ -231,11 +252,9 @@ def reach(host: str, user_id: Callable[[], str], *, personal: Any = None) -> Rea
 
     def make() -> Any:
         if personal is not None:
-            given = {"socket_path": personal.socket_path}
-            if binary:
-                given["binary_path"] = binary
-            with personal.environment():
-                client = client_type(**given)
+            # The daemon is there already, started by nimbus with the
+            # person's environment; the SDK is told to start none.
+            client = client_type(socket_path=personal.socket_path, auto_start=False)
         else:
             client = client_type(binary_path=binary) if binary else client_type()
         with lock:
@@ -253,6 +272,7 @@ def reach(host: str, user_id: Callable[[], str], *, personal: Any = None) -> Rea
         if late is not None:
             Daemon(sdk, late).close()
     if not made.answered or made.error is not None:
+        stop_started()
         how = (f"it gave no answer within {CALL_TIMEOUT_S:.0f} s" if not made.answered
                else type(made.error).__name__)
         return Reached(why_not=(
@@ -260,7 +280,7 @@ def reach(host: str, user_id: Callable[[], str], *, personal: Any = None) -> Rea
             f"`{DAEMON_COMMAND}` command of {DAEMON_DISTRIBUTION}, which the dataerai extra "
             "installs (pip install 'nimbus[dataerai]'); it needs its own sign-in on this PC, "
             f"{_sign_in_with(host, personal)}"))
-    daemon = Daemon(sdk, made.value, personal=personal)
+    daemon = Daemon(sdk, made.value, personal=personal, started=started)
     why = daemon.signed_in_as(host, user_id)
     if why is not None:
         daemon.close()
@@ -285,16 +305,25 @@ def _sign_in_with(host: str, personal: Any) -> str:
 class Daemon:
     """A client of Dataerai's daemon that was shown to be signed in as nimbus's user, on nimbus's host."""
 
-    def __init__(self, sdk: Any, client: Any, *, personal: Any = None):
+    def __init__(self, sdk: Any, client: Any, *, personal: Any = None, started: Any = None):
         self._sdk = sdk
         self._client = client
         self._personal = personal
+        #: The daemon's process, where nimbus started it for ``personal``.
+        self._started = started
 
     def close(self) -> None:
-        """Close the client, waiting a moment at most. The SDK stops a daemon it started (D.9e)."""
+        """Close the client, waiting a moment at most. The SDK stops a daemon it started (D.9e).
+
+        A daemon nimbus started itself, for a person, is ended here and seen
+        to be gone, and its socket and record are removed from their store.
+        """
         close = getattr(self._client, "close", None)
         if callable(close):
             bounded(close, CLOSE_TIMEOUT_S)
+        started, self._started = self._started, None
+        if started is not None and self._personal is not None:
+            self._personal.stop_daemon(started)
 
     def signed_in_as(self, host: str, user_id: Callable[[], str]) -> str | None:
         """``None`` where the daemon is signed in to ``host`` as the user ``user_id()``; else why not."""

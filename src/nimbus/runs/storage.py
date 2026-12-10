@@ -584,6 +584,17 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
     if archive.preview is not None:
         files["preview"] = archive.preview.name
 
+    # Where the run belongs: the place recorded as it began, or, where it
+    # began with nobody logged in and was deposited at its end by someone
+    # who logged in meanwhile, **the place it was in fact deposited into**.
+    # Without that a later `nimbus deposit` by someone in another project
+    # would deposit it a second time there.
+    placement = dict(archive.placement or {})
+    went = archive.deposit.get("dataerai") if isinstance(archive.deposit, dict) else None
+    if ("dataerai" not in placement and isinstance(went, dict)
+            and archive.deposit.get("identifier") and not archive.deposit.get("error")):
+        placement["dataerai"] = went
+
     payload = {
         "run_id": archive.run_id,
         # Present only when a catalog is configured. A sweep looking for runs
@@ -593,9 +604,10 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
         "sample_id": sample_id,
         "experiment": experiment,
         # With personal sign-in on: the nimbus username logged in when the
-        # run began, and the Dataerai project they had picked, so a later
+        # run began, and the Dataerai project they had picked (or the one
+        # the run was deposited into, where nobody had), so a later
         # `nimbus deposit` goes to the same place whoever runs it.
-        **(archive.placement or {}),
+        **placement,
         "started_utc": snapshot.get("timestamp_utc"),
         "vendor": snapshot.get("vendor"),
         "instrument_model": snapshot.get("instrument_model"),

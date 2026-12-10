@@ -77,16 +77,70 @@ PAYLOADS_KEY = "nimbus_payloads"
 #: acquired it, where personal sign-in is on (``dataerai_personal``):
 #: ``deposited_by`` (``username``, nimbus's, and ``dataerai_user_id``),
 #: ``acquired_by`` (``username`` where the run's manifest names one, and
-#: ``name`` and ``orcid`` as the archive holds them) and ``project``, the
-#: name of the site's project the run was deposited into. Written with the
-#: record's document, and so replaced by each deposit; absent where personal
-#: sign-in is off.
+#: ``name`` and ``orcid`` as the archive holds them), ``project``, the name
+#: of the site's project the run was deposited into, and ``depositors``:
+#: everyone who has deposited the record, oldest first, each with
+#: ``username``, ``dataerai_user_id`` and ``utc`` (when they first did, in
+#: that turn), the last ``MAX_DEPOSITORS`` of them. ``deposited_by`` is the
+#: last depositor. Written with the record's document by a deposit with
+#: personal sign-in, which keeps the depositors the asset already names
+#: (``carried_deposit``); **a deposit without personal sign-in leaves the
+#: key as the asset holds it**, since it knows no person to add. Absent
+#: where personal sign-in was never on.
 DEPOSIT_KEY = "nimbus_deposit"
+
+#: How many depositors a record names: the last twenty.
+MAX_DEPOSITORS = 20
 
 #: Keys of the backend's own that a later write carries from the asset as it
 #: holds them: what was uploaded or referenced is not part of the record a
 #: run's archive rebuilds, and a write of the record must not drop it.
+#: ``DEPOSIT_KEY`` is carried by a rule of its own (``carried_deposit``).
 CARRIED_KEYS = (PAYLOADS_KEY, EXTERNAL_KEY)
+
+
+def _depositor(entry: object) -> dict[str, str] | None:
+    """One depositor as an asset names them, held to its shape: text, and short; else ``None``."""
+    if not isinstance(entry, dict):
+        return None
+    kept = {key: entry[key] for key in ("username", "dataerai_user_id", "utc")
+            if isinstance(entry.get(key), str) and 0 < len(entry[key]) <= 128}
+    return kept if "username" in kept and "dataerai_user_id" in kept else None
+
+
+def carried_deposit(sent: dict[str, Any] | None, held: object) -> dict[str, Any] | None:
+    """What a write of the record puts under ``DEPOSIT_KEY``: ``sent``'s block with the asset's depositors kept.
+
+    ``sent`` is this deposit's block (``dataerai_personal.Person.deposit_block``),
+    whose ``depositors`` is the one depositing now; ``None`` for a deposit
+    without personal sign-in. ``held`` is the block the asset holds.
+
+    * Without ``sent``, the asset's block is carried as it is (``None``
+      where it has none): a deposit with the shared credential names no
+      person, and must not erase who deposited before.
+    * With it, the depositors the asset names come first, and this one is
+      added **only where they are not the last already**, so a second
+      deposit by the same person changes nothing and writes nothing. An
+      asset from before the list (``deposited_by`` alone) gives that person
+      as its first entry, with no time. The last ``MAX_DEPOSITORS`` are
+      kept.
+    """
+    if sent is None:
+        return held if isinstance(held, dict) else None
+    history: list[dict[str, str]] = []
+    if isinstance(held, dict):
+        listed = held.get("depositors")
+        if isinstance(listed, list):
+            history = [d for d in map(_depositor, listed) if d is not None]
+        elif (first := _depositor(held.get("deposited_by"))) is not None:
+            history = [first]
+    now = [d for d in map(_depositor, sent.get("depositors") or []) if d is not None]
+    for mine in now:
+        last = history[-1] if history else None
+        if last is None or (last["username"], last["dataerai_user_id"]) != (
+                mine["username"], mine["dataerai_user_id"]):
+            history.append(mine)
+    return {**sent, "depositors": history[-MAX_DEPOSITORS:]}
 
 #: The deepest a record's metadata may nest, counting the parts of a dotted
 #: key and the levels of its value. nimbus's own records nest some six

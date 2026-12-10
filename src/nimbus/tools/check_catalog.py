@@ -157,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
         "collections of NIMBUS_CATALOG_DATAERAI_PROJECT, each with the "
         "collection it lies in; reads only",
     )
+    parser.add_argument(
+        "--project", metavar="ID",
+        help="Dataerai with personal sign-in, with --places: list the collections of "
+        "this project (its ID, as --places lists it) and not of the session's; for "
+        "whoever writes the site's list of projects",
+    )
     args = parser.parse_args(argv)
     if args.places and args.write:
         # Refused, not read as one of the two: --places lists and writes
@@ -188,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if config.backend == "dataerai":
         return _check_dataerai(config, args)
-    if args.places:
+    if args.places or args.project is not None:
         _say(
             "--places lists a Dataerai instance's projects and collections; "
             "NIMBUS_CATALOG_BACKEND is kadi."
@@ -421,13 +427,33 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
 
     _say(f"catalog: {shown(config.host, 200)} (Dataerai)")
     person = None
+    of_project = getattr(args, "project", None)
+    if of_project is not None:
+        from ..catalog.config import _UUID_RE
+
+        if not (args.places and config.dataerai_personal):
+            _say("--project names the project whose collections --places lists, with "
+                 "personal sign-in on; without it the project is "
+                 f"{DATAERAI_PROJECT_ENV_VAR}. Nothing was sent.")
+            return 2
+        if not _UUID_RE.fullmatch(of_project):
+            _say("--project takes a project's ID, a UUID, as `nimbus check-catalog "
+                 "--places` lists them. Nothing was sent.")
+            return 2
     if config.dataerai_personal:
-        person, code = _dataerai_person(config)
+        person, code = _dataerai_person(config, places=args.places)
         if person is None:
             return code
         from ..catalog.backends import dataerai_personal
 
         config = dataerai_personal.placed(config, person)
+        if of_project is not None:
+            # Listed for whoever writes the site's list: any project the
+            # person can see, and no parent collection marked as in use.
+            import dataclasses
+
+            config = dataclasses.replace(config, dataerai_project=of_project.lower(),
+                                         dataerai_collection=None)
     if not args.places:
         try:
             project_id, collection_id = config.require_dataerai_place()
@@ -440,8 +466,9 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         whose = f"{person.username}'s own Dataerai sign-in, in their store on this PC"
         _say(f"token: from {whose}")
         instance = dataerai_personal.instance(config, person)
-        project_named = f"the session's project {person.project.name!r}"
-        collection_named = f"the parent collection of {person.project.name!r}"
+        session_project = person.project.name if person.project is not None else None
+        project_named = f"the session's project {session_project!r}"
+        collection_named = f"the parent collection of {session_project!r}"
     else:
         whose = describe_source(source, config.host)
         _say(f"token: from {whose}")
@@ -590,7 +617,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     return _dataerai_write(config, keep=args.keep, daemon=daemon, person=person)
 
 
-def _dataerai_person(config: Any) -> tuple[Any, int]:
+def _dataerai_person(config: Any, *, places: bool = False) -> tuple[Any, int]:
     """With personal sign-in on: say who is logged in, their project, their store and their binding.
 
     The person (``dataerai_personal.Person``) and 0, or ``None`` and the
@@ -599,6 +626,10 @@ def _dataerai_person(config: Any) -> tuple[Any, int]:
     mends. An ended session is signed out of Dataerai first. Nothing is
     sent from here; whose account the store's sign-in is, is asked by the
     check's first request.
+
+    ``places`` is ``--places``, which lists what the person can see and
+    needs no project: an administrator runs it to write the site's list of
+    projects, before there is one to pick from.
     """
     from ..catalog.backends import dataerai_personal
     from ..catalog.backends.dataerai_signin import SignInError
@@ -609,6 +640,7 @@ def _dataerai_person(config: Any) -> tuple[Any, int]:
         dataerai_projects_path,
         shown,
     )
+    from ..metadata.operator import read_session as operator_session
     from ..metadata.operator import read_users
 
     _say(f"personal sign-in: on ({DATAERAI_PERSONAL_SIGN_IN_ENV_VAR}=1): each deposit goes "
@@ -617,18 +649,27 @@ def _dataerai_person(config: Any) -> tuple[Any, int]:
     if ended is not None:
         _say(f"  The session had ended. {ended.said()}")
     try:
-        person = dataerai_personal.person_for(config)
+        person = dataerai_personal.person_for(config, need_project=not places)
     except CatalogConfigError as exc:
         _say(f"  {exc}")
         return None, 2
     except SignInError as exc:
         _say(f"  {shown(str(exc), 2000)}")
+        if places and operator_session() is None:
+            _say("  An administrator who is writing the site's list of projects, before "
+                 "it exists, logs in without a project: nimbus login username=<you> "
+                 "walltime=30m")
         return None, 1
     entry = read_users().get(person.username) or {}
     _say(f"logged in: {person.username} — {shown(entry.get('name', '(no name)'), 120)}")
-    _say(f"project: {person.project.name} (project {person.project.project}, parent "
-         f"collection {person.project.collection}), from the site's list "
-         f"({DATAERAI_PROJECTS_FILE_ENV_VAR}: {shown(dataerai_projects_path(), 300)})")
+    if person.project is None:
+        _say("project: none (the session names no project of the site's list, "
+             f"{DATAERAI_PROJECTS_FILE_ENV_VAR}: {shown(dataerai_projects_path(), 300)}); "
+             "nothing can be deposited with this session")
+    else:
+        _say(f"project: {person.project.name} (project {person.project.project}, parent "
+             f"collection {person.project.collection}), from the site's list "
+             f"({DATAERAI_PROJECTS_FILE_ENV_VAR}: {shown(dataerai_projects_path(), 300)})")
     _say(f"bound to: the Dataerai account "
          f"{shown(person.account_name or '(no display name)', 120)} ({person.user_id}) at "
          f"{person.origin}")
@@ -789,8 +830,13 @@ def _dataerai_places(config: Any, instance: Any, refused: Any, *, person: Any = 
         _say("  (none)")
 
     if not config.dataerai_project:
-        _say("\nSet NIMBUS_CATALOG_DATAERAI_PROJECT to one of these, and run "
-             "--places again to list its collections.")
+        if person is not None:
+            _say("\nnimbus check-catalog --places --project <ID> lists the collections "
+                 "of one of these: an entry of the site's list is a project's ID and the "
+                 "ID of the collection its runs go under.")
+        else:
+            _say("\nSet NIMBUS_CATALOG_DATAERAI_PROJECT to one of these, and run "
+                 "--places again to list its collections.")
         return 0
     try:
         collections = instance.collections_of(config.dataerai_project)

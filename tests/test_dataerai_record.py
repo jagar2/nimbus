@@ -390,3 +390,77 @@ def test_a_record_read_back_has_no_key_of_its_uploads_among_its_extras():
     metadata = {**document(_record()), "nimbus_payloads": [ACQ, PNG]}
     got = record_of(IDENT, _asset(metadata), [])
     assert not [k for k in got.extras if k.startswith("nimbus_")]
+
+
+# --- nimbus_deposit: who deposited, kept across deposits (N20, N21, S18) -----------------------
+
+
+def _block(username, user_id, **more):
+    return {"deposited_by": {"username": username, "dataerai_user_id": user_id},
+            "depositors": [{"username": username, "dataerai_user_id": user_id,
+                            "utc": "2026-12-10T10:00:00+00:00"}], **more}
+
+
+def test_a_deposit_by_someone_else_keeps_who_deposited_before():
+    """N21: ``deposited_by`` was replaced and the first depositor was nowhere."""
+    from nimbus.catalog.backends.dataerai_record import carried_deposit
+
+    held = _block("ada", "id-ada", project="battery")
+    now = carried_deposit(_block("bob", "id-bob", project="battery"), held)
+    assert now["deposited_by"]["username"] == "bob"
+    assert [d["username"] for d in now["depositors"]] == ["ada", "bob"]
+    assert all(d["utc"] for d in now["depositors"])
+    # The same person again is no new entry, so the write is the same and nothing is sent.
+    assert carried_deposit(_block("bob", "id-bob", project="battery"), now) == now
+    # An asset from before the list names its one depositor first.
+    old = {"deposited_by": {"username": "ada", "dataerai_user_id": "id-ada"}}
+    assert [d["username"] for d in carried_deposit(_block("bob", "id-bob"), old)[
+        "depositors"]] == ["ada", "bob"]
+
+
+def test_the_depositors_kept_are_the_last_twenty_and_only_what_has_their_shape():
+    from nimbus.catalog.backends.dataerai_record import MAX_DEPOSITORS, carried_deposit
+
+    held = {"depositors": [{"username": f"u{n}", "dataerai_user_id": f"id-{n}", "utc": "t"}
+                           for n in range(30)]
+            + ["text", {"username": "x"}, {"username": "y", "dataerai_user_id": "z" * 500},
+               {"username": "last", "dataerai_user_id": "id-last", "note": {"deep": [1]}}]}
+    now = carried_deposit(_block("bob", "id-bob"), held)
+    names = [d["username"] for d in now["depositors"]]
+    assert len(names) == MAX_DEPOSITORS and names[-2:] == ["last", "bob"]
+    assert "x" not in names and "y" not in names
+    assert all(set(d) <= {"username", "dataerai_user_id", "utc"} for d in now["depositors"])
+    # A block that is not one is no history, and does not stop the deposit.
+    for odd in (None, "text", 5, ["a"], {"depositors": "ada"}):
+        assert [d["username"] for d in carried_deposit(_block("bob", "id-bob"), odd)[
+            "depositors"]] == ["bob"]
+
+
+def test_a_deposit_that_knows_no_person_leaves_who_deposited_as_it_is():
+    """N20: with personal sign-in off, the same record written again dropped ``nimbus_deposit``."""
+    from nimbus.catalog.backends.dataerai_record import carried_deposit
+
+    held = _block("ada", "id-ada", project="battery")
+    assert carried_deposit(None, held) == held
+    assert carried_deposit(None, None) is None and carried_deposit(None, "text") is None
+
+
+def test_an_asset_that_says_who_deposited_it_reads_back_as_the_record_written():
+    """S18: ``get()`` on an asset carrying ``nimbus_deposit`` gives no key of the backend's own."""
+    record = _record(extras={"sample": {"name": "TiO2"}})
+    metadata = document(record)
+    metadata["nimbus_deposit"] = _block("ada", "id-ada", project="battery")
+    got = record_of(IDENT, _asset(metadata), [])
+    assert got.extras == record.extras and got.title == record.title
+    assert not [key for key in got.extras if key.startswith("nimbus_")]
+    # An asset a person made by hand, carrying the key, gives it as no extra either.
+    by_hand = record_of(IDENT, _asset({"note": "mine", "nimbus_deposit": {"x": 1}}), [])
+    assert by_hand.extras == {"note": "mine"}
+
+
+@pytest.mark.parametrize("key", ["nimbus_deposit", "nimbus_deposit.deposited_by",
+                                 "nimbus_anything"])
+def test_a_record_cannot_bring_its_own_nimbus_deposit(key):
+    """S18: who deposited is said by the backend from the sign-in, never by a record's extras."""
+    with pytest.raises(ValueError, match="begins nimbus_"):
+        checked(_record(extras={key: {"deposited_by": {"username": "mallory"}}}))

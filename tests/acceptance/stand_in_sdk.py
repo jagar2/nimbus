@@ -133,7 +133,10 @@ class AuthStatus:
 class DataeraiClient:
     def __init__(self, *args, **kwargs):
         _record("DataeraiClient", [str(a) for a in args], sorted(kwargs), given=(args, kwargs),
-                daemon_env=kwargs.get("env"))
+                daemon_env=kwargs.get("env"),
+                # The real client starts a daemon itself unless told not to
+                # (``auto_start``, True where not given: read in the SDK).
+                auto_start=bool(kwargs.get("auto_start", True)))
         if _daemon.conf() is not None:
             _daemon.connect()
 

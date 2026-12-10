@@ -139,6 +139,7 @@ from .dataerai_record import (
     PAYLOADS_KEY,
     UnreadableAsset,
     asset_type,
+    carried_deposit,
     checked,
     differing_paths,
     document,
@@ -3083,6 +3084,11 @@ def _whole(sent: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     for key in CARRIED_KEYS:
         if key in metadata:
             whole[key] = metadata[key]
+    # Who deposited: this deposit's block with the asset's depositors kept,
+    # or, without personal sign-in, the asset's block as it is.
+    deposit = carried_deposit(sent.get(DEPOSIT_KEY), metadata.get(DEPOSIT_KEY))
+    if deposit is not None:
+        whole[DEPOSIT_KEY] = deposit
     return whole
 
 
