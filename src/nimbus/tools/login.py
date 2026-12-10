@@ -126,26 +126,57 @@ def _show_current() -> int:
     return 0
 
 
-def _prompt_new(username: str) -> dict[str, str]:
+#: How long a question waits for its answer at a terminal while the login
+#: that asks it holds the login lock (personal sign-in): a question nobody
+#: answers must not hold up every other login and sign-out on the PC, with
+#: a sign-in already made lying in the store.
+PROMPT_TIMEOUT_S = 120.0
+
+
+def _answer(prompt: str, within: float | None = None) -> str:
+    """``input(prompt)``; with ``within`` given, at a terminal, ``TimeoutError`` where no line is entered in so many seconds.
+
+    Only at a terminal: what a pipe holds may already be read ahead, where
+    waiting for the descriptor would wait for nothing, and whatever writes
+    a pipe is a program, which ends.
+    """
+    import select
+
+    try:
+        bounded = within is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        bounded = False
+    if not bounded:
+        return input(prompt)
+    print(prompt, end="", flush=True)
+    if not select.select([sys.stdin], [], [], within)[0]:
+        raise TimeoutError(f"no answer within {within:.0f} s")
+    return input()
+
+
+def _prompt_new(username: str, within: float | None = None) -> dict[str, str]:
     """Ask for the fields a new user needs.
 
     Email is required and ORCID is not: email is the genuinely unique one,
     where two people share a name and initials collide. ORCID is better still
     for anyone outside the institute, but it cannot be made mandatory for
     somebody who does not have one.
+
+    ``within`` bounds each question (``_answer``); ``None``, as without
+    personal sign-in, waits as it always did.
     """
     print(f"No user {username!r} in the registry. Creating one.")
     entry: dict[str, str] = {}
 
-    entry["name"] = input("  full name: ").strip()
+    entry["name"] = _answer("  full name: ", within).strip()
     if not entry["name"]:
         raise ValueError("a full name is required")
 
-    entry["email"] = input("  email: ").strip()
+    entry["email"] = _answer("  email: ", within).strip()
     if "@" not in entry["email"]:
         raise ValueError(f"{entry['email']!r} does not look like an email address")
 
-    orcid = input("  ORCID (optional, press enter to skip): ").strip()
+    orcid = _answer("  ORCID (optional, press enter to skip): ", within).strip()
     if orcid:
         entry["orcid"] = orcid
     return entry
@@ -365,8 +396,10 @@ def _main(argv: list[str] | None, held: contextlib.ExitStack) -> int:
             )
             return 2
         try:
-            entry = _prompt_new(username)
-        except (ValueError, EOFError, KeyboardInterrupt) as exc:
+            # With personal sign-in this login holds the login lock: a
+            # question nobody answers ends it.
+            entry = _prompt_new(username, PROMPT_TIMEOUT_S if personal else None)
+        except (ValueError, EOFError, KeyboardInterrupt, TimeoutError) as exc:
             print(f"\nnot created: {exc or 'cancelled'}")
             return 1
         try:
@@ -386,25 +419,42 @@ def _main(argv: list[str] | None, held: contextlib.ExitStack) -> int:
         # SDK or the instance is asked, at the question about the binding.
         # The store is signed out, and the status is not zero. Without it a
         # sign-in just made was left with no session and no sign-out
-        # scheduled.
+        # scheduled. All of it inside the one block: told once, nothing
+        # more is told until the sign-out that answers it is done
+        # (``ended_when_told``).
         account = session = None
-        try:
-            with dataerai_personal.ended_when_told():
+        fresh: list[bool] = []
+        with dataerai_personal.ended_when_told():
+            try:
                 account = _sign_in_personal(config, username, entry,
-                                            pairs.get("signin", "device"), extends=extends)
+                                            pairs.get("signin", "device"), extends=extends,
+                                            fresh=fresh)
                 if account is not None:
                     session = start_session(username, walltime,
                                             project=None if setting_up else project.name)
-        except BaseException as exc:
-            # Whatever it was (an interruption, a terminal that is gone and
-            # cannot be written to, a session that cannot be written), no
-            # sign-in outlives a login that started no session.
-            done = dataerai_personal.sign_out_whatever_is_told(username)
-            if not isinstance(exc, KeyboardInterrupt):
-                raise
-            with contextlib.suppress(OSError, ValueError):
-                print(f"\nnot logged in: interrupted. {done.said()}")
-            return 1
+            except BaseException as exc:
+                if extends and not fresh:
+                    # A login that extends a live session and had begun no
+                    # sign-in of its own: what is in the store is that
+                    # session's, and is not this login's to remove.
+                    if not isinstance(exc, KeyboardInterrupt):
+                        raise
+                    with contextlib.suppress(OSError, ValueError):
+                        print(f"\nnot logged in again: interrupted. {_not_extended(username)}")
+                    return 1
+                # Whatever it was (an interruption, a terminal that is gone
+                # and cannot be written to, a session that cannot be
+                # written), no sign-in this login made outlives it where it
+                # started no session.
+                done = dataerai_personal.sign_out_whatever_is_told(username)
+                if not isinstance(exc, KeyboardInterrupt):
+                    raise
+                with contextlib.suppress(OSError, ValueError):
+                    print(f"\nnot logged in: interrupted. {done.said()}"
+                          + (f" The booking was not extended. The session of {username} is "
+                             "still live and holds no Dataerai sign-in now: log in again to "
+                             "deposit." if extends else ""))
+                return 1
         if account is None or session is None:
             return 1
     else:
@@ -499,6 +549,12 @@ def _chosen_project(pairs: dict[str, str]):
     return project
 
 
+def _not_extended(username: str) -> str:
+    """What a login says that was to extend a live session and was ended before it began a sign-in of its own."""
+    return (f"The booking was not extended: the session of {username}, its Dataerai sign-in "
+            "and the sign-out scheduled for its end are as they were.")
+
+
 def _read_pat() -> str:
     """The person's own token from standard input: not echoed at a terminal, one line from a pipe.
 
@@ -513,7 +569,7 @@ def _read_pat() -> str:
 
 
 def _sign_in_personal(config, username: str, entry: dict, method: str, *,
-                      extends: bool = False):
+                      extends: bool = False, fresh: list[bool] | None = None):
     """Sign ``username`` in to Dataerai as themselves, and hold the sign-in to their binding.
 
     The account the sign-in is (``dataerai_personal.Account``), or ``None``
@@ -524,6 +580,13 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
     while it is still live; only then may a sign-in already in the store be
     used again. Without it the store was signed out before this was called,
     and anything found in it now is refused, not used.
+
+    ``fresh`` is how the caller learns, also where this is cut short by an
+    exception, whether a sign-in of this login's own was begun: it is
+    appended to at that moment. Until then, with ``extends``, what is in
+    the store is the live session's sign-in, and an interruption leaves it,
+    the session and its scheduled sign-out as they were (until 2026-12-10
+    the store was signed out under a session that stayed live).
     """
     from ..catalog.backends import dataerai_personal as personal
     from ..catalog.backends.dataerai_http import DataeraiError
@@ -548,6 +611,7 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
     # person's own live session and for no other: the person is not asked
     # again. Any other login found the store signed out, or was refused.
     account = None
+    began = fresh if fresh is not None else []
     if not extends and personal.holds_anything(username):
         refused(f"a Dataerai sign-in is still in the store of {username!r} "
                 f"({store.path}) that this login did not make", sign_out=True)
@@ -566,6 +630,7 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
             else:
                 print(f"Signing {username} in to Dataerai at {origin}, with Dataerai's own "
                       "sign-in:")
+            began.append(True)
             personal.sign_in(store, config.host, method, pat=pat)
             pat = None
             account = personal.account_of(config, personal.store_token(store, config.host))
@@ -573,6 +638,9 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
             refused(exc, sign_out=True)
             return None
         except (EOFError, KeyboardInterrupt):
+            if extends and not began:
+                print(f"\nnot logged in again: cancelled. {_not_extended(username)}")
+                return None
             refused("cancelled", sign_out=True)
             return None
 
@@ -601,12 +669,18 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
     print(f"  The sign-in is the Dataerai account {shown(account.said(), 200)}.")
     print(f"  Binding it means: from now on only that account may deposit as {username!r} "
           "from this site, and any other is refused.")
+    unconfirmed = "the binding was not confirmed, so nothing was bound."
     try:
-        answer = input("  Bind them? Type yes to bind: ").strip().lower()
+        answer = _answer("  Bind them? Type yes to bind: ", PROMPT_TIMEOUT_S).strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = ""
+    except TimeoutError:
+        # This login holds the login lock, with the sign-in it made in the store.
+        answer = ""
+        unconfirmed = (f"the binding was not confirmed within {PROMPT_TIMEOUT_S:.0f} s, so "
+                       "nothing was bound.")
     if answer != "yes":
-        refused("the binding was not confirmed, so nothing was bound.", sign_out=True)
+        refused(unconfirmed, sign_out=True)
         return None
     try:
         where = bind_dataerai(username, origin, account.id, account.name)
@@ -761,9 +835,15 @@ def _sign_out_at_logout(session: dict | None) -> list:
     can be reached: a sign-in made for a session does not outlive it. The
     session's person is signed out whether or not a sign-in file is in
     their store: a daemon left running for them holds the sign-in too. The
-    sign-out scheduled for the booking's end is taken back. What was done,
-    for each. Only where a store exists, so a site without personal sign-in
-    imports nothing here.
+    sign-out scheduled for the booking's end is taken back, **before the
+    others are signed out and not after**: taking it back stops the job
+    where it is running, and a job stopped in the middle held the login
+    lock, so the stores it had not come to were skipped here as a login's
+    and then left by the job too, with status 0. Stopped first, its lock is
+    gone with it and this logout signs out what it left. (The session's own
+    person first of all, so that the timer is still there if this logout
+    is ended before it has done that.) What was done, for each. Only where
+    a store exists, so a site without personal sign-in imports nothing here.
     """
     if not _stores_exist():
         return []
@@ -775,10 +855,10 @@ def _sign_out_at_logout(session: dict | None) -> list:
         results.append(dataerai_personal.sign_out(username))
         if results[-1].held or not results[-1].clean or results[-1].daemon != "none":
             print(results[-1].said())
+    dataerai_personal.cancel_scheduled_sign_out()
     for done in dataerai_personal.sign_out_others(None):
         print(done.said())
         results.append(done)
-    dataerai_personal.cancel_scheduled_sign_out()
     return results
 
 

@@ -160,27 +160,38 @@ def _backup_path(target: Path) -> Path:
 
 
 def _read_registry(path: Path) -> Any:
-    """The registry at ``path``; where it does not parse, read again, and else the copy a write in place kept.
+    """The registry at ``path``; where a write in place has marked it unfinished, read again, and else the copy that write kept.
 
     Reads take no lock, so one can fall in the middle of a write in place
     (``_write_in_place``), or find what a crash in the middle of one left.
     Such a registry is made unreadable as JSON on purpose for as long as it
-    is not whole, and the registry as it was lies beside it
-    (``_backup_path``) until the write is done: so what does not parse is
-    read again, then the copy is read, ``REGISTRY_READ_TRIES`` times.
-    Only then is the fault raised, as it always was for a registry that is
-    not JSON: an empty registry in its stead would let a login write one
-    entry over everybody's. (``current_operator``, which an acquisition
-    calls, catches it.)
+    is not whole, **by a NUL as its first byte**, and the registry as it
+    was lies beside it (``_backup_path``) until the write is done: so one
+    that bears the mark is read again, then the copy is read,
+    ``REGISTRY_READ_TRIES`` times. Only then is the fault raised, as it
+    always was for a registry that is not JSON: an empty registry in its
+    stead would let a login write one entry over everybody's.
+    (``current_operator``, which an acquisition calls, catches it.)
+
+    **Only the mark sends a reader to the copy.** A registry that is not
+    JSON and does not begin with a NUL is no unfinished write: it is a
+    registry somebody edited wrongly, and is reported as that at once.
+    Until 2026-12-10 any registry that did not parse was read from a copy
+    where one lay beside it, so a copy that had outlived its write was
+    silently taken for the registry after a typo, and the next write then
+    wrote that older registry back.
     """
     fault: ValueError | None = None
     for attempt in range(REGISTRY_READ_TRIES):
         if attempt:
             time.sleep(REGISTRY_READ_WAIT_S)
+        raw = path.read_bytes()
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(raw.decode("utf-8"))
         except ValueError as exc:  # not JSON, or not UTF-8
             fault = exc
+        if raw[:1] != b"\0":
+            break
         try:
             backup = _backup_path(Path(os.path.realpath(path)))
             return json.loads(backup.read_text(encoding="utf-8"))
@@ -398,9 +409,12 @@ def _write_in_place(target: Path, text: str) -> None:
     whatever of the old and the new it holds**; the rest of the new text is
     written over the old, the file cut to its length and flushed; and last
     the first byte is written, and the copy removed. ``_read_registry``
-    reads the copy for as long as the file does not parse. So a reader
-    finds the registry as it was or as it is, and after a crash the
-    registry as it was, which the next write then makes whole again.
+    reads the copy for as long as the file begins with that NUL, and never
+    otherwise. So a reader finds the registry as it was or as it is, and
+    after a crash the registry as it was, which the next write then makes
+    whole again. A copy this write made is removed again where the write
+    fails before the registry could be opened for it, so none outlives a
+    write that never began.
 
     **Where the copy cannot be made** (the folder cannot be written, which
     is one reason to be here at all, and no copy lies there already) the
@@ -419,21 +433,33 @@ def _write_in_place(target: Path, text: str) -> None:
         # Not whole: the copy a write that did not finish left is the
         # registry, and is kept as it is.
         before = None
-    if before is not None:
-        try:
-            descriptor: int | None = os.open(
-                backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-                os.stat(target).st_mode & 0o777)
-        except OSError:
-            descriptor = None  # the folder cannot be written: there is no copy
-        if descriptor is not None:
-            # A copy that can be begun and not finished (a full disk) stops
-            # the write here, with the registry itself not yet touched.
-            with os.fdopen(descriptor, "wb") as kept:
-                kept.write(before)
-                kept.flush()
-                os.fsync(kept.fileno())
-    with open(target, "r+b" if target.exists() else "wb") as handle:
+    copied = False
+    try:
+        if before is not None:
+            try:
+                descriptor: int | None = os.open(
+                    backup,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                    os.stat(target).st_mode & 0o777)
+            except OSError:
+                descriptor = None  # the folder cannot be written: there is no copy
+            if descriptor is not None:
+                # A copy that can be begun and not finished (a full disk) stops
+                # the write here, with the registry itself not yet touched.
+                copied = True
+                with os.fdopen(descriptor, "wb") as kept:
+                    kept.write(before)
+                    kept.flush()
+                    os.fsync(kept.fileno())
+        handle = open(target, "r+b" if target.exists() else "wb")  # noqa: SIM115 - used below
+    except OSError:
+        # Nothing of the registry was touched, so the copy made for this
+        # write is of no use to anyone and must not lie there later.
+        if copied:
+            with contextlib.suppress(OSError):
+                os.unlink(backup)
+        raise
+    with handle:
         handle.write(b"\0")
         handle.flush()
         os.fsync(handle.fileno())

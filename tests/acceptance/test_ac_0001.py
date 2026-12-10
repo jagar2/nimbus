@@ -7697,7 +7697,11 @@ def test_ac_0001_53_a_failure_of_the_catalogue_never_costs_an_acquisition(
     manifest = read_manifest(run.directory)
     assert manifest.get("complete") is True, manifest
     deposit = manifest.get("deposit") or {}
-    assert "identifier" in deposit and deposit["identifier"] is None, deposit
+    # Since the fourth review round of 2026-12-10 (S4) a deposit that fails
+    # after the asset was made names the record beside its error; the storage
+    # refuses only after that. Every other case made no asset, and names none.
+    made = identifier if case == "storage-refuses" else None
+    assert "identifier" in deposit and deposit["identifier"] == made, deposit
     assert isinstance(deposit.get("error"), str) and deposit["error"].strip(), deposit
     told = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
     assert [t for t in told if "nimbus deposit" in t and str(run.directory) in t], told

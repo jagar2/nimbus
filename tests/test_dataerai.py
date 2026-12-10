@@ -3596,3 +3596,35 @@ def test_a_file_carried_into_a_new_version_is_listed_verified_as_measured(keepin
     assert sorted(f["filename"] for f in current["files"]) == ["acquisition.nxs", "preview.png"]
     assert all(f["checksum"].startswith("sha256:") and f["checksum_verified_at"]
                for f in current["files"])
+
+
+def test_the_backend_says_an_asset_exists_from_the_moment_it_does(keeping, monkeypatch):
+    """N6 of the fourth review round: an upsert that failed after its asset was made said nothing of the asset."""
+    project, parent = keeping.new_place()
+    config = CatalogConfig(host=keeping.url, backend="dataerai", dataerai_project=project,
+                           dataerai_collection=parent, timeout_s=5.0)
+    backend = DataeraiCatalog(config, http=DataeraiHttp(config, token_for=lambda host: TOKEN))
+    assert backend.written is None
+
+    def fails(self, *args, **kwargs):
+        raise DataeraiError("the lookup made after the create was not answered")
+
+    # The create is answered 201 and the lookup made again fails: the asset is there.
+    with monkeypatch.context() as patched:
+        patched.setattr(DataeraiCatalog, "_found_alone", fails)
+        with pytest.warns(RuntimeWarning), pytest.raises(DataeraiError, match="not answered"):
+            backend.upsert(_record(sample_id=None))
+        assert backend.written == IDENT
+        assert [a for a in keeping.assets.values() if a["title"] == IDENT]
+
+        # An upsert that fails before anything was made says none was, whatever the last made.
+        patched.setattr(DataeraiCatalog, "_lookup", fails)
+        with pytest.raises(DataeraiError):
+            backend.upsert(_record(sample_id=None))
+        assert backend.written is None
+
+    # The asset that was found is written again, and a link then fails.
+    monkeypatch.setattr(DataeraiCatalog, "_make_links", fails)
+    with pytest.raises(DataeraiError):
+        backend.upsert(_record(sample_id=None, links=[("parent", J)]))
+    assert backend.written == IDENT

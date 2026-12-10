@@ -630,6 +630,14 @@ class DataeraiCatalog:
         #: With personal sign-in, who deposits (``dataerai_personal.Person``);
         #: ``None`` otherwise, and then nothing here differs from before.
         self._person = person
+        #: The identifier of the record the ``upsert`` under way, or the
+        #: last one, is known to have an asset for in this place, from the
+        #: moment it is known: the create was answered 201, or the asset
+        #: that was found was written again. ``None`` until then. An
+        #: ``upsert`` can still fail after that (the comparison, the lookup
+        #: made again, a link), and whoever records the deposit must know
+        #: the asset exists all the same (``runs.storage.deposit_run``).
+        self.written: str | None = None
 
     @property
     def project(self) -> str:
@@ -711,6 +719,7 @@ class DataeraiCatalog:
             raise ValueError(f"the record {record.identifier!r} cannot be written as "
                              "strict JSON. Nothing was sent.")
         refuse_large_body(size, f"POST /api/assets/ for the record {record.identifier!r}")
+        self.written = None
         with self._http.operation():
             asset = self._lookup(record.identifier)
             if asset is None:
@@ -718,6 +727,7 @@ class DataeraiCatalog:
             else:
                 self._write_again(record, sent, asset)
                 source_id = asset["id"]
+            self.written = record.identifier
             if record.links:
                 self._make_links(record, source_id)
         return record.identifier
@@ -1074,6 +1084,7 @@ class DataeraiCatalog:
             return asset["id"]
         if answer.status != 201:
             raise _not_documented(self.host, what, f"{answer.status}, where 201 or 200 was expected")
+        self.written = identifier  # made, whatever the comparison and the lookup then find
         metadata = self._stored_metadata(identifier, asset, what)
         differ = self._differences(record, sent, dict(asset, metadata=metadata), written_type)
         if differ:

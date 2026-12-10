@@ -36,6 +36,7 @@ from typing import Any, Iterator
 
 from ..metadata.conventions import validate_sample_id
 from ..metadata.operator import operator_directory
+from .placement import _manifest_place, _placement, _was_deposited
 
 #: Environment variable holding the root directory for acquired data.
 DATA_ROOT_ENV_VAR = "NIMBUS_DATA_ROOT"
@@ -153,7 +154,7 @@ class RunArchive:
     placement: dict[str, Any] | None = None
     #: The manifest a resumed run found in its directory, as it was read
     #: when the run was resumed; ``None`` for a new run, or where there was
-    #: none to read.
+    #: none; ``_UNREADABLE`` where there was one that could not be read.
     _resumed_manifest: dict[str, Any] | None = None
     #: Set by ``offer_preview``; rendered on exit once the sink has closed.
     _preview_source: tuple[Any, float | None, Any, Any, Any] | None = None
@@ -321,11 +322,19 @@ def _placement_now() -> dict[str, Any] | None:
 
         return dataerai_personal.placement_now()
     except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a run
-        warnings.warn(
-            "could not record whom this run belongs to for its deposit "
-            f"({type(exc).__name__}); the run goes on, and nimbus deposit will ask the "
-            "session.", RuntimeWarning, stacklevel=3)
+        # Nor does saying so: where warnings are made errors (-W error) the
+        # warning itself would be raised into the run that is beginning.
+        with contextlib.suppress(Exception):
+            warnings.warn(
+                "could not record whom this run belongs to for its deposit "
+                f"({type(exc).__name__}); the run goes on, and nimbus deposit will ask the "
+                "session.", RuntimeWarning, stacklevel=3)
         return None
+
+
+#: What ``_placement_of_resumed`` gives for a manifest that is there and
+#: cannot be read. Known by being this very object.
+_UNREADABLE: dict[str, Any] = {}
 
 
 def _placement_of_resumed(
@@ -352,15 +361,21 @@ def _placement_of_resumed(
     begin it, so ``acquired_by`` is the manifest's or nobody's. Read
     whatever the mode, so a manifest that names a place keeps it when the
     run is resumed with personal sign-in off. **Never raises**: a manifest
-    that is missing or cannot be read is no manifest, and the acquisition
-    goes on.
+    that is missing is no manifest, and the acquisition goes on.
+
+    **A manifest that is there and cannot be read** (not JSON, or not an
+    object) gives ``_UNREADABLE`` and no placement at all, not ``now``:
+    what it said of where the run belongs, and whether the run was
+    deposited before, is not known, so the place of whoever resumes it is
+    not taken in its stead, and the run's own deposit is withheld
+    (``_refusal_of_resumed``). Until 2026-12-10 such a run went on as one
+    with no manifest, and was deposited where whoever resumed it was logged
+    in for. The acquisition goes on all the same.
     """
     try:
         manifest = json.loads((directory / MANIFEST_NAME).read_text(encoding="utf-8"))
         if not isinstance(manifest, dict):
-            return None, now
-        from ..tools.deposit import _manifest_place, _was_deposited
-
+            raise TypeError("the manifest is not a JSON object")
         kept: dict[str, Any] = {}
         if isinstance(manifest.get("acquired_by"), str):
             kept["acquired_by"] = manifest["acquired_by"]
@@ -372,12 +387,14 @@ def _placement_of_resumed(
     except FileNotFoundError:
         return None, now
     except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a run
-        warnings.warn(
-            "could not read the manifest of the run being resumed "
-            f"({type(exc).__name__}); the run goes on as a run that has none, and what "
-            "that manifest said of where the run belongs is not known.",
-            RuntimeWarning, stacklevel=3)
-        return None, now
+        with contextlib.suppress(Exception):  # nor does saying so, under -W error
+            warnings.warn(
+                "could not read the manifest of the run being resumed "
+                f"({type(exc).__name__}); the run goes on, and what that manifest said of "
+                "where the run belongs is not known: a deposit into Dataerai at the end "
+                "of this run is withheld.",
+                RuntimeWarning, stacklevel=3)
+        return _UNREADABLE, None
     return manifest, kept or None
 
 
@@ -391,14 +408,35 @@ def _refusal_of_resumed(archive: RunArchive) -> str | None:
     it on, a manifest whose run was deposited and does not say into which
     project. A place the manifest does name is where the deposit goes
     (``archive.placement``), and that is no refusal.
+
+    Asked of the manifest and the configuration alone (``say=None``): the
+    session is not read here, nobody is signed out and no lock is waited
+    for; the deposit itself does what it needs of those.
+
+    **A manifest that could not be read** (``_UNREADABLE``) is a refusal
+    where the catalogue is Dataerai: the run may have been deposited
+    before, into a place only that manifest named. Kadi has one place and
+    ``upsert`` finds the record by the run, so nothing is withheld there.
     """
     manifest = archive._resumed_manifest
     if not isinstance(manifest, dict):
         return None
     try:
-        from ..tools.deposit import _placement
+        if manifest is _UNREADABLE:
+            from ..catalog import CatalogConfig
 
-        return _placement(manifest, say=lambda *said: None)[1]
+            config = CatalogConfig.from_env()
+            if config is None or config.backend != "dataerai":
+                return None
+            return (
+                f"the {MANIFEST_NAME} of this run could not be read when the run was "
+                "resumed, so where the run belongs in Dataerai, and whether it was "
+                "deposited before, is not known. nimbus does not deposit a run a second "
+                "time somewhere else, so the run's own deposit was withheld. Look for the "
+                "run in Dataerai first. If it is in no project, nimbus deposit <run> "
+                "deposits it; if it is in one, deposit it from a session (or a PC) of "
+                "that project. Nothing was sent.")
+        return _placement(manifest, say=None)[1]
     except Exception:  # noqa: BLE001 - the deposit itself reports what is wrong
         return None
 
@@ -474,19 +512,40 @@ def _finish_run(
     # rather than adding a second one for the same acquisition.
     with _teardown_step("depositing into the catalog"):
         refusal = _refusal_of_resumed(archive)
+        # The record a resumed run's manifest says was made before still
+        # exists, whatever this deposit comes to: an outcome that fails
+        # keeps naming it, or the manifest would forget the run was ever
+        # deposited, and `nimbus deposit` reads that.
+        before = (archive._resumed_manifest or {}).get("deposit")
+        made_before = before.get("identifier") if isinstance(before, dict) else None
         if refusal is not None:
-            # The manifest records why, and that the record made before
-            # still exists: `nimbus deposit` reads both.
-            before = (archive._resumed_manifest or {}).get("deposit")
+            # The manifest records why.
             archive.deposit = _deposit_failed(
-                directory, NotDepositedElsewhere(refusal),
-                identifier=before.get("identifier") if isinstance(before, dict) else None)
+                directory, NotDepositedElsewhere(refusal), identifier=made_before)
         else:
-            archive.deposit = deposit_run(
-                directory, sample_id=sample_id, run_id=archive.run_id,
-                experiment=experiment,
-                **({"placement": archive.placement} if archive.placement is not None else {}),
-            )
+            try:
+                archive.deposit = deposit_run(
+                    directory, sample_id=sample_id, run_id=archive.run_id,
+                    experiment=experiment,
+                    **({"placement": archive.placement}
+                       if archive.placement is not None else {}),
+                )
+            except BaseException as exc:
+                # Told to end in the middle of it (every other failure is
+                # returned): the record it had made by then, or the one
+                # made before, is recorded all the same.
+                kept = getattr(exc, "nimbus_deposit", None)
+                if isinstance(kept, dict):
+                    archive.deposit = kept
+                elif made_before:
+                    archive.deposit = {"identifier": made_before,
+                                       "error": f"{type(exc).__name__}: {exc}"}
+                raise
+            finally:
+                held = archive.deposit
+                if (made_before and isinstance(held, dict) and held.get("error")
+                        and not held.get("identifier")):
+                    held["identifier"] = made_before
 
     # Last, and separately guarded: the manifest is how a run is found without
     # opening HDF5, so it is the one thing worth writing even if everything
@@ -603,6 +662,31 @@ def deposit_run(
     #: Known from the moment ``upsert`` has returned: the record exists
     #: then, whatever fails after.
     identifier: str | None = None
+
+    def failed(exc: BaseException) -> dict[str, Any]:
+        # A record made in Dataerai is named in the outcome whatever failed
+        # after it, **in either mode**: with personal sign-in the place is
+        # the person's choice and is named too, or the next deposit, by
+        # someone logged in for another project, would make a second
+        # record there; with the PC's shared credential the identifier
+        # alone says the run was deposited, which is what stops that once
+        # the site turns personal sign-in on. ``upsert`` may fail after the
+        # asset exists (its links, the lookup made again), and the backend
+        # says so (``written``). Kadi, and a backend the caller handed in,
+        # are as they were: no identifier beside an error.
+        made = identifier
+        if made is None and threshold is not None:
+            made = getattr(backend, "written", None)
+        if made is None or threshold is None:
+            return _deposit_failed(directory, exc)
+        place = None
+        if person is not None:
+            try:
+                place = person.place()
+            except Exception:  # noqa: BLE001 - the failure itself is what is reported
+                place = None
+        return _deposit_failed(directory, exc, identifier=made, place=place)
+
     try:
         record = record_from_tree(
             read_store(store_path), sample_id=sample_id, run_id=run_id,
@@ -641,17 +725,16 @@ def deposit_run(
                     "deposited_by": person.username, "dataerai": person.place()}
         return {"identifier": identifier, "error": None}
     except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
-        if person is None or identifier is None:
-            return _deposit_failed(directory, exc)
-        # With personal sign-in the place is the person's choice, and the
-        # record now exists in it: a deposit that fails after that (the
-        # archive's upload, say) says where, or the next one, by someone
-        # logged in for another project, would make a second record there.
-        try:
-            place = person.place()
-        except Exception:  # noqa: BLE001 - the failure itself is what is reported
-            place = None
-        return _deposit_failed(directory, exc, identifier=identifier, place=place)
+        return failed(exc)
+    except BaseException as exc:
+        # Told to end (Ctrl-C during an upload): that is not swallowed. What
+        # was made by then goes with it for whoever records the run
+        # (``_finish_run``, ``nimbus deposit``); nothing here may take the
+        # interruption's place.
+        with contextlib.suppress(Exception):
+            if threshold is not None and (identifier or getattr(backend, "written", None)):
+                exc.nimbus_deposit = failed(exc)  # type: ignore[attr-defined]
+        raise
 
 
 class NotDepositedElsewhere(Exception):
@@ -747,8 +830,32 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
         and not bool(getattr(archive.sink, "_failed", False)),
     }
     path = archive.directory / MANIFEST_NAME
-    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    replace_manifest(path, payload)
     return path
+
+
+def replace_manifest(path: Path, payload: dict[str, Any]) -> None:
+    """Write ``payload`` as the manifest ``path``, whole or not at all.
+
+    A temporary file in the same folder, flushed to the disk, given the
+    mode of the manifest that is there, then renamed over it. Until
+    2026-12-10 this was one ``write_text``, which empties the file first:
+    a crash or a full disk in the middle left half a manifest, and a
+    manifest is what says where a run was deposited.
+    """
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, default=str))
+            handle.flush()
+            os.fsync(handle.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(temporary, os.stat(path).st_mode & 0o7777)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 def warn_save_dir_deprecated(experiment: str) -> None:

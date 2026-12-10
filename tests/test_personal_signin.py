@@ -1209,7 +1209,8 @@ def test_a_login_that_is_cut_short_anywhere_signs_its_store_out(site, monkeypatc
 
     monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
 
-    def signs_in_and_is_cut_short(config, username, entry, method, *, extends=False):
+    def signs_in_and_is_cut_short(config, username, entry, method, *, extends=False,
+                                  fresh=None):
         _signed_in(username)
         raise fault("the terminal is gone")
 
@@ -1477,9 +1478,6 @@ def _manifest(archive) -> dict[str, Any]:
 def test_a_resumed_run_stays_where_its_manifest_says_whoever_resumes_it(
         site, monkeypatch, tmp_path):
     """S9: a resumed run took the place of whoever resumed it, and was deposited a second time there."""
-    # The command's module first, whole: it binds ``deposit_run`` by name when
-    # it is first imported, and must not bind the stand-in set below.
-    import nimbus.tools.deposit  # noqa: F401
     from nimbus.runs import storage
 
     asked: list[dict[str, Any] | None] = []
@@ -1517,9 +1515,6 @@ def test_a_resumed_run_stays_where_its_manifest_says_whoever_resumes_it(
 def test_a_resumed_run_is_not_deposited_where_nimbus_deposit_would_refuse_it(
         site, monkeypatch, tmp_path):
     """S9: the rule of ``nimbus deposit`` holds for a resumed run's own deposit, and the manifest says why."""
-    # The command's module first, whole: it binds ``deposit_run`` by name when
-    # it is first imported, and must not bind the stand-in set below.
-    import nimbus.tools.deposit  # noqa: F401
     from nimbus.runs import storage
 
     asked: list[dict[str, Any] | None] = []
@@ -1566,7 +1561,7 @@ def test_a_resumed_run_is_not_deposited_where_nimbus_deposit_would_refuse_it(
     assert "--project <name>" in manifest["deposit"]["error"]
     # The record made before is still named, so `nimbus deposit` still asks where it lies.
     assert manifest["deposit"]["identifier"] == "rec-1"
-    from nimbus.tools.deposit import _placement
+    from nimbus.runs.placement import _placement
 
     assert "--project <name>" in _placement(manifest, say=lambda *said: None)[1]
 
@@ -1588,7 +1583,10 @@ def test_a_resumed_run_with_no_manifest_to_read_goes_on(site, tmp_path):
     assert storage._placement_of_resumed(tmp_path, now) == (None, now)
     (tmp_path / "run.json").write_text("{ not json", encoding="utf-8")
     with pytest.warns(RuntimeWarning, match="manifest of the run being resumed"):
-        assert storage._placement_of_resumed(tmp_path, now) == (None, now)
+        # Since the fourth review round (N7) not the place of whoever resumes it:
+        # what the manifest said is not known, and the deposit is withheld.
+        found = storage._placement_of_resumed(tmp_path, now)
+    assert found[0] is storage._UNREADABLE and found[1] is None
 
 
 # --- the patterns kept for hiding (N14) ---------------------------------------------------------
@@ -1615,3 +1613,506 @@ def test_a_token_no_longer_remembered_is_not_kept_in_the_patterns_made_of_it(mon
     monkeypatch.setenv("NIMBUS_CATALOG_PAT", "drai_second3Nf8wKc1PzX6vRt2YqL9mGh4SjD7aEu0")
     catalog_config.shown("anything", 200)
     assert catalog_config._pattern_of.cache_info().currsize == 1, "the old token's pattern stayed"
+
+
+# --- the fourth review round (2026-12-10) -------------------------------------------------------
+
+
+def test_a_run_that_begins_never_waits_for_a_login_under_way(site, monkeypatch):
+    """S1: every run start took the login lock before it looked, and waited for whoever was logging in."""
+    import time
+
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    monkeypatch.setattr(personal, "UNASKED_LOCK_WAIT_S", 5.0)
+    _logged_in("ada")
+    held = _hold_login_lock()
+    try:
+        began = time.monotonic()
+        # A live session: nothing to sign out, so the lock is never asked for.
+        assert personal.placement_now()["acquired_by"] == "ada"
+        assert personal.end_expired_session() is None
+        # An ended one with a sign-in in its store: a run asks once and goes on.
+        _end_booking()
+        assert personal.placement_now() is None
+        assert time.monotonic() - began < 2.0, "a run waited for a login"
+        assert personal.holds_sign_in("ada") is True, "signed out beside a login under way"
+    finally:
+        os.close(held)
+    assert personal.placement_now() is None
+    assert personal.holds_sign_in("ada") is False, "with no login under way it is signed out"
+
+
+def test_the_refusal_of_a_resumed_run_reads_no_session_and_signs_nobody_out(site, monkeypatch):
+    """S1: the teardown asked for the refusal alone, and the session work was done and thrown away."""
+    from nimbus.runs import storage
+
+    done: list[str] = []
+    monkeypatch.setattr(personal, "end_expired_session",
+                        lambda *a, **k: done.append("end_expired_session"))
+    monkeypatch.setattr(personal, "person_for", lambda *a, **k: done.append("person_for"))
+    _logged_in("ada")
+    battery = {"host": HOST, "project_name": "battery", "project": P1, "collection": C1}
+    archive = storage.RunArchive(sink=None, run_id="r")
+    archive._resumed_manifest = {"deposit": {"identifier": "rec-1", "error": None}}
+    assert "--project <name>" in storage._refusal_of_resumed(archive)
+    archive._resumed_manifest = {"acquired_by": "ada", "dataerai": battery}
+    assert storage._refusal_of_resumed(archive) is None
+    assert done == []
+
+
+@pytest.mark.parametrize("began_its_own", [False, True])
+def test_an_extension_that_is_interrupted_removes_only_a_sign_in_it_made(
+        site, monkeypatch, capsys, began_its_own):
+    """S2: an interrupted extension signed the store out under a session that stayed live, and did not say so."""
+    from nimbus.tools import login
+
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    _logged_in("ada")
+
+    def cut_short(config, username, entry, method, *, extends=False, fresh=None):
+        assert extends is True
+        if began_its_own:
+            fresh.append(True)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(login, "_sign_in_personal", cut_short)
+    before = operator.SESSION_PATH.read_bytes()
+    try:
+        code = login.main(["username=ada", "walltime=2h", "project=battery"])
+    except KeyboardInterrupt:
+        pytest.fail("the interruption left the login as it was raised")
+    said = capsys.readouterr().out
+    assert code == 1 and operator.SESSION_PATH.read_bytes() == before
+    if began_its_own:
+        assert personal.holds_sign_in("ada") is False
+        assert "The booking was not extended" in said and "holds no Dataerai sign-in now" in said
+    else:
+        assert personal.holds_sign_in("ada") is True, "the live session's sign-in was removed"
+        assert "The booking was not extended" in said and "as they were" in said
+
+
+def test_an_extension_cancelled_before_its_own_sign_in_leaves_the_sessions(
+        site, monkeypatch, capsys):
+    """S2: Ctrl-C at the question for the token signed out the sign-in of the session being extended."""
+    from nimbus.tools import login
+
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    _logged_in("ada")
+
+    def no_longer_valid(store, host, *a, **k):
+        raise personal.PersonalSignInError("the sign-in has expired")
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(personal, "store_token", no_longer_valid)
+    monkeypatch.setattr(login, "_read_pat", interrupted)
+    fresh: list[bool] = []
+    entry = operator.read_users()["ada"]
+    assert login._sign_in_personal(CatalogConfig.from_env(), "ada", entry, "pat",
+                                   extends=True, fresh=fresh) is None
+    assert fresh == [] and personal.holds_sign_in("ada") is True
+    assert "The booking was not extended" in capsys.readouterr().out
+    # A login that extends nothing is refused as it was, and its store signed out.
+    monkeypatch.setattr(personal, "holds_anything", lambda username: False)
+    assert login._sign_in_personal(CatalogConfig.from_env(), "ada", entry, "pat") is None
+    assert personal.holds_sign_in("ada") is False
+    assert "not logged in: cancelled" in capsys.readouterr().out
+
+
+def test_told_once_a_login_is_told_nothing_more_until_its_block_is_left(site, monkeypatch):
+    """N12: between the block that made SIGTERM an exception and the sign-out that waits it out, it was the default again."""
+    import signal
+    import time
+
+    from nimbus.tools import login
+
+    three = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    kept = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        before = [signal.getsignal(s) for s in three]
+        with personal.ended_when_told():
+            with pytest.raises(KeyboardInterrupt):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+            try:
+                for sig in three:
+                    os.kill(os.getpid(), sig)
+                    time.sleep(0.05)
+            except KeyboardInterrupt:
+                pytest.fail("told a second time, in the middle of what answers the first")
+        assert [signal.getsignal(s) for s in three] == before
+
+        # And the login makes its sign-out inside that block.
+        during: list[Any] = []
+
+        def cut_short(config, username, entry, method, *, extends=False, fresh=None):
+            _signed_in(username)
+            raise KeyboardInterrupt
+
+        def watched(username):
+            during.extend(signal.getsignal(s) for s in three)
+            return personal.sign_out(username)
+
+        monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+        monkeypatch.setattr(login, "_sign_in_personal", cut_short)
+        monkeypatch.setattr(personal, "sign_out_whatever_is_told", watched)
+        assert login.main(["username=ada", "walltime=1h", "project=battery"]) == 1
+        assert len(during) == 3
+        assert not [h for h in during if h in (signal.SIG_DFL, signal.default_int_handler)]
+        assert personal.holds_sign_in("ada") is False
+    finally:
+        signal.signal(signal.SIGINT, kept)
+
+
+def test_a_question_nobody_answers_at_a_terminal_ends(monkeypatch):
+    """N10: a question left at a terminal held the login lock without end."""
+    import pty
+
+    from nimbus.tools import login
+
+    master, slave = pty.openpty()
+    terminal = os.fdopen(slave, "r")
+    monkeypatch.setattr(sys, "stdin", terminal)
+    try:
+        with pytest.raises(TimeoutError, match="no answer within"):
+            login._answer("  Bind them? Type yes to bind: ", 0.2)
+        os.write(master, b"yes\n")
+        assert login._answer("  Bind them? Type yes to bind: ", 30.0) == "yes"
+    finally:
+        terminal.close()
+        os.close(master)
+
+
+def test_a_binding_nobody_confirms_in_time_signs_the_new_sign_in_out(site, monkeypatch, capsys):
+    """N10: the sign-in just made lay in the store, under the lock, for as long as nobody answered."""
+    from nimbus.tools import login
+
+    asked: list[float | None] = []
+
+    def nobody(prompt, within=None):
+        asked.append(within)
+        raise TimeoutError("no answer within 120 s")
+
+    monkeypatch.setattr(login, "_answer", nobody)
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    monkeypatch.setattr(personal, "sign_in",
+                        lambda store, host, method, pat=None: _signed_in("ada"))
+    monkeypatch.setattr(personal, "store_token", lambda store, host, *a, **k: TOKEN)
+    monkeypatch.setattr(personal, "account_of",
+                        lambda config, token: personal.Account(id=ADA_ID, name="Ada Lovelace"))
+    entry = operator.read_users()["ada"]
+    assert login._sign_in_personal(CatalogConfig.from_env(), "ada", entry, "device") is None
+    assert asked == [login.PROMPT_TIMEOUT_S]
+    assert personal.holds_sign_in("ada") is False
+    assert "not confirmed within 120 s" in capsys.readouterr().out
+    assert operator.dataerai_binding(operator.read_users()["ada"], HOST) is None
+
+    # The questions for a new user: bounded with the lock held, and as they were without.
+    asked.clear()
+    assert login.main(["username=cyd", "walltime=1h", "project=battery"]) == 1
+    assert asked == [login.PROMPT_TIMEOUT_S]
+    assert "not created: no answer within 120 s" in capsys.readouterr().out
+    with personal.login_lock(0.0) as free:
+        assert free is True
+    asked.clear()
+    monkeypatch.delenv(SWITCH)
+    assert login.main(["username=cyd", "walltime=1h"]) == 1
+    assert asked == [None]
+
+
+def test_a_logout_signs_out_what_the_job_it_stops_had_not_come_to(site, monkeypatch):
+    """N11: logout skipped the stores the running job held the lock for, then stopped the job, and ended with 0."""
+    from nimbus.tools import login
+
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    monkeypatch.setattr(personal, "UNASKED_LOCK_WAIT_S", 0.2)
+    _logged_in("ada")
+    _signed_in("bob")
+    job = [_hold_login_lock()]  # the scheduled job, in the middle of its sign-outs
+
+    def stopped() -> None:  # a job that is stopped holds no lock
+        while job:
+            os.close(job.pop())
+
+    monkeypatch.setattr(personal, "cancel_scheduled_sign_out", stopped)
+    try:
+        assert login.logout([]) == 0
+    finally:
+        stopped()
+    assert personal.holds_sign_in("ada") is False
+    assert personal.holds_sign_in("bob") is False, "left by the job and by the logout"
+
+
+def test_the_import_path_of_a_helper_keeps_an_environment_installed_under_nimbus_folder(
+        site, monkeypatch):
+    """N13: a venv under ~/.nimbus lost its site-packages, and every sign-in said the SDK was missing."""
+    own = str(Path(personal.__file__).resolve().parents[3])
+    store = personal.store_for("ada", create=True)
+    state = personal.stores_root().parent
+    packages = state / "venv" / "lib" / "site-packages"
+    packages.mkdir(parents=True)
+    monkeypatch.setattr(sys, "path", [str(packages), str(store.path),
+                                      str(personal.stores_root()), str(state)])
+    assert personal._import_path() == [str(packages), own]
+
+
+def test_a_copy_that_outlived_its_write_is_never_read_for_a_registry_with_a_typo(site):
+    """S3: any registry that did not parse was read from the copy, and the next write wrote the old one back."""
+    users = site / "users.json"
+    copy = operator._backup_path(users)
+    copy.write_bytes(users.read_bytes())  # left by a write that never began
+    typo = '{"ada": {"name": "Ada Lovelace", "email": "ada@fkf.example"},}'
+    users.write_text(typo, encoding="utf-8")  # bob removed by hand, with a comma too many
+    with pytest.raises(ValueError):
+        operator.read_users()
+    with pytest.raises(ValueError):
+        operator.write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    assert users.read_text(encoding="utf-8") == typo, "the older registry was written back"
+
+
+def test_a_write_in_place_that_cannot_open_the_registry_leaves_no_copy(site, monkeypatch):
+    """S3: the copy was made before the registry was opened, and a failed open left it lying."""
+    import builtins
+
+    users = site / "users.json"
+    os.link(users, site / "another-name-of-it")  # so it is written in place
+    whole = users.read_bytes()
+
+    def refuses(path, mode="r", *args, **kwargs):
+        if Path(path) == users and mode == "r+b":
+            raise PermissionError(13, "Permission denied")
+        return builtins.open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(operator, "open", refuses, raising=False)
+    with pytest.raises(PermissionError):
+        operator.write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    assert not operator._backup_path(users).exists()
+    assert users.read_bytes() == whole
+
+
+class _Backend:
+    """A Dataerai backend as ``deposit_run`` uses one: it makes the record, and then something fails."""
+
+    def __init__(self, fails: str):
+        self.fails = fails
+        self.written: str | None = None
+
+    def upsert(self, record):
+        if self.fails == "nothing made":
+            raise RuntimeError("the instance was away")
+        self.written = record.identifier
+        if self.fails == "a link":
+            raise RuntimeError("a link could not be made")
+        if self.fails == "interrupted":
+            raise KeyboardInterrupt
+        return record.identifier
+
+    def attach(self, identifier, path, **how):
+        raise RuntimeError("the storage was away")
+
+
+def _shared_credential(monkeypatch) -> None:
+    """Personal sign-in off: this PC's one credential, into this PC's one place."""
+    monkeypatch.delenv(SWITCH)
+    monkeypatch.setenv("NIMBUS_CATALOG_PAT", TOKEN)
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_PROJECT", P2)
+    monkeypatch.setenv("NIMBUS_CATALOG_DATAERAI_COLLECTION", C2)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("fails", ["the upload", "a link"])
+def test_a_shared_credential_deposit_that_fails_after_the_record_was_made_says_so(
+        site, monkeypatch, tmp_path, capsys, fails):
+    """S4, N6: it left no trace, and after the switch was turned on a second asset was made in another project."""
+    import nimbus.catalog
+    from nimbus.runs import storage
+    from nimbus.tools import deposit
+
+    archive, snapshot = _interrupted_run(tmp_path / "data")  # nobody logged in: nothing deposited
+    assert "dataerai" not in _manifest(archive)
+    _shared_credential(monkeypatch)
+    monkeypatch.setattr(nimbus.catalog, "backend_for", lambda config: _Backend(fails))
+    outcome = storage.deposit_run(archive.directory, sample_id=SAMPLE, run_id=archive.run_id)
+    assert outcome["identifier"] and outcome["error"] and "dataerai" not in outcome
+    # Where no record was made, and for a backend the caller hands in, it is as it was.
+    monkeypatch.setattr(nimbus.catalog, "backend_for", lambda config: _Backend("nothing made"))
+    assert storage.deposit_run(archive.directory, sample_id=SAMPLE,
+                               run_id=archive.run_id)["identifier"] is None
+    assert storage.deposit_run(archive.directory, sample_id=SAMPLE, run_id=archive.run_id,
+                               backend=_Backend(fails))["identifier"] is None
+
+    # The run's own teardown records it ...
+    monkeypatch.setattr(nimbus.catalog, "backend_for", lambda config: _Backend(fails))
+    _resume(archive, snapshot)
+    made = _manifest(archive)["deposit"]
+    assert made["identifier"] == outcome["identifier"] and made["error"]
+    # ... and so does `nimbus deposit`, for a manifest that did not say it yet.
+    manifest = _manifest(archive)
+    manifest.pop("deposit")
+    (archive.directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert deposit.main([str(archive.directory)]) == 1
+    assert _manifest(archive)["deposit"]["identifier"] == outcome["identifier"]
+    assert "the manifest now records it" in capsys.readouterr().out
+
+    # The site turns personal sign-in on, and someone in another project deposits it.
+    for name in ("NIMBUS_CATALOG_PAT", "NIMBUS_CATALOG_DATAERAI_PROJECT",
+                 "NIMBUS_CATALOG_DATAERAI_COLLECTION"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv(SWITCH, "1")
+    _logged_in("ada", "battery")
+    sent: list[Any] = []
+    monkeypatch.setattr(deposit, "deposit_run", lambda *a, **k: sent.append(k) or None)
+    assert deposit.main([str(archive.directory)]) == 1
+    assert sent == [] and "--project <name>" in capsys.readouterr().out
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_a_resumed_run_whose_deposit_fails_still_says_it_was_deposited(
+        site, monkeypatch, tmp_path):
+    """S4: a deposited run resumed with the switch off had its record's identifier written over with none."""
+    from nimbus.runs import storage
+
+    archive, snapshot = _interrupted_run(tmp_path / "data")
+    _shared_credential(monkeypatch)
+    manifest = _manifest(archive)
+    manifest["deposit"] = {"identifier": "rec-1", "error": None}
+    (archive.directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(storage, "deposit_run", lambda directory, **given: {
+        "identifier": None, "error": "DataeraiError: the instance was away"})
+    _resume(archive, snapshot)
+    assert _manifest(archive)["deposit"] == {
+        "identifier": "rec-1", "error": "DataeraiError: the instance was away"}
+
+    # Told to end in the middle of it: recorded all the same, and the run's teardown goes on.
+    def interrupted(directory, **given):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(storage, "deposit_run", interrupted)
+    _resume(archive, snapshot, 2)
+    held = _manifest(archive)
+    assert held["deposit"]["identifier"] == "rec-1" and "KeyboardInterrupt" in held["deposit"]["error"]
+    assert held["complete"] is True
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_an_upload_that_is_interrupted_is_not_swallowed_and_its_record_is_recorded(
+        site, monkeypatch, tmp_path):
+    """N6: Ctrl-C during a deposit passed every handler, and the record it had made was written down nowhere."""
+    import nimbus.catalog
+    from nimbus.runs import storage
+    from nimbus.tools import deposit
+
+    archive, snapshot = _interrupted_run(tmp_path / "data")
+    _shared_credential(monkeypatch)
+    monkeypatch.setattr(nimbus.catalog, "backend_for", lambda config: _Backend("interrupted"))
+    with pytest.raises(KeyboardInterrupt) as told:
+        storage.deposit_run(archive.directory, sample_id=SAMPLE, run_id=archive.run_id)
+    made = told.value.nimbus_deposit
+    assert made["identifier"] and "KeyboardInterrupt" in made["error"]
+    # A run's teardown records it, and goes on to its manifest.
+    _resume(archive, snapshot)
+    assert _manifest(archive)["deposit"]["identifier"] == made["identifier"]
+    # `nimbus deposit` records it, and is still interrupted.
+    manifest = _manifest(archive)
+    manifest.pop("deposit")
+    (archive.directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(KeyboardInterrupt):
+        deposit.main([str(archive.directory)])
+    assert _manifest(archive)["deposit"]["identifier"] == made["identifier"]
+
+
+def test_the_rules_of_placement_are_held_where_neither_side_binds_the_others_names(tmp_path):
+    """S5: ``runs`` imported ``tools.deposit`` as a run was resumed, which bound whatever ``deposit_run`` was then."""
+    import subprocess
+
+    (tmp_path / "run.json").write_text(json.dumps(
+        {"deposit": {"identifier": "rec-1", "error": None}}), encoding="utf-8")
+    asked = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from nimbus.runs import storage\n"
+        "archive = storage.RunArchive(sink=None, run_id='r')\n"
+        "archive._resumed_manifest, archive.placement = "
+        "storage._placement_of_resumed(Path(sys.argv[1]), None)\n"
+        "assert archive._resumed_manifest['deposit']['identifier'] == 'rec-1'\n"
+        "storage._refusal_of_resumed(archive)\n"
+        "print(sorted(m for m in sys.modules if m.startswith('nimbus.tools')))\n")
+    done = subprocess.run([sys.executable, "-c", asked, str(tmp_path)], capture_output=True,
+                          text=True, timeout=120, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+    from nimbus.runs import placement
+    from nimbus.tools import deposit
+
+    assert deposit._placement is placement._placement
+    assert not hasattr(placement, "deposit_run")
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_a_run_resumed_over_a_manifest_that_cannot_be_read_is_not_deposited_by_it(
+        site, monkeypatch, tmp_path):
+    """N7: it went on as a run with no manifest, and was deposited where whoever resumed it was logged in for."""
+    from nimbus.runs import storage
+
+    asked: list[Any] = []
+    monkeypatch.setattr(storage, "deposit_run",
+                        lambda directory, **given: asked.append(given) or None)
+    _logged_in("ada", "battery")
+    archive, snapshot = _interrupted_run(tmp_path / "data")
+    asked.clear()
+    (archive.directory / "run.json").write_text('{"dataerai": {"host": "htt', encoding="utf-8")
+    _resume(archive, snapshot)
+    manifest = _manifest(archive)
+    assert asked == [], "deposited where whoever resumed it was logged in for"
+    assert "could not be read" in manifest["deposit"]["error"]
+    assert "dataerai" not in manifest and "acquired_by" not in manifest
+    assert manifest["complete"] is True
+
+    # Kadi has one place, and finds the record by the run: nothing is withheld there.
+    (archive.directory / "run.json").write_text("[1, 2]", encoding="utf-8")
+    monkeypatch.delenv(SWITCH)
+    monkeypatch.delenv("NIMBUS_CATALOG_BACKEND")
+    monkeypatch.setenv("NIMBUS_CATALOG_PAT", TOKEN)
+    _resume(archive, snapshot, 2)
+    assert len(asked) == 1
+
+
+def test_a_manifest_is_replaced_whole_or_not_at_all(tmp_path, monkeypatch):
+    """N7: one ``write_text``, which empties the file first; a crash in the middle left half a manifest."""
+    from nimbus.runs import storage
+
+    path = tmp_path / "run.json"
+    path.write_text('{"run_id": "before"}', encoding="utf-8")
+    os.chmod(path, 0o640)
+
+    def fails(*a, **k):
+        raise OSError("the disk is full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(storage.os, "fsync", fails)
+        with pytest.raises(OSError, match="full"):
+            storage.replace_manifest(path, {"run_id": "after"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"run_id": "before"}
+    assert [p.name for p in tmp_path.iterdir()] == ["run.json"]
+    storage.replace_manifest(path, {"run_id": "after"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"run_id": "after"}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert [p.name for p in tmp_path.iterdir()] == ["run.json"]
+
+
+def test_saying_that_bookkeeping_failed_cannot_stop_a_run_either(site, monkeypatch, tmp_path):
+    """N8: with warnings made errors, the warning itself was raised into the run that was beginning."""
+    import warnings
+
+    from nimbus.runs import storage
+
+    def fails():
+        raise RuntimeError("the registry is unreadable")
+
+    monkeypatch.setattr(personal, "placement_now", fails)
+    (tmp_path / "run.json").write_text("{ not json", encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert storage._placement_now() is None
+        assert storage._placement_of_resumed(tmp_path, None) == (storage._UNREADABLE, None)

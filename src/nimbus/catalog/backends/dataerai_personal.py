@@ -360,16 +360,27 @@ def ended_when_told() -> Iterator[None]:
     running. As an exception they unwind like Ctrl-C, so whoever started a
     tool ends its whole group. Only in the main thread, only where nothing
     else has claimed the signal, and put back as the block is left.
+
+    **Told once, and the rest wait until the block is left**: the first of
+    Ctrl-C, ``SIGTERM`` and ``SIGHUP`` is the one ``KeyboardInterrupt`` of
+    the block, and any that follows does nothing. What answers the first
+    (the sign-out of the sign-in just made, which whoever catches it makes
+    inside the block) is then not cut short by a second, and there is no
+    moment between the two at which a signal has its default again.
+    Ctrl-C is taken for that reason, where it is Python's own.
     """
     claimed: dict[int, Any] = {}
+    heard: list[int] = []
 
     def told(signum: int, frame: Any) -> None:
-        raise KeyboardInterrupt
+        if not heard:
+            heard.append(signum)
+            raise KeyboardInterrupt
 
     if threading.current_thread() is threading.main_thread():
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with contextlib.suppress(OSError, ValueError):
-                if signal.getsignal(sig) is signal.SIG_DFL:
+                if signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
                     claimed[sig] = signal.signal(sig, told)
     try:
         yield
@@ -1202,7 +1213,7 @@ def sign_out_others(keep: str | None) -> list[SignedOut]:
     return done
 
 
-def end_expired_session() -> SignedOut | None:
+def end_expired_session(wait: float | None = None) -> SignedOut | None:
     """Where the session's walltime has passed, sign its person out of their store.
 
     Called before anything that would use the session, so an ended
@@ -1210,19 +1221,35 @@ def end_expired_session() -> SignedOut | None:
     is live, or its store holds nothing of a sign-in already; and where a
     login is under way in another process (``login_lock``), which has
     signed the ended session's person out itself, or is signing that very
-    person in again. The session is read once the lock is held: one a
-    login started meanwhile is live, and is left alone.
+    person in again.
+
+    **The session is read first, with no lock, and that is all that is
+    done where there is nothing to sign out**: this is called as every run
+    begins, and until 2026-12-10 it took the lock before it looked, so
+    every run waited ``UNASKED_LOCK_WAIT_S`` while anyone was logging in.
+    Only for an ended session whose store holds something is the lock
+    taken, waited for ``wait`` seconds (``UNASKED_LOCK_WAIT_S`` where none
+    is given; ``0`` from a run, which never waits: what is not signed out
+    here is signed out by the login under way, or by the next command),
+    and the session read again once it is held: one a login started
+    meanwhile is live, and is left alone.
     """
-    with login_lock(UNASKED_LOCK_WAIT_S) as free:
-        if not free:
-            return None
+    def ended() -> str | None:
         session = operator.read_session()
         if session is None or not session.get("expired"):
             return None
         username = session.get("username")
         if not isinstance(username, str) or not holds_anything(username):
             return None
-        return sign_out(username)
+        return username
+
+    if ended() is None:
+        return None
+    with login_lock(UNASKED_LOCK_WAIT_S if wait is None else wait) as free:
+        if not free:
+            return None
+        username = ended()
+        return sign_out(username) if username is not None else None
 
 
 def sign_out_expired(wait: float | None = None) -> list[SignedOut] | None:
@@ -1280,11 +1307,15 @@ def _import_path() -> list[str]:
     outright. Left out of it: the folder nimbus happened to be started in,
     where Python put it first (``""``, or that folder by name: ``python -c``
     and ``python -m``), since what a helper imports must not depend on where
-    a person stood, or stands later; and anything inside nimbus's own folder
-    of state (``~/.nimbus``, with each person's store in it), which
-    Dataerai's tools write to by design.
+    a person stood, or stands later; nimbus's own folder of state itself
+    (``~/.nimbus``, where the session lies); and anything inside the
+    stores (``~/.nimbus/dataerai``), which Dataerai's tools write to by
+    design. Any other folder under ``~/.nimbus`` stays: until 2026-12-10
+    all of them were left out, so a virtual environment installed there
+    lost its site-packages and every sign-in said the SDK was missing.
     """
     state = os.path.realpath(stores_root().parent)
+    stores = os.path.realpath(stores_root())
     here = os.path.realpath(os.getcwd())
     found: list[str] = []
     for index, entry in enumerate(sys.path):
@@ -1293,7 +1324,7 @@ def _import_path() -> list[str]:
         real = os.path.realpath(entry) if entry else here
         if index == 0 and real == here:
             continue
-        if real == state or real.startswith(state + os.sep):
+        if real in (state, stores) or real.startswith(stores + os.sep):
             continue
         whole = os.path.abspath(entry)
         if whole not in found:
@@ -2078,8 +2109,10 @@ def placement_now() -> dict[str, Any] | None:
     username (``acquired_by``) and, where the session's project is in the
     site's list, the place (``dataerai``: the host's origin, the project's
     name and the two UUIDs). An ended session is signed out here, before the
-    run begins. Raises nothing a run could not survive: a configuration
-    that is wrong gives ``None``, and the deposit reports it.
+    run begins, where that needs no waiting: the lock of a login under way
+    is not waited for (``end_expired_session(0)``), since bookkeeping never
+    delays an acquisition. Raises nothing a run could not survive: a
+    configuration that is wrong gives ``None``, and the deposit reports it.
     """
     try:
         config = CatalogConfig.from_env()
@@ -2087,7 +2120,7 @@ def placement_now() -> dict[str, Any] | None:
         return None
     if config is None or config.backend != "dataerai" or not config.dataerai_personal:
         return None
-    end_expired_session()
+    end_expired_session(0)
     session = operator.read_session()
     if session is None or session.get("expired") or not isinstance(session.get("username"), str):
         return None
