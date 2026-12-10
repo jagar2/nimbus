@@ -4,6 +4,32 @@
 
 ### Added
 
+- **Each person can deposit into Dataerai as themselves, into the project they
+  pick.** Off unless a site sets `NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1`
+  (Dataerai backend, the `dataerai` extra, Linux), and off nothing changes.
+  On, `nimbus login username=<you> walltime=<w> project=<name>` runs
+  Dataerai's own `dataerai auth login --server <host>` (device flow, or
+  `signin=pat` with a token read from standard input) into a store of the
+  person's own under `~/.nimbus/dataerai/`, never the OS keyring; asks the
+  instance whose the sign-in is; binds the nimbus user to that Dataerai
+  account the first time, once confirmed, and refuses any other account
+  afterwards, naming both; and records the project, one of the site's list
+  (`NIMBUS_CATALOG_DATAERAI_PROJECTS_FILE`, by default
+  `dataerai-projects.json` beside the user list). `nimbus logout`, the end of
+  a booking and another person's login each sign the person out of Dataerai
+  on the PC. A deposit goes with the logged-in person's sign-in only, shown to
+  be the bound account's by `GET /api/me/` before anything else is sent;
+  without one nothing is sent and the run stays archived, its manifest saying
+  why. `run.json` records who acquired (`acquired_by`) and the project
+  (`dataerai`), `nimbus deposit` uses the manifest's project, and the asset's
+  metadata records depositor and acquirer under `nimbus_deposit`.
+  `NIMBUS_CATALOG_PAT`, Dataerai's own credential variables and the PC-wide
+  project and collection variables are refused by name in this mode.
+  `nimbus login unbind=<username>` removes a binding. `nimbus check-catalog`
+  reports the person, the project, the store and the binding. The user
+  registry is now written by a rename, so an interrupted write cannot leave
+  half a file. `tests/test_dataerai_live.py` gains a case for it, run only
+  with `NIMBUS_E2E_DATAERAI_PERSONAL_PAT` set as well.
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by

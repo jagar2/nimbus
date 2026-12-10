@@ -232,6 +232,36 @@ what the operation has left, and a message that tells a person to sign in
 gives `dataerai auth login --server <host>` (`sign_in_command`): the bare
 command signs in to Dataerai's development server.
 
+**Personal sign-in** (`catalog/backends/dataerai_personal.py`, on only with
+`NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1`; off, the module is never
+imported and nothing differs). Each person signs in to Dataerai as themselves
+at `nimbus login ... project=<name>` and is signed out at `nimbus logout`,
+when the booking ends, or when someone else logs in. The rules to keep:
+nimbus runs no sign-in of its own and never opens a credential file; it runs
+Dataerai's `auth login` and `auth logout` and asks the SDK for the token.
+A person's store is `~/.nimbus/dataerai/<username>/`, handed to Dataerai's
+tools as `XDG_CONFIG_HOME` inside `Store.environment` / `Store.child_env`,
+which also strip every `DATAERAI_*` credential variable and put the OS
+keyring out of reach (it is shared by the OS account); anything of Dataerai's
+that runs for a person runs inside one of the two. Before a token is asked
+for, the SDK must say its credentials file is the store's
+(`credentials_path()`). `PersonTokens` is the only token source of a
+personal backend: it re-reads the session each time (an ended one is signed
+out and refused) and sends a token to `GET /api/me/` before any other request
+may carry it; an account other than the one the registry binds the user to
+(`metadata/operator.bind_dataerai`, trust on first use, confirmed by the
+person) is refused naming both accounts by ID and display name, and signed
+out. The shared credentials (`NIMBUS_CATALOG_PAT`, `DATAERAI_TOKEN`,
+`DATAERAI_CREDENTIALS_JSON`) and the PC-wide place are **refused by name**
+in this mode, never ignored. The project comes from the site's list
+(`config.read_dataerai_projects`); a run's manifest records `acquired_by`
+and `dataerai` (host, project name, project and collection UUIDs) when the
+run begins, and a later `nimbus deposit` uses the manifest's place, never
+silently the session's. `DataeraiCatalog` refuses to be built for a personal
+configuration without a person, so no code path can fall back to the
+PC-wide token source. Linux only: elsewhere Dataerai's tools use the OS
+keychain, and the mode is refused.
+
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.
 
@@ -314,6 +344,7 @@ PIDs — do not describe them as persistent.
 | `NIMBUS_CATALOG_HOST`, `NIMBUS_CATALOG_PAT` | catalogue. **Absence of the host is what turns deposition off** — not a flag. For Dataerai an unset token means Dataerai's stored sign-in for that host (`catalog/backends/dataerai_signin.py`) |
 | `NIMBUS_CATALOG_BACKEND` | `kadi` (unset) or `dataerai`; anything else is refused, never guessed |
 | `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S`, `_DAEMON_MIN_BYTES` | Dataerai's place (UUIDs: the project, and the **parent** collection under which each sample's runs get a collection of their own), its wait bound (`T`: each wait; `4 × T` an answer; `10 × T` an operation, waits included) and the size from which a file will go through Dataerai's daemon. Validated whole in `catalog/config.py` before anything is sent; a refusal names the variable and never repeats its value |
+| `NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN`, `NIMBUS_CATALOG_DATAERAI_PROJECTS_FILE` | `1` turns personal sign-in on (unset, empty or `0`: off; anything else refused); the site's list of projects a person may pick, by default `dataerai-projects.json` beside the users file. On, `NIMBUS_CATALOG_PAT`, `_DATAERAI_PROJECT` and `_DATAERAI_COLLECTION` are refused |
 | `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too, but only a Dataerai deposit applies it (`deposit_run`): Kadi uploads every payload. Unset, there is no threshold for either |
 | `NIMBUS_CAMERA_LENGTHS_FILE`, `NIMBUS_ED_CALIBRATION_FILE` | operator-supplied calibrations |
 

@@ -60,14 +60,16 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 |---|---|
 | `NIMBUS_CATALOG_BACKEND` | `kadi` or `dataerai`, written exactly. Default: `kadi`, when unset or empty; any other value is refused |
 | `NIMBUS_CATALOG_HOST` | The catalog instance. Unset means no catalog, and acquisitions still run and archive. For Dataerai, `https://<server>` and nothing more, the server an IP address or a name of ASCII letters, digits, hyphens, underscores and dots (an international name in its `xn--` form), or an IPv6 address in brackets without a zone, as `https://[2001:db8::1]:8443`; plain `http://` only to this machine |
-| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored. Default: none. For Dataerai it may be unset: the token is then taken from the sign-in `dataerai auth login` stored on this PC, where the `dataerai` extra is installed, and only where that sign-in was made for `NIMBUS_CATALOG_HOST` |
+| `NIMBUS_CATALOG_PAT` | Access token. Read on use, never stored. Default: none. For Dataerai it may be unset: the token is then taken from the sign-in `dataerai auth login` stored on this PC, where the `dataerai` extra is installed, and only where that sign-in was made for `NIMBUS_CATALOG_HOST`. Refused where personal sign-in is on |
 | `NIMBUS_CATALOG_CA_BUNDLE` | A CA file that signs the instance's certificate, in place of the system trust store; read by both backends. Default: the system trust store. For Dataerai it is the one way to widen trust. `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read by the Dataerai backend, so they do not widen its trust, and `SSLKEYLOGFILE` is ignored |
 | `NIMBUS_CATALOG_INSECURE` | `1` turns TLS verification off for Kadi, for demonstration only. Default: unset, and verification on. The Dataerai backend refuses it |
 | `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog. Default: none. Read, and used by neither backend yet: a referenced payload is named by its absolute path |
-| `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
-| `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the **parent** collection, in that project. Each sample's runs go in a collection of the sample's name under it, made at that sample's first deposit. Required |
+| `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required, unless personal sign-in is on, when the site's projects file gives it and this variable is refused; `nimbus check-catalog --places` lists them |
+| `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the **parent** collection, in that project. Each sample's runs go in a collection of the sample's name under it, made at that sample's first deposit. Required, unless personal sign-in is on, when the site's projects file gives it and this variable is refused |
 | `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | Dataerai: a payload at or above this many bytes is referenced, not uploaded. Read by both backends, and a value that is not a whole number above 0 refuses either configuration; the Kadi backend checks it and applies no threshold, uploading every payload whatever its size. Default: none, for either backend: every payload is uploaded |
 | `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` | Dataerai: a file at or above this many bytes goes through Dataerai's daemon, where it can be used; a whole number from 0 to 1099511627776, in ASCII digits. Default: 1073741824 (1 GiB). The daemon is used only with the `dataerai` extra, reached or started, and signed in (`dataerai auth login`) to this host as the token's user; otherwise the file goes by one presigned `PUT` and a warning says why |
+| `NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN` | Dataerai: `1` makes each person sign in to Dataerai as themselves at `nimbus login` and deposit into the project they pick there; see *Personal sign-in to Dataerai* below. Default: unset, which with `0` or empty is off, one credential and one place for this control PC, exactly as without the variable; any other value is refused. On, `NIMBUS_CATALOG_PAT`, `DATAERAI_TOKEN`, `DATAERAI_CREDENTIALS_JSON`, `DATAERAI_CREDENTIALS_JSON_FILE`, `NIMBUS_CATALOG_DATAERAI_PROJECT` and `NIMBUS_CATALOG_DATAERAI_COLLECTION` are each refused by name where set. Linux only |
+| `NIMBUS_CATALOG_DATAERAI_PROJECTS_FILE` | Dataerai, with personal sign-in: the site's list of the projects a person may pick, a JSON file. Default: `dataerai-projects.json` beside the user list (`NIMBUS_USERS_FILE`). Read only with personal sign-in on |
 | `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. One answer is given four times it, and one operation ten times it. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
 
@@ -295,6 +297,145 @@ before its end, for that or because it is too long or too slow, is printed by
 see, and the check exits 1. Each fault of the configuration is named by the
 variable that fixes it, before anything is sent, and the value is never
 repeated: a person may have pasted a password or the token into it.
+
+### Personal sign-in to Dataerai
+
+A control PC is one shared OS account. Set up as above, every deposit from it
+goes with one credential and into one project, so Dataerai cannot say who
+deposited, one person's access cannot be withdrawn alone, and two projects
+cannot share the PC. With `NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1` each
+person signs in to Dataerai as themselves when they log in to nimbus, picks
+the project their runs go into, and is signed out when they log out or their
+booking ends. It is off unless set, and off nothing here applies. It needs the
+`dataerai` extra (Dataerai's command and SDK), and Linux: on macOS and Windows
+Dataerai's tools keep a sign-in in the OS account's keychain, which is shared,
+so nimbus refuses the mode there.
+
+**What an administrator sets up, once.**
+
+```bash
+pip install 'nimbus[dataerai]'
+export NIMBUS_CATALOG_BACKEND=dataerai
+export NIMBUS_CATALOG_HOST=https://dataerai.example.org
+export NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1
+# unset: NIMBUS_CATALOG_PAT, NIMBUS_CATALOG_DATAERAI_PROJECT, NIMBUS_CATALOG_DATAERAI_COLLECTION
+```
+
+and the site's list of projects, `dataerai-projects.json` beside the user
+list (or the file `NIMBUS_CATALOG_DATAERAI_PROJECTS_FILE` names):
+
+```json
+{
+  "battery":   {"project": "<project UUID>", "collection": "<parent collection UUID>"},
+  "catalysis": {"project": "<project UUID>", "collection": "<parent collection UUID>"}
+}
+```
+
+A name is what a person types at login and what a run's manifest records:
+lower-case letters, digits, hyphens and underscores, at most 64 characters.
+Each entry is exactly `project` and `collection`, the same two UUIDs the
+variables of that name hold without personal sign-in, and
+`nimbus check-catalog --places` lists them for whoever is logged in. The file
+is validated whole: an entry with another key, an ID that is not a UUID, a
+name given twice, or two names for the same project and collection refuses
+the file, naming the entry and never repeating an ID. Everything the numbered
+steps above ask of the instance holds per person: each needs a Dataerai
+account that may write to the projects they pick.
+
+The shared credentials are refused, not ignored. With the switch on, a set
+`NIMBUS_CATALOG_PAT`, `DATAERAI_TOKEN`, `DATAERAI_CREDENTIALS_JSON` or
+`DATAERAI_CREDENTIALS_JSON_FILE` stops every catalogue command, naming the
+variable, and so do `NIMBUS_CATALOG_DATAERAI_PROJECT` and
+`NIMBUS_CATALOG_DATAERAI_COLLECTION`: a deposit that quietly went with the
+PC's token, or into the PC's project, is what the mode exists to end.
+
+**What a person does.** At the start of a session:
+
+```bash
+nimbus login username=tpm walltime=4h project=battery              # Dataerai's device flow
+nimbus login username=tpm walltime=4h project=battery signin=pat   # a token of their own
+```
+
+nimbus runs Dataerai's own sign-in for them, the command
+`dataerai auth login --server "$NIMBUS_CATALOG_HOST"` with its device flow (an
+address and a code to enter in a browser on any device), into a store of their
+own. With `signin=pat` it runs
+`dataerai auth login --pat-stdin --server "$NIMBUS_CATALOG_HOST"` and hands it a
+personal access token read from the terminal without showing it, or from
+standard input; a token is never an argument or a variable. nimbus then asks
+the instance whose the sign-in is. The first time, it shows that account's
+name and ID and asks the person to type `yes`: from then on that nimbus user
+is bound to that Dataerai account at that host, recorded in the user list.
+Every later sign-in must be the same account. Only then does the session
+start. A step that fails starts no session, says what to run, and leaves no
+sign-in behind. `nimbus login` alone says who is logged in, the project, the
+time left and whether the Dataerai sign-in still holds.
+
+At the end, `nimbus logout` runs Dataerai's own sign-out
+(`dataerai auth logout`), checks that the stored sign-in is gone and removes
+it itself if not, then ends the session, and says which happened. It needs no
+network. A booking that runs out is treated the same: the next nimbus command
+that would use the session, and any `nimbus login`, signs that person out
+first, and an ended session's sign-in is never used. Logging in as someone
+else signs the previous person out first. A Dataerai daemon nimbus started for
+a person is asked to stop at their sign-out, and its socket is removed.
+
+**What a deposit does.** It goes with the logged-in person's sign-in, taken
+from their store and nowhere else, into the project of the run. Before the
+token is used for anything it is sent once to `GET /api/me/`, and the account
+it names must be the one the person is bound to. With nobody logged in, an
+ended session, no valid sign-in or another account's, nothing is sent: the run
+is archived as always, its manifest says it was not deposited and why, and the
+acquisition does not fail. `nimbus deposit <run>` sends it later.
+
+A sign-in that is another account's than the bound one is refused wherever it
+is met, at login, at a deposit, in `nimbus check-catalog`: the message names
+both accounts by display name and ID, nothing is sent with it, and it is
+signed out of the PC. If the binding itself is wrong, an administrator removes
+it with `nimbus login unbind=<username>`, which asks for the username to be
+typed again; the person's next login binds anew, in the open. One Dataerai
+account is bound to one nimbus user: a second user signing in with it is
+refused.
+
+**What is recorded.** A run's manifest (`run.json`) records, when the run
+begins, the nimbus username logged in (`acquired_by`) and the project picked
+(`dataerai`: the host, the project's name, and the project and parent
+collection UUIDs). `nimbus deposit <run>` deposits into the manifest's
+project, whoever runs it and whatever project their own session names, and
+says so where they differ; a project that has since left the site's list is
+refused, not replaced. A manifest from before the switch names no project and
+goes into the session's, which the manifest then records. The asset's metadata
+gains one key of nimbus's own, `nimbus_deposit`: who deposited (nimbus
+username and Dataerai user ID), who acquired (nimbus username, and the name
+and ORCID the archive holds), and the project's name; where the depositor is
+not the acquirer, both are there. In Dataerai itself the asset is created by
+the depositor's account.
+
+`nimbus check-catalog` says who is logged in, the project and parent
+collection, where the person's sign-in store is, whose Dataerai account it
+holds and whether the binding holds; `--places` and `--write` run with that
+person's sign-in. No token is printed by any command.
+
+**Where a sign-in is kept, and the limits of that.** Each person's sign-in is
+in `~/.nimbus/dataerai/<username>/`, a folder nimbus makes with mode 0700 and
+hands to Dataerai's tools as their configuration folder; before each use
+nimbus checks that it and the folders in it are real folders of this OS user
+that nobody else can enter, under folders nobody else can write, and refuses
+otherwise, saying which. The OS keyring is never used: it is one for the OS
+account. Be clear with users about what this does not give:
+
+- **Everyone at the PC is the same OS user**, so anyone at the keyboard while
+  a person is logged in can read that person's stored sign-in, and can edit
+  the user list that holds the bindings. Personal sign-in keeps people's
+  deposits apart and attributable; it does not protect one user of the shared
+  account from another. Log out when leaving.
+- **Signing out removes the sign-in from this PC and revokes nothing on the
+  server**: that is what Dataerai's sign-out does. A token copied while it was
+  there works until it expires or is revoked in Dataerai's web app. A person
+  who signs in with `signin=pat` should use a token made for this PC, with a
+  short life.
+- **A booking's end is acted on by the next nimbus command**, not by a clock:
+  until one runs, the sign-in is still on disk, though nimbus will not use it.
 
 ### Where a sample was prepared, and where it was measured
 

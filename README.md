@@ -76,6 +76,14 @@ in the environment, and large uploads through Dataerai's daemon. How to set
 either catalogue up, and what an administrator of a Dataerai instance must
 have done first, is in [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
+On a shared control PC a site can have each person deposit into Dataerai as
+themselves (`NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1`, with the `dataerai`
+extra, on Linux): `nimbus login username=<you> walltime=4h project=<name>`
+signs the person in with Dataerai's own sign-in and records the project their
+runs go into, and `nimbus logout` signs them out. It is off unless set;
+[`DEPLOYMENT.md`](DEPLOYMENT.md) says how to set it up and what it does not
+protect against.
+
 `analysis` is for deciding *where to look* — cross-correlating tilts, detecting
 blobs. Acquisition and archiving never need it.
 

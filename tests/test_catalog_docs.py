@@ -42,7 +42,7 @@ def test_every_catalogue_variable_the_config_reads_has_a_row():
     names = {value for key, value in vars(config).items()
              if key.endswith("_ENV_VAR") and isinstance(value, str)
              and value.startswith("NIMBUS_CATALOG_")}
-    assert len(names) == 11, sorted(names)
+    assert len(names) == 13, sorted(names)
     assert names - set(_catalogue_rows()) == set()
 
 
@@ -60,6 +60,20 @@ def test_the_table_gives_the_defaults_the_config_holds():
     low_s, high_s = config.DATAERAI_TIMEOUT_RANGE_S
     assert f"{low_s:g} to {high_s:g} seconds" in timeout
     assert f"Default: `{config.BACKEND_NAMES[0]}`" in rows[config.BACKEND_ENV_VAR]
+
+
+def test_the_rows_of_personal_sign_in_give_the_switchs_values_and_the_files_default():
+    """The two variables of personal sign-in: off unless ``1``, and where the projects file is."""
+    rows = _catalogue_rows()
+    switch = rows[config.DATAERAI_PERSONAL_SIGN_IN_ENV_VAR]
+    assert "Default: unset" in switch and "any other value is refused" in switch
+    for name in (config.PAT_ENV_VAR, *config.SDK_CREDENTIAL_ENV_VARS,
+                 config.DATAERAI_PROJECT_ENV_VAR, config.DATAERAI_COLLECTION_ENV_VAR):
+        assert f"`{name}`" in switch, name
+    assert f"Default: `{config.DATAERAI_PROJECTS_FILE_NAME}` beside the user list" in rows[
+        config.DATAERAI_PROJECTS_FILE_ENV_VAR]
+    text = DEPLOYMENT.read_text(encoding="utf-8")
+    assert re.search(r"^### Personal sign-in to Dataerai$", text, re.MULTILINE)
 
 
 def test_the_dataerai_part_states_the_backends_limits():
