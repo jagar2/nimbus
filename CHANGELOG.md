@@ -98,6 +98,10 @@
   read by name, with status 1. A run that begins with an ended session signs
   its store out first where no login holds the lock, and waits for that
   (about 50 s at worst).
+- **Two mock demos of depositing into Dataerai.** `demos/dataerai/` runs the
+  real commands against the test stand-ins and `MockMicroscope`, with a
+  transcript of each (shared credential; personal sign-in), and
+  `tests/test_dataerai_demos.py` runs both.
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by

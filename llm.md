@@ -512,6 +512,7 @@ answer.
 | Add a metadata field | `nxem/tree.py` / `build.py`, and `metadata/snapshot.py` if it comes from the instrument. Never in a writer |
 | Add an ELN or repository | Implement `CatalogBackend` (five operations), construct it in `backends.backend_for`, add it to `BACKENDS`, and pass the contract suite. The ELN may assign its own IDs, as Dataerai does, where one exact query finds a record by nimbus's identifier. The porting note in `backends/base.py` lists the rest |
 | Change what a run writes | `runs/storage.py` (`archived_run`, `_finish_run`) and `nxem/sink.py` |
+| See a Dataerai deposit end to end without an instance | `demos/dataerai/` (`README.md` there): two scripts that run the real commands against the test stand-ins and `MockMicroscope`, each with a committed transcript; `tests/test_dataerai_demos.py` runs both |
 | Understand a failure mid-run | `runs/errors.py` for classification and retry, `runs/teardown.py` for what is guaranteed |
 | Diagnose an instrument link | `nimbus check-link`, then the server console. The client stack only ever says "no reply yet" — **instrument the server** |
 
