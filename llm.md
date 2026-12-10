@@ -257,8 +257,19 @@ asked for, the SDK must say its credentials file is the store's
 extends the same person's live session; a sign-out that leaves anything
 behind (`SignedOut.clean` false) makes `nimbus logout` exit 1 and refuses
 every login until it is gone. The sign-out at a booking's end is a systemd
-user timer that runs `nimbus logout --expired` (`schedule_sign_out`); where
-none can be scheduled the login says so and the next command signs out. `PersonTokens` is the only token source of a
+user timer that runs `nimbus logout --expired` (`schedule_sign_out`; the unit
+is named for the home, `sign_out_unit`, and counts time the PC is running);
+where none can be scheduled the login says so and the next command signs out.
+**A login holds `login_lock` from before it signs anyone out until its
+session is started**, and every sign-out nimbus makes unasked
+(`sign_out_expired`, `end_expired_session`, `sign_out_others`) is made under
+it with the session read again: between a login's sign-in and its session the
+sign-in belongs to no live session. A login that is told to end anywhere in
+that stretch signs its store out (`tools/login.py`, one `except` around the
+sign-in and the session). **A helper interpreter is started isolated**
+(`python -I`, the import path given outright by `_import_path`, never in a
+person's store and never `-m`): the child that asks the SDK, and the
+scheduled job. `PersonTokens` is the only token source of a
 personal backend: it re-reads the session each time (an ended one is signed
 out and refused) and sends a token to `GET /api/me/` before any other request
 may carry it; an account other than the one the registry binds the user to
@@ -274,12 +285,28 @@ into), and a later `nimbus deposit` uses the manifest's place, never
 silently the session's: **a run already deposited somewhere is not deposited
 somewhere else**, in either mode (`tools/deposit.py` has the rule; the one
 explicit way is `nimbus deposit <run> --project <name>` for a manifest that
-names no place). `nimbus_deposit` on the asset keeps everyone who deposited
-(`dataerai_record.carried_deposit`). `DataeraiCatalog`, `DataeraiInstance`
+names no place). A place is recorded, and honoured, whenever a record was
+made there, also by a deposit that then failed (`deposit_run` keeps
+`identifier` and `dataerai` beside the `error`); a resumed run keeps its
+manifest's place and `acquired_by` and its own deposit follows the same rule
+(`storage._placement_of_resumed`, `_refusal_of_resumed`); and a session that
+names no project of the site's list deposits nothing, whatever the manifest
+says (`person_for`). `nimbus_deposit` on the asset keeps everyone who deposited
+(`dataerai_record.carried_deposit`). An administrator writes the site's list
+with a session that names no project (a login without `project=`, taken only
+while the list does not exist): `nimbus check-catalog --places` lists the
+projects their account sees and `nimbus check-catalog --places --project
+<ID>` one project's collections (both in `tests/test_personal_signin_e2e.py`
+against the stand-in; the live test runs `--places` alone). `DataeraiCatalog`, `DataeraiInstance`
 and `DataeraiHttp` each refuse to be built for a personal configuration
 without the person's token source, so no code path can fall back to the
 PC-wide one. The user registry is written under an exclusive lock
-(`operator._change_registry`), and a binding is judged again under it. Linux only: elsewhere Dataerai's tools use the OS
+(`operator._change_registry`), and a binding is judged again under it; it is
+replaced by a rename where that keeps the file's owner, and otherwise written
+in place behind a copy (`_write_in_place`: not JSON until its last byte is
+down, so `_read_registry` reads the copy meanwhile). `read_users` raises for
+a registry that is not JSON, never returns an empty one for it, and
+`current_operator` catches that: an acquisition goes on. Linux only: elsewhere Dataerai's tools use the OS
 keychain, and the mode is refused.
 
 `relations` exists so `link` has a read path; without it a backend could

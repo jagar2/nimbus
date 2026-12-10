@@ -3,6 +3,7 @@
 For Dataerai (``NIMBUS_CATALOG_BACKEND=dataerai``)::
 
     nimbus check-catalog --places         # the projects and collections a token sees
+    nimbus check-catalog --places --project <ID>   # with personal sign-in: one project's collections
     nimbus check-catalog                  # where deposits will land; reads only
     nimbus check-catalog --write          # every assumption, on two records of its own
     nimbus check-catalog --write --keep   # the same, leaving the two records
@@ -37,7 +38,11 @@ check is of the logged-in person's own sign-in: it says who is logged in,
 which project and parent collection their session names, where their sign-in
 store is, and whose Dataerai account the store holds, and fails unless that
 is the account the registry binds them to. ``--places`` and ``--write`` then
-run with that person's sign-in. No token is printed in any of it.
+run with that person's sign-in, and ``--places --project <project ID>`` lists
+the collections of the project named, not of the session's: what an
+administrator who logged in without a project, before the site's list of
+projects exists, reads the IDs for that list with. Such a session deposits
+nothing. No token is printed in any of it.
 
 For Kadi4Mat, the backend when ``NIMBUS_CATALOG_BACKEND`` is unset:
 

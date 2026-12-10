@@ -347,7 +347,7 @@ the file exists:
 - First, `nimbus login username=<you> walltime=30m` (add `signin=pat` to give
   a token). With no `project=` **and no projects file yet**, nimbus signs the
   administrator in and starts a session that names no project. Nothing can be
-  deposited with such a session. Once the file exists, a login without
+  deposited with such a session, whatever a manifest names. Once the file exists, a login without
   `project=` is refused as before.
 - Then `nimbus check-catalog --places` lists the projects that account can
   see, each with its ID.
@@ -366,6 +366,9 @@ The shared credentials are refused, not ignored. With the switch on, a set
 variable, and so do `NIMBUS_CATALOG_DATAERAI_PROJECT` and
 `NIMBUS_CATALOG_DATAERAI_COLLECTION`: a deposit that quietly went with the
 PC's token, or into the PC's project, is what the mode exists to end.
+
+What holds at a login, a sign-out, a failed or resumed deposit and each
+refusal is under *Personal sign-in: logins, sign-outs and deposits in detail*.
 
 **What a person does.** At the start of a session:
 
@@ -405,7 +408,8 @@ on this PC** with personal sign-in on, the owner's included. Logging in as
 someone else signs the previous person out first, by the same rule.
 
 A booking that runs out is signed out by a job nimbus schedules at login:
-`systemd-run --user` starts a one-shot timer (`nimbus-dataerai-sign-out`) for
+`systemd-run --user` starts a one-shot timer (`nimbus-dataerai-sign-out-<digits>`, one for each
+home) for
 five seconds after the booking's end, which runs `nimbus logout --expired`.
 That command signs out every store no live session is using and ends no
 session, so it is harmless if the booking was extended or someone else has
@@ -485,8 +489,8 @@ is created by the first depositor's account.
 
 `nimbus check-catalog` says who is logged in, the project and parent
 collection, where the person's sign-in store is, whose Dataerai account it
-holds and whether the binding holds; `--places` and `--write` run with that
-person's sign-in. `nimbus login` alone does the same check of the sign-in,
+holds and whether the binding holds; `--places`, `--places --project <project
+ID>` and `--write` run with that person's sign-in. `nimbus login` alone does the same check of the sign-in,
 and signs out one it finds to be another account's. No token is printed by
 any command.
 
@@ -519,7 +523,103 @@ account. Be clear with users about what this does not give:
   it, `.users.json.lock`, there only while a write is made), through a link
   where the list is one, keeping its owner, group and mode. A list nimbus
   cannot write stops a new user or a binding with a message that names the
-  file; nothing is half-written.
+  file. How whole a write is depends on how it can be made:
+  - Where nimbus can make a file beside the list and give it the list's
+    owner and group, the list is replaced by a rename: a reader finds the old
+    list or the new one, and a crash leaves the old one.
+  - Otherwise (the folder cannot be written, the owner cannot be kept, or the
+    list has a second name) the list is written in place. nimbus first copies
+    the list as it is to `.users.json.bak` beside it and marks the list as
+    unfinished until the last byte is on the disk; whoever reads it meanwhile,
+    or after a crash, reads the copy, which is the list as it was, and the
+    next write finishes the job and removes the copy.
+  - Where the list is written in place **and no copy can be made** (the
+    folder cannot be written), a crash in the middle of a write leaves a list
+    that cannot be read. nimbus then says so by name at the next login and
+    never takes it for an empty list; a running acquisition goes on, and
+    records the operator only where `NIMBUS_OPERATOR` gives one. Restore the
+    list from a backup, and give nimbus a folder it can write to avoid it.
+
+### Personal sign-in: logins, sign-outs and deposits in detail
+
+**The scheduled sign-out.** The unit is named
+`nimbus-dataerai-sign-out-<ten hexadecimal digits>`, the digits made from the
+home folder, so one OS account that runs nimbus with two homes has a timer
+for each; the login line names it. The job is run by the Python that
+scheduled it, isolated (`python -I`, with that Python's own import path) and
+in the root folder, so no file in the account's home is run in nimbus's
+stead. `nimbus logout` takes the timer back, with a job of it that is still
+running.
+
+**The timer counts the time the PC is running.** A PC that is suspended
+through the booking's end runs the job that much later after it wakes. Until
+then the sign-in is on the disk and is not used: the first nimbus command
+after the booking's end signs out before it does anything else.
+
+**A login and a sign-out do not cross.** While a `nimbus login` is under way,
+from before it signs anyone out until its session is started or it is
+refused, it holds a lock (`~/.nimbus/dataerai/.login.lock`, a lock of the
+kernel's that ends with the process). `nimbus logout --expired` waits for it,
+up to six minutes, and then signs out what has ended; it removes nothing of a
+login that is under way, and where the login outlasts the wait it says so and
+exits 1. A second `nimbus login` beside one under way waits two minutes and
+is then refused, with nothing changed. `nimbus logout`, typed by a person, is
+not held up: it signs the session's person out at once, and leaves any other
+store to the login that is under way.
+
+**A login that is interrupted leaves no sign-in.** Ctrl-C, a `SIGTERM` or a
+closed terminal (`SIGHUP`), at any point from Dataerai's sign-in to the
+moment the session is written, signs the store out again and ends the login
+with status 1. A login that is killed outright (`SIGKILL`, a power cut)
+cannot do that: what it left is removed by the next `nimbus login` or
+`nimbus logout`, and is not used meanwhile, since no session names it.
+
+**What a deposit leaves in the manifest.** A deposit that made the record and
+then failed (the archive's upload, say) records the record's `identifier` and `deposit.dataerai` beside its `error`,
+and the place as the manifest's `dataerai` where it named none: the record
+exists there, and the next deposit goes to it. A failed `nimbus deposit`
+writes the manifest for that and nothing else.
+
+A **resumed run** keeps what its manifest said when it was resumed:
+`acquired_by`, and the place (`dataerai`, or else `deposit.dataerai`),
+whoever resumes it and whatever project they are logged in for. Its own
+deposit at the end follows the rules below, as `nimbus deposit` does; where
+that refuses it, the run is archived, the manifest's `deposit.error` says
+why, and `deposit.identifier` still names the record made before. A run that
+had no manifest place and no record yet goes into the project of whoever
+resumes it.
+
+**Where `nimbus deposit` sends a run, rule by rule.** A run already deposited
+somewhere is never deposited somewhere else, with the switch on or off:
+
+- The manifest's place is its `dataerai`, or else its `deposit.dataerai`,
+  whether or not that deposit failed. A deposit with the switch off keeps a
+  place the manifest named only under `deposit`, as its `dataerai`.
+- With personal sign-in **off**, a manifest that names a place other than the
+  PC-wide one (`NIMBUS_CATALOG_DATAERAI_PROJECT` and `_COLLECTION` at
+  `NIMBUS_CATALOG_HOST`) is refused and nothing is sent. Deposit it with
+  personal sign-in on, or set the two variables to the manifest's project
+  and parent collection, which the refusal gives. Where the manifest names
+  another instance, `NIMBUS_CATALOG_HOST` has to be that instance first, and
+  the refusal says so.
+- With personal sign-in **on**, a manifest that names no place and was
+  deposited before (with the switch off, into the PC-wide place, or into
+  another catalogue) is refused too: the session's project may not be where
+  the record lies. Say where it belongs, once:
+  `nimbus deposit <run> --project <name of the site's list>`. Where it lies
+  in the place the PC deposited into before the switch, an administrator
+  first adds that project and parent collection to the site's list under a
+  name. The manifest records it from then on. `--project` is refused where
+  the manifest already names another place; a record is moved in Dataerai.
+- A manifest whose place is no longer in the site's list by both IDs (the
+  project was taken off, or is listed with another parent collection) is
+  refused, giving the two IDs: an administrator adds an entry with that
+  project and that parent collection, under any name. One project may be
+  listed once for each parent collection.
+- A session that names no project of the site's list deposits nothing,
+  whatever the manifest names.
+- A manifest that names no place and was never deposited goes into the
+  session's project, which the manifest then records.
 
 ### Where a sample was prepared, and where it was measured
 

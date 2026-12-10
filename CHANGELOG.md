@@ -44,6 +44,32 @@
   an administrator can log in without a project to list the places before
   the site's list exists (`nimbus check-catalog --places --project <ID>`),
   and `nimbus_deposit.depositors` keeps everyone who deposited a record.
+  Last review of 2026-12-10: a login holds a lock
+  (`~/.nimbus/dataerai/.login.lock`) from before it signs anyone out until
+  its session is started, and the sign-out scheduled for a booking's end
+  waits for it, so it no longer removes the sign-in of a login under way; a
+  second login beside one under way is refused. A login that is interrupted
+  anywhere between Dataerai's sign-in and its session (Ctrl-C, `SIGTERM`, a
+  closed terminal) signs its store out and exits 1. The child that asks
+  Dataerai's SDK and the scheduled job are started isolated (`python -I`,
+  the import path given outright, in the root folder), so no file in a
+  person's store or in the account's home is imported. The scheduled unit is
+  named for the home (`nimbus-dataerai-sign-out-<digits>`), and taking it
+  back stops a job that is still running. Where the user registry has to be
+  written in place it is no longer emptied first: a copy is kept beside it
+  (`.users.json.bak`) until the write is whole, a registry that is half
+  written is read from the copy, one that cannot be read is refused by name
+  and never taken for an empty one, and it does not stop an acquisition. A
+  deposit that made its record and then failed records the record and its
+  place in the manifest; a deposit with the switch off keeps a place the
+  manifest named only under `deposit`; a session that names no project
+  deposits nothing, whatever the manifest or `--project` names; a resumed run
+  keeps its manifest's place and `acquired_by` and its own deposit follows
+  the rule of `nimbus deposit`. Three refusals of `nimbus deposit` now give a
+  remedy that works (another instance, a run deposited with the shared
+  credential or into another catalogue, a project listed with another parent
+  collection). The patterns that hide a token are dropped when the tokens
+  known change.
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by

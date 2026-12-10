@@ -80,7 +80,14 @@ On a shared control PC a site can have each person deposit into Dataerai as
 themselves (`NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1`, with the `dataerai`
 extra, on Linux): `nimbus login username=<you> walltime=4h project=<name>`
 signs the person in with Dataerai's own sign-in and records the project their
-runs go into, and `nimbus logout` signs them out. It is off unless set;
+runs go into, and `nimbus logout` signs them out, as does a job scheduled for
+the booking's end (`nimbus logout --expired`). An administrator finds the IDs
+for the site's list of projects with `nimbus check-catalog --places` and
+`nimbus check-catalog --places --project <project ID>`, after a login without
+`project=` that is taken only while that list does not exist. A run is
+deposited into the project its manifest records, whoever runs
+`nimbus deposit <run>`; `nimbus deposit <run> --project <name>` says where a
+run deposited before the switch belongs. It is off unless set;
 [`DEPLOYMENT.md`](DEPLOYMENT.md) says how to set it up and what it does not
 protect against.
 
