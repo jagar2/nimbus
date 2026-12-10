@@ -200,6 +200,53 @@ def bounded(call: Callable[[], Any], seconds: float, *,
     return box
 
 
+#: The SDK's answers that are under way and were given up on, by the SDK
+#: module that was asked: what a later asking waits for, and does not ask
+#: again beside.
+_in_flight_lock = threading.Lock()
+_in_flight: dict[int, tuple[Any, _Outcome, threading.Event]] = {}
+
+
+def single_flight(owner: Any, call: Callable[[], Any], seconds: float, *,
+                  name: str = "nimbus-dataerai-sdk") -> _Outcome:
+    """``bounded``, with one call of ``owner``'s under way at a time: a call given up on is joined, not made again.
+
+    Asked for its token, the SDK refreshes an expired sign-in: it sends the
+    refresh token and is given a new one (they rotate). A call nimbus
+    stopped waiting for is still doing that. A second call started beside
+    it would send the same refresh token, and the instance was measured to
+    revoke every token of a sign-in whose refresh token is used twice
+    (second live report of 2026-12-08, D.8d to D.8g): the person would be signed out
+    everywhere. So while a call for ``owner`` has not ended, whoever asks
+    next waits, for its own ``seconds``, on that same call, and is given
+    its answer.
+    """
+    with _in_flight_lock:
+        running = _in_flight.get(id(owner))
+        if running is None:
+            box = _Outcome(answered=False)
+            done = threading.Event()
+
+            def run() -> None:
+                try:
+                    box.value = call()
+                except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                    box.error = exc
+                finally:
+                    with _in_flight_lock:
+                        if _in_flight.get(id(owner), (None, None, None))[2] is done:
+                            del _in_flight[id(owner)]
+                    done.set()
+
+            _in_flight[id(owner)] = (owner, box, done)
+            threading.Thread(target=run, name=name, daemon=True).start()
+        else:
+            _, box, done = running
+    if not done.wait(max(0.0, seconds)):
+        return _Outcome(answered=False)
+    return _Outcome(answered=True, value=box.value, error=box.error)
+
+
 def bearer_token(host: str, *, within: float | None = None) -> str:
     """The token for ``host``: ``NIMBUS_CATALOG_PAT``, or else Dataerai's stored sign-in.
 
@@ -253,9 +300,15 @@ def _no_sign_in(why: str, host: str) -> SignInError:
 
 
 def _asked(call: Callable[[], Any], deadline: float, limit: float, what: str,
-           host: str) -> _Outcome:
-    """One answer of the SDK, within what is left until ``deadline``; raises where none came in it."""
-    asked = bounded(call, deadline - time.monotonic())
+           host: str, *, one_at_a_time_for: Any = None) -> _Outcome:
+    """One answer of the SDK, within what is left until ``deadline``; raises where none came in it.
+
+    ``one_at_a_time_for`` is the SDK module, for the call that may refresh
+    the sign-in: it is then never under way twice (``single_flight``).
+    """
+    left = deadline - time.monotonic()
+    asked = (bounded(call, left) if one_at_a_time_for is None
+             else single_flight(one_at_a_time_for, call, left))
     if not asked.answered:
         raise _no_sign_in(
             f"Dataerai's SDK did not {what} within the {limit:g} s nimbus gives it: "
@@ -317,7 +370,8 @@ def _stored_token(host: str, limit: float = SDK_CALL_TIMEOUT_S) -> str:
             f"`{sign_in_command(host)}`, or set {PAT_ENV_VAR}. Nothing was sent."
         )
 
-    asked = _asked(rest.resolve_token, deadline, limit, "give the stored sign-in's token", host)
+    asked = _asked(rest.resolve_token, deadline, limit, "give the stored sign-in's token", host,
+                   one_at_a_time_for=rest)
     if asked.error is not None:
         raise _no_sign_in(
             f"Dataerai's SDK could not give the stored sign-in's token "

@@ -1241,15 +1241,20 @@ class DataeraiCatalog:
         except DataeraiError as exc:
             if not dropped:
                 raise
-            failure = DataeraiError(
-                f"{exc} Before that, {len(dropped)} tag(s) the record no longer carries ("
-                + ", ".join(f"'{self._http.shown(t, 60)}'" for t in dropped[:10])
-                + f") were taken off the asset of {record.identifier!r}, and that is all "
-                "that was written of it. Deposit again to finish.",
-                status=exc.status, detail=exc.detail, fields=exc.fields, code=exc.code)
+            failure = self._after_tags_went(exc, record.identifier, dropped)
         if failure is not None:
             raise failure
         self._write_fields(record, read, wrote)
+
+    def _after_tags_went(self, exc: DataeraiError, identifier: str,
+                         dropped: list[str]) -> DataeraiError:
+        """``exc``, saying as well that tags were taken off the asset before it: that much was written."""
+        return DataeraiError(
+            f"{exc} Before that, {len(dropped)} tag(s) the record no longer carries ("
+            + ", ".join(f"'{self._http.shown(t, 60)}'" for t in dropped[:10])
+            + f") were taken off the asset of {identifier!r}, and that is all "
+            "that was written of it. Deposit again to finish.",
+            status=exc.status, detail=exc.detail, fields=exc.fields, code=exc.code)
 
     def _drop_tags(self, record: CatalogRecord,
                    asset: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -1293,7 +1298,18 @@ class DataeraiCatalog:
         dropped = [t for t in held_tags if normalised_tag(t).lower() in gone]
         answer = self._send("PATCH", f"/api/assets/{asset['id']}/", body={"tags": kept})
         self._held_fields(identifier, asset["id"], answer, {"tags": kept})
-        return self._read_again(identifier, asset["id"]), dropped
+        # The tags are off the asset from here on. Whatever fails after
+        # this, here or in the caller, says so: a person who reads only
+        # the failure must not believe nothing was written.
+        failure: DataeraiError | None = None
+        again: dict[str, Any] = asset
+        try:
+            again = self._read_again(identifier, asset["id"])
+        except DataeraiError as exc:
+            failure = self._after_tags_went(exc, identifier, dropped)
+        if failure is not None:
+            raise failure
+        return again, dropped
 
     def _refuse_unowned(self, identifier: str, asset: dict[str, Any]) -> None:
         """Raise unless nimbus wrote ``asset`` as the record ``identifier``: nothing is written otherwise.
@@ -1945,7 +1961,18 @@ class DataeraiCatalog:
           once** (``DELETE .../content/<cid>/``): the transfer request was
           refused, went unanswered, or was answered with no transfer;
         * **a declaration whose answer never came is looked for and
-          removed** (``_remove_unanswered``), since its ID was never read;
+          removed** (``_remove_unanswered``), since its ID was never read.
+          **It is looked for after a wait, and again later**: a request
+          whose answer was lost may still be on its way, and the instance
+          then makes its version after nimbus has looked and found none
+          (reproduced in review, 2026-12-10). So nimbus waits as before any
+          second try and then looks; and once a later declaration has
+          succeeded, or the upload is given up, it looks once more and
+          removes a version of this file that is not the one just declared;
+        * **a version that may be this declaration's and cannot be shown to
+          be** (the instance gave no ``Date``, or the version no
+          ``created_at`` nimbus can read) is left alone, and then nothing is
+          tried again: the failure says a version may be left;
         * and only then, where the request went unanswered and what it may
           have made is known to be gone, the two are tried again from the
           start, ``MAX_ATTEMPTS`` times at most, with the waits of any
@@ -1957,49 +1984,106 @@ class DataeraiCatalog:
         aborted by whatever found it so (``_abort_and_raise``), which fails
         its version, and nothing more is removed here.
         """
+        #: When the first declaration whose answer never came was sent: every
+        #: version one of them may have made is no older than this.
+        lost_since: float | None = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            started = time.monotonic()
             left: _VersionLeft | None = None
+            refusal: DataeraiError | None = None
+            begun: tuple[str, str, StorageAddress | None] | None = None
             try:
                 with self._http.operation():
                     if base is not None and attempt == 1:
                         self._clear_dead_versions(identifier, asset_id, name)
                     content_id = self._declare(identifier, asset_id, name, size, sha, base)
                     transfer_id, address = self._transfer(identifier, content_id, name, size, sha)
-                    return content_id, transfer_id, address
+                    begun = (content_id, transfer_id, address)
             except _VersionLeft as exc:
                 left = exc
+            except DataeraiError as exc:
+                refusal = exc
+            if begun is not None:
+                if lost_since is not None:
+                    # An earlier declaration went unanswered and was not
+                    # found: it may have arrived since. Looked for again
+                    # now that this one is made, and removed where found.
+                    clean, note = self._remove_left(identifier, asset_id, name, size, sha, None,
+                                                    lost_since, keep=begun[0])
+                    if not clean:
+                        warnings.warn(
+                            f"uploading {name!r} to {identifier!r}: an earlier declaration "
+                            f"of it went unanswered.{note}", RuntimeWarning, stacklevel=4)
+                return begun
+            if refusal is not None:
+                # Refused outright, with nothing made by this try. Where an
+                # earlier declaration went unanswered, the refusal may be of
+                # the version that one made after nimbus looked (a 409: a
+                # pending version): it is looked for once more.
+                if lost_since is None:
+                    raise refusal
+                clean, late = self._remove_left(identifier, asset_id, name, size, sha, None,
+                                                lost_since)
+                if (clean and late != _NONE_LISTED and refusal.status == 409
+                        and attempt < MAX_ATTEMPTS):
+                    # It was that version which was in the way, and it is
+                    # gone: the declaration is made again.
+                    self._http.pause(attempt)
+                    continue
+                raise DataeraiError(
+                    f"{refusal}{'' if late == _NONE_LISTED else late}", status=refusal.status,
+                    detail=refusal.detail, fields=refusal.fields, code=refusal.code)
             assert left is not None
             failure = left.failure
-            removed, note = self._remove_left(identifier, asset_id, name, size, sha,
-                                              left.content_id, started)
-            if isinstance(failure, Unanswered) and removed and attempt < MAX_ATTEMPTS:
+            unanswered = left.content_id is None
+            if unanswered:
+                if lost_since is None:
+                    lost_since = left.sent_at
+                # Before looking: what was sent may still be arriving.
                 self._http.pause(attempt)
+            removed, note = self._remove_left(
+                identifier, asset_id, name, size, sha, left.content_id,
+                lost_since if lost_since is not None else left.sent_at)
+            if isinstance(failure, Unanswered) and removed and attempt < MAX_ATTEMPTS:
+                if not unanswered:
+                    self._http.pause(attempt)
                 continue
+            if lost_since is not None and not unanswered and removed:
+                # Given up for another reason, after a declaration went
+                # unanswered earlier: that one is looked for once more.
+                _, late = self._remove_left(identifier, asset_id, name, size, sha, None,
+                                            lost_since)
+                if late != _NONE_LISTED:
+                    note += late
             raise DataeraiError(f"{failure}{note}", status=failure.status,
                                 detail=failure.detail, code=failure.code)
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _remove_left(self, identifier: str, asset_id: str, name: str, size: int, sha: str,
-                     content_id: str | None, started: float) -> tuple[bool, str]:
+                     content_id: str | None, since: float, *,
+                     keep: str | None = None) -> tuple[bool, str]:
         """Remove the version a failed declaration or transfer request left; whether nothing is left, and what to say of it.
 
         ``content_id`` is the version declared, where its ID was read;
         ``None`` where the declaration itself went unanswered, and the
-        version is then looked for (``_remove_unanswered``). In an operation
-        of its own. Never raises: where the removal fails, that is said, with
-        when nimbus will clear the version otherwise.
+        version is then looked for among those made since ``since``, the
+        moment that declaration was sent (``_remove_unanswered``), ``keep``
+        left out of it. In an operation of its own. Never raises: where the
+        removal fails, that is said, with when nimbus will clear the version
+        otherwise. **``False`` too where a version that may be the
+        declaration's is listed and cannot be shown to be**: nothing is
+        then tried again.
         """
         refused: Exception | None = None
         removed: list[str] = []
+        unknown: list[str] = []
         try:
             with self._http.operation():
                 if content_id is not None:
                     self._remove_dead_version(identifier, asset_id, content_id)
                     removed = [content_id]
                 else:
-                    removed = self._remove_unanswered(identifier, asset_id, name, size, sha,
-                                                      started)
+                    removed, unknown = self._remove_unanswered(
+                        identifier, asset_id, name, size, sha, since, keep)
         except RuntimeError as exc:  # a DataeraiError, or no token to be had
             refused = exc
         if refused is not None:
@@ -2007,49 +2091,78 @@ class DataeraiCatalog:
                      if content_id is not None else
                      f"A content version that request may have made for {name!r}")
             return False, (
-                f" {which} could not be removed ({refused}) and may be left unfinished: "
+                f" {which} could not be removed ({refused}) and {_MAY_BE_LEFT_WORDS}: "
                 "it blocks an upload to this record that keeps its other files until it "
                 f"is removed, which nimbus does once it is more than {DEAD_AFTER_S} s old.")
         if content_id is not None:
             return True, (f" The content version {content_id} declared for {name!r} was "
                           "removed at once, so nothing is left unfinished.")
+        said = ""
         if removed:
-            return True, (f" The instance had made the content version {', '.join(removed)} "
-                          "of it all the same, which nimbus removed, so nothing is left "
-                          "unfinished.")
-        return True, " The instance lists no content version made by it."
+            said = (f" The instance had made the content version {', '.join(removed)} "
+                    "of it all the same, which nimbus removed")
+        if unknown:
+            return False, (
+                (said + "." if said else "")
+                + f"{_MAY_BE_LEFT} the instance lists the unfinished content version "
+                f"{', '.join(unknown)} of {name!r}, with the size and checksum declared, and "
+                "gave nimbus no time to tell whether this request made it (no Date on its "
+                "answer, or no created_at nimbus can read on the version). nimbus left it "
+                "alone and did not try again: it blocks an upload to this record that keeps "
+                "its other files until it is finished or removed, which nimbus does once it "
+                f"can show it is more than {DEAD_AFTER_S} s old.")
+        if removed:
+            return True, said + ", so nothing is left unfinished."
+        return True, _NONE_LISTED
 
     def _remove_unanswered(self, identifier: str, asset_id: str, name: str, size: int,
-                           sha: str, started: float) -> list[str]:
-        """Remove each version a declaration whose answer never came may have made; their IDs.
+                           sha: str, since: float,
+                           keep: str | None = None) -> tuple[list[str], list[str]]:
+        """Remove each version a declaration whose answer never came made; their IDs, and those it may have made.
 
         The declaration's ID was never read, so the version is known by what
         was declared: ``uploading``, listing ``name`` with the size and the
-        ``sha256:`` checksum declared, and created no earlier than the
-        declaration was sent, by the instance's own clock (its ``Date``
-        against the version's ``created_at``, as ``_clear_dead_versions``
-        reads an age), ``DECLARED_SLACK_S`` allowed for the whole seconds of
-        ``Date``. Another process that declared the same bytes under the
-        same name for the same record in those same seconds would be taken
-        for it; its upload then fails and is made again, which costs less
-        than a record blocked for an hour. A version of an age nimbus
-        cannot read is left alone.
+        ``sha256:`` checksum declared, **and created no earlier than the
+        declaration was sent** (``since``, on this PC's monotonic clock),
+        reckoned on the instance's own clock: its ``Date`` against the
+        version's ``created_at``, as ``_clear_dead_versions`` reads an age.
+        ``Date`` is the instance's time cut to its whole second, so the
+        version's age by it is at most the time since the send, and more
+        than minus one second (``DATE_GRAIN_S``): nothing is allowed on
+        the old side beyond that. A version declared before nimbus sent its
+        own, were it seconds before and of the very same file, is another
+        process's and is left. ``keep``, a version nimbus has declared since
+        and holds the ID of, is never taken.
+
+        What cannot be told apart is this: another process that declared
+        the same bytes under the same name for the same record **after**
+        nimbus sent its declaration and before it looked. That one is taken
+        for nimbus's; its upload then fails and is made again, which costs
+        less than a record blocked for an hour.
+
+        **A matching version whose age cannot be read** (no ``Date``, or a
+        ``created_at`` that is no time) is neither: it is left alone and
+        returned in the second list, so the caller does not say nothing is
+        left.
         """
         path = f"/api/assets/{asset_id}/content/"
         what = f"GET {path} for {identifier!r}"
         answer = self._send("GET", path)
         if answer.status == 404:
-            return []
+            return [], []
         if not isinstance(answer.body, list) or len(answer.body) > MAX_ITEMS:
             raise _not_documented(self.host, what, "not a list of at most "
                                   f"{MAX_ITEMS} content versions")
         now = _http_date(answer.header("Date"))
-        since = time.monotonic() - started
+        elapsed = time.monotonic() - since
         declared = f"sha256:{sha}"
         mine: list[str] = []
+        unknown: list[str] = []
         for item in answer.body:
             if not (isinstance(item, dict) and isinstance(item.get("id"), str)
                     and _UUID_RE.fullmatch(item["id"]) and item.get("status") == "uploading"):
+                continue
+            if keep is not None and item["id"].lower() == keep.lower():
                 continue
             files = item.get("files")
             if not (isinstance(files, list) and any(
@@ -2059,13 +2172,14 @@ class DataeraiCatalog:
                 continue
             created = _stamp(item.get("created_at"))
             if now is None or created is None:
+                unknown.append(item["id"].lower())
                 continue
             age = (now - created).total_seconds()
-            if -DECLARED_SLACK_S <= age <= since + DECLARED_SLACK_S:
+            if -DATE_GRAIN_S < age <= elapsed:
                 mine.append(item["id"].lower())
         for version in mine:
             self._remove_dead_version(identifier, asset_id, version)
-        return mine
+        return mine, unknown
 
     # --- uploading through Dataerai's daemon ----------------------------------------
 
@@ -2486,6 +2600,7 @@ class DataeraiCatalog:
         answer: Answer | None = None
         failure: DataeraiError | None = None
         refused = False
+        sent_at = time.monotonic()
         try:
             answer = self._send("POST", path, body=body, resend=False)
         except DataeraiError as exc:
@@ -2504,7 +2619,7 @@ class DataeraiCatalog:
         if failure is not None:
             if refused:
                 raise failure
-            raise _VersionLeft(failure, None)
+            raise _VersionLeft(failure, None, sent_at)
         assert answer is not None
         if answer.status == 404:
             raise DataeraiError(
@@ -2514,7 +2629,7 @@ class DataeraiCatalog:
         if not (answer.status in (200, 201) and isinstance(content, dict)
                 and isinstance(content.get("id"), str) and _UUID_RE.fullmatch(content["id"])):
             raise _VersionLeft(_not_documented(
-                self.host, what, "not a content version with a UUID for its ID"), None)
+                self.host, what, "not a content version with a UUID for its ID"), None, sent_at)
         return content["id"].lower()
 
     def _transfer(self, identifier: str, content_id: str, name: str, size: int,
@@ -2773,17 +2888,26 @@ class _VersionLeft(Exception):
     context; ``_begin_upload`` removes the version and raises ``failure``.
     """
 
-    def __init__(self, failure: DataeraiError, content_id: str | None):
+    def __init__(self, failure: DataeraiError, content_id: str | None,
+                 sent_at: float | None = None):
         super().__init__(type(failure).__name__)
         self.failure = failure
         self.content_id = content_id
+        #: When the declaration was sent, on this PC's monotonic clock: no
+        #: version it made is older.
+        self.sent_at = time.monotonic() if sent_at is None else sent_at
 
 
-#: How far a version's ``created_at`` may lie outside the time a declaration
-#: took, and still be read as that declaration's: an answer's ``Date`` is in
-#: whole seconds, and the instance stamps a version a moment after the
-#: request arrives.
-DECLARED_SLACK_S = 5.0
+#: The grain of an answer's ``Date``: the instance's time cut to its whole
+#: second. A version made in the second the answer was written is, by that
+#: ``Date``, up to this long in the future, and no more.
+DATE_GRAIN_S = 1.0
+
+#: What ``_remove_left`` says where it found no version to remove, and how a
+#: note begins that says one may be left.
+_NONE_LISTED = " The instance lists no content version made by it."
+_MAY_BE_LEFT_WORDS = "may be left unfinished"
+_MAY_BE_LEFT = " A content version may be left unfinished:"
 
 #: The ``code`` of Dataerai's refusal of a write its quota has no room for
 #: (measured at a declaration, first live report of 2026-12-08, item 9; read

@@ -639,7 +639,7 @@ def test_a_token_pasted_into_another_variable_is_not_repeated(monkeypatch):
 
 
 def test_printable_drops_lone_surrogates_which_no_stream_can_write():
-    from nimbus.catalog.config import printable
+    from nimbus.catalog.config import _printable as printable
 
     text = printable("Micro\ud800scopy TiO₂")
     assert text == "Microscopy TiO₂"
@@ -760,7 +760,7 @@ def test_a_dataerai_config_carries_no_token(monkeypatch):
 
 def test_printable_drops_escape_sequences_controls_and_overrides():
     """What an instance names a project must not recolour or reorder a terminal."""
-    from nimbus.catalog.config import printable
+    from nimbus.catalog.config import _printable as printable
 
     # The ESC goes and what followed it stays, as text no terminal acts on:
     # a sequence dropped whole could take a character of a token with it.
@@ -894,7 +894,7 @@ def test_shown_shows_no_run_of_a_token_the_review_split():
 
 def test_printable_takes_out_no_character_that_can_be_printed():
     """What it returns is the text with control and format characters taken out, and no other."""
-    from nimbus.catalog.config import printable
+    from nimbus.catalog.config import _printable as printable
 
     text = "".join(chr(c) for c in range(0x20, 0x7f))
     for introducer in ("\x1b", "\x1b[", "\x9b", "​", "\x00"):

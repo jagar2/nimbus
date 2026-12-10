@@ -25,6 +25,7 @@ printed and written into a run's manifest.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import math
 import os
@@ -181,7 +182,7 @@ class CatalogConfigError(ValueError):
         self.variable = variable
 
 
-#: The categories of character ``printable`` drops: controls, formats (the
+#: The categories of character ``_printable`` drops: controls, formats (the
 #: invisible and the bidirectional overrides), lone surrogates, and the line
 #: and paragraph separators.
 _UNPRINTABLE = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
@@ -235,8 +236,14 @@ def _printable_prefix(text: str, most: int) -> tuple[str, bool]:
     return "".join(kept), cut
 
 
-def printable(text: object, limit: int = 300) -> str:
+def _printable(text: object, limit: int = 300) -> str:
     """``text`` as it is safe to print: no control characters, at most ``limit``.
+
+    **Private, and named so**: it looks for no secret, so nothing outside
+    this module shows text through it; ``shown`` is what a message is made
+    with. ``tests/test_dataerai_review.py`` reads every module's syntax
+    tree and fails on an import of it, an attribute of that name, or the
+    bare name, under either spelling.
 
     Whatever a catalogue or an environment hands back may hold an escape
     sequence that recolours a terminal, moves its cursor or hides the line
@@ -325,6 +332,7 @@ def forget_secrets() -> None:
     """Forget what ``remember_secret`` was told. For tests, which each start knowing none."""
     with _remembered_lock:
         _remembered.clear()
+    _pattern_of.cache_clear()  # a pattern holds the runs of the secrets it was made of
 
 
 def _secrets(token: str | None) -> list[str]:
@@ -362,7 +370,19 @@ def _secret_pattern(secrets: list[str]) -> re.Pattern[str] | None:
     A lookahead, so runs that overlap are each found: a secret whole is the
     runs that cover it. ``re.IGNORECASE`` and not ``.lower()``, which can
     change a text's length and so where a run stands in it.
+
+    **Made once for each set of secrets, and kept** (``_pattern_of``):
+    every ``shown`` asks for it, a deposit calls ``shown`` thousands of
+    times, and sixteen long tokens are some eight thousand runs to escape,
+    sort and compile (measured in review, 2026-12-10: one upsert went from
+    0.34 s to 1.15 s). The secrets known change only when one is named.
     """
+    return _pattern_of(tuple(secrets))
+
+
+@functools.lru_cache(maxsize=4)
+def _pattern_of(secrets: tuple[str, ...]) -> re.Pattern[str] | None:
+    """``_secret_pattern`` for one set of secrets, kept: the same secrets give the same pattern."""
     runs = set()
     for secret in secrets:
         if len(secret) <= SECRET_RUN_CHARS:

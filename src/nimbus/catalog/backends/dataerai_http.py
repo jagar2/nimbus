@@ -1554,10 +1554,13 @@ MAX_STORAGE_ANSWER_BYTES = 65536
 PAYLOAD_CHUNK_BYTES = 1024 * 1024
 
 #: The most bytes of one file that tries of its ``PUT`` that failed may have
-#: sent between them, for one more try to be made: 1 GiB. A file under it is
-#: tried ``MAX_ATTEMPTS`` times, as any request is; a larger one is sent
-#: again only while what failed was the front of it, so the worst an upload
-#: costs is this and twice the file, not four times the file.
+#: sent between them, for one more try to be made: 1 GiB. So a file is tried
+#: ``MAX_ATTEMPTS`` times, as any request is, only where the tries before the
+#: last sent this much or less between them: always for a file of a third of
+#: it (some 341 MiB) or less; a file of 600 MiB that fails whole each time is
+#: tried twice, and one over 1 GiB that fails whole, once. A larger file is
+#: sent again only while what failed was the front of it. The most bytes an
+#: upload sends in all is this and the file once more.
 MAX_RESENT_BYTES = 1024 * 1024 * 1024
 
 

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import re
 import socket
 import ssl
 import threading
@@ -407,13 +406,59 @@ def test_a_file_name_or_a_source_that_is_the_token_is_not_shown_outside_an_opera
         assert not _leaks(why), why
 
 
-def test_no_module_of_the_catalogue_shows_text_through_printable_alone():
-    """``printable`` looks for no secret: only ``config`` itself may call it."""
-    for path in sorted((SRC / "catalog").rglob("*.py")) + [SRC / "tools" / "check_catalog.py"]:
-        if path.name == "config.py":
+_PRINTABLE_NAMES = frozenset({"printable", "_printable"})
+
+
+def _uses_of_printable(source: str) -> list[str]:
+    """Every way ``source`` reaches ``config``'s printable, read from its syntax tree.
+
+    An import of the name (under an alias too), an attribute of that name on
+    anything (``config.printable``, ``c._printable``, a module imported under
+    another name), the bare name, and the name as text handed to ``getattr``.
+    A search of the text for ``printable(`` saw none of the first three.
+    """
+    import ast
+
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            found += [f"line {node.lineno}: from {node.module} import {alias.name}"
+                      for alias in node.names if alias.name in _PRINTABLE_NAMES]
+        elif isinstance(node, ast.Attribute) and node.attr in _PRINTABLE_NAMES:
+            found.append(f"line {node.lineno}: .{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in _PRINTABLE_NAMES:
+            found.append(f"line {node.lineno}: {node.id}")
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+              and node.func.id == "getattr" and len(node.args) >= 2
+              and isinstance(node.args[1], ast.Constant)
+              and node.args[1].value in _PRINTABLE_NAMES):
+            found.append(f"line {node.lineno}: getattr(..., {node.args[1].value!r})")
+    return found
+
+
+@pytest.mark.parametrize("source", [
+    "from ..config import printable\nprintable(x)",
+    "from ..config import _printable as safe\nsafe(x)",
+    "from .. import config\nconfig.printable(x)",
+    "from .. import config\nconfig._printable(x)",
+    "import nimbus.catalog.config as c\ny = c._printable",
+    "from nimbus.catalog import config as c\ngetattr(c, '_printable')(x)",
+])
+def test_the_scan_for_printable_sees_every_way_of_reaching_it(source):
+    """S26: the scan that was a search for ``printable(`` missed all of these but the first."""
+    assert _uses_of_printable(source), source
+
+
+def test_no_module_shows_text_through_printable_alone():
+    """``_printable`` looks for no secret: only ``config`` itself may name it, and it is private there."""
+    from nimbus.catalog import config
+
+    assert callable(config._printable) and not hasattr(config, "printable")
+    for path in sorted(SRC.rglob("*.py")):
+        if path == SRC / "catalog" / "config.py":
             continue
-        calls = re.findall(r"(?<![\w.])printable\(", path.read_text(encoding="utf-8"))
-        assert not calls, path
+        uses = _uses_of_printable(path.read_text(encoding="utf-8"))
+        assert not uses, (path, uses)
 
 
 # === A2: a person is told to sign in to the configured server ================================
@@ -575,6 +620,18 @@ def test_a_dropped_tag_goes_before_the_metadata_forgets_it_was_nimbuss(keeping):
     with _unwarned():
         backend.upsert(_record(sample_id=None, tags=["alpha"]))
     assert _tags(keeping, asset) == ["alpha", "reviewed"]
+
+
+def test_a_failure_after_the_tags_went_says_they_went_wherever_it_happens(keeping):
+    """N31: the tags PATCH succeeded, the read after it failed, and the failure said nothing was written."""
+    backend, asset = _with_a_persons_tag(keeping)
+    path = f"/api/assets/{asset}/"
+    keeping.script("GET", path, Scripted(500, {"detail": "boom"}))
+    with _unwarned(), pytest.raises(DataeraiError, match="taken off the asset") as raised:
+        backend.upsert(_record(sample_id=None, tags=["alpha"]))
+    assert "'beta'" in str(raised.value) and raised.value.status == 500
+    assert raised.value.__context__ is None
+    assert _tags(keeping, asset) == ["alpha", "reviewed"], "and they were"
 
 
 def test_a_dropped_tag_goes_though_the_metadata_write_was_made_and_then_answered_409(keeping):
@@ -742,6 +799,170 @@ def test_a_version_made_before_the_declaration_is_not_taken_for_it(keeping, tmp_
     assert _versions(keeping, asset) == [(older, "uploading")]
 
 
+def _same_file(path):
+    import hashlib
+
+    data = Path(path).read_bytes()
+    return [{"filename": "preview.png", "size": len(data),
+             "checksum": "sha256:" + hashlib.sha256(data).hexdigest()}]
+
+
+class _Late:
+    """A declaration whose answer is lost and whose version the instance makes only later.
+
+    The first declaration is answered with a gateway's 504 and its version
+    is taken out of the instance's list, as one not yet made; ``land()``
+    puts it there, as the request arriving late.
+    """
+
+    def __init__(self, keeping, asset):
+        self.keeping, self.asset = keeping, asset
+        self.held: list[dict] = []
+        self.lost: list[str] = []
+
+    def lose(self, req, answer):
+        if (req.method == "POST" and req.path == f"/api/assets/{self.asset}/content/"
+                and not self.lost and answer.status in (200, 201)):
+            self.lost.append(answer.body["id"])
+            versions = self.keeping.contents[self.asset]
+            self.held = [c for c in versions if c["id"] == self.lost[0]]
+            versions[:] = [c for c in versions if c["id"] != self.lost[0]]
+            return Scripted(504, b"<html>gateway timeout</html>", {"Content-Type": "text/html"})
+        return None
+
+    def land(self):
+        if self.held:
+            self.keeping.contents[self.asset].append(self.held.pop())
+
+
+def test_a_declaration_that_lands_after_nimbus_looked_is_found_once_the_next_is_made(
+        keeping, tmp_path):
+    """S24: the lost declaration's version appeared after the look-up, and stayed ``uploading``."""
+    backend, asset = _backend(keeping)
+    late = _Late(keeping, asset)
+
+    def after(req, answer):
+        changed = late.lose(req, answer)
+        if req.method == "POST" and req.path == "/api/transfers/":
+            late.land()  # after the look-up found nothing and the second declaration was made
+        return changed
+
+    keeping.after = after
+    waits: list[int] = []
+    backend._http._sleep = lambda seconds: waits.append(len(keeping.seen))
+    seen = len(keeping.seen)
+    backend.attach(IDENT, _preview(tmp_path))
+    sent = _sent(keeping, seen)
+    contents = f"/api/assets/{asset}/content/"
+    assert late.lost and ("DELETE", f"{contents}{late.lost[0]}/") in sent
+    assert [status for _, status in _versions(keeping, asset)] == ["available"]
+    # And nimbus waited before it looked the first time: between the
+    # declaration that went unanswered and the listing.
+    first_look = seen + sent.index(("GET", contents))
+    assert any(at <= first_look for at in waits) and waits[0] >= seen + sent.index(
+        ("POST", contents)) + 1
+
+
+def test_a_declaration_that_lands_late_and_blocks_the_next_is_removed_and_the_upload_made(
+        keeping, tmp_path):
+    """S24, with a base: the late version answers the second declaration 409, and was left to block an hour."""
+    backend, asset = _backend(keeping)
+    base = keeping.add_content(asset, HELD)
+    late = _Late(keeping, asset)
+    contents = f"/api/assets/{asset}/content/"
+
+    def after(req, answer):
+        changed = late.lose(req, answer)
+        if req.method == "GET" and req.path == contents and late.lost:
+            late.land()  # just after nimbus looked and found none
+        return changed
+
+    keeping.after = after
+    backend.attach(IDENT, _preview(tmp_path))
+    statuses = dict(_versions(keeping, asset))
+    assert late.lost[0] not in statuses and base in statuses
+    assert sorted(statuses.values()) == ["available", "available"], "nothing left uploading"
+
+
+def test_a_late_declaration_is_looked_for_again_when_the_upload_is_given_up(keeping, tmp_path):
+    """S24: where what follows fails for good, the version that may have landed is still removed."""
+    backend, asset = _backend(keeping)
+    late = _Late(keeping, asset)
+
+    def after(req, answer):
+        changed = late.lose(req, answer)
+        if req.method == "POST" and req.path == "/api/transfers/":
+            late.land()
+            return Scripted(403, {"detail": "You do not have permission."})
+        return changed
+
+    keeping.after = after
+    with pytest.raises(DataeraiError, match="which nimbus removed") as raised:
+        backend.attach(IDENT, _preview(tmp_path))
+    assert raised.value.__context__ is None
+    assert _versions(keeping, asset) == [], "neither declaration's version is left"
+
+
+@pytest.mark.parametrize("unreadable", ["created_at", "Date"])
+def test_a_version_whose_age_cannot_be_read_is_not_called_nothing_left(
+        keeping, tmp_path, monkeypatch, unreadable):
+    """S25: it was skipped and the failure said the instance listed none; the upload was then made again."""
+    backend, asset = _backend(keeping)
+    contents = f"/api/assets/{asset}/content/"
+    made: list[str] = []
+
+    def after(req, answer):
+        if req.method == "POST" and req.path == contents and answer.status in (200, 201):
+            made.append(answer.body["id"])
+            if unreadable == "created_at":
+                for content in keeping.contents[asset]:
+                    content["created_at"] = "the other day"
+            return Scripted(502, b"", {"Content-Type": "text/html"})
+        return None
+
+    if unreadable == "Date":
+        monkeypatch.setattr(dataerai_backend, "_http_date", lambda text: None)
+    keeping.after = after
+    with pytest.raises(DataeraiError, match="A content version may be left unfinished") as raised:
+        backend.attach(IDENT, _preview(tmp_path))
+    said = str(raised.value)
+    assert made[0] in said and "lists no content version" not in said
+    assert "did not try again" in said and raised.value.__context__ is None
+    assert len(made) == 1, "not declared again beside a version that may be this one's"
+    assert _versions(keeping, asset) == [(made[0], "uploading")], "and not removed on a guess"
+
+
+@pytest.mark.parametrize("age_s, taken", [(3.0, False), (1.5, False), (0.0, True)])
+def test_only_a_version_no_older_than_the_declaration_is_taken_for_it(
+        keeping, tmp_path, age_s, taken):
+    """N28: five seconds of slack took another process's identical version, made before nimbus sent its own."""
+    backend, asset = _backend(keeping)
+    path = _preview(tmp_path)
+    theirs = keeping.add_content(asset, _same_file(path), status="uploading", age_s=age_s)
+
+    def after(req, answer):
+        if req.method == "POST" and req.path.endswith("/content/") and answer.status in (200, 201):
+            keeping.contents[asset][:] = [c for c in keeping.contents[asset]
+                                          if c["id"] != answer.body["id"]]
+            return Scripted(502, b"", {"Content-Type": "text/html"})
+        return None
+
+    keeping.after = after
+    with pytest.raises(DataeraiError):
+        backend.attach(IDENT, path)
+    assert (_versions(keeping, asset) == []) is taken
+    if not taken:
+        assert _versions(keeping, asset) == [(theirs, "uploading")]
+
+
+def test_the_window_of_a_declaration_is_what_the_clocks_can_show():
+    """N28: the bound is the grain of ``Date`` and nothing more, and the docstring says what it does."""
+    assert dataerai_backend.DATE_GRAIN_S == 1.0
+    assert not hasattr(dataerai_backend, "DECLARED_SLACK_S")
+    doc = dataerai_backend.DataeraiCatalog._remove_unanswered.__doc__
+    assert "created no earlier than" in doc and "is another\n        process's and is left" in doc
+
+
 def test_a_transfer_request_that_goes_unanswered_removes_the_version_and_starts_again(
         keeping, tmp_path):
     backend, asset = _backend(keeping)
@@ -849,6 +1070,62 @@ def test_an_sdk_that_does_not_answer_is_given_up_within_the_bound_it_is_given(mo
         stand_in.release.set()
     assert time.monotonic() - began < 5.0
     assert f"--server {host}" in str(raised.value) and raised.value.__context__ is None
+
+
+def test_a_refresh_given_up_on_is_joined_and_never_made_twice(monkeypatch):
+    """N29: a second asking beside a timed-out one sent the same refresh token, which revokes the sign-in."""
+    monkeypatch.delenv(PAT, raising=False)
+    host = "http://127.0.0.1:18473"
+    begun: list[int] = []
+
+    class Counted(_SlowSdk):
+        def resolve_token(self, explicit=None, **kwargs):
+            begun.append(1)  # the refresh token is spent from here on
+            return super().resolve_token(explicit, **kwargs)
+
+    stand_in = Counted(host, "token")
+    monkeypatch.setattr(dataerai_signin, "_sdk_rest", lambda: stand_in)
+    got: list[str] = []
+    try:
+        for _ in range(2):
+            with pytest.raises(SignInError, match="within the 0.2 s"):
+                bearer_token(host, within=0.2)
+        assert len(begun) == 1, "the call under way was waited on, not made again"
+        waiter = threading.Thread(target=lambda: got.append(bearer_token(host, within=10.0)))
+        waiter.start()
+        time.sleep(0.2)
+        assert len(begun) == 1
+    finally:
+        stand_in.release.set()
+    waiter.join(10)
+    assert got == [STORED], "and whoever waited on it was given its answer"
+    # Once it has ended, the next asking is a call of its own.
+    assert bearer_token(host, within=5.0) == STORED
+    assert len(begun) == 2
+
+
+def test_the_pattern_that_hides_secrets_is_made_once_for_the_secrets_known():
+    """N27: every ``shown`` rebuilt it, some eight thousand runs with sixteen tokens remembered."""
+    catalog_config.forget_secrets()
+    try:
+        first = "Aa1-" + "first-token-0123456789" * 3
+        second = "Bb2-" + "second-token-9876543210" * 3
+        catalog_config.remember_secret(first)
+        secrets = catalog_config._secrets(None)
+        assert catalog_config._secret_pattern(secrets) is catalog_config._secret_pattern(
+            list(secrets)), "the same secrets: the same pattern, not one made again"
+        made = catalog_config._pattern_of.cache_info().misses
+        for _ in range(50):
+            assert first not in catalog_config.shown(f"x {first} y")
+        assert catalog_config._pattern_of.cache_info().misses == made
+        # A secret named later is looked for from then on: the kept pattern is not stale.
+        assert second in catalog_config.shown(f"x {second} y")
+        catalog_config.remember_secret(second)
+        assert second not in catalog_config.shown(f"x {second} y")
+        assert first not in catalog_config.shown(f"x {first} y")
+    finally:
+        catalog_config.forget_secrets()
+    assert catalog_config._pattern_of.cache_info().currsize == 0, "and forgotten with them"
 
 
 def test_the_sdk_is_given_what_the_operation_has_left_and_nothing_is_sent(fake, monkeypatch):
