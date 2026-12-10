@@ -213,6 +213,10 @@ With `dataerai` chosen, a finished run deposits itself into Dataerai, and
 never into Kadi instead: one asset in the collection of its sample under the
 parent, typed by its experiment, with the archive and the preview. A deposit
 that fails is recorded in the run's manifest and costs nothing of the run.
+Where it failed after the asset was made (at the archive's upload, say), the
+manifest's `deposit` names the record beside the error
+(`"identifier": "<the record>", "error": "..."`): the record exists, and is
+not complete until a deposit succeeds.
 Redo it with `nimbus deposit <the run directory>`, as often as needed: run
 again where nothing changed, it sends only reads.
 
@@ -532,7 +536,11 @@ account. Be clear with users about what this does not give:
     the list as it is to `.users.json.bak` beside it and marks the list as
     unfinished until the last byte is on the disk; whoever reads it meanwhile,
     or after a crash, reads the copy, which is the list as it was, and the
-    next write finishes the job and removes the copy.
+    next write finishes the job and removes the copy. The copy is read
+    **only** for a list that bears that mark (its first byte is a NUL). A
+    list that is not JSON for any other reason, a typing mistake in an edit
+    made by hand for one, is said to be unreadable by name, whether or not a
+    copy lies beside it, and nothing is written over it.
   - Where the list is written in place **and no copy can be made** (the
     folder cannot be written), a crash in the middle of a write leaves a list
     that cannot be read. nimbus then says so by name at the next login and
@@ -549,7 +557,9 @@ for each; the login line names it. The job is run by the Python that
 scheduled it, isolated (`python -I`, with that Python's own import path) and
 in the root folder, so no file in the account's home is run in nimbus's
 stead. `nimbus logout` takes the timer back, with a job of it that is still
-running.
+running, and then signs out itself whatever that job had not come to. A
+virtual environment installed under `~/.nimbus` is found by both helpers;
+only the stores (`~/.nimbus/dataerai`) are kept off their import path.
 
 **The timer counts the time the PC is running.** A PC that is suspended
 through the booking's end runs the job that much later after it wakes. Until
@@ -567,27 +577,63 @@ is then refused, with nothing changed. `nimbus logout`, typed by a person, is
 not held up: it signs the session's person out at once, and leaves any other
 store to the login that is under way.
 
+**A run never waits for a login.** A run that begins reads the session and
+goes on. Only where the session has ended and its sign-in is still on the
+disk does it ask for the lock, once, without waiting: where a login holds it,
+the sign-out is left to that login or to the next command, and the ended
+sign-in is not used meanwhile.
+
+**A question nobody answers ends the login.** With personal sign-in on, the
+questions for a new user and "Bind them?" wait 120 seconds for a line at a
+terminal. After that the login is refused, a sign-in it had made is signed
+out, and the lock is free again. (A login whose answers come from a pipe is
+not timed.)
+
 **A login that is interrupted leaves no sign-in.** Ctrl-C, a `SIGTERM` or a
 closed terminal (`SIGHUP`), at any point from Dataerai's sign-in to the
 moment the session is written, signs the store out again and ends the login
 with status 1. A login that is killed outright (`SIGKILL`, a power cut)
 cannot do that: what it left is removed by the next `nimbus login` or
-`nimbus logout`, and is not used meanwhile, since no session names it.
+`nimbus logout`, and is not used meanwhile, since no session names it. Told
+once, a login is not told again until that sign-out is done: a second Ctrl-C
+does not cut it short.
 
-**What a deposit leaves in the manifest.** A deposit that made the record and
-then failed (the archive's upload, say) records the record's `identifier` and `deposit.dataerai` beside its `error`,
-and the place as the manifest's `dataerai` where it named none: the record
-exists there, and the next deposit goes to it. A failed `nimbus deposit`
-writes the manifest for that and nothing else.
+**A login that extends a live session removes only a sign-in it made
+itself.** Where it is interrupted before it began a sign-in of its own (the
+stored one still held, or the person had not yet been asked), nothing is
+touched: it says `The booking was not extended`, and the session, its sign-in
+and the sign-out scheduled for its end are as they were. Where it had begun a
+new sign-in, that one is signed out; the session is still live until its own
+end and holds no sign-in, which the message says: log in again to deposit.
+
+**What a deposit leaves in the manifest.** A deposit into Dataerai that made
+the record and then failed (the archive's upload, a link, the lookup made
+after the create) records the record's `identifier` beside its `error`,
+**with personal sign-in on or off**. With it on it records `deposit.dataerai`
+too, and the place as the manifest's `dataerai` where it named none: the
+record exists there, and the next deposit goes to it. With it off (the PC's
+shared credential) there is no place to record, and the identifier is what
+says the run was deposited; before 2026-12-10 such a deposit recorded
+`"identifier": null`, and once the site turned personal sign-in on the run
+could be deposited a second time, into another project. A failed
+`nimbus deposit` writes the manifest for that and nothing else. A deposit
+that is interrupted (Ctrl-C during an upload) is still interrupted, and what
+it had made by then is recorded first. The manifest is replaced by a rename,
+so a crash leaves the old one or the new one, never half of one.
 
 A **resumed run** keeps what its manifest said when it was resumed:
 `acquired_by`, and the place (`dataerai`, or else `deposit.dataerai`),
 whoever resumes it and whatever project they are logged in for. Its own
 deposit at the end follows the rules below, as `nimbus deposit` does; where
 that refuses it, the run is archived, the manifest's `deposit.error` says
-why, and `deposit.identifier` still names the record made before. A run that
-had no manifest place and no record yet goes into the project of whoever
-resumes it.
+why, and `deposit.identifier` still names the record made before; so it does
+where the deposit was tried and failed. A run that had no manifest place and
+no record yet goes into the project of whoever resumes it. A run resumed
+over a `run.json` that cannot be read (not JSON) is archived and **not
+deposited into Dataerai** by that run: where it belongs, and whether it was
+deposited before, is not known, and `deposit.error` says so. Look for the
+run in Dataerai before running `nimbus deposit` on it. (With Kadi, which has
+one place, it is deposited as before.)
 
 **Where `nimbus deposit` sends a run, rule by rule.** A run already deposited
 somewhere is never deposited somewhere else, with the switch on or off:

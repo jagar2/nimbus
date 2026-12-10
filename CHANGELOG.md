@@ -70,6 +70,20 @@
   credential or into another catalogue, a project listed with another parent
   collection). The patterns that hide a token are dropped when the tokens
   known change.
+  Fourth review of 2026-12-10: a run that begins no longer waits for a login
+  that is under way (it waited two seconds, and behind a question nobody
+  answered without end); the questions of a login wait 120 s at a terminal.
+  A login that extends a live session and is interrupted before it began a
+  sign-in of its own leaves the session, its sign-in and its scheduled
+  sign-out as they were and says `The booking was not extended`; told once, a
+  login is not told again until its sign-out is done. `nimbus logout` signs
+  out what a scheduled job it stops had not come to. A virtual environment
+  under `~/.nimbus` keeps its place on a helper's import path. The copy
+  beside a user registry written in place (`.users.json.bak`) is read only
+  for a registry that bears the mark of an unfinished write: a registry with
+  a typing mistake is reported by name, never answered from an old copy. A
+  run resumed over a `run.json` that cannot be read is not deposited into
+  Dataerai by that run, and `run.json` is now replaced by a rename.
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by
@@ -349,6 +363,27 @@
   what the `dataerai` extra adds. The porting note in `backends/base.py` no
   longer asks that an ELN take nimbus's identifier as its own ID: an exact
   lookup by it serves, as Dataerai's by title does.
+
+### Changed
+
+- **A run's manifest is read again when the run is resumed, and a Dataerai
+  deposit that made its record says so, with personal sign-in on or off.**
+  Both hold for every site, not only for one that turned personal sign-in on.
+  A resumed run reads the `run.json` in its directory, in every mode, Kadi
+  included: it may warn that the manifest could not be read, and with
+  Dataerai it may record a refusal in `deposit.error` in place of depositing
+  (a manifest that names another Dataerai place than the PC-wide one, or one
+  that could not be read). A resumed run whose deposit fails keeps the
+  `deposit.identifier` its manifest had, in every mode, where it was written
+  over with `null`. A deposit into Dataerai with the PC's shared credential
+  that fails after the record was made (the archive's upload, a link) now
+  records `"identifier": "<the record>"` beside its `error`, where it
+  recorded `null`; `nimbus deposit` writes the same into a manifest that did
+  not say it. That is what makes a later deposit ask where the record lies
+  once the site turns personal sign-in on, in place of making a second asset
+  in another project. Anything that reads `deposit.identifier` as "the
+  deposit succeeded" must read `deposit.error` as well. Kadi's own deposits
+  record what they did. `run.json` is written by a rename.
 
 ### Fixed
 

@@ -75,7 +75,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `workflows/` | Reusable procedures composed by experiments: autofocus, beam shift, eucentric height, grid scan, stage alignment, live view |
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
-| `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
+| `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `placement.py` (where a run belongs in Dataerai by its manifest, and when it is not deposited; imported by `storage.py` and `tools/deposit.py`, importing neither), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
 | `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/dataerai_daemon.py` (a large file through Dataerai's daemon), `backends/dataerai_personal.py` (personal sign-in: each person's own store, sign-in, sign-out, daemon and place; imported only with the switch on), `backends/dataerai_check.py` (the probes of `nimbus check-catalog --write`, through the backend's own requests), `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
@@ -264,9 +264,16 @@ where none can be scheduled the login says so and the next command signs out.
 session is started**, and every sign-out nimbus makes unasked
 (`sign_out_expired`, `end_expired_session`, `sign_out_others`) is made under
 it with the session read again: between a login's sign-in and its session the
-sign-in belongs to no live session. A login that is told to end anywhere in
-that stretch signs its store out (`tools/login.py`, one `except` around the
-sign-in and the session). **A helper interpreter is started isolated**
+sign-in belongs to no live session. **A run never waits for that lock**:
+`end_expired_session` reads the session first and returns unless it has ended
+with something in its store, and `placement_now` then asks for the lock with
+no wait. A login that is told to end anywhere in
+that stretch signs out what it made (`tools/login.py`, one `except` around the
+sign-in and the session, inside `ended_when_told`, which tells a login once
+and then nothing until the block is left); one that extends a live session
+and had begun no sign-in of its own (`fresh`) leaves store, session and timer
+as they were. The questions of a login that holds the lock wait 120 s at a
+terminal (`_answer`). **A helper interpreter is started isolated**
 (`python -I`, the import path given outright by `_import_path`, never in a
 person's store and never `-m`): the child that asks the SDK, and the
 scheduled job. `PersonTokens` is the only token source of a
@@ -283,13 +290,17 @@ and `dataerai` (host, project name, project and collection UUIDs) when the
 run begins (or, begun with nobody logged in, the place it was deposited
 into), and a later `nimbus deposit` uses the manifest's place, never
 silently the session's: **a run already deposited somewhere is not deposited
-somewhere else**, in either mode (`tools/deposit.py` has the rule; the one
+somewhere else**, in either mode (`runs/placement.py` has the rule; the one
 explicit way is `nimbus deposit <run> --project <name>` for a manifest that
 names no place). A place is recorded, and honoured, whenever a record was
 made there, also by a deposit that then failed (`deposit_run` keeps
-`identifier` and `dataerai` beside the `error`); a resumed run keeps its
+`identifier` beside the `error` for Dataerai in either mode, from the moment
+the backend says the asset exists, `DataeraiCatalog.written`, and `dataerai`
+with personal sign-in); a resumed run keeps its
 manifest's place and `acquired_by` and its own deposit follows the same rule
-(`storage._placement_of_resumed`, `_refusal_of_resumed`); and a session that
+(`storage._placement_of_resumed`, `_refusal_of_resumed`), a failed one still
+naming the record made before, and one over a manifest that cannot be read
+withheld; the manifest is replaced by a rename (`replace_manifest`); and a session that
 names no project of the site's list deposits nothing, whatever the manifest
 says (`person_for`). `nimbus_deposit` on the asset keeps everyone who deposited
 (`dataerai_record.carried_deposit`). An administrator writes the site's list
@@ -303,8 +314,9 @@ without the person's token source, so no code path can fall back to the
 PC-wide one. The user registry is written under an exclusive lock
 (`operator._change_registry`), and a binding is judged again under it; it is
 replaced by a rename where that keeps the file's owner, and otherwise written
-in place behind a copy (`_write_in_place`: not JSON until its last byte is
-down, so `_read_registry` reads the copy meanwhile). `read_users` raises for
+in place behind a copy (`_write_in_place`: its first byte a NUL until its
+last byte is down, and `_read_registry` reads the copy for a registry that
+bears that mark and for no other). `read_users` raises for
 a registry that is not JSON, never returns an empty one for it, and
 `current_operator` catches that: an acquisition goes on. Linux only: elsewhere Dataerai's tools use the OS
 keychain, and the mode is refused.
