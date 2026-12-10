@@ -28,10 +28,13 @@ parameter.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import time
 import warnings
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -147,55 +150,189 @@ def read_users() -> dict[str, dict[str, Any]]:
 def write_user(username: str, entry: dict[str, Any]) -> Path:
     """Add or replace one registry entry, returning where it was written.
 
-    **Written whole to a file beside it and renamed over it**, so a reader
-    never finds half a registry and a crash mid-write leaves the old one:
-    the registry now also says which Dataerai account each person is bound
-    to (``DATAERAI_BINDINGS_KEY``), and a registry cut short would unbind
-    everybody. The file keeps the mode it had; a new one gets the mode any
-    new file gets.
+    **Read, changed and written under one lock** (``_registry_lock``), so two
+    logins at once cannot each write the registry without the other's entry:
+    the registry also says which Dataerai account each person is bound to
+    (``DATAERAI_BINDINGS_KEY``), and a write that lost one would unbind
+    somebody, or bind them again after an administrator unbound them.
+
+    **Written through to the file that is there** (``_write_registry``): a
+    registry that is a symbolic link stays one and its target is written, and
+    the file keeps its owner, its group and its mode, as it did when this was
+    one ``write_text``. Raises ``OSError`` where it cannot be written.
     """
+    return _change_registry(lambda users: {**users, username: entry})
+
+
+#: How long a write of the registry waits for another to finish.
+REGISTRY_LOCK_WAIT_S = 30.0
+
+
+def _registry_path() -> Path:
     path = users_path()
     if path is None:
         raise RuntimeError(
             f"No user registry configured. Set {USERS_FILE_ENV_VAR}, or "
             "set the material file so it can sit beside that."
         )
-    users = read_users()
-    users[username] = entry
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _write_atomically(path, json.dumps(users, indent=2, sort_keys=True))
     return path
 
 
-def _write_atomically(path: Path, text: str) -> None:
-    """Write ``text`` as ``path``: a temporary file in the same folder, flushed, then renamed over it."""
+def _change_registry(change: Any) -> Path:
+    """Read the registry, apply ``change`` to it and write it, all under the lock.
+
+    ``change`` is given the registry as read under the lock and returns the
+    registry to write, or ``None`` to write nothing; whatever it raises is
+    raised, with nothing written. Every write of the registry goes through
+    here, so none is a read-modify-write another can slip between.
+    """
+    path = _registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _registry_lock(path):
+        changed = change(read_users())
+        if changed is not None:
+            _write_registry(path, json.dumps(changed, indent=2, sort_keys=True))
+    return path
+
+
+@contextlib.contextmanager
+def _registry_lock(path: Path) -> Iterator[None]:
+    """Hold the registry's lock for the block: one writer at a time, across processes.
+
+    An exclusive ``flock`` on ``.<name>.lock`` beside the registry's real
+    file, made for the write and removed at its end, so the folder holds no
+    file it did not hold before. (Removed while it is held, and a lock got
+    on a file since removed is given up and asked for again, which is what
+    makes removing it safe.) Where the folder cannot be written, the lock is
+    on the registry file itself, which is then written in place and so
+    stays the same file. Waits ``REGISTRY_LOCK_WAIT_S`` at most and then
+    raises ``TimeoutError``: a registry written without the lock could lose
+    a binding.
+
+    Without ``fcntl`` (Windows), or on a file system that has no locks, the
+    block runs unlocked, as every write did before there was a lock.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not POSIX
+        yield
+        return
+    target = Path(os.path.realpath(path))
+    lock = target.parent / f".{target.name}.lock"
+    deadline = time.monotonic() + REGISTRY_LOCK_WAIT_S
+    descriptor: int | None = None
+    beside = False
+    while descriptor is None:
+        beside = True
+        try:
+            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            try:
+                descriptor = os.open(lock, os.O_RDONLY)
+            except OSError:
+                beside = False
+                try:
+                    descriptor = os.open(target, os.O_RDONLY)
+                except OSError:
+                    break  # nothing to lock: a folder not writable with no registry in it
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            descriptor = None
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"the user registry {path} is being written by another nimbus, and "
+                    f"was not free within {REGISTRY_LOCK_WAIT_S:.0f} s") from None
+            time.sleep(0.05)
+            continue
+        except OSError:
+            os.close(descriptor)  # a file system with no locks
+            descriptor = None
+            if beside:
+                with contextlib.suppress(OSError):
+                    os.unlink(lock)
+            break
+        if beside:
+            try:
+                same = os.fstat(descriptor).st_ino == os.stat(lock).st_ino
+            except OSError:
+                same = False
+            if not same:  # removed by the writer before us: lock the one there now
+                os.close(descriptor)
+                descriptor = None
+    try:
+        yield
+    finally:
+        if descriptor is not None:
+            if beside:
+                with contextlib.suppress(OSError):
+                    os.unlink(lock)
+            os.close(descriptor)
+
+
+def _write_registry(path: Path, text: str) -> None:
+    """Write ``text`` as the registry ``path``: through a link, keeping owner, group and mode.
+
+    **Whole or not at all where that can be had**: a temporary file beside
+    the registry's real file (a symbolic link is followed, and stays),
+    flushed, given the mode, owner and group the registry has, then renamed
+    over it; so a reader never finds half a registry and a crash leaves the
+    old one. A new registry gets the mode any new file gets.
+
+    **Otherwise in place, as before there was a rename**: where the folder
+    cannot be written (a registry the site made writable in a folder that is
+    not), where the file's owner or group cannot be given to a new file, or
+    where the file has other names (hard links) a rename would leave behind.
+    That is what every site's registry was written by until 2026-12, and it
+    keeps the same file, so nothing about it changes but its content.
+    """
     import tempfile
 
-    mode: int | None = None
+    target = Path(os.path.realpath(path))
     try:
-        mode = path.stat().st_mode & 0o7777
+        held: os.stat_result | None = target.stat()
     except OSError:
-        mode = None
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mode is None:
-            # mkstemp makes the file 0600; a new registry gets what
-            # write_text gave it before: the process's umask decides.
-            umask = os.umask(0)
-            os.umask(umask)
-            mode = 0o666 & ~umask
-        os.chmod(temporary, mode)
-        os.replace(temporary, path)
-    except BaseException:
+        held = None
+    in_place = held is not None and held.st_nlink > 1
+    temporary: str | None = None
+    if not in_place:
         try:
-            os.unlink(temporary)
+            descriptor, temporary = tempfile.mkstemp(dir=target.parent,
+                                                     prefix=f".{target.name}.")
         except OSError:
-            pass
-        raise
+            in_place = True
+    if not in_place and temporary is not None:
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if held is None:
+                # mkstemp makes the file 0600; a new registry gets what
+                # write_text gave it before: the process's umask decides.
+                umask = os.umask(0)
+                os.umask(umask)
+                os.chmod(temporary, 0o666 & ~umask)
+            else:
+                made = os.stat(temporary)
+                if (made.st_uid, made.st_gid) != (held.st_uid, held.st_gid):
+                    try:
+                        os.chown(temporary, held.st_uid, held.st_gid)
+                    except (OSError, AttributeError):
+                        in_place = True  # only the file itself keeps its owner
+                if not in_place:
+                    os.chmod(temporary, held.st_mode & 0o7777)
+            if not in_place:
+                os.replace(temporary, target)
+                temporary = None
+        finally:
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(temporary)
+    if in_place:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(text)
 
 
 # --- which Dataerai account a person is ------------------------------------
@@ -237,38 +374,61 @@ def bind_dataerai(username: str, origin: str, user_id: str, name: str) -> Path:
 
     Refuses to write over a binding to another account: re-binding is
     ``unbind_dataerai`` first, a step of its own that a person asks for.
+    Refuses, too, an account another nimbus user is bound to at ``origin``:
+    each nimbus user is one Dataerai account, or a deposit could not be
+    traced to a person. **Both are judged on the registry as read under the
+    lock that the write is made under**, so two first sign-ins at once
+    cannot both pass a check made before either wrote. Raises
+    ``RuntimeError`` for either, with nothing written.
     """
-    users = read_users()
-    entry = users.get(username)
-    if entry is None or not isinstance(entry, dict):
-        raise RuntimeError(f"no user {username!r} in the registry to bind")
-    held = dataerai_binding(entry, origin)
-    if held is not None and held["user_id"] != user_id.lower():
-        raise RuntimeError(
-            f"{username!r} is already bound to another Dataerai account at {origin}")
-    bindings = entry.get(DATAERAI_BINDINGS_KEY)
-    bindings = dict(bindings) if isinstance(bindings, dict) else {}
-    bindings[origin] = {
-        "user_id": user_id.lower(),
-        "name": name,
-        "bound_utc": datetime.now(timezone.utc).isoformat(),
-    }
-    return write_user(username, {**entry, DATAERAI_BINDINGS_KEY: bindings})
+    wanted = user_id.lower()
+
+    def bound(users: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        entry = users.get(username)
+        if entry is None or not isinstance(entry, dict):
+            raise RuntimeError(f"no user {username!r} in the registry to bind")
+        held = dataerai_binding(entry, origin)
+        if held is not None and held["user_id"] != wanted:
+            raise RuntimeError(
+                f"{username!r} is already bound to another Dataerai account at {origin}")
+        for other, theirs in users.items():
+            taken = dataerai_binding(theirs, origin)
+            if other != username and taken is not None and taken["user_id"] == wanted:
+                raise RuntimeError(
+                    f"that Dataerai account is already bound to the nimbus user {other!r} "
+                    f"at {origin}")
+        bindings = entry.get(DATAERAI_BINDINGS_KEY)
+        bindings = dict(bindings) if isinstance(bindings, dict) else {}
+        bindings[origin] = {
+            "user_id": wanted,
+            "name": name,
+            "bound_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        return {**users, username: {**entry, DATAERAI_BINDINGS_KEY: bindings}}
+
+    return _change_registry(bound)
 
 
 def unbind_dataerai(username: str, origin: str) -> bool:
     """Forget ``username``'s Dataerai account at ``origin``. ``True`` if there was one."""
-    users = read_users()
-    entry = users.get(username)
-    if dataerai_binding(entry, origin) is None:
+    found = []
+
+    def unbound(users: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+        entry = users.get(username)
+        if dataerai_binding(entry, origin) is None:
+            return None
+        bindings = dict(entry[DATAERAI_BINDINGS_KEY])
+        del bindings[origin]
+        changed = {k: v for k, v in entry.items() if k != DATAERAI_BINDINGS_KEY}
+        if bindings:
+            changed[DATAERAI_BINDINGS_KEY] = bindings
+        found.append(True)
+        return {**users, username: changed}
+
+    if users_path() is None:
         return False
-    bindings = dict(entry[DATAERAI_BINDINGS_KEY])
-    del bindings[origin]
-    changed = {k: v for k, v in entry.items() if k != DATAERAI_BINDINGS_KEY}
-    if bindings:
-        changed[DATAERAI_BINDINGS_KEY] = bindings
-    write_user(username, changed)
-    return True
+    _change_registry(unbound)
+    return bool(found)
 
 
 # --- the session ---------------------------------------------------------
