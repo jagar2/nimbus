@@ -15,8 +15,9 @@ offline:
 Point them at a throw-away instance or project: the check leaves two records in
 the instance's Trash and a collection ``nimbus-selfcheck``, and the deposit
 leaves one asset, with its files, in a collection named after the sample. An
-instance on plain ``http`` on the loopback also needs
-``NIMBUS_E2E_DATAERAI_INSECURE=1``.
+instance on plain ``http`` on the loopback needs nothing more: the backend
+takes plain HTTP to this machine, and refuses ``NIMBUS_CATALOG_INSECURE``
+outright, so this module sets none.
 """
 
 from __future__ import annotations
@@ -61,8 +62,6 @@ def _environment() -> dict[str, str]:
     env["NIMBUS_CATALOG_BACKEND"] = "dataerai"
     for ours, theirs in _NAMES.items():
         env[ours] = os.environ[theirs]
-    if os.environ.get("NIMBUS_E2E_DATAERAI_INSECURE"):
-        env["NIMBUS_CATALOG_INSECURE"] = os.environ["NIMBUS_E2E_DATAERAI_INSECURE"]
     return env
 
 

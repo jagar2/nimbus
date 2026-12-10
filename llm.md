@@ -182,6 +182,11 @@ metadata under Dataerai's lock (`merge-metadata`, replace mode, the
 `updated_at` it read sent back verbatim; a 409 is read again, three writes at
 most) and the description, type and tags by one unlocked `PATCH` after it:
 never the metadata in a `PATCH`, which would overwrite a person's edit unseen.
+Only the metadata says which of an asset's tags nimbus wrote, so a tag the
+record lost is taken off the asset by a `PATCH` **before** the metadata is
+written without it, and a new one is added after: at any failure between,
+every tag of nimbus's on the asset is still one the metadata names, and none
+is left looking like a person's.
 The lookup is made again after every create answered 201, because Dataerai's
 own same-title create holds inside one collection only; an asset with no
 `nimbus_identifier` (made by a person) is found and linkable and never
@@ -194,7 +199,15 @@ Dataerai's transfers, with none of nimbus's credentials going to the
 storage, and believes the upload only once the asset's current content
 lists the file with the size and `sha256:` checksum declared; it then
 records the file in the metadata's `nimbus_payloads` under the same lock.
-A transfer of its own that fails is aborted at once. A version another
+A transfer of its own that fails is aborted at once. The two requests that
+make something new at each arrival, the declaration of a content version and
+the request for a transfer, are sent with `resend=False`: once such a request
+may have arrived (no answer, or a gateway's 502 or 504) it is not sent again
+as it was (`Unanswered`); nimbus removes the version it declared, found by
+its ID or else by this file's name, size and checksum made at that moment,
+and only then begins again, so no version of its own is left `uploading`. A
+presigned `PUT` is sent again only while the tries that failed have sent
+1 GiB or less. A version another
 process left `uploading`, which blocks every upload that keeps the record's
 other files, is removed only where it is provably dead: declared with
 `sha256:` on every file, as nimbus declares, and over an hour old by the
@@ -207,6 +220,17 @@ its entry records, since a daemon upload keeps only the files it is given;
 otherwise by `PUT`, with a warning. Once the daemon has a file it is never
 sent another way: a refusal, a stall of 600 s or a silent daemon fails the
 attach.
+
+Everything shown of an instance, a storage or a person's file goes through
+`config.shown`, which hides any run of 12 characters of the token, in any
+case and across white space. A token from the stored sign-in is in no
+environment variable, so whatever hands a request its token names it first
+(`config.remember_secret`); never show text through `printable` alone. A
+storage address on plain `http` to this PC is taken only where the instance
+itself is on this PC. The SDK's calls for the stored sign-in are bounded by
+what the operation has left, and a message that tells a person to sign in
+gives `dataerai auth login --server <host>` (`sign_in_command`): the bare
+command signs in to Dataerai's development server.
 
 `relations` exists so `link` has a read path; without it a backend could
 implement `link` as `pass` and the provenance chain would silently not exist.
@@ -290,7 +314,7 @@ PIDs — do not describe them as persistent.
 | `NIMBUS_CATALOG_HOST`, `NIMBUS_CATALOG_PAT` | catalogue. **Absence of the host is what turns deposition off** — not a flag. For Dataerai an unset token means Dataerai's stored sign-in for that host (`catalog/backends/dataerai_signin.py`) |
 | `NIMBUS_CATALOG_BACKEND` | `kadi` (unset) or `dataerai`; anything else is refused, never guessed |
 | `NIMBUS_CATALOG_DATAERAI_PROJECT`, `_COLLECTION`, `_TIMEOUT_S`, `_DAEMON_MIN_BYTES` | Dataerai's place (UUIDs: the project, and the **parent** collection under which each sample's runs get a collection of their own), its wait bound (`T`: each wait; `4 × T` an answer; `10 × T` an operation, waits included) and the size from which a file will go through Dataerai's daemon. Validated whole in `catalog/config.py` before anything is sent; a refusal names the variable and never repeats its value |
-| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too. Unset, there is no threshold for either |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES`, `NIMBUS_CATALOG_CA_BUNDLE` | the size threshold and the one way to widen TLS trust. Read for either backend; a bad threshold refuses a Kadi configuration too, but only a Dataerai deposit applies it (`deposit_run`): Kadi uploads every payload. Unset, there is no threshold for either |
 | `NIMBUS_CAMERA_LENGTHS_FILE`, `NIMBUS_ED_CALIBRATION_FILE` | operator-supplied calibrations |
 
 **Operator identity comes from the environment, never the OS login.** On a

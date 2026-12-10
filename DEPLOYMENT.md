@@ -66,7 +66,7 @@ material list, so a site that set `NIMBUS_MATERIALS_FILE` needs no more:
 | `NIMBUS_CATALOG_EXTERNAL_BASE_URI` | Base URI for payloads held outside the catalog. Default: none. Read, and used by neither backend yet: a referenced payload is named by its absolute path |
 | `NIMBUS_CATALOG_DATAERAI_PROJECT` | Dataerai: UUID of the project that owns the records. Required; `nimbus check-catalog --places` lists them |
 | `NIMBUS_CATALOG_DATAERAI_COLLECTION` | Dataerai: UUID of the **parent** collection, in that project. Each sample's runs go in a collection of the sample's name under it, made at that sample's first deposit. Required |
-| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | A payload at or above this many bytes is referenced, not uploaded; read by both backends. Default: none, for either backend: every payload is uploaded |
+| `NIMBUS_CATALOG_UPLOAD_MAX_BYTES` | Dataerai: a payload at or above this many bytes is referenced, not uploaded. Read by both backends, and a value that is not a whole number above 0 refuses either configuration; the Kadi backend checks it and applies no threshold, uploading every payload whatever its size. Default: none, for either backend: every payload is uploaded |
 | `NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES` | Dataerai: a file at or above this many bytes goes through Dataerai's daemon, where it can be used; a whole number from 0 to 1099511627776, in ASCII digits. Default: 1073741824 (1 GiB). The daemon is used only with the `dataerai` extra, reached or started, and signed in (`dataerai auth login`) to this host as the token's user; otherwise the file goes by one presigned `PUT` and a warning says why |
 | `NIMBUS_CATALOG_DATAERAI_TIMEOUT_S` | Dataerai: the longest single wait for the instance, 1 to 300 seconds, written in ASCII digits with at most one point. One answer is given four times it, and one operation ten times it. Default: 30 |
 | `NIMBUS_COMPANION_TOKEN_FILE` | Shared secret for the companion web app |
@@ -143,9 +143,12 @@ There are two ways, and the first that is set is used.
   and revoke the old one.
 - **Dataerai's own stored sign-in.** Install the extra,
   `pip install 'nimbus[dataerai]'`, which brings Dataerai's SDK and its
-  `dataerai` command; run `dataerai auth login` on the control PC; and leave
-  `NIMBUS_CATALOG_PAT` unset. nimbus then asks the SDK for that sign-in's
-  token at each operation and keeps it no longer.
+  `dataerai` command; run `dataerai auth login --server "$NIMBUS_CATALOG_HOST"`
+  on the control PC; and leave `NIMBUS_CATALOG_PAT` unset. Give `--server`
+  every time: without it `dataerai auth login` signs in to Dataerai's own
+  development server, `https://dev.dataerai.com`, and nimbus refuses a sign-in
+  made for any server but `NIMBUS_CATALOG_HOST`. nimbus then asks the SDK for
+  that sign-in's token at each operation, and sends it nowhere but that host.
 
 `NIMBUS_CATALOG_PAT` always wins over a stored sign-in: where it is set, the
 SDK is not imported at all. A stored sign-in is used only for the server it
@@ -154,16 +157,18 @@ was made for, the same scheme, server and port as `NIMBUS_CATALOG_HOST`, so
 `DATAERAI_TOKEN` or `DATAERAI_SERVER` set without the other is refused, since
 the SDK would then pair a token with a server it was not made for. An
 unattended control PC should sign in with a token, by
-`printf %s "$TOKEN" | dataerai auth login --pat-stdin`, since a sign-in made
-through the browser needs a person at the screen to make it again.
+`printf %s "$TOKEN" | dataerai auth login --pat-stdin --server "$NIMBUS_CATALOG_HOST"`,
+since a sign-in made through the browser needs a person at the screen to make
+it again.
 
 #### 3. What the daemon needs
 
 The daemon has its own stored sign-in, and does not read a token from the
 environment: neither `NIMBUS_CATALOG_PAT` nor `DATAERAI_TOKEN` reaches it, and
-nimbus never gives it one. So it needs `dataerai auth login` on this PC
-whichever way nimbus signs in, to the same server, as the user of nimbus's
-token; nimbus uses it only where it is signed in so. It refuses to start
+nimbus never gives it one. So it needs
+`dataerai auth login --server "$NIMBUS_CATALOG_HOST"` on this PC whichever
+way nimbus signs in, to the same server, as the user of nimbus's token;
+nimbus uses it only where it is signed in so. It refuses to start
 where any directory above its configuration folder is writable by group or
 others: a home directory made with umask `0002` is enough to stop it.
 `nimbus check-catalog` says whether the daemon will be used from this PC, and

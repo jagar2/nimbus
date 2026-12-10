@@ -78,3 +78,56 @@ def test_the_dataerai_part_says_each_step_in_the_order_a_site_takes_it():
     text = DEPLOYMENT.read_text(encoding="utf-8")
     heads = re.findall(r"^#### (\d)\. ", text, re.M)
     assert heads == [str(n) for n in range(1, 8)]
+
+
+def test_the_size_threshold_is_said_to_be_dataerais_and_not_kadis():
+    """A review found the row promising a Kadi site what only a Dataerai deposit does.
+
+    ``deposit_run`` hands the threshold to a Dataerai deposit only
+    (``tests/test_storage.py`` holds that behaviour); the row must say so,
+    or a Kadi site sets the variable and waits for references that never come.
+    """
+    import inspect
+
+    from nimbus.runs import storage
+
+    row = _catalogue_rows()[config.UPLOAD_MAX_BYTES_ENV_VAR]
+    assert row.strip().startswith("Dataerai: a payload at or above this many bytes is referenced")
+    assert "the Kadi backend checks it and applies no threshold" in row
+    assert "uploading every payload whatever its size" in row
+    assert "refuses either configuration" in row
+    assert not re.search(r"(?i)kadi[^.;|]*\bis referenced", row)
+    # The sentence is true of the code for as long as this is the one place
+    # a threshold is taken, and it is taken for Dataerai alone.
+    source = inspect.getsource(storage.deposit_run)
+    assert source.count("threshold = config") == 1
+    assert re.search(r'if config\.backend == "dataerai":\s+threshold = config', source)
+
+
+def test_every_sign_in_command_the_guide_gives_names_the_server():
+    """``dataerai auth login`` alone signs in to Dataerai's development server (measured).
+
+    Every place DEPLOYMENT.md gives the command to run carries
+    ``--server "$NIMBUS_CATALOG_HOST"``; the places that only speak of the
+    command (what it stores, what it does without the option) are the few
+    listed, so a new bare instruction fails here.
+    """
+    text = re.sub(r"\s+", " ", DEPLOYMENT.read_text(encoding="utf-8"))
+    spoken_of = ("` stored on this PC", "`) to this host as the token's user",
+                 "` signs in to Dataerai's own")
+    commands = 0
+    for m in re.finditer(r"dataerai auth login", text):
+        after = text[m.end():m.end() + 80]
+        if re.match(r'( --pat-stdin)? --server "\$NIMBUS_CATALOG_HOST"`', after):
+            commands += 1
+            continue
+        assert after.startswith(spoken_of), after
+    assert commands >= 3
+    assert "Dataerai's own development server" in text
+
+
+def test_the_live_module_asks_for_no_switch_that_would_turn_verification_off():
+    """A variable the backend refuses is not one its live test may name or pass on."""
+    live = (Path(__file__).resolve().parent / "test_dataerai_live.py").read_text(encoding="utf-8")
+    assert "NIMBUS_E2E_DATAERAI_INSECURE" not in live
+    assert not re.search(r"setenv\([^)]*INSECURE", live)
