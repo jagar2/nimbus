@@ -30,6 +30,20 @@
   registry is now written by a rename, so an interrupted write cannot leave
   half a file. `tests/test_dataerai_live.py` gains a case for it, run only
   with `NIMBUS_E2E_DATAERAI_PERSONAL_PAT` set as well.
+  Review of 2026-12-10: a stored sign-in is used again only by a login that
+  extends the same person's live session; `nimbus logout` exits 1 and says
+  where the sign-in lies when it could not be removed, and no login is taken
+  until it is gone; the sign-out at a booking's end is scheduled with
+  `systemd-run --user` (`nimbus logout --expired`), and the login says where
+  that cannot be done; Dataerai's SDK is asked for a token in a child
+  process, so this process's environment is never swapped; a person's daemon
+  is started, recorded and ended by nimbus; the user registry is written
+  under a lock, through a link, keeping owner, group and mode. A run already
+  deposited somewhere is not deposited somewhere else (`nimbus deposit
+  --project <name>` says where a run deposited before the switch belongs),
+  an administrator can log in without a project to list the places before
+  the site's list exists (`nimbus check-catalog --places --project <ID>`),
+  and `nimbus_deposit.depositors` keeps everyone who deposited a record.
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by

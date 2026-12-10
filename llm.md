@@ -76,7 +76,7 @@ The transports are ZMQ REQ/REP with pickled payloads. JEOL defaults to port
 | `nxem/` | The record. `tree.py` (backend-neutral IR), `build.py`, `zarr_store.py`, `hdf5.py`, `sink.py` (Zarr working store), `package.py` (Zarr → `.nxs`), `preview.py` |
 | `metadata/` | `snapshot.py` (instrument state per event), `conventions.py` (sample ids, materials), `sample.py`, `operator.py`, `provenance.py`, `fields.py`, `camera_lengths.py`, `ed_calibration.py` |
 | `runs/` | Run lifecycle. `teardown.py` (`run_context`), `storage.py` (`archived_run`, `deposit_run`), `sink.py` (the `Sink` protocol), `resume.py`, `errors.py`, `logging.py` |
-| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/dataerai_daemon.py` (a large file through Dataerai's daemon), `backends/dataerai_check.py` (the probes of `nimbus check-catalog --write`, through the backend's own requests), `backends/memory.py`, `config.py` |
+| `catalog/` | ELN/repository deposition. `record.py`, `backends/base.py` (protocol), `backends/kadi.py`, `backends/dataerai.py` with `backends/dataerai_http.py` (standard-library HTTP), `backends/dataerai_record.py` (how a record is carried by an asset and read back; pure data) and `backends/dataerai_signin.py` (the token: the variable, or Dataerai's stored sign-in), `backends/dataerai_daemon.py` (a large file through Dataerai's daemon), `backends/dataerai_personal.py` (personal sign-in: each person's own store, sign-in, sign-out, daemon and place; imported only with the switch on), `backends/dataerai_check.py` (the probes of `nimbus check-catalog --write`, through the backend's own requests), `backends/memory.py`, `config.py` |
 | `tools/` | The `nimbus` CLI. One subcommand per module; see §8 |
 | `companion/` | Optional browser live view over ZMQ for remote operation |
 | `processing/` | Image analysis used to *decide where to point the beam* — particle finding, tilt stacks. Never used to acquire |
@@ -225,8 +225,9 @@ Everything shown of an instance, a storage or a person's file goes through
 `config.shown`, which hides any run of 12 characters of the token, in any
 case and across white space. A token from the stored sign-in is in no
 environment variable, so whatever hands a request its token names it first
-(`config.remember_secret`); never show text through `printable` alone. A
-storage address on plain `http` to this PC is taken only where the instance
+(`config.remember_secret`); never show text through `config._printable`,
+which is private for that reason (a test reads every module's syntax tree
+for it). A storage address on plain `http` to this PC is taken only where the instance
 itself is on this PC. The SDK's calls for the stored sign-in are bounded by
 what the operation has left, and a message that tells a person to sign in
 gives `dataerai auth login --server <host>` (`sign_in_command`): the bare
@@ -240,26 +241,45 @@ when the booking ends, or when someone else logs in. The rules to keep:
 nimbus runs no sign-in of its own and never opens a credential file; it runs
 Dataerai's `auth login` and `auth logout` and asks the SDK for the token.
 A person's store is `~/.nimbus/dataerai/<username>/`, handed to Dataerai's
-tools as `XDG_CONFIG_HOME` inside `Store.environment` / `Store.child_env`,
-which also strip every `DATAERAI_*` credential variable and put the OS
-keyring out of reach (it is shared by the OS account); anything of Dataerai's
-that runs for a person runs inside one of the two. Before a token is asked
-for, the SDK must say its credentials file is the store's
-(`credentials_path()`). `PersonTokens` is the only token source of a
+tools as `XDG_CONFIG_HOME` by `Store.child_env`, which also strips every
+`DATAERAI_*` credential variable and puts the OS keyring out of reach (it is
+shared by the OS account). **This process's own environment is never
+changed**: everything of Dataerai's that runs for a person is a child
+process started by `_spawn` with that environment given outright, in a
+process group of its own, ended with its group in a `finally` and dying with
+nimbus. That holds for the sign-in, the sign-out, the daemon
+(`start_daemon`: nimbus starts it, records it in `daemon.pid`, and makes the
+SDK's client with `auto_start=False`) and the SDK itself, which is asked for
+the token in a child (`store_token`), under the store's lock (`sdk.lock`) so
+two nimbus processes never refresh one sign-in together. Before a token is
+asked for, the SDK must say its credentials file is the store's
+(`credentials_path()`). A stored sign-in is reused only by a login that
+extends the same person's live session; a sign-out that leaves anything
+behind (`SignedOut.clean` false) makes `nimbus logout` exit 1 and refuses
+every login until it is gone. The sign-out at a booking's end is a systemd
+user timer that runs `nimbus logout --expired` (`schedule_sign_out`); where
+none can be scheduled the login says so and the next command signs out. `PersonTokens` is the only token source of a
 personal backend: it re-reads the session each time (an ended one is signed
 out and refused) and sends a token to `GET /api/me/` before any other request
 may carry it; an account other than the one the registry binds the user to
 (`metadata/operator.bind_dataerai`, trust on first use, confirmed by the
 person) is refused naming both accounts by ID and display name, and signed
 out. The shared credentials (`NIMBUS_CATALOG_PAT`, `DATAERAI_TOKEN`,
-`DATAERAI_CREDENTIALS_JSON`) and the PC-wide place are **refused by name**
-in this mode, never ignored. The project comes from the site's list
+`DATAERAI_CREDENTIALS_JSON`, `DATAERAI_CREDENTIALS_JSON_FILE`) and the
+PC-wide place are **refused by name** in this mode, never ignored. The project comes from the site's list
 (`config.read_dataerai_projects`); a run's manifest records `acquired_by`
 and `dataerai` (host, project name, project and collection UUIDs) when the
-run begins, and a later `nimbus deposit` uses the manifest's place, never
-silently the session's. `DataeraiCatalog` refuses to be built for a personal
-configuration without a person, so no code path can fall back to the
-PC-wide token source. Linux only: elsewhere Dataerai's tools use the OS
+run begins (or, begun with nobody logged in, the place it was deposited
+into), and a later `nimbus deposit` uses the manifest's place, never
+silently the session's: **a run already deposited somewhere is not deposited
+somewhere else**, in either mode (`tools/deposit.py` has the rule; the one
+explicit way is `nimbus deposit <run> --project <name>` for a manifest that
+names no place). `nimbus_deposit` on the asset keeps everyone who deposited
+(`dataerai_record.carried_deposit`). `DataeraiCatalog`, `DataeraiInstance`
+and `DataeraiHttp` each refuse to be built for a personal configuration
+without the person's token source, so no code path can fall back to the
+PC-wide one. The user registry is written under an exclusive lock
+(`operator._change_registry`), and a binding is judged again under it. Linux only: elsewhere Dataerai's tools use the OS
 keychain, and the mode is refused.
 
 `relations` exists so `link` has a read path; without it a backend could

@@ -334,13 +334,31 @@ list (or the file `NIMBUS_CATALOG_DATAERAI_PROJECTS_FILE` names):
 A name is what a person types at login and what a run's manifest records:
 lower-case letters, digits, hyphens and underscores, at most 64 characters.
 Each entry is exactly `project` and `collection`, the same two UUIDs the
-variables of that name hold without personal sign-in, and
-`nimbus check-catalog --places` lists them for whoever is logged in. The file
+variables of that name hold without personal sign-in. The file
 is validated whole: an entry with another key, an ID that is not a UUID, a
 name given twice, or two names for the same project and collection refuses
 the file, naming the entry and never repeating an ID. Everything the numbered
 steps above ask of the instance holds per person: each needs a Dataerai
 account that may write to the projects they pick.
+
+The IDs for that file are read with the administrator's own sign-in, before
+the file exists:
+
+- First, `nimbus login username=<you> walltime=30m` (add `signin=pat` to give
+  a token). With no `project=` **and no projects file yet**, nimbus signs the
+  administrator in and starts a session that names no project. Nothing can be
+  deposited with such a session. Once the file exists, a login without
+  `project=` is refused as before.
+- Then `nimbus check-catalog --places` lists the projects that account can
+  see, each with its ID.
+- Then `nimbus check-catalog --places --project <project ID>` lists that
+  project's collections, each with its ID. Run it for each project the site
+  will list.
+- Last, write `dataerai-projects.json` from those IDs, then
+  `nimbus login username=<you> walltime=30m project=<a name of the list>` and
+  `nimbus check-catalog --write` to prove a deposit there.
+
+`--places` with nobody logged in sends nothing and says to log in that way.
 
 The shared credentials are refused, not ignored. With the switch on, a set
 `NIMBUS_CATALOG_PAT`, `DATAERAI_TOKEN`, `DATAERAI_CREDENTIALS_JSON` or
@@ -371,14 +389,43 @@ start. A step that fails starts no session, says what to run, and leaves no
 sign-in behind. `nimbus login` alone says who is logged in, the project, the
 time left and whether the Dataerai sign-in still holds.
 
+A sign-in already in a person's store is used again by one login only: one
+that extends that same person's session while it is still live. Every other
+login signs the store out first and authenticates afresh, so a sign-in left
+behind is nobody's to pick up by typing a username.
+
 At the end, `nimbus logout` runs Dataerai's own sign-out
 (`dataerai auth logout`), checks that the stored sign-in is gone and removes
 it itself if not, then ends the session, and says which happened. It needs no
-network. A booking that runs out is treated the same: the next nimbus command
-that would use the session, and any `nimbus login`, signs that person out
-first, and an ended session's sign-in is never used. Logging in as someone
-else signs the previous person out first. A Dataerai daemon nimbus started for
-a person is asked to stop at their sign-out, and its socket is removed.
+network. **`nimbus logout` exits 1 where a sign-in could not be removed**
+(a folder that cannot be written, a daemon that could not be stopped): it
+says `NOT signed out of Dataerai`, names the person and the folder the
+sign-in still lies in, and until that is removed by hand **no login is taken
+on this PC** with personal sign-in on, the owner's included. Logging in as
+someone else signs the previous person out first, by the same rule.
+
+A booking that runs out is signed out by a job nimbus schedules at login:
+`systemd-run --user` starts a one-shot timer (`nimbus-dataerai-sign-out`) for
+five seconds after the booking's end, which runs `nimbus logout --expired`.
+That command signs out every store no live session is using and ends no
+session, so it is harmless if the booking was extended or someone else has
+logged in since; a login that extends a booking moves the timer, and
+`nimbus logout` takes it back. The login line `sign-out → scheduled ...` says
+it was scheduled. Where it says `sign-out → NOT scheduled` (no `systemd-run`,
+or the OS account has no systemd user session, as under some remote logins
+and in containers), the login still succeeds and the older rule is all there
+is: the next nimbus command that would use the session, and any
+`nimbus login`, signs that person out first. That rule holds in every case,
+and an ended session's sign-in is never used. For the timer to fire after the
+OS account's last login session closes, an administrator enables lingering
+once: `loginctl enable-linger <os account>`.
+
+A Dataerai daemon is started for a person by nimbus itself, with that
+person's store as its configuration and none of the OS account's variables or
+keyring, only for an upload that needs it; nimbus records its process in the
+store (`daemon.pid`) and ends it when the upload is over. At a sign-out any
+daemon still serving the store is ended and seen to be gone before the
+sign-out is called done, and one that cannot be ended is named with its PID.
 
 **What a deposit does.** It goes with the logged-in person's sign-in, taken
 from their store and nowhere else, into the project of the run. Before the
@@ -400,23 +447,52 @@ refused.
 **What is recorded.** A run's manifest (`run.json`) records, when the run
 begins, the nimbus username logged in (`acquired_by`) and the project picked
 (`dataerai`: the host, the project's name, and the project and parent
-collection UUIDs). `nimbus deposit <run>` deposits into the manifest's
-project, whoever runs it and whatever project their own session names, and
-says so where they differ; a project that has since left the site's list is
-refused, not replaced. A manifest from before the switch names no project and
-goes into the session's, which the manifest then records. The asset's metadata
-gains one key of nimbus's own, `nimbus_deposit`: who deposited (nimbus
-username and Dataerai user ID), who acquired (nimbus username, and the name
-and ORCID the archive holds), and the project's name; where the depositor is
-not the acquirer, both are there. In Dataerai itself the asset is created by
-the depositor's account.
+collection UUIDs). A run begun with nobody logged in and deposited at its
+end by someone who logged in meanwhile records the place it went to as its
+`dataerai`. After a deposit the manifest's `deposit` says, beside
+`identifier` and `error`, who deposited (`deposit.deposited_by`, the nimbus
+username) and where it went (`deposit.dataerai`, in the same four fields).
+
+`nimbus deposit <run>` deposits into the manifest's project, whoever runs it
+and whatever project their own session names, and says so where they differ;
+a project that has since left the site's list is refused, not replaced.
+**A run already deposited somewhere is never deposited somewhere else by
+`nimbus deposit`**, with the switch on or off:
+
+- The manifest's place is its `dataerai`, or else its `deposit.dataerai`.
+- With personal sign-in **off**, a manifest that names a place other than the
+  PC-wide one (`NIMBUS_CATALOG_DATAERAI_PROJECT` and `_COLLECTION` at
+  `NIMBUS_CATALOG_HOST`) is refused and nothing is sent. Deposit it with
+  personal sign-in on, or point the two variables at the manifest's place.
+- With personal sign-in **on**, a manifest that names no place and was
+  deposited before (with the switch off, into the PC-wide place) is refused
+  too: the session's project may not be where the record lies. Say where it
+  belongs, once: `nimbus deposit <run> --project <name of the site's list>`.
+  The manifest records it from then on. `--project` is refused where the
+  manifest already names another place; a record is moved in Dataerai.
+- A manifest that names no place and was never deposited goes into the
+  session's project, which the manifest then records.
+
+The asset's metadata gains one key of nimbus's own, `nimbus_deposit`: who
+deposited last (`deposited_by`: nimbus username and Dataerai user ID), who
+acquired (nimbus username, and the name and ORCID the archive holds), the
+project's name, and `depositors`: everyone who has deposited the record,
+oldest first, each with the Dataerai user ID and the time, the last twenty. A
+second deposit by the same person adds nothing to it. A deposit with personal
+sign-in off, into the same place, leaves the key as it is. A record's own
+extras cannot carry a key that begins `nimbus_`. In Dataerai itself the asset
+is created by the first depositor's account.
 
 `nimbus check-catalog` says who is logged in, the project and parent
 collection, where the person's sign-in store is, whose Dataerai account it
 holds and whether the binding holds; `--places` and `--write` run with that
-person's sign-in. No token is printed by any command.
+person's sign-in. `nimbus login` alone does the same check of the sign-in,
+and signs out one it finds to be another account's. No token is printed by
+any command.
 
-**Where a sign-in is kept, and the limits of that.** Each person's sign-in is
+### Personal sign-in: where a sign-in is kept, and the limits of that
+
+Each person's sign-in is
 in `~/.nimbus/dataerai/<username>/`, a folder nimbus makes with mode 0700 and
 hands to Dataerai's tools as their configuration folder; before each use
 nimbus checks that it and the folders in it are real folders of this OS user
@@ -434,8 +510,16 @@ account. Be clear with users about what this does not give:
   there works until it expires or is revoked in Dataerai's web app. A person
   who signs in with `signin=pat` should use a token made for this PC, with a
   short life.
-- **A booking's end is acted on by the next nimbus command**, not by a clock:
-  until one runs, the sign-in is still on disk, though nimbus will not use it.
+- **A booking's end is acted on by a scheduled job where the PC can run one**
+  (see above), and otherwise by the next nimbus command: where the login said
+  `sign-out → NOT scheduled`, or the PC was off at the booking's end, the
+  sign-in is still on disk until a nimbus command runs, though nimbus will
+  not use it.
+- **The user list is written by one nimbus at a time** (a lock file beside
+  it, `.users.json.lock`, there only while a write is made), through a link
+  where the list is one, keeping its owner, group and mode. A list nimbus
+  cannot write stops a new user or a binding with a message that names the
+  file; nothing is half-written.
 
 ### Where a sample was prepared, and where it was measured
 
