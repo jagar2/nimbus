@@ -272,7 +272,9 @@ that stretch signs out what it made (`tools/login.py`, one `except` around the
 sign-in and the session, inside `ended_when_told`, which tells a login once
 and then nothing until the block is left); one that extends a live session
 and had begun no sign-in of its own (`fresh`) leaves store, session and timer
-as they were. The questions of a login that holds the lock wait 120 s at a
+as they were, and so does one that could not ask the instance whose the
+stored sign-in is: only a stored sign-in that gives no token, or that the
+instance refuses (401 or 403), is replaced by a new one. The questions of a login that holds the lock wait 120 s at a
 terminal (`_answer`). **A helper interpreter is started isolated**
 (`python -I`, the import path given outright by `_import_path`, never in a
 person's store and never `-m`): the child that asks the SDK, and the

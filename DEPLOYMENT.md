@@ -547,6 +547,9 @@ account. Be clear with users about what this does not give:
     never takes it for an empty list; a running acquisition goes on, and
     records the operator only where `NIMBUS_OPERATOR` gives one. Restore the
     list from a backup, and give nimbus a folder it can write to avoid it.
+    An older `.users.json.bak` that lies there and that nimbus can neither
+    write afresh nor remove stops the write before the list is touched, with
+    a message that names the list: remove that copy by hand.
 
 ### Personal sign-in: logins, sign-outs and deposits in detail
 
@@ -581,7 +584,10 @@ store to the login that is under way.
 goes on. Only where the session has ended and its sign-in is still on the
 disk does it ask for the lock, once, without waiting: where a login holds it,
 the sign-out is left to that login or to the next command, and the ended
-sign-in is not used meanwhile.
+sign-in is not used meanwhile. Where the lock is free, the run signs the
+ended session's store out itself before it begins, and waits for that
+sign-out: once per ended booking, bounded, about 50 seconds at worst
+(4 seconds measured with a slow `dataerai` command).
 
 **A question nobody answers ends the login.** With personal sign-in on, the
 questions for a new user and "Bind them?" wait 120 seconds for a line at a
@@ -599,12 +605,20 @@ once, a login is not told again until that sign-out is done: a second Ctrl-C
 does not cut it short.
 
 **A login that extends a live session removes only a sign-in it made
-itself.** Where it is interrupted before it began a sign-in of its own (the
-stored one still held, or the person had not yet been asked), nothing is
-touched: it says `The booking was not extended`, and the session, its sign-in
-and the sign-out scheduled for its end are as they were. Where it had begun a
-new sign-in, that one is signed out; the session is still live until its own
-end and holds no sign-in, which the message says: log in again to deposit.
+itself.** It first asks the instance whose the stored sign-in is. Where the
+instance cannot be asked (it is not reached, or answers anything but a
+refusal of the sign-in), the login is refused and nothing is touched: it
+says `The booking was not extended`, and the session, its sign-in and the
+sign-out scheduled for its end are as they were. No new sign-in is begun.
+The same holds where the login is interrupted before it began a sign-in of
+its own (the stored one still held, or the person had not yet been asked).
+A new sign-in is begun only where the stored one gives no token, or the
+instance refuses it (401 or 403). Where that new sign-in fails, is cancelled
+or interrupted, or is refused afterwards (another account, a binding not
+confirmed), the store is signed out; the session is still live until its own
+end and holds no Dataerai sign-in, which the message says: `The booking was
+not extended. The session of <username> is still live and holds no Dataerai
+sign-in now: log in again to deposit.`
 
 **What a deposit leaves in the manifest.** A deposit into Dataerai that made
 the record and then failed (the archive's upload, a link, the lookup made
@@ -619,11 +633,16 @@ could be deposited a second time, into another project. A failed
 `nimbus deposit` writes the manifest for that and nothing else. A deposit
 that is interrupted (Ctrl-C during an upload) is still interrupted, and what
 it had made by then is recorded first. The manifest is replaced by a rename,
-so a crash leaves the old one or the new one, never half of one.
+so a crash leaves the old one or the new one, never half of one; a `run.json`
+that is a symbolic link stays one, and its target is replaced. Only where the
+run's folder cannot be written and `run.json` can is it written in place,
+which a crash can cut.
 
 A **resumed run** keeps what its manifest said when it was resumed:
 `acquired_by`, and the place (`dataerai`, or else `deposit.dataerai`),
-whoever resumes it and whatever project they are logged in for. Its own
+whoever resumes it and whatever project they are logged in for. Resumed with
+no catalogue configured (`NIMBUS_CATALOG_HOST` unset), it makes no deposit
+and keeps the manifest's `deposit` unchanged. Its own
 deposit at the end follows the rules below, as `nimbus deposit` does; where
 that refuses it, the run is archived, the manifest's `deposit.error` says
 why, and `deposit.identifier` still names the record made before; so it does

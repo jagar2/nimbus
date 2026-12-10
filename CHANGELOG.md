@@ -84,6 +84,20 @@
   a typing mistake is reported by name, never answered from an old copy. A
   run resumed over a `run.json` that cannot be read is not deposited into
   Dataerai by that run, and `run.json` is now replaced by a rename.
+  Fifth review of 2026-12-10: a login that extends a live session and cannot
+  ask the instance whose the stored sign-in is (not reached, or any answer
+  but 401 or 403) is refused with `The booking was not extended` and begins
+  no new sign-in, where it began one and, when that failed, signed out the
+  live session's valid sign-in; wherever an extension does sign the store
+  out, it says the live session now holds no Dataerai sign-in. `run.json`
+  that is a symbolic link stays one, and in a folder that cannot be written
+  it is written in place. A question that timed out leaves nothing typed in
+  the terminal for the shell. A write of the user registry in place stops
+  before it marks the registry where an older copy beside it can be neither
+  refreshed nor removed, and `nimbus login` says a registry that cannot be
+  read by name, with status 1. A run that begins with an ended session signs
+  its store out first where no login holds the lock, and waits for that
+  (about 50 s at worst).
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by
@@ -375,7 +389,10 @@
   (a manifest that names another Dataerai place than the PC-wide one, or one
   that could not be read). A resumed run whose deposit fails keeps the
   `deposit.identifier` its manifest had, in every mode, where it was written
-  over with `null`. A deposit into Dataerai with the PC's shared credential
+  over with `null`. A run resumed with no catalogue configured
+  (`NIMBUS_CATALOG_HOST` unset) makes no deposit and keeps its manifest's
+  `deposit` unchanged, where the key was dropped and the manifest forgot the
+  run was ever deposited. A deposit into Dataerai with the PC's shared credential
   that fails after the record was made (the archive's upload, a link) now
   records `"identifier": "<the record>"` beside its `error`, where it
   recorded `null`; `nimbus deposit` writes the same into a manifest that did
