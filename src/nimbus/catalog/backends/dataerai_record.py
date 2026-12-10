@@ -73,6 +73,16 @@ EXTERNAL_KEY = "nimbus_external_payloads"
 #: path the bytes were read from).
 PAYLOADS_KEY = "nimbus_payloads"
 
+#: The top-level metadata key that says who deposited the record and who
+#: acquired it, where personal sign-in is on (``dataerai_personal``):
+#: ``deposited_by`` (``username``, nimbus's, and ``dataerai_user_id``),
+#: ``acquired_by`` (``username`` where the run's manifest names one, and
+#: ``name`` and ``orcid`` as the archive holds them) and ``project``, the
+#: name of the site's project the run was deposited into. Written with the
+#: record's document, and so replaced by each deposit; absent where personal
+#: sign-in is off.
+DEPOSIT_KEY = "nimbus_deposit"
+
 #: Keys of the backend's own that a later write carries from the asset as it
 #: holds them: what was uploaded or referenced is not part of the record a
 #: run's archive rebuilds, and a write of the record must not drop it.

@@ -10,6 +10,9 @@ D.12d, D.15) offers, and no more:
   -> str``. Measured (D.5, and the summary of public SDK functions after D.16):
   each gives a text, or raises ``dataerai.rest.auth.AuthError`` when there is
   no sign-in (D.5a). An explicit argument wins over everything.
+* ``dataerai.rest.credentials_path() -> Path``: where the SDK reads a stored
+  sign-in from, ``dataerai/credentials`` under ``XDG_CONFIG_HOME`` or else
+  ``~/.config`` (measured on Linux, D.5a to D.5n: every run names it).
 * ``dataerai.DataeraiClient`` with ``auth_status()``, ``update_content()``,
   ``list_transfers()`` and ``cancel_transfer()``; ``dataerai.DaemonError``
   with its ``code`` (D.15). Without a daemon in the settings none of them
@@ -452,7 +455,13 @@ from pathlib import Path
 from .._stand_in import next_token, record, settings
 from .auth import AuthError
 
-__all__ = ["AuthError", "resolve_token", "resolve_server_url"]
+__all__ = ["AuthError", "credentials_path", "resolve_token", "resolve_server_url"]
+
+
+def credentials_path():
+    record("credentials_path", [], [])
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return Path(base) / "dataerai" / "credentials"
 
 
 def _stored():

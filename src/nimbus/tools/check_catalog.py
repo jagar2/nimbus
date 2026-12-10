@@ -32,6 +32,13 @@ records are moved to Dataerai's Trash, where they hold their quota until
 deleted there, and the collection is left for the next check; ``--keep``
 leaves the records too.
 
+With personal sign-in on (``NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1``) the
+check is of the logged-in person's own sign-in: it says who is logged in,
+which project and parent collection their session names, where their sign-in
+store is, and whose Dataerai account the store holds, and fails unless that
+is the account the registry binds them to. ``--places`` and ``--write`` then
+run with that person's sign-in. No token is printed in any of it.
+
 For Kadi4Mat, the backend when ``NIMBUS_CATALOG_BACKEND`` is unset:
 
     export NIMBUS_CATALOG_HOST=https://kadi.example.org
@@ -413,6 +420,14 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     )
 
     _say(f"catalog: {shown(config.host, 200)} (Dataerai)")
+    person = None
+    if config.dataerai_personal:
+        person, code = _dataerai_person(config)
+        if person is None:
+            return code
+        from ..catalog.backends import dataerai_personal
+
+        config = dataerai_personal.placed(config, person)
     if not args.places:
         try:
             project_id, collection_id = config.require_dataerai_place()
@@ -421,13 +436,29 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             return 2
 
     source = token_source()
-    _say(f"token: from {describe_source(source, config.host)}")
-    instance = DataeraiInstance(config)
+    if person is not None:
+        whose = f"{person.username}'s own Dataerai sign-in, in their store on this PC"
+        _say(f"token: from {whose}")
+        instance = dataerai_personal.instance(config, person)
+        project_named = f"the session's project {person.project.name!r}"
+        collection_named = f"the parent collection of {person.project.name!r}"
+    else:
+        whose = describe_source(source, config.host)
+        _say(f"token: from {whose}")
+        instance = DataeraiInstance(config)
+        project_named = DATAERAI_PROJECT_ENV_VAR
+        collection_named = DATAERAI_COLLECTION_ENV_VAR
 
     def refused(exc: Exception, what: str) -> str:
         """Why a read failed, in the words that fix it."""
         if isinstance(exc, SignInError):
             return str(exc)
+        if getattr(exc, "status", None) == 401 and person is not None:
+            return (
+                f"the sign-in of {person.username} was refused or has expired (401). "
+                f"Log in again with `{dataerai_personal.login_command(person.username, person.project.name)}`, "
+                f"which runs Dataerai's own `{sign_in_command(config.host)}` into their store."
+            )
         if getattr(exc, "status", None) == 401:
             if source == FROM_VARIABLE:
                 return (
@@ -451,20 +482,28 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         return str(exc)
 
     if args.places:
-        return _dataerai_places(config, instance, refused)
+        return _dataerai_places(config, instance, refused, person=person)
 
     # Everything shown below came from DataeraiInstance already made safe to
     # show, or from the environment; it is shown through shown once more,
     # which looks for the variable's token, and cut to fit a line.
     # 0. the token
     try:
-        me = instance.me()
+        me = instance.account() if person is not None else instance.me()
     except (DataeraiError, SignInError) as exc:
         _report("0", "is the token accepted?", f"FAILED — {refused(exc, 'the token')}")
         return 1
-    _report("0", "is the token accepted?",
-            f"OK — the token was accepted (from {describe_source(source, config.host)}); "
-            f"signed in as {shown(me.name, 120)}.")
+    if person is not None:
+        # instance.account() was answered, so the sign-in was shown to be
+        # the bound account's before this request was sent with it.
+        _report("0", "is the token accepted?",
+                f"OK — the token was accepted (from {whose}); it is the Dataerai account "
+                f"{shown(me.name or '(no display name)', 120)} ({shown(me.id, 40)}), the one "
+                f"{person.username} is bound to: the binding holds.")
+    else:
+        _report("0", "is the token accepted?",
+                f"OK — the token was accepted (from {whose}); "
+                f"signed in as {shown(me.name, 120)}.")
     _detail("This does not prove the token may write: a token without the write")
     _detail("scope is refused at the first deposit.")
 
@@ -472,7 +511,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
 
     # 1. the project
     project = None
-    question = f"can the token see the project ({DATAERAI_PROJECT_ENV_VAR})?"
+    question = f"can the token see the project ({project_named})?"
     try:
         project = instance.project(project_id)
     except (DataeraiError, SignInError) as exc:
@@ -482,7 +521,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         if project is None:
             failures += 1
             _report("1", question,
-                    f"FAILED — {DATAERAI_PROJECT_ENV_VAR} {shown(project_id, 40)} was not "
+                    f"FAILED — {project_named} {shown(project_id, 40)} was not "
                     "found, or is not visible to this token (404).")
             _detail("nimbus check-catalog --places lists the projects it can see.")
         else:
@@ -491,7 +530,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
 
     # 2. the parent collection, and that the project owns it
     collection = None
-    question = f"can the token see the parent collection ({DATAERAI_COLLECTION_ENV_VAR})?"
+    question = f"can the token see the parent collection ({collection_named})?"
     try:
         collection = instance.collection(collection_id)
     except (DataeraiError, SignInError) as exc:
@@ -501,7 +540,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         if collection is None:
             failures += 1
             _report("2", question,
-                    f"FAILED — {DATAERAI_COLLECTION_ENV_VAR} {shown(collection_id, 40)} was "
+                    f"FAILED — {collection_named} {shown(collection_id, 40)} was "
                     "not found, or is not visible to this token (404).")
             _detail("nimbus check-catalog --places lists the project's collections.")
         elif collection.owner_project != project_id:
@@ -512,9 +551,9 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             owner = shown(collection.owner_project or "no project", 60)
             _report("2", question,
                     f"FAILED — {shown(collection.name, 120)} belongs to "
-                    f"{owner}, not to {DATAERAI_PROJECT_ENV_VAR} {shown(project_id, 40)}.")
-            _detail(f"{DATAERAI_COLLECTION_ENV_VAR} must name a collection that")
-            _detail(f"the project of {DATAERAI_PROJECT_ENV_VAR} owns.")
+                    f"{owner}, not to {project_named} {shown(project_id, 40)}.")
+            _detail(f"{collection_named} must name a collection that")
+            _detail(f"the project of {project_named} owns.")
         else:
             _report("2", question,
                     f"OK — {shown(collection.id, 40)}: {shown(collection.name, 120)}, "
@@ -531,7 +570,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             _say("The probes that write were not run: what is above must hold first.")
         return 1
 
-    daemon = _dataerai_uploads(config, instance)
+    daemon = _dataerai_uploads(config, instance, person=person)
 
     _say("\n" + "=" * 62)
     _say(
@@ -548,10 +587,56 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             "and moves the records to Dataerai's Trash at its end."
         )
         return 0
-    return _dataerai_write(config, keep=args.keep, daemon=daemon)
+    return _dataerai_write(config, keep=args.keep, daemon=daemon, person=person)
 
 
-def _dataerai_uploads(config: Any, instance: Any) -> bool:
+def _dataerai_person(config: Any) -> tuple[Any, int]:
+    """With personal sign-in on: say who is logged in, their project, their store and their binding.
+
+    The person (``dataerai_personal.Person``) and 0, or ``None`` and the
+    exit code where there is nobody a deposit could go with: 2 for a
+    configuration that is wrong (the projects file), 1 for anything a login
+    mends. An ended session is signed out of Dataerai first. Nothing is
+    sent from here; whose account the store's sign-in is, is asked by the
+    check's first request.
+    """
+    from ..catalog.backends import dataerai_personal
+    from ..catalog.backends.dataerai_signin import SignInError
+    from ..catalog.config import (
+        DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
+        DATAERAI_PROJECTS_FILE_ENV_VAR,
+        CatalogConfigError,
+        dataerai_projects_path,
+        shown,
+    )
+    from ..metadata.operator import read_users
+
+    _say(f"personal sign-in: on ({DATAERAI_PERSONAL_SIGN_IN_ENV_VAR}=1): each deposit goes "
+         "with the logged-in person's own Dataerai sign-in.")
+    ended = dataerai_personal.end_expired_session()
+    if ended is not None:
+        _say(f"  The session had ended. {ended.said()}")
+    try:
+        person = dataerai_personal.person_for(config)
+    except CatalogConfigError as exc:
+        _say(f"  {exc}")
+        return None, 2
+    except SignInError as exc:
+        _say(f"  {shown(str(exc), 2000)}")
+        return None, 1
+    entry = read_users().get(person.username) or {}
+    _say(f"logged in: {person.username} — {shown(entry.get('name', '(no name)'), 120)}")
+    _say(f"project: {person.project.name} (project {person.project.project}, parent "
+         f"collection {person.project.collection}), from the site's list "
+         f"({DATAERAI_PROJECTS_FILE_ENV_VAR}: {shown(dataerai_projects_path(), 300)})")
+    _say(f"bound to: the Dataerai account "
+         f"{shown(person.account_name or '(no display name)', 120)} ({person.user_id}) at "
+         f"{person.origin}")
+    _say(f"sign-in store: {shown(str(person.store.path), 300)}")
+    return person, 0
+
+
+def _dataerai_uploads(config: Any, instance: Any, *, person: Any = None) -> bool:
     """Say how a large file will go from this control PC; whether Dataerai's daemon can be used.
 
     Asks the daemon whom it is signed in as, as an upload would
@@ -567,7 +652,10 @@ def _dataerai_uploads(config: Any, instance: Any) -> bool:
     from ..catalog.config import DATAERAI_DAEMON_MIN_BYTES_ENV_VAR
 
     threshold = config.daemon_min_bytes
-    reached = dataerai_daemon.reach(config.host, lambda: instance.me().id)
+    if person is not None:
+        reached = dataerai_daemon.reach(config.host, lambda: person.user_id, personal=person)
+    else:
+        reached = dataerai_daemon.reach(config.host, lambda: instance.me().id)
     _say("\nLarge files from this control PC:")
     if reached.daemon is None and reached.why_not is None:
         _detail("The dataerai extra is not installed (pip install 'nimbus[dataerai]'), so")
@@ -587,7 +675,7 @@ def _dataerai_uploads(config: Any, instance: Any) -> bool:
     return True
 
 
-def _dataerai_write(config: Any, *, keep: bool, daemon: bool) -> int:
+def _dataerai_write(config: Any, *, keep: bool, daemon: bool, person: Any = None) -> int:
     """``--write``: each assumption tried on two records of the check's own, then cleaned up.
 
     The findings are numbered 1 to 8, and 9 where the ``dataerai`` extra is
@@ -599,7 +687,12 @@ def _dataerai_write(config: Any, *, keep: bool, daemon: bool) -> int:
     from ..catalog.backends.dataerai import DataeraiCatalog
     from ..catalog.backends.dataerai_check import PROBE_COLLECTION, FirstContact
 
-    probe = FirstContact(DataeraiCatalog(config))
+    if person is not None:
+        from ..catalog.backends import dataerai_personal
+
+        probe = FirstContact(dataerai_personal.backend(config, person=person))
+    else:
+        probe = FirstContact(DataeraiCatalog(config))
     _say(f"\nThe probes that write, on two records, {probe.identifier} and {probe.other},")
     _say(f"in a collection {PROBE_COLLECTION} under the parent collection:")
     failures = 0
@@ -646,7 +739,7 @@ def _under(collection_id: str, parents: dict[str, str | None], ancestor: str) ->
     return False
 
 
-def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
+def _dataerai_places(config: Any, instance: Any, refused: Any, *, person: Any = None) -> int:
     """``--places``: every project the token sees, and the configured project's collections.
 
     Each collection is printed with the collection it lies in, or as at the
@@ -665,6 +758,11 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
     from ..catalog.backends.dataerai_signin import SignInError
     from ..catalog.config import DATAERAI_COLLECTION_ENV_VAR, shown
 
+    # With personal sign-in the place is an entry of the site's list, and
+    # the one in use is the session's.
+    named = ("the session's parent collection" if person is not None
+             else DATAERAI_COLLECTION_ENV_VAR)
+
     def _cut(exc: ListingCut, what: str) -> None:
         if exc.places:
             _say(f"\n{what} read before the listing stopped ({len(exc.places)}). "
@@ -682,7 +780,8 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
         _say(f"  could not list the projects: {refused(exc, 'the listing')}")
         return 1
     _say(f"\nProjects this token can see ({len(projects)}), for "
-         "NIMBUS_CATALOG_DATAERAI_PROJECT:")
+         + ("'project' in an entry of the site's list:" if person is not None
+            else "NIMBUS_CATALOG_DATAERAI_PROJECT:"))
     for place in projects:
         access = f"  [{shown(place.access, 20)}]" if place.access else ""
         _say(f"  {shown(place.id, 40)}  {shown(place.name, 120)}{access}")
@@ -713,7 +812,7 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
     own = [p for p in under if p.parent == in_use and p.name == PROBE_PREFIX]
     samples = len(under) - len(own)
     _say(f"\nCollections of project {shown(config.dataerai_project, 40)} ({len(collections)}), "
-         f"for {DATAERAI_COLLECTION_ENV_VAR}, the parent of each sample's collection:")
+         f"for {named}, the parent of each sample's collection:")
     for place in collections:
         if place.id in hidden:
             continue
@@ -725,7 +824,7 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
             where = f"under {shown(place.parent, 40)}"
         line = f"  {shown(place.id, 40)}  {shown(place.name, 120)}  ({where})"
         if place.id == in_use:
-            line += (f"  <- the parent in use ({DATAERAI_COLLECTION_ENV_VAR}), "
+            line += (f"  <- the parent in use ({named}), "
                      f"with {samples} collection(s) under it, one for each "
                      "sample, not listed"
                      + (f", and the check's own {PROBE_PREFIX}" if own else ""))
@@ -733,7 +832,7 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
     if not collections:
         _say("  (none)")
     if in_use and in_use not in titles:
-        _say(f"\n{DATAERAI_COLLECTION_ENV_VAR} {shown(in_use, 40)} is not among them; "
+        _say(f"\n{named} {shown(in_use, 40)} is not among them; "
              "nimbus check-catalog says why.")
     return 0
 

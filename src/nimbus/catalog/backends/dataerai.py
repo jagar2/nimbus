@@ -107,9 +107,11 @@ from ...metadata.conventions import is_catalog_identifier
 from ..config import (
     DATAERAI_COLLECTION_ENV_VAR,
     DATAERAI_DAEMON_MIN_BYTES_ENV_VAR,
+    DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
     DATAERAI_PROJECT_ENV_VAR,
     PAT_ENV_VAR,
     CatalogConfig,
+    CatalogConfigError,
     shown,
 )
 from ..record import CatalogRecord
@@ -129,6 +131,7 @@ from .dataerai_http import (
 )
 from .dataerai_record import (
     CARRIED_KEYS,
+    DEPOSIT_KEY,
     ELECTRON_MICROSCOPY_TYPES,
     EXTERNAL_KEY,
     FALLBACK_TYPE,
@@ -347,6 +350,26 @@ class DataeraiInstance:
                         if isinstance(body.get(key), str) and body[key]), "")
             return Place(id=self._http.shown(body["id"], 40).lower(),
                          name=self._http.shown(who, 120))
+
+    def account(self) -> Place:
+        """The account the token signs in as: its ID, and its display name and nothing else of it.
+
+        For personal sign-in, where the account is compared with the one a
+        person is bound to and both are named in a refusal: by ID and
+        display name only, never an email (D17). The name is empty where
+        the instance gives none.
+        """
+        what = "GET /api/me/"
+        with self._http.operation():
+            answer = self._http.get("/api/me/")
+            if answer.status == 404:
+                raise _not_documented(self.host, what, "404, where the signed-in user was expected")
+            body = answer.body
+            if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+                raise _not_documented(self.host, what, "not a user with an ID")
+            name = body.get("name")
+            return Place(id=self._http.shown(body["id"], 40).lower(),
+                         name=self._http.shown(name if isinstance(name, str) else "", 120))
 
     def project(self, project_id: str) -> Place | None:
         """The project of this ID, or ``None`` when it is absent or unseen."""
@@ -585,14 +608,27 @@ class DataeraiCatalog:
     first write.
     """
 
-    def __init__(self, config: CatalogConfig, http: DataeraiHttp | None = None):
+    def __init__(self, config: CatalogConfig, http: DataeraiHttp | None = None, *,
+                 person: Any = None):
         if config.backend != "dataerai":
             raise ValueError(
                 f"DataeraiCatalog was given a configuration for '{shown(str(config.backend), 40)}'."
             )
+        if config.dataerai_personal and (person is None or http is None):
+            # With personal sign-in a backend is a person's: its token source
+            # is their store and its place their session's or the run's
+            # (dataerai_personal.backend). One made without them would ask
+            # for the token the old way, the OS account's.
+            raise CatalogConfigError(
+                DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
+                "is 1, so a Dataerai backend is made for the logged-in person, by "
+                "nimbus.catalog.backend_for. Nothing was sent.")
         self._project, self._collection = config.require_dataerai_place()
         self._config = config
         self._http = http if http is not None else DataeraiHttp(config)
+        #: With personal sign-in, who deposits (``dataerai_personal.Person``);
+        #: ``None`` otherwise, and then nothing here differs from before.
+        self._person = person
 
     @property
     def project(self) -> str:
@@ -659,6 +695,12 @@ class DataeraiCatalog:
                 RuntimeWarning, stacklevel=2,
             )
         sent = document(record)
+        if self._person is not None:
+            # Who deposited and who acquired, in a key of the backend's own
+            # (D15, D17): written with the record, so it is compared and
+            # replaced with it, and a second deposit by the same person
+            # writes nothing.
+            sent[DEPOSIT_KEY] = self._person.deposit_block(record.extras)
         body = self._create_body(record, sent, self._collection)
         try:
             size = len(encode_body(body))
@@ -2082,7 +2124,14 @@ class DataeraiCatalog:
                 "for its size.", 2000), RuntimeWarning, stacklevel=4)
             return False
 
-        reached = dataerai_daemon.reach(self._config.host, lambda: self.instance().me().id)
+        if self._person is not None:
+            # The person's own daemon: started with their store, on a socket
+            # in it, and used only where it says it is the bound account.
+            person = self._person
+            reached = dataerai_daemon.reach(self._config.host, lambda: person.user_id,
+                                            personal=person)
+        else:
+            reached = dataerai_daemon.reach(self._config.host, lambda: self.instance().me().id)
         if reached.daemon is None:
             if reached.why_not is None and not required:
                 return False

@@ -30,6 +30,13 @@ def backend_for(config: "CatalogConfig") -> CatalogBackend:
 
         return KadiCatalog(config)
     if config.backend == "dataerai":
+        if config.dataerai_personal:
+            # A person's backend: their own sign-in, into their session's
+            # project (``dataerai_personal``). Raises where nobody is logged
+            # in with one; nothing is sent then.
+            from . import dataerai_personal
+
+            return dataerai_personal.backend(config)
         from .dataerai import DataeraiCatalog
 
         return DataeraiCatalog(config)

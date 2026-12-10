@@ -194,12 +194,21 @@ class Reached:
     why_not: str | None = None
 
 
-def reach(host: str, user_id: Callable[[], str]) -> Reached:
+def reach(host: str, user_id: Callable[[], str], *, personal: Any = None) -> Reached:
     """Dataerai's daemon, where it can be used for ``host`` as the user ``user_id()`` gives.
 
     The SDK not importable is no daemon and no reason: that control PC has
     not installed the extra (Q18). Every other reason is a text for a
     warning, in nimbus's words.
+
+    **With personal sign-in the daemon is the person's own** (``personal``,
+    a ``dataerai_personal.Person``): the client is told the socket in their
+    store (``socket_path``), never the OS account's shared one, where a
+    daemon the last person left running may listen; and it is made inside
+    their store's environment (``environment()``), which a daemon the SDK
+    starts inherits, so it reads their sign-in and no other. ``user_id``
+    then gives the account the registry binds them to, so a daemon signed in
+    as anyone else, on any socket, is refused before a file is handed over.
     """
     try:
         sdk = _sdk()
@@ -221,7 +230,14 @@ def reach(host: str, user_id: Callable[[], str]) -> Reached:
     state: dict[str, Any] = {"given_up": False, "client": None}
 
     def make() -> Any:
-        client = client_type(binary_path=binary) if binary else client_type()
+        if personal is not None:
+            given = {"socket_path": personal.socket_path}
+            if binary:
+                given["binary_path"] = binary
+            with personal.environment():
+                client = client_type(**given)
+        else:
+            client = client_type(binary_path=binary) if binary else client_type()
         with lock:
             if not state["given_up"]:
                 state["client"] = client
@@ -243,8 +259,8 @@ def reach(host: str, user_id: Callable[[], str]) -> Reached:
             f"Dataerai's daemon could not be started or reached ({how}). It is the "
             f"`{DAEMON_COMMAND}` command of {DAEMON_DISTRIBUTION}, which the dataerai extra "
             "installs (pip install 'nimbus[dataerai]'); it needs its own sign-in on this PC, "
-            f"`{sign_in_command(host)}`"))
-    daemon = Daemon(sdk, made.value)
+            f"{_sign_in_with(host, personal)}"))
+    daemon = Daemon(sdk, made.value, personal=personal)
     why = daemon.signed_in_as(host, user_id)
     if why is not None:
         daemon.close()
@@ -252,12 +268,27 @@ def reach(host: str, user_id: Callable[[], str]) -> Reached:
     return Reached(daemon=daemon)
 
 
+def _sign_in_with(host: str, personal: Any) -> str:
+    """The command that signs the daemon's user in, quoted: Dataerai's, or with personal sign-in nimbus's.
+
+    With personal sign-in a person who ran Dataerai's command themselves
+    would sign in to the OS account's store, which nimbus then does not
+    read; they are told ``nimbus login``, and what it runs of Dataerai's.
+    """
+    if personal is None:
+        return f"`{sign_in_command(host)}`"
+    return (f"`nimbus login username={personal.username} walltime=4h "
+            f"project={personal.project.name}` (which runs Dataerai's own "
+            f"`{sign_in_command(host)}` into that person's own store)")
+
+
 class Daemon:
     """A client of Dataerai's daemon that was shown to be signed in as nimbus's user, on nimbus's host."""
 
-    def __init__(self, sdk: Any, client: Any):
+    def __init__(self, sdk: Any, client: Any, *, personal: Any = None):
         self._sdk = sdk
         self._client = client
+        self._personal = personal
 
     def close(self) -> None:
         """Close the client, waiting a moment at most. The SDK stops a daemon it started (D.9e)."""
@@ -267,6 +298,7 @@ class Daemon:
 
     def signed_in_as(self, host: str, user_id: Callable[[], str]) -> str | None:
         """``None`` where the daemon is signed in to ``host`` as the user ``user_id()``; else why not."""
+        personal = self._personal
         asked = bounded(self._client.auth_status, CALL_TIMEOUT_S)
         if not asked.answered:
             return (f"Dataerai's daemon did not answer, within {CALL_TIMEOUT_S:.0f} s, whom it "
@@ -275,11 +307,11 @@ class Daemon:
             code = code_of(asked.error)
             if code is not None and code.startswith("ERR_AUTH"):
                 return (f"Dataerai's daemon is not signed in ({code}): its sign-in is missing, "
-                        f"expired or revoked. Sign in on this PC with `{sign_in_command(host)}`; the "
+                        f"expired or revoked. Sign in on this PC with {_sign_in_with(host, personal)}; the "
                         "daemon uses its own sign-in, never nimbus's token")
             return (f"Dataerai's daemon could not say whom it is signed in as "
                     f"({code or type(asked.error).__name__}). Sign in on this PC with "
-                    f"`{sign_in_command(host)}`")
+                    f"{_sign_in_with(host, personal)}")
         status = asked.value
         server = getattr(status, "server_url", None)
         configured = dataerai_server(host)
@@ -288,7 +320,7 @@ class Daemon:
             said = named_origin(server) or "a server it does not name as an origin"
             return (f"Dataerai's daemon is signed in to another server: {said}, where "
                     f"NIMBUS_CATALOG_HOST is {shown(host, 200)}. Sign it in to this host with "
-                    f"`{sign_in_command(host)}`")
+                    f"{_sign_in_with(host, personal)}")
         theirs = getattr(status, "user_id", None)
         failure: str | None = None
         ours = ""
@@ -305,7 +337,7 @@ class Daemon:
         if theirs.lower() != ours.lower():
             return (f"Dataerai's daemon is signed in as another user ({theirs.lower()}) than "
                     f"the user of nimbus's token ({shown(ours, 40)}); an upload by it would be "
-                    f"another user's. Sign it in as this user with `{sign_in_command(host)}`")
+                    f"another user's. Sign it in as this user with {_sign_in_with(host, personal)}")
         return None
 
     # --- the daemon's transfers ---------------------------------------------------

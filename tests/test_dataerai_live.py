@@ -12,6 +12,11 @@ offline:
 - ``NIMBUS_E2E_DATAERAI_PROJECT``: the project's ID
 - ``NIMBUS_E2E_DATAERAI_COLLECTION``: the parent collection's ID
 
+One more case, of personal sign-in, runs only when
+``NIMBUS_E2E_DATAERAI_PERSONAL_PAT`` is set as well: a personal access token
+of the one person it logs in as, which it stores, for its duration, in a home
+of its own through Dataerai's own command, and signs out of again.
+
 Point them at a throw-away instance or project: the check leaves two records in
 the instance's Trash and a collection ``nimbus-selfcheck``, and the deposit
 leaves one asset, with its files, in a collection named after the sample. An
@@ -149,3 +154,93 @@ def test_a_run_is_deposited_once_and_reads_back(run_directory: Path):
     assert read.returncode == 0, _said(read)
     # The record keeps its own type, ``experiment``, whatever type the asset was given.
     assert read.stdout.split() == [identifier, "experiment", "True"], _said(read)
+
+
+# --- personal sign-in ------------------------------------------------------------------
+
+#: A second variable, on top of the four: a personal access token of the one
+#: person this case logs in as. It may be the same token as
+#: ``NIMBUS_E2E_DATAERAI_PAT``; it is asked for by a name of its own because
+#: the case stores it on this machine for its duration (in a home of the
+#: test's own, through Dataerai's ``auth login --pat-stdin``), which the
+#: other cases never do.
+PERSONAL_PAT = "NIMBUS_E2E_DATAERAI_PERSONAL_PAT"
+
+
+@pytest.mark.skipif(not os.environ.get(PERSONAL_PAT),
+                    reason=f"no personal sign-in case: set {PERSONAL_PAT} as well")
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="personal sign-in is measured, and allowed, on Linux only")
+def test_a_person_signs_in_deposits_as_themselves_and_is_signed_out(run_directory: Path):
+    """``nimbus login``, ``check-catalog``, ``deposit`` and ``logout`` with personal sign-in on.
+
+    Needs Dataerai's command (``dataerai``) on ``PATH`` and its SDK
+    importable: ``pip install 'nimbus[dataerai]'``. Run in a home of the
+    test's own, so no sign-in of this machine's user is read or changed.
+    """
+    import json
+    import shutil
+    import tempfile
+
+    if shutil.which("dataerai") is None:
+        pytest.skip("Dataerai's command is not on PATH (pip install 'nimbus[dataerai]')")
+    token = os.environ[PERSONAL_PAT]
+    # A short path: the person's daemon socket lies under it.
+    home = Path(tempfile.mkdtemp(prefix="nps-live-"))
+    os.chmod(home, 0o700)
+    site = home / "site"
+    site.mkdir()
+    (site / "users.json").write_text(json.dumps(
+        {"e2e": {"name": "nimbus end-to-end", "email": "e2e@nimbus.invalid"}}))
+    (site / "dataerai-projects.json").write_text(json.dumps({"e2e": {
+        "project": os.environ["NIMBUS_E2E_DATAERAI_PROJECT"],
+        "collection": os.environ["NIMBUS_E2E_DATAERAI_COLLECTION"]}}))
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("NIMBUS_CATALOG_", "DATAERAI_", "NIMBUS_E2E_"))
+           or k == "DATAERAI_ALLOW_INSECURE_HTTP"}
+    env.update({
+        "HOME": str(home),
+        "NIMBUS_CATALOG_BACKEND": "dataerai",
+        "NIMBUS_CATALOG_HOST": os.environ["NIMBUS_E2E_DATAERAI_HOST"],
+        "NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN": "1",
+        "NIMBUS_USERS_FILE": str(site / "users.json"),
+    })
+    credentials = home / ".nimbus" / "dataerai" / "e2e" / "dataerai" / "credentials"
+
+    def nimbus(*args: str, stdin: str = "") -> tuple[int, str]:
+        done = subprocess.run(
+            [sys.executable, "-m", "nimbus.tools", *args], env=env, cwd=str(home),
+            input=stdin, capture_output=True, text=True, timeout=600, check=False)
+        text = done.stdout + done.stderr
+        assert token not in text, "the token was printed"
+        return done.returncode, text
+
+    try:
+        code, said = nimbus("login", "username=e2e", "walltime=1h", "project=e2e",
+                            "signin=pat", stdin=f"{token}\nyes\n")
+        assert code == 0, said
+        assert credentials.is_file(), said
+        assert credentials.stat().st_mode & 0o077 == 0
+
+        code, said = nimbus("login")
+        assert code == 0 and "signed in at" in said, said
+
+        code, said = nimbus("check-catalog")
+        assert code == 0 and "the binding holds" in said, said
+
+        # A copy, so the manifest of the run the other case deposits is not changed.
+        run = home / "run"
+        shutil.copytree(run_directory, run)
+        code, said = nimbus("deposit", str(run))
+        assert code == 0 and "as e2e, into the project e2e" in said, said
+        manifest = json.loads((run / "run.json").read_text())
+        assert manifest["deposit"]["deposited_by"] == "e2e", manifest["deposit"]
+
+        code, said = nimbus("logout")
+        assert code == 0 and "signed out of Dataerai on this PC" in said, said
+        assert not credentials.exists()
+        code, said = nimbus("deposit", str(run))
+        assert code == 1 and "nobody is logged in" in said, said
+    finally:
+        nimbus("logout")
+        shutil.rmtree(home, ignore_errors=True)

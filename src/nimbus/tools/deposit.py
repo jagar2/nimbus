@@ -14,6 +14,15 @@ kept and the failure recorded rather than raised — because the archive is
 already on disk and losing it to a network blip would be absurd. That trade is
 only defensible if the deposit can be redone, which is this.
 
+With personal sign-in on (``NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1``) the
+deposit is the logged-in person's, with their own Dataerai sign-in, **into the
+project the run's manifest records** (``dataerai``, written when the run was
+acquired), never silently into whatever project the session names now: a
+difference is said, and the manifest's is used. A manifest that names no
+project, from before the switch, goes into the session's, and the manifest
+then records where it went. Where the person depositing is not the one who
+acquired, the record says both.
+
 Safe to run repeatedly. The record identifier derives from the sample and run,
 so ``upsert`` updates in place rather than making a second record claiming to
 describe the same acquisition.
@@ -90,8 +99,10 @@ def main(argv: list[str] | None = None) -> int:
         experiment = None
 
     print(f"depositing {run_id} ({sample_id}) from {directory} ...")
+    placement = _placement(manifest)
     outcome = deposit_run(
-        directory, sample_id=sample_id, run_id=run_id, experiment=experiment
+        directory, sample_id=sample_id, run_id=run_id, experiment=experiment,
+        **({"placement": placement} if placement is not None else {}),
     )
 
     if outcome is None:
@@ -111,10 +122,47 @@ def main(argv: list[str] | None = None) -> int:
     # rather than regenerated: everything else in it describes the acquisition
     # and is not this command's to restate.
     manifest["deposit"] = outcome
+    if placement is not None and "dataerai" not in manifest and outcome.get("dataerai"):
+        # A run from before personal sign-in named no project: it went into
+        # the session's, and from now on that is where it belongs.
+        manifest["dataerai"] = outcome["dataerai"]
     manifest_path.write_text(
         json.dumps(manifest, indent=2, default=str), encoding="utf-8"
     )
     return 0
+
+
+def _placement(manifest: dict) -> dict | None:
+    """With personal sign-in on: whom the manifest says the run belongs to and where; else ``None``.
+
+    Says, before anything is sent, how the place was chosen where that is
+    not the obvious way: a session whose project is another, a run someone
+    else acquired, a manifest that names no project. What stops the deposit
+    is not said here; ``deposit_run`` reports it as the failure it is.
+    """
+    import os
+
+    if os.environ.get("NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN", "") in ("", "0"):
+        return None
+    placement = {key: manifest[key] for key in ("acquired_by", "dataerai") if key in manifest}
+    try:
+        from ..catalog import CatalogConfig
+        from ..catalog.backends import dataerai_personal
+
+        config = CatalogConfig.from_env()
+        if config is None or not config.dataerai_personal:
+            return None
+        ended = dataerai_personal.end_expired_session()
+        if ended is not None:
+            print(f"  The session had ended. {ended.said()}")
+        person = dataerai_personal.person_for(config, placement)
+    except Exception:  # noqa: BLE001 - the deposit itself reports what is wrong
+        return placement
+    print(f"  as {person.username}, into the project {person.project.name} (project "
+          f"{person.project.project}, parent collection {person.project.collection})")
+    for note in person.notes:
+        print(f"  note: {note}")
+    return placement
 
 
 if __name__ == "__main__":  # pragma: no cover

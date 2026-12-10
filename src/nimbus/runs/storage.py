@@ -146,6 +146,11 @@ class RunArchive:
     #: manifest's vendor, model and timestamp, so those come from the same
     #: place the archive does rather than being restated.
     snapshot: dict | None = None
+    #: With personal sign-in on (``catalog/backends/dataerai_personal.py``):
+    #: who was logged in when the run began and the Dataerai project they had
+    #: picked, as the manifest records them (``acquired_by``, ``dataerai``).
+    #: ``None`` otherwise, and then the manifest holds neither.
+    placement: dict[str, Any] | None = None
     #: Set by ``offer_preview``; rendered on exit once the sink has closed.
     _preview_source: tuple[Any, float | None, Any, Any, Any] | None = None
 
@@ -266,6 +271,10 @@ def archived_run(
             run_id=resolved_run_id,
             directory=directory,
         )
+    # Taken as the run begins and not at its end: a booking may run out
+    # during a long acquisition, and the run still belongs to whoever began
+    # it, in the project they had picked.
+    archive.placement = _placement_now()
     refused = False
     try:
         yield archive
@@ -287,6 +296,27 @@ def archived_run(
                 preview=preview,
                 resume_from=resume_from,
             )
+
+
+def _placement_now() -> dict[str, Any] | None:
+    """Whom a run beginning now belongs to and where, with personal sign-in on; else ``None``.
+
+    Read from the environment first, so a site that has not turned personal
+    sign-in on imports nothing and does nothing here. **Never raises**: this
+    is bookkeeping, and bookkeeping does not stop an acquisition.
+    """
+    if os.environ.get("NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN", "") in ("", "0"):
+        return None
+    try:
+        from ..catalog.backends import dataerai_personal
+
+        return dataerai_personal.placement_now()
+    except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a run
+        warnings.warn(
+            "could not record whom this run belongs to for its deposit "
+            f"({type(exc).__name__}); the run goes on, and nimbus deposit will ask the "
+            "session.", RuntimeWarning, stacklevel=3)
+        return None
 
 
 @contextlib.contextmanager
@@ -362,6 +392,7 @@ def _finish_run(
         archive.deposit = deposit_run(
             directory, sample_id=sample_id, run_id=archive.run_id,
             experiment=experiment,
+            **({"placement": archive.placement} if archive.placement is not None else {}),
         )
 
     # Last, and separately guarded: the manifest is how a run is found without
@@ -383,6 +414,7 @@ def deposit_run(
     run_id: str,
     experiment: str | None = None,
     backend: Any = None,
+    placement: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Deposit a finished run into the catalog. ``None`` when none is configured.
 
@@ -424,8 +456,20 @@ def deposit_run(
     effect is a change for that site to ask for, not a side effect of this
     one. A backend handed in by the caller is given no threshold either:
     there is no configuration to read one from.
+
+    **With personal sign-in on, the deposit is the logged-in person's, into
+    the run's project** (``catalog/backends/dataerai_personal.py``; the
+    developer's decisions D15 to D17 of 2026-12-10). ``placement`` is what
+    the run's manifest records of whom it belongs to and where
+    (``acquired_by``, ``dataerai``), or what the run recorded as it began;
+    without it the session's project is used. Nobody logged in, an ended
+    session, no sign-in of the person's own, or one that is another
+    account's is a failed deposit like any other: nothing is sent, the run
+    stays archived, and the error says what to run. The outcome then also
+    says who deposited and where (``deposited_by``, ``dataerai``).
     """
     threshold = None
+    person = None
     if backend is None:
         from ..catalog import CatalogConfig, CatalogConfigError, backend_for
 
@@ -436,7 +480,13 @@ def deposit_run(
         if config is None:
             return None
         try:
-            backend = backend_for(config)
+            if config.backend == "dataerai" and config.dataerai_personal:
+                from ..catalog.backends import dataerai_personal
+
+                person = dataerai_personal.person_for(config, placement)
+                backend = dataerai_personal.backend(config, person=person)
+            else:
+                backend = backend_for(config)
         except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
             return _deposit_failed(directory, exc)
         if config.backend == "dataerai":
@@ -490,6 +540,9 @@ def deposit_run(
                     RuntimeWarning,
                     stacklevel=2,
                 )
+        if person is not None:
+            return {"identifier": identifier, "error": None,
+                    "deposited_by": person.username, "dataerai": person.place()}
         return {"identifier": identifier, "error": None}
     except Exception as exc:  # noqa: BLE001 - a deposit may not fail a run
         return _deposit_failed(directory, exc)
@@ -539,6 +592,10 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
         **({"deposit": archive.deposit} if archive.deposit is not None else {}),
         "sample_id": sample_id,
         "experiment": experiment,
+        # With personal sign-in on: the nimbus username logged in when the
+        # run began, and the Dataerai project they had picked, so a later
+        # `nimbus deposit` goes to the same place whoever runs it.
+        **(archive.placement or {}),
         "started_utc": snapshot.get("timestamp_utc"),
         "vendor": snapshot.get("vendor"),
         "instrument_model": snapshot.get("instrument_model"),
