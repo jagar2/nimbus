@@ -60,7 +60,11 @@ version must be the one declared, ``available``, listing the file with the
 size and checksum declared. Only then is it recorded in ``nimbus_payloads``,
 under the metadata lock. A file the content lists unchanged is not sent
 again, and a transfer of nimbus's own that fails is aborted at once, so no
-version it made is left unfinished (``_upload``). A version another process
+version it made is left unfinished (``_upload``). The declaration and the
+request for a transfer each make something new every time they arrive, so
+neither is sent twice: where one may have arrived and its answer did not,
+the version it made is removed before the two are tried again
+(``_begin_upload``). A version another process
 left ``uploading``, which blocks every upload that keeps the record's other
 files, is removed only where nimbus can show it is dead: declared as nimbus
 declares, and older than an upload's address lives, by the instance's own
@@ -92,6 +96,7 @@ import email.utils
 import hashlib
 import os
 import re
+import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -110,12 +115,14 @@ from ..config import (
 from ..record import CatalogRecord
 from . import dataerai_daemon
 from .dataerai_http import (
+    MAX_ATTEMPTS,
     Answer,
     DataeraiError,
     DataeraiHttp,
     StorageAddress,
     StorageAddressRefused,
     StorageFailed,
+    Unanswered,
     encode_body,
     refuse_large_body,
     refused_for_the_account,
@@ -145,6 +152,7 @@ from .dataerai_record import (
     with_reference,
     written_tags,
 )
+from .dataerai_signin import sign_in_command
 
 #: Items asked for per page of a listing. Dataerai allows 1 to 500.
 PAGE_LIMIT = 100
@@ -702,17 +710,22 @@ class DataeraiCatalog:
     # --- the parts of an upsert and a get -------------------------------------------
 
     def _send(self, method: str, path: str, *, query: dict[str, str] | None = None,
-              body: Any = None) -> Answer:
-        """One request; a refused token is named as one, with what to do about it."""
+              body: Any = None, resend: bool = True) -> Answer:
+        """One request; a refused token is named as one, with what to do about it.
+
+        ``resend`` is ``DataeraiHttp.request``'s: false for a request that
+        makes something new each time it arrives.
+        """
         failure: DataeraiError | None = None
         try:
-            return self._http.request(method, path, query=query, body=body)
+            return self._http.request(method, path, query=query, body=body, resend=resend)
         except DataeraiError as exc:
             if exc.status != 401:
                 raise
             failure = DataeraiError(
                 f"{exc} The token was refused or has expired: set a valid one in "
-                f"{PAT_ENV_VAR}, or sign in again with dataerai auth login.",
+                f"{PAT_ENV_VAR}, or sign in again with "
+                f"`{sign_in_command(self._config.host)}`.",
                 status=401, detail=exc.detail)
         raise failure
 
@@ -1153,7 +1166,10 @@ class DataeraiCatalog:
                      asset: dict[str, Any]) -> None:
         """Write ``record`` over the asset that holds it, where it differs, and only there.
 
-        REQ-0001's step 4. **The metadata first, under Dataerai's lock**
+        REQ-0001's step 4. Where the record lost a tag nimbus wrote, that
+        tag is taken off the asset before anything else (``_drop_tags``),
+        so that no failure after it can leave the tag looking like a
+        person's. **Then the metadata, under Dataerai's lock**
         (``_write_metadata``): the record's document, with the keys of the
         backend's own that a write carries (``CARRIED_KEYS``) taken from the
         asset as read, so what was uploaded or referenced is kept. Any other
@@ -1174,8 +1190,68 @@ class DataeraiCatalog:
             whole = _whole(sent, held["metadata"])
             return whole if differing_paths(held["metadata"], whole, limit=1) else None
 
-        read, wrote = self._write_metadata(record.identifier, asset, composed)
+        asset, dropped = self._drop_tags(record, asset)
+        failure: DataeraiError | None = None
+        read: dict[str, Any] = asset
+        wrote = False
+        try:
+            read, wrote = self._write_metadata(record.identifier, asset, composed)
+        except DataeraiError as exc:
+            if not dropped:
+                raise
+            failure = DataeraiError(
+                f"{exc} Before that, {len(dropped)} tag(s) the record no longer carries ("
+                + ", ".join(f"'{self._http.shown(t, 60)}'" for t in dropped[:10])
+                + f") were taken off the asset of {record.identifier!r}, and that is all "
+                "that was written of it. Deposit again to finish.",
+                status=exc.status, detail=exc.detail, fields=exc.fields, code=exc.code)
+        if failure is not None:
+            raise failure
         self._write_fields(record, read, wrote)
+
+    def _drop_tags(self, record: CatalogRecord,
+                   asset: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """Take off the asset the tags nimbus wrote before and the record no longer carries, **before the metadata is written**.
+
+        Returns the asset as it then is, read again, and the tags taken
+        off; the asset as given and none, where there are none to take off,
+        which is every upsert but one whose record lost a tag.
+
+        **Why first.** The metadata names the tags nimbus wrote
+        (``written_tags``), and that list is all that tells a tag nimbus
+        wrote from one a person added. Written first, it would say the
+        record's new tags while the asset still held the old: a ``PATCH``
+        that then failed, or a write whose answer was lost and which was
+        read again after its 409, left a tag nimbus had dropped looking
+        like a person's, and no later deposit ever removed it. So at every
+        moment the tags nimbus wrote and the asset holds are among those
+        the metadata names: one that goes is taken off the asset before the
+        metadata forgets it, and one that comes is named by the metadata
+        before the asset is given it (``_write_fields``). Whichever step
+        fails, the next deposit still knows what is nimbus's.
+
+        One ``PATCH`` of the tags alone, a person's kept, and then the asset
+        is read again: a ``PATCH`` moves ``updated_at`` (measured), and the
+        metadata is written under the lock over the asset as it was last
+        read, so a person's edit made meanwhile is still answered 409 and
+        not written over. An asset nimbus did not write is never written to
+        (``_refuse_unowned``).
+        """
+        identifier = record.identifier
+        self._refuse_unowned(identifier, asset)
+        held_tags = asset.get("tags")
+        if not (isinstance(held_tags, list) and all(isinstance(t, str) for t in held_tags)):
+            raise _not_documented(self.host, f"the asset {asset['id']} of {identifier!r}",
+                                  "tags that are not a list of text")
+        now = {normalised_tag(t).lower() for t in record.tags if normalised_tag(t)}
+        gone = {normalised_tag(t).lower() for t in written_tags(asset["metadata"])} - now
+        kept = [t for t in held_tags if normalised_tag(t).lower() not in gone]
+        if kept == held_tags:
+            return asset, []
+        dropped = [t for t in held_tags if normalised_tag(t).lower() in gone]
+        answer = self._send("PATCH", f"/api/assets/{asset['id']}/", body={"tags": kept})
+        self._held_fields(identifier, asset["id"], answer, {"tags": kept})
+        return self._read_again(identifier, asset["id"]), dropped
 
     def _refuse_unowned(self, identifier: str, asset: dict[str, Any]) -> None:
         """Raise unless nimbus wrote ``asset`` as the record ``identifier``: nothing is written otherwise.
@@ -1350,7 +1426,10 @@ class DataeraiCatalog:
         """One ``PATCH`` of those of ``alias``, ``description``, ``record_type`` and ``tags`` that differ.
 
         ``asset`` is as it was read before the metadata was written, so the
-        tags nimbus wrote last are those its metadata named then. **Tags**
+        tags nimbus wrote last are those its metadata named then; those of
+        them the record no longer carries were taken off before the
+        metadata was written (``_drop_tags``), and a tag added here is one
+        the metadata, written by now, already names. **Tags**
         are sent whole, since a ``PATCH`` replaces them whole (measured):
         those of the record, those a person added kept, those nimbus wrote
         before and no longer writes gone (``tags_after``); a tag the
@@ -1764,11 +1843,9 @@ class DataeraiCatalog:
                 identifier, asset_id, current if available else None, entries, entry,
                 required=daemon_only):
             return
-        with self._http.operation():
-            if base is not None:
-                self._clear_dead_versions(identifier, asset_id, name)
-            content_id = self._declare(identifier, asset_id, name, size, sha, base)
-            transfer_id, address = self._transfer(identifier, content_id, name, size, sha)
+        declared_at = time.monotonic()
+        content_id, transfer_id, address = self._begin_upload(
+            identifier, asset_id, name, size, sha, base)
         if address is not None:
             failure: Exception | None = None
             try:
@@ -1779,20 +1856,174 @@ class DataeraiCatalog:
                 failure = exc
             if failure is not None:
                 self._abort_and_raise(transfer_id, failure)
-        with self._http.operation():
-            settled = self._complete(identifier, transfer_id, name)
-            held = self._read_again(identifier, asset_id)
-            checksum: str | None = None
-            failure = None
+        outlived = time.monotonic() - declared_at > DEAD_AFTER_S
+        failure = None
+        try:
+            with self._http.operation():
+                settled = self._complete(identifier, transfer_id, name)
+                held = self._read_again(identifier, asset_id)
+                checksum: str | None = None
+                unshown: DataeraiError | None = None
+                try:
+                    checksum = self._verify(identifier, held, content_id, name, size, sha)
+                except DataeraiError as exc:
+                    unshown = exc
+                if unshown is not None:
+                    if settled:
+                        raise unshown
+                    self._abort_and_raise(transfer_id, unshown)
+                self._record_payload(identifier, held, dict(entry, checksum=checksum),
+                                     uploaded=True)
+        except DataeraiError as exc:
+            if not outlived:
+                raise
+            failure = DataeraiError(
+                f"{exc} The upload of {name!r} took longer than {DEAD_AFTER_S} s from its "
+                "declaration, and a version that old is one another deposit of this record "
+                "may clear as dead, which would explain this. A file this slow to send by "
+                "one PUT is better sent through Dataerai's daemon (pip install "
+                "nimbus[dataerai]).", status=exc.status, detail=exc.detail, code=exc.code)
+        if failure is not None:
+            raise failure
+
+    def _begin_upload(self, identifier: str, asset_id: str, name: str, size: int, sha: str,
+                      base: str | None) -> tuple[str, str, StorageAddress | None]:
+        """Declare the file's version and ask for its transfer: the version's ID, the transfer's, and the address.
+
+        Steps 5 to 7 of ``_upload``, in one operation, and **nothing they
+        make is left behind where they do not both succeed.** A declaration
+        makes a version each time the instance takes it, and a version left
+        ``uploading`` blocks every later upload that keeps the record's
+        other files, for the hour until nimbus may clear it as dead. So:
+
+        * the declaration and the transfer request are each sent **once**
+          (``resend=False``): where no answer comes they are not sent again
+          as they are, which would make a second version beside the first;
+        * **a version nimbus holds the ID of and cannot finish is removed at
+          once** (``DELETE .../content/<cid>/``): the transfer request was
+          refused, went unanswered, or was answered with no transfer;
+        * **a declaration whose answer never came is looked for and
+          removed** (``_remove_unanswered``), since its ID was never read;
+        * and only then, where the request went unanswered and what it may
+          have made is known to be gone, the two are tried again from the
+          start, ``MAX_ATTEMPTS`` times at most, with the waits of any
+          request between. Any other failure is raised, saying what was
+          removed or what may be left.
+
+        The removal is an operation of its own, since the one that failed
+        may have spent its time. A transfer that was made and then failed is
+        aborted by whatever found it so (``_abort_and_raise``), which fails
+        its version, and nothing more is removed here.
+        """
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = time.monotonic()
+            left: _VersionLeft | None = None
             try:
-                checksum = self._verify(identifier, held, content_id, name, size, sha)
-            except DataeraiError as exc:
-                failure = exc
-            if failure is not None:
-                if settled:
-                    raise failure
-                self._abort_and_raise(transfer_id, failure)
-            self._record_payload(identifier, held, dict(entry, checksum=checksum), uploaded=True)
+                with self._http.operation():
+                    if base is not None and attempt == 1:
+                        self._clear_dead_versions(identifier, asset_id, name)
+                    content_id = self._declare(identifier, asset_id, name, size, sha, base)
+                    transfer_id, address = self._transfer(identifier, content_id, name, size, sha)
+                    return content_id, transfer_id, address
+            except _VersionLeft as exc:
+                left = exc
+            assert left is not None
+            failure = left.failure
+            removed, note = self._remove_left(identifier, asset_id, name, size, sha,
+                                              left.content_id, started)
+            if isinstance(failure, Unanswered) and removed and attempt < MAX_ATTEMPTS:
+                self._http.pause(attempt)
+                continue
+            raise DataeraiError(f"{failure}{note}", status=failure.status,
+                                detail=failure.detail, code=failure.code)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _remove_left(self, identifier: str, asset_id: str, name: str, size: int, sha: str,
+                     content_id: str | None, started: float) -> tuple[bool, str]:
+        """Remove the version a failed declaration or transfer request left; whether nothing is left, and what to say of it.
+
+        ``content_id`` is the version declared, where its ID was read;
+        ``None`` where the declaration itself went unanswered, and the
+        version is then looked for (``_remove_unanswered``). In an operation
+        of its own. Never raises: where the removal fails, that is said, with
+        when nimbus will clear the version otherwise.
+        """
+        refused: Exception | None = None
+        removed: list[str] = []
+        try:
+            with self._http.operation():
+                if content_id is not None:
+                    self._remove_dead_version(identifier, asset_id, content_id)
+                    removed = [content_id]
+                else:
+                    removed = self._remove_unanswered(identifier, asset_id, name, size, sha,
+                                                      started)
+        except RuntimeError as exc:  # a DataeraiError, or no token to be had
+            refused = exc
+        if refused is not None:
+            which = (f"The content version {content_id} declared for {name!r}"
+                     if content_id is not None else
+                     f"A content version that request may have made for {name!r}")
+            return False, (
+                f" {which} could not be removed ({refused}) and may be left unfinished: "
+                "it blocks an upload to this record that keeps its other files until it "
+                f"is removed, which nimbus does once it is more than {DEAD_AFTER_S} s old.")
+        if content_id is not None:
+            return True, (f" The content version {content_id} declared for {name!r} was "
+                          "removed at once, so nothing is left unfinished.")
+        if removed:
+            return True, (f" The instance had made the content version {', '.join(removed)} "
+                          "of it all the same, which nimbus removed, so nothing is left "
+                          "unfinished.")
+        return True, " The instance lists no content version made by it."
+
+    def _remove_unanswered(self, identifier: str, asset_id: str, name: str, size: int,
+                           sha: str, started: float) -> list[str]:
+        """Remove each version a declaration whose answer never came may have made; their IDs.
+
+        The declaration's ID was never read, so the version is known by what
+        was declared: ``uploading``, listing ``name`` with the size and the
+        ``sha256:`` checksum declared, and created no earlier than the
+        declaration was sent, by the instance's own clock (its ``Date``
+        against the version's ``created_at``, as ``_clear_dead_versions``
+        reads an age), ``DECLARED_SLACK_S`` allowed for the whole seconds of
+        ``Date``. Another process that declared the same bytes under the
+        same name for the same record in those same seconds would be taken
+        for it; its upload then fails and is made again, which costs less
+        than a record blocked for an hour. A version of an age nimbus
+        cannot read is left alone.
+        """
+        path = f"/api/assets/{asset_id}/content/"
+        what = f"GET {path} for {identifier!r}"
+        answer = self._send("GET", path)
+        if answer.status == 404:
+            return []
+        if not isinstance(answer.body, list) or len(answer.body) > MAX_ITEMS:
+            raise _not_documented(self.host, what, "not a list of at most "
+                                  f"{MAX_ITEMS} content versions")
+        now = _http_date(answer.header("Date"))
+        since = time.monotonic() - started
+        declared = f"sha256:{sha}"
+        mine: list[str] = []
+        for item in answer.body:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str)
+                    and _UUID_RE.fullmatch(item["id"]) and item.get("status") == "uploading"):
+                continue
+            files = item.get("files")
+            if not (isinstance(files, list) and any(
+                    isinstance(f, dict) and f.get("filename") == name
+                    and f.get("size") == size and f.get("checksum") == declared
+                    for f in files)):
+                continue
+            created = _stamp(item.get("created_at"))
+            if now is None or created is None:
+                continue
+            age = (now - created).total_seconds()
+            if -DECLARED_SLACK_S <= age <= since + DECLARED_SLACK_S:
+                mine.append(item["id"].lower())
+        for version in mine:
+            self._remove_dead_version(identifier, asset_id, version)
+        return mine
 
     # --- uploading through Dataerai's daemon ----------------------------------------
 
@@ -1869,6 +2100,7 @@ class DataeraiCatalog:
             held, why = daemon.clear_stuck(paths)
             if why is not None:
                 return not_used(why)
+            before = self._versions_before(identifier, asset_id, current, name)
             content_id = ""
             try:
                 content_id = daemon.upload(asset_id, paths, held)
@@ -1885,6 +2117,7 @@ class DataeraiCatalog:
             for f in files:
                 f["checksum"] = self._verify(identifier, asset, content_id, f["filename"],
                                              f["size_bytes"], f["sha256"], any_checksum=True)
+            self._warn_of_versions_between(identifier, asset_id, before, content_id, name)
         for f in files:
             if _file_facts(identifier, f["source"]) != (f["size_bytes"], f["sha256"]):
                 raise DataeraiError(
@@ -1895,6 +2128,81 @@ class DataeraiCatalog:
         with self._http.operation():
             self._record_payloads(identifier, asset, files, uploaded=True)
         return True
+
+    def _version_ids(self, identifier: str, asset_id: str) -> set[str]:
+        """The IDs of the asset's content versions as listed now (``GET .../content/``), lower case."""
+        path = f"/api/assets/{asset_id}/content/"
+        what = f"GET {path} for {identifier!r}"
+        answer = self._send("GET", path)
+        if answer.status == 404:
+            raise DataeraiError(
+                f"{self.host} answered 404 to {what}: the asset was moved to Trash, or out "
+                "of this token's sight, since it was found.", status=404)
+        if not isinstance(answer.body, list) or len(answer.body) > MAX_ITEMS:
+            raise _not_documented(self.host, what, "not a list of at most "
+                                  f"{MAX_ITEMS} content versions")
+        return {item["id"].lower() for item in answer.body
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and _UUID_RE.fullmatch(item["id"])}
+
+    def _versions_before(self, identifier: str, asset_id: str,
+                         current: dict[str, Any] | None, name: str) -> set[str]:
+        """The asset's content versions just before the daemon is given the files; refused where the current one moved.
+
+        A daemon upload makes a version of the files it is given and no
+        others (measured), and those were chosen from the current version
+        as it was read. Where another process has made another version
+        current since, the files chosen are not that version's, and the
+        upload would drop what it added without a word: so the upload is
+        not begun, and the attach says to make it again, which reads the
+        record afresh. Nothing has been sent.
+        """
+        with self._http.operation():
+            asset = self._read_again(identifier, asset_id)
+            now = self._content_of(identifier, asset)
+            was = current["id"] if current is not None else None
+            is_now = now["id"] if now is not None and now["status"] == "available" else None
+            if is_now != was:
+                raise DataeraiError(
+                    f"the content of {identifier!r} changed while nimbus prepared the upload "
+                    f"of {name!r} through Dataerai's daemon: its current version was "
+                    f"{was or 'none'} and is now {is_now or 'none'}, so another process "
+                    "uploaded to this record meanwhile. A daemon upload keeps only the files "
+                    "it is given, and those were chosen from the earlier version. Nothing of "
+                    "the file was sent; attach it again.")
+            return self._version_ids(identifier, asset_id)
+
+    def _warn_of_versions_between(self, identifier: str, asset_id: str, before: set[str],
+                                  content_id: str, name: str) -> None:
+        """Warn where a content version other than the daemon's appeared while it uploaded.
+
+        The daemon's version holds the files nimbus gave it and no others,
+        so a file another process added in a version of its own meanwhile
+        is no longer in the record's current content. The upload is done
+        and is recorded; what nimbus can do is say so, naming the version,
+        rather than let the file go unseen. Where the versions cannot be
+        listed, the warning says that instead: the upload is not failed for
+        a check that could not be made.
+        """
+        unread: str | None = None
+        after: set[str] = set()
+        try:
+            after = self._version_ids(identifier, asset_id)
+        except DataeraiError as exc:
+            unread = str(exc)
+        between = sorted(after - before - {content_id})
+        if unread is None and not between:
+            return
+        warnings.warn(shown(
+            f"{name!r} was uploaded to {identifier!r} through Dataerai's daemon, and "
+            + (f"whether another process uploaded to the record meanwhile could not be "
+               f"read ({unread})" if unread is not None else
+               f"{len(between)} other content version(s) appeared on the record while it "
+               f"did ({', '.join(between[:5])}{', ...' if len(between) > 5 else ''}): "
+               "another process uploaded to it meanwhile")
+            + ". A daemon upload keeps only the files it is given, so a file that process "
+            "added is not in the record's current content: check the record, and attach "
+            "that file again.", 2000), RuntimeWarning, stacklevel=5)
 
     def _resendable(self, identifier: str, current: dict[str, Any] | None,
                     entries: list[dict[str, Any]],
@@ -1916,7 +2224,8 @@ class DataeraiCatalog:
             fname = listed.get("filename")
             if fname == name:
                 continue
-            label = shown(fname, 255) if isinstance(fname, str) else "a file with no name"
+            label = (self._http.shown(fname, 255) if isinstance(fname, str)
+                     else "a file with no name")
             mine = [e for e in entries if e.get("filename") == fname]
             held = mine[0] if len(mine) == 1 else {}
             source, size, sha = held.get("source"), held.get("size_bytes"), held.get("sha256")
@@ -1935,7 +2244,7 @@ class DataeraiCatalog:
                             f"entry in {PAYLOADS_KEY} records it, so the file at its source is "
                             f"not shown to be the one it holds; {keep}")
             if not os.path.isfile(source):
-                return [], (f"'{label}' is no longer at {shown(source, 300)}, where its entry "
+                return [], (f"'{label}' is no longer at {self._http.shown(source, 300)}, where its entry "
                             f"says it was read from (not found), so it cannot be sent again "
                             f"with this file; {keep}")
             facts: tuple[int, str] | None = None
@@ -1944,10 +2253,10 @@ class DataeraiCatalog:
             except ValueError:
                 facts = None
             if facts is None:
-                return [], (f"'{label}' at {shown(source, 300)} could not be read, so it cannot "
+                return [], (f"'{label}' at {self._http.shown(source, 300)} could not be read, so it cannot "
                             f"be sent again with this file; {keep}")
             if facts != (size, sha):
-                return [], (f"'{label}' at {shown(source, 300)} has changed since it was "
+                return [], (f"'{label}' at {self._http.shown(source, 300)} has changed since it was "
                             "uploaded: its bytes differ from the size and SHA-256 its entry "
                             f"records, so it is not the file the record holds; {keep}")
             out.append({"filename": fname, "size_bytes": size, "sha256": sha,
@@ -2113,7 +2422,12 @@ class DataeraiCatalog:
 
     def _declare(self, identifier: str, asset_id: str, name: str, size: int, sha: str,
                  base: str | None) -> str:
-        """``POST /api/assets/<id>/content/``: a new version holding the file, on ``base`` where there is one. Its ID."""
+        """``POST /api/assets/<id>/content/``: a new version holding the file, on ``base`` where there is one. Its ID.
+
+        Sent once (``resend=False``): each declaration the instance takes is
+        one more version. Raises ``_VersionLeft`` where it may have made one
+        whose ID was not read, for ``_begin_upload`` to find and remove.
+        """
         path = f"/api/assets/{asset_id}/content/"
         what = f"POST {path} for {identifier!r}"
         body: dict[str, Any] = {
@@ -2122,9 +2436,14 @@ class DataeraiCatalog:
             body["base_content_id"] = base
         answer: Answer | None = None
         failure: DataeraiError | None = None
+        refused = False
         try:
-            answer = self._send("POST", path, body=body)
+            answer = self._send("POST", path, body=body, resend=False)
         except DataeraiError as exc:
+            # A 4xx is the instance saying it made nothing. Anything else (no
+            # answer, a 5xx, a 2xx nimbus could not read) may have made a
+            # version whose ID was never read.
+            refused = exc.status is not None and 400 <= exc.status < 500
             failure = self._content_refusal(exc, identifier, name)
             if exc.status == 409 and base is not None and exc.code != QUOTA_CODE:
                 failure = DataeraiError(
@@ -2134,7 +2453,9 @@ class DataeraiCatalog:
                     f"of {name!r} was uploaded; attach it again.", status=409,
                     detail=exc.detail, code=exc.code)
         if failure is not None:
-            raise failure
+            if refused:
+                raise failure
+            raise _VersionLeft(failure, None)
         assert answer is not None
         if answer.status == 404:
             raise DataeraiError(
@@ -2143,7 +2464,8 @@ class DataeraiCatalog:
         content = answer.body
         if not (answer.status in (200, 201) and isinstance(content, dict)
                 and isinstance(content.get("id"), str) and _UUID_RE.fullmatch(content["id"])):
-            raise _not_documented(self.host, what, "not a content version with a UUID for its ID")
+            raise _VersionLeft(_not_documented(
+                self.host, what, "not a content version with a UUID for its ID"), None)
         return content["id"].lower()
 
     def _transfer(self, identifier: str, content_id: str, name: str, size: int,
@@ -2154,29 +2476,30 @@ class DataeraiCatalog:
         credentials (measured), which nimbus does not use, keep or show.
         The address is held to the rules a storage address must meet before
         any of the file is read for it; one that fails them, or an answer
-        that gives none, aborts the transfer.
+        that gives none, aborts the transfer. Sent once (``resend=False``).
+        Where no transfer is had at all (refused, unanswered, or an answer
+        that names none) it raises ``_VersionLeft`` with the version
+        declared, which ``_begin_upload`` removes at once.
         """
         what = f"POST /api/transfers/ for {identifier!r}"
         answer: Answer | None = None
         failure: DataeraiError | None = None
         try:
-            answer = self._send("POST", "/api/transfers/", body={
+            answer = self._send("POST", "/api/transfers/", resend=False, body={
                 "content_id": content_id, "type": "upload", "files": [name],
                 "file_hashes": [{"path": name, "size": size, "sha256": sha}],
                 "supported_protocols": ["s3-presigned"]})
         except DataeraiError as exc:
             failure = self._content_refusal(exc, identifier, name)
         if failure is not None:
-            raise DataeraiError(
-                f"{failure} The content version {content_id} declared for it is left "
-                "unfinished, with no transfer.", status=failure.status,
-                detail=failure.detail, code=failure.code)
+            raise _VersionLeft(failure, content_id)
         assert answer is not None
         body = answer.body
         transfer_id = body.get("transfer_id") if isinstance(body, dict) else None
         if not (answer.status in (200, 201) and isinstance(transfer_id, str)
                 and _UUID_RE.fullmatch(transfer_id)):
-            raise _not_documented(self.host, what, "not a transfer with a UUID for its ID")
+            raise _VersionLeft(_not_documented(
+                self.host, what, "not a transfer with a UUID for its ID"), content_id)
         transfer_id = transfer_id.lower()
         files = body.get("files")
         mine = ([f for f in files if isinstance(f, dict) and f.get("filename") == name]
@@ -2391,6 +2714,27 @@ class DataeraiCatalog:
                                 detail=failure.detail, code=failure.code)
         raise ValueError(f"{failure} {note}")
 
+
+class _VersionLeft(Exception):
+    """A declaration or a transfer request failed where a version nimbus declared may be left ``uploading``.
+
+    ``failure`` is what to raise of it; ``content_id`` the version, where
+    its ID was read, and ``None`` where the declaration itself went
+    unanswered. Carried, not raised from, so that what is raised keeps no
+    context; ``_begin_upload`` removes the version and raises ``failure``.
+    """
+
+    def __init__(self, failure: DataeraiError, content_id: str | None):
+        super().__init__(type(failure).__name__)
+        self.failure = failure
+        self.content_id = content_id
+
+
+#: How far a version's ``created_at`` may lie outside the time a declaration
+#: took, and still be read as that declaration's: an answer's ``Date`` is in
+#: whole seconds, and the instance stamps a version a moment after the
+#: request arrives.
+DECLARED_SLACK_S = 5.0
 
 #: The ``code`` of Dataerai's refusal of a write its quota has no room for
 #: (measured at a declaration, first live report of 2026-12-08, item 9; read

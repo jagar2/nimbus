@@ -33,25 +33,56 @@ SDK refreshes an expired sign-in when asked, so a run that deposits hours
 after the last one still signs in. What nimbus shows of anything said
 while it held the token has been searched for it by then.
 
+**The SDK is not waited for without end.** Asked for its token it refreshes
+an expired sign-in over the network, with no bound of its own, and asked for
+its server it may read a keyring that waits on a person. Each is called in a
+thread of its own and given what the operation has left (``bounded``); one
+that does not answer in it is a sign-in that could not be had, and nothing
+is sent.
+
 **What the SDK says is not shown.** Its errors may quote a sign-in, a
 refresh token among it, so a failure here names the SDK's exception by its
-type only, in nimbus's own words, and carries no context.
+type only, in nimbus's own words, and carries no context. Of the server it
+names, only a scheme, a server and a port are shown, and only where that is
+all it is: a user, a password or a query in it is never repeated.
+
+**A person is told the whole command.** Dataerai's ``auth login`` signs in to
+Dataerai's own development server unless it is told another (measured, the
+command's help in the second live report of 2026-12-08, D.2c), and a sign-in
+made there is one nimbus then refuses as made for another server. So every
+message that says to sign in gives ``--server`` with the configured host
+(``sign_in_command``).
 """
 
 from __future__ import annotations
 
 import importlib
 import os
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..config import PAT_ENV_VAR, dataerai_server, shown
+from ..config import (
+    PAT_ENV_VAR,
+    CatalogConfigError,
+    dataerai_server,
+    remember_secret,
+    shown,
+)
 
 #: The extra that installs Dataerai's SDK and its command-line tool.
 SDK_EXTRA = "dataerai"
 
 #: How a person signs in on a control PC, in Dataerai's own words for it.
+#: **Never given to a person bare**: without ``--server`` it signs in to
+#: Dataerai's development server (``sign_in_command``).
 SIGN_IN_COMMAND = "dataerai auth login"
+
+#: How long the SDK is given for one answer where the caller names no bound.
+SDK_CALL_TIMEOUT_S = 30.0
 
 #: The SDK's own variables, which it reads before its stored sign-in.
 SDK_TOKEN_ENV_VAR = "DATAERAI_TOKEN"
@@ -83,22 +114,110 @@ def token_source() -> str:
     return FROM_VARIABLE if os.environ.get(PAT_ENV_VAR) else FROM_STORED_SIGN_IN
 
 
-def describe_source(source: str) -> str:
-    """Where the token came from, in words for a person."""
+def describe_source(source: str, host: str | None = None) -> str:
+    """Where the token came from, in words for a person; with ``host``, the command that made it."""
     if source == FROM_VARIABLE:
         return PAT_ENV_VAR
-    return f"Dataerai's stored sign-in for this host ({SIGN_IN_COMMAND})"
+    command = sign_in_command(host) if host is not None else SIGN_IN_COMMAND
+    return f"Dataerai's stored sign-in for this host ({command})"
 
 
-def bearer_token(host: str) -> str:
+def origin_text(scheme: str, hostname: str, port: int) -> str:
+    """An origin as a person writes one: the port left out where it is the scheme's own, IPv6 in brackets."""
+    name = f"[{hostname}]" if ":" in hostname else hostname
+    default = 443 if scheme == "https" else 80
+    return f"{scheme}://{name}" + ("" if port == default else f":{port}")
+
+
+def sign_in_command(host: str) -> str:
+    """The command that signs a person in **to the configured host**: ``dataerai auth login --server <origin>``.
+
+    Measured: ``dataerai auth login`` without ``--server`` signs in to
+    ``https://dev.dataerai.com`` (the command's own help, second live report
+    of 2026-12-08, D.2c). The sign-in it stores is then for that server, and
+    nimbus refuses it for any other, so a message that named the bare
+    command would send a person round the same refusal for ever. The origin
+    is ``host`` held to the rules a Dataerai host is held to, written as a
+    scheme, a server and a port; where ``host`` is not one, the variable is
+    named in its place and nothing of the value is repeated.
+    """
+    server: str | None = None
+    try:
+        configured = dataerai_server(host)
+        server = origin_text(configured.scheme, configured.hostname, configured.port)
+    except (CatalogConfigError, ValueError, TypeError, AttributeError):
+        server = None
+    if server is None:
+        return f"{SIGN_IN_COMMAND} --server <the address in NIMBUS_CATALOG_HOST>"
+    if "[" in server:
+        server = f"'{server}'"  # a shell reads brackets as a pattern
+    return f"{SIGN_IN_COMMAND} --server {shown(server, 300)}"
+
+
+def named_origin(server: object) -> str | None:
+    """``server`` as it may be shown, where it is an origin and nothing more; else ``None``.
+
+    Written again from its scheme, server and port, never repeated as it
+    came: what the SDK or the daemon calls its server is a URL someone
+    typed, and may carry a user, a password or a query.
+    """
+    if not isinstance(server, str):
+        return None
+    parts = origin(server)
+    return shown(origin_text(*parts), 200) if parts is not None else None
+
+
+@dataclass
+class _Outcome:
+    answered: bool
+    value: Any = None
+    error: BaseException | None = None
+
+
+def bounded(call: Callable[[], Any], seconds: float, *,
+            name: str = "nimbus-dataerai-sdk") -> _Outcome:
+    """``call()`` in a thread of its own, waited for ``seconds`` at most.
+
+    For every call into Dataerai's SDK or its daemon, none of which bounds
+    itself. Measured, a call of the SDK that waits on a daemon that died is
+    not woken (second live report of 2026-12-08, D.14j). A thread left
+    blocked is a daemon thread: it holds nothing of nimbus's and does not
+    keep the process alive.
+    """
+    box = _Outcome(answered=False)
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            box.value = call()
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            box.error = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    box.answered = done.wait(max(0.0, seconds))
+    return box
+
+
+def bearer_token(host: str, *, within: float | None = None) -> str:
     """The token for ``host``: ``NIMBUS_CATALOG_PAT``, or else Dataerai's stored sign-in.
+
+    ``within`` is how many seconds the SDK is given in all, where it is
+    asked: what the operation that needs the token has left, as
+    ``DataeraiHttp`` gives it, or ``SDK_CALL_TIMEOUT_S`` where none is
+    named. A stored sign-in's token is named to ``config.remember_secret``
+    before it is returned, so nothing shown from here on can hold it.
 
     Raises ``SignInError`` naming what to set or run, having sent nothing.
     """
     token = os.environ.get(PAT_ENV_VAR)
     if token:
         return token
-    return _stored_token(host)
+    limit = SDK_CALL_TIMEOUT_S if within is None else max(0.0, float(within))
+    token = _stored_token(host, limit)
+    remember_secret(token)
+    return token
 
 
 def _sdk_rest() -> Any:
@@ -125,28 +244,43 @@ def origin(url: str) -> tuple[str, str, int] | None:
     return scheme, parts.hostname.lower(), port or (443 if scheme == "https" else 80)
 
 
-def _no_sign_in(why: str) -> SignInError:
+def _no_sign_in(why: str, host: str) -> SignInError:
     return SignInError(
         f"{PAT_ENV_VAR} is not set, and {why}. Set {PAT_ENV_VAR} to a token "
-        f"made in Dataerai's web app, or sign in on this PC with "
-        f"`{SIGN_IN_COMMAND}`. Nothing was sent."
+        f"made in Dataerai's web app, or sign in to this host on this PC with "
+        f"`{sign_in_command(host)}`. Nothing was sent."
     )
 
 
-def _stored_token(host: str) -> str:
+def _asked(call: Callable[[], Any], deadline: float, limit: float, what: str,
+           host: str) -> _Outcome:
+    """One answer of the SDK, within what is left until ``deadline``; raises where none came in it."""
+    asked = bounded(call, deadline - time.monotonic())
+    if not asked.answered:
+        raise _no_sign_in(
+            f"Dataerai's SDK did not {what} within the {limit:g} s nimbus gives it: "
+            "it reads a stored sign-in, and refreshes an expired one over the "
+            "network, without a bound of its own, and was not waited for", host)
+    return asked
+
+
+def _stored_token(host: str, limit: float = SDK_CALL_TIMEOUT_S) -> str:
     """The stored sign-in's token, once its server is shown to be ``host``.
 
-    Every failure is raised outside the handler that caught its cause, so it
-    keeps no context that quotes the SDK.
+    The SDK is given ``limit`` seconds in all for its two answers, each
+    asked in a thread of its own (``bounded``). Every failure is raised
+    outside the handler that caught its cause, so it keeps no context that
+    quotes the SDK.
     """
+    deadline = time.monotonic() + limit
     paired = {name: bool(os.environ.get(name)) for name in (SDK_TOKEN_ENV_VAR, SDK_SERVER_ENV_VAR)}
     if paired[SDK_TOKEN_ENV_VAR] != paired[SDK_SERVER_ENV_VAR]:
         given, missing = ((SDK_TOKEN_ENV_VAR, SDK_SERVER_ENV_VAR) if paired[SDK_TOKEN_ENV_VAR]
                           else (SDK_SERVER_ENV_VAR, SDK_TOKEN_ENV_VAR))
         raise _no_sign_in(
             f"{given} is set without {missing}, so Dataerai's SDK would pair a "
-            "token with a server it was not signed in for. Set both, or neither"
-        )
+            "token with a server it was not signed in for. Set both, or neither",
+            host)
 
     failure: SignInError | None = None
     rest = None
@@ -155,46 +289,40 @@ def _stored_token(host: str) -> str:
     except ImportError:
         failure = _no_sign_in(
             f"a stored sign-in needs the '{SDK_EXTRA}' extra, which is not "
-            f"installed: pip install 'nimbus[{SDK_EXTRA}]'"
-        )
+            f"installed: pip install 'nimbus[{SDK_EXTRA}]'", host)
     except Exception as exc:  # noqa: BLE001 - an SDK that will not load is reported
         failure = _no_sign_in(
             f"Dataerai's SDK, which reads a stored sign-in, could not be loaded "
-            f"({type(exc).__name__})"
-        )
+            f"({type(exc).__name__})", host)
     if failure is not None:
         raise failure
 
-    server: object = None
-    try:
-        server = rest.resolve_server_url()
-    except Exception as exc:  # noqa: BLE001 - the SDK's words are not shown
-        failure = _no_sign_in(f"Dataerai's SDK found no stored sign-in ({type(exc).__name__})")
-    if failure is not None:
-        raise failure
+    asked = _asked(rest.resolve_server_url, deadline, limit, "say which server it is signed in to",
+                   host)
+    if asked.error is not None:
+        # The SDK's words are not shown: its exception is named by its type.
+        raise _no_sign_in(
+            f"Dataerai's SDK found no stored sign-in ({type(asked.error).__name__})", host)
+    server: object = asked.value
 
     configured = dataerai_server(host)
     want = (configured.scheme, configured.hostname.lower(), configured.port)
     if not isinstance(server, str) or origin(server) != want:
-        said = shown(server, 200) if isinstance(server, str) else "no server"
+        said = named_origin(server) or "a server it does not name as an origin"
         raise SignInError(
             f"the stored sign-in is for another server: it was made for "
             f"{said}, and {PAT_ENV_VAR} is unset while NIMBUS_CATALOG_HOST is "
             f"{shown(host, 200)}. nimbus sends a stored sign-in's token only to "
             f"the server it was made for. Sign in to this host with "
-            f"`{SIGN_IN_COMMAND}`, or set {PAT_ENV_VAR}. Nothing was sent."
+            f"`{sign_in_command(host)}`, or set {PAT_ENV_VAR}. Nothing was sent."
         )
 
-    token: object = None
-    try:
-        token = rest.resolve_token()
-    except Exception as exc:  # noqa: BLE001 - the SDK's words are not shown
-        failure = _no_sign_in(
+    asked = _asked(rest.resolve_token, deadline, limit, "give the stored sign-in's token", host)
+    if asked.error is not None:
+        raise _no_sign_in(
             f"Dataerai's SDK could not give the stored sign-in's token "
-            f"({type(exc).__name__}); it may have expired"
-        )
-    if failure is not None:
-        raise failure
+            f"({type(asked.error).__name__}); it may have expired", host)
+    token: object = asked.value
     if not isinstance(token, str) or not token:
-        raise _no_sign_in("Dataerai's SDK gave no token for the stored sign-in")
+        raise _no_sign_in("Dataerai's SDK gave no token for the stored sign-in", host)
     return token

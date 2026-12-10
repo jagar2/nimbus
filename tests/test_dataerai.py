@@ -389,15 +389,13 @@ def test_a_busy_answer_with_an_unreadable_retry_after_is_retried_on_the_backoff(
 
 
 @pytest.mark.parametrize("length", ["²", "9" * 5000])
-def test_an_announced_length_that_is_no_number_or_too_long_is_no_exception(token, length):
+def test_an_announced_length_that_is_no_number_or_too_long_is_refused_and_nothing_else(token, length):
     """A Content-Length is the instance's to write; only DataeraiError leaves the request."""
     with _OneAnswer(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                     b"Content-Length: " + length.encode("latin-1") + b"\r\n"
-                    b"Connection: close\r\n\r\n{}") as server:
-        try:
-            _http(server.url).get("/api/me/")
-        except DataeraiError:
-            pass
+                    b"Connection: close\r\n\r\n{}") as server, \
+            pytest.raises(DataeraiError, match="announced an answer of .* bytes"):
+        _http(server.url).get("/api/me/")
 
 
 def test_an_answer_shorter_than_the_length_it_announced_is_not_believed(token):
@@ -1535,15 +1533,21 @@ def test_a_stored_sign_in_for_the_host_gives_its_token(sdk, host, stored):
     "",
 ])
 def test_a_stored_sign_in_for_another_server_is_refused_before_its_token_is_asked(sdk, stored):
-    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token
+    from nimbus.catalog.backends.dataerai_signin import SignInError, bearer_token, origin
 
     stand_in = sdk(stored)
     with pytest.raises(SignInError) as excinfo:
         bearer_token("http://127.0.0.1:18473")
     text = str(excinfo.value)
     assert "another server" in text and "http://127.0.0.1:18473" in text
-    if stored:
-        assert stored in text
+    assert "`dataerai auth login --server http://127.0.0.1:18473`" in text
+    if origin(stored) is not None:
+        assert f"it was made for {stored}," in text
+    else:
+        # What is no bare origin is never repeated: it may carry a user, a
+        # password or a query (the review's B5).
+        assert "a server it does not name as an origin" in text
+        assert not stored or stored not in text
     assert stand_in.calls == ["server"], "the token of another server's sign-in was asked for"
 
 
@@ -2422,12 +2426,20 @@ def test_tags_are_patched_whole_keeping_a_persons_and_dropping_what_nimbus_no_lo
     first = _record(tags=["nimbus", "incomplete", "in  situ"])
     held = _asset(first, tags=["nimbus", "incomplete", "in situ", "reviewed"])
     again = _record(tags=["nimbus", "in  situ"])
+    after = _asset(first, tags=["nimbus", "in situ", "reviewed"], updated_at=LATER)
     fake.script("GET", ASSETS, _asset_page(held))
-    fake.script("POST", MERGE, Scripted(200, _asset(first, metadata=document(again))))
-    fake.script("PATCH", _patch_path(),
-                Scripted(200, _asset(again, tags=["nimbus", "in situ", "reviewed"])))
+    fake.script("PATCH", _patch_path(), Scripted(200, after))
+    fake.script("GET", _patch_path(), Scripted(200, after))
+    fake.script("POST", MERGE, Scripted(200, _asset(again, metadata=document(again),
+                                                    tags=after["tags"])))
     assert DataeraiCatalog(_config(fake.url)).upsert(again) == IDENT
-    assert json.loads(fake.seen[2].body) == {"tags": ["nimbus", "in situ", "reviewed"]}
+    # The tag nimbus dropped goes before the metadata forgets it was nimbus's
+    # (the review's B1), and the metadata is then written over the asset as
+    # read after that PATCH, with the stamp the PATCH left.
+    assert _sent(fake) == [("GET", ASSETS), ("PATCH", _patch_path()), ("GET", _patch_path()),
+                           ("POST", MERGE)]
+    assert json.loads(fake.seen[1].body) == {"tags": ["nimbus", "in situ", "reviewed"]}
+    assert json.loads(fake.seen[3].body)["expected_updated_at"] == LATER
 
 
 def test_the_answer_to_the_patch_must_hold_the_tags_sent(fake, token):
@@ -2965,13 +2977,26 @@ def test_a_declaration_the_token_may_not_make_says_the_user_may_not_upload(fake,
 
 def test_a_transfer_refused_says_the_version_declared_is_left_and_aborts_nothing(
         fake, token, tmp_path):
-    """No transfer was made, so there is none to abort; the version is named for a person."""
+    """No transfer was made, so there is none to abort; the version declared is removed at once (B2)."""
     _uploadable(fake)
     fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT, "status": "uploading"}))
     fake.script("POST", TRANSFERS, Scripted(400, {"file_hashes": "Declared size does not match."}))
-    with pytest.raises(DataeraiError, match=f"{CONTENT}.*unfinished"):
+    fake.script("DELETE", CONTENTS + CONTENT + "/", Scripted(204))
+    with pytest.raises(DataeraiError, match=f"{CONTENT}.*removed at once.*nothing is left unfinished"):
         DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
-    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS), ("POST", TRANSFERS)]
+    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS), ("POST", TRANSFERS),
+                           ("DELETE", CONTENTS + CONTENT + "/")]
+
+
+def test_a_version_that_cannot_be_removed_is_said_to_be_left_and_when_it_is_cleared(
+        fake, token, tmp_path):
+    _uploadable(fake)
+    fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT, "status": "uploading"}))
+    fake.script("POST", TRANSFERS, Scripted(400, {"file_hashes": "Declared size does not match."}))
+    fake.script("DELETE", CONTENTS + CONTENT + "/", Scripted(403, {"detail": "No."}))
+    with pytest.raises(DataeraiError, match=f"{CONTENT}.*could not be removed.*3600 s") as raised:
+        DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
+    assert raised.value.status == 400 and raised.value.__context__ is None
 
 
 @pytest.mark.parametrize("files", [
@@ -3000,9 +3025,12 @@ def test_a_transfer_whose_id_is_not_a_uuid_is_believed_in_no_path(fake, token, t
     _uploadable(fake)
     fake.script("POST", CONTENTS, Scripted(201, {"id": CONTENT}))
     fake.script("POST", TRANSFERS, answer)
+    fake.script("DELETE", CONTENTS + CONTENT + "/", Scripted(204))
     with pytest.raises(DataeraiError, match=said):
         DataeraiCatalog(_config(fake.url)).attach(IDENT, _payload_file(tmp_path))
-    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS), ("POST", TRANSFERS)]
+    # No transfer is held, so none is aborted, and the version is removed.
+    assert _sent(fake) == [("GET", ASSETS), ("POST", CONTENTS), ("POST", TRANSFERS),
+                           ("DELETE", CONTENTS + CONTENT + "/")]
 
 
 def test_an_abort_that_fails_is_named_beside_what_failed(fake, token, tmp_path):

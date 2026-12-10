@@ -290,9 +290,15 @@ class _Handler(BaseHTTPRequestHandler):
 # * ``POST /api/assets/<id>/merge-metadata/`` in ``replace`` mode replaces
 #   the metadata whole and answers 200 with the whole asset; 409
 #   ``Record changed since review...`` where ``expected_updated_at`` is not
-#   the asset's ``updated_at`` character for character; 400 where it is
-#   missing. *Measured* (second, section C). The default merge mode was
-#   measured only for U+0000 and is not modelled: it is answered 400 here.
+#   the instant of the asset's ``updated_at`` to the microsecond; 400 where
+#   it is missing. The stamp is compared as an instant, not as text: ``Z``,
+#   ``+00:00``, another offset for the same instant and a space for the
+#   ``T`` are all taken, and only the precision must be exact, a stamp cut
+#   to milliseconds or seconds being answered 409. *Measured* (second,
+#   section C). nimbus sends the stamp back character for character all the
+#   same, which is the one form no reading of it can get wrong. The default
+#   merge mode was measured only for U+0000 and is not modelled: it is
+#   answered 400 here.
 # * ``POST /api/collections/<id>/folder-tree/`` with one path finds or makes
 #   the child of that title, once however often it is asked, and answers 200
 #   ``{"items": [{"path", "collection_id", "created"}], ...}``. *Measured*
@@ -406,6 +412,23 @@ def stored(value: Any) -> Any:
             return int(value)
         return float(value)
     return value
+
+
+def _instant(stamp: Any) -> datetime | None:
+    """A stamp as the instant it names: ``Z`` or an offset, ``T`` or a space; ``None`` where it names none."""
+    if not isinstance(stamp, str):
+        return None
+    text = stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp
+    try:
+        when = datetime.fromisoformat(text.replace(" ", "T", 1))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None
+
+
+def _same_instant(given: Any, held: str) -> bool:
+    """Whether ``given`` names the instant of ``held`` to the microsecond, however it writes it (measured)."""
+    return _instant(given) is not None and _instant(given) == _instant(held)
 
 
 def _tags(given: Any) -> list[str]:
@@ -665,7 +688,7 @@ class KeepingDataerai(FakeDataerai):
             return Scripted(400, {"mode": ["Only replace is modelled by this double."]})
         if "expected_updated_at" not in body:
             return Scripted(400, {"expected_updated_at": ["This field is required."]})
-        if body["expected_updated_at"] != asset["updated_at"]:
+        if not _same_instant(body["expected_updated_at"], asset["updated_at"]):
             return Scripted(409, {"detail": CHANGED_DETAIL})
         asset["metadata"] = stored(body["metadata"])
         asset["updated_at"] = self._stamp()

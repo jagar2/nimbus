@@ -67,7 +67,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import SECRET_RUN_CHARS, dataerai_server, shown
-from .dataerai_signin import SIGN_IN_COMMAND, origin
+from .dataerai_signin import _Outcome, named_origin, origin, sign_in_command
+from .dataerai_signin import bounded as _bounded
 
 #: The importable name of Dataerai's SDK, and the distribution of its daemon.
 SDK_PACKAGE = "dataerai"
@@ -172,34 +173,14 @@ def code_of(exc: BaseException) -> str | None:
 # --- one call, bounded --------------------------------------------------------------
 
 
-@dataclass
-class _Outcome:
-    answered: bool
-    value: Any = None
-    error: BaseException | None = None
-
-
 def bounded(call: Callable[[], Any], seconds: float) -> _Outcome:
-    """``call()`` in a thread of its own, waited for ``seconds`` at most.
+    """``call()`` in a thread of its own, waited for ``seconds`` at most (``dataerai_signin.bounded``).
 
     Measured, a call of the SDK that waits on a daemon that died is not woken
     (D.14j). A thread left blocked is a daemon thread: it holds nothing of
     nimbus's and does not keep the process alive.
     """
-    box = _Outcome(answered=False)
-    done = threading.Event()
-
-    def run() -> None:
-        try:
-            box.value = call()
-        except BaseException as exc:  # noqa: BLE001 - handed to the caller
-            box.error = exc
-        finally:
-            done.set()
-
-    threading.Thread(target=run, name="nimbus-dataerai-daemon", daemon=True).start()
-    box.answered = done.wait(seconds)
-    return box
+    return _bounded(call, seconds, name="nimbus-dataerai-daemon")
 
 
 # --- whether the daemon can be used -------------------------------------------------
@@ -232,8 +213,29 @@ def reach(host: str, user_id: Callable[[], str]) -> Reached:
                                "daemon with; the dataerai extra may be of another version")
 
     binary = shutil.which(DAEMON_COMMAND)
-    made = bounded(lambda: client_type(binary_path=binary) if binary else client_type(),
-                   CALL_TIMEOUT_S)
+    # A client that is made only after nimbus stopped waiting for it is one
+    # nobody holds: it would keep its connection, and a daemon it started,
+    # for the life of the process. So whichever side learns last that it was
+    # given up closes it: the thread that made it, or this one.
+    lock = threading.Lock()
+    state: dict[str, Any] = {"given_up": False, "client": None}
+
+    def make() -> Any:
+        client = client_type(binary_path=binary) if binary else client_type()
+        with lock:
+            if not state["given_up"]:
+                state["client"] = client
+                return client
+        Daemon(sdk, client).close()
+        return None
+
+    made = bounded(make, CALL_TIMEOUT_S)
+    if not made.answered:
+        with lock:
+            state["given_up"] = True
+            late = state["client"]
+        if late is not None:
+            Daemon(sdk, late).close()
     if not made.answered or made.error is not None:
         how = (f"it gave no answer within {CALL_TIMEOUT_S:.0f} s" if not made.answered
                else type(made.error).__name__)
@@ -241,7 +243,7 @@ def reach(host: str, user_id: Callable[[], str]) -> Reached:
             f"Dataerai's daemon could not be started or reached ({how}). It is the "
             f"`{DAEMON_COMMAND}` command of {DAEMON_DISTRIBUTION}, which the dataerai extra "
             "installs (pip install 'nimbus[dataerai]'); it needs its own sign-in on this PC, "
-            f"`{SIGN_IN_COMMAND}`"))
+            f"`{sign_in_command(host)}`"))
     daemon = Daemon(sdk, made.value)
     why = daemon.signed_in_as(host, user_id)
     if why is not None:
@@ -273,21 +275,20 @@ class Daemon:
             code = code_of(asked.error)
             if code is not None and code.startswith("ERR_AUTH"):
                 return (f"Dataerai's daemon is not signed in ({code}): its sign-in is missing, "
-                        f"expired or revoked. Sign in on this PC with `{SIGN_IN_COMMAND}`; the "
+                        f"expired or revoked. Sign in on this PC with `{sign_in_command(host)}`; the "
                         "daemon uses its own sign-in, never nimbus's token")
             return (f"Dataerai's daemon could not say whom it is signed in as "
                     f"({code or type(asked.error).__name__}). Sign in on this PC with "
-                    f"`{SIGN_IN_COMMAND}`")
+                    f"`{sign_in_command(host)}`")
         status = asked.value
         server = getattr(status, "server_url", None)
         configured = dataerai_server(host)
         want = (configured.scheme, configured.hostname.lower(), configured.port)
         if not isinstance(server, str) or origin(server) != want:
-            said = shown(server, 200) if isinstance(server, str) and origin(server) else \
-                "a server it does not name as an origin"
+            said = named_origin(server) or "a server it does not name as an origin"
             return (f"Dataerai's daemon is signed in to another server: {said}, where "
                     f"NIMBUS_CATALOG_HOST is {shown(host, 200)}. Sign it in to this host with "
-                    f"`{SIGN_IN_COMMAND}`")
+                    f"`{sign_in_command(host)}`")
         theirs = getattr(status, "user_id", None)
         failure: str | None = None
         ours = ""
@@ -304,7 +305,7 @@ class Daemon:
         if theirs.lower() != ours.lower():
             return (f"Dataerai's daemon is signed in as another user ({theirs.lower()}) than "
                     f"the user of nimbus's token ({shown(ours, 40)}); an upload by it would be "
-                    f"another user's. Sign it in as this user with `{SIGN_IN_COMMAND}`")
+                    f"another user's. Sign it in as this user with `{sign_in_command(host)}`")
         return None
 
     # --- the daemon's transfers ---------------------------------------------------

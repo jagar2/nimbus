@@ -19,7 +19,11 @@ here instead, on purpose:
   ID, is not sent. Anything the instance says, and anything a
   person set, is shown only through ``config.shown``, which looks for the
   token before the text is changed in any way: an error's detail, a name in
-  a 2xx answer, a media type and a status line alike. No exception nimbus
+  a 2xx answer, a media type and a status line alike. A token that came
+  from the stored sign-in is in no environment variable for ``shown`` to
+  read, so the token of every request is named to ``config`` as it is
+  handed over (``config.remember_secret``), and ``shown`` hides it whether
+  or not the caller passed it. No exception nimbus
   raises keeps the one it replaced as its context, since that may quote the
   instance verbatim.
 * **The host is held to its rules here, not only in ``from_env``.**
@@ -54,7 +58,12 @@ here instead, on purpose:
   connection that failed or timed out before the answer began, and on 429,
   502, 503 and 504. An answer that began and then stopped, cut or stalled,
   was received: the request is not sent again, since for anything but a
-  ``GET`` the instance may have acted on it. A
+  ``GET`` the instance may have acted on it. A request that makes something
+  new at each arrival is sent with ``resend=False``: once it may have
+  arrived (it was sent and no answer came, or a gateway answered 502 or 504
+  in the instance's place) it fails as ``Unanswered`` for its caller to
+  undo, where one that never reached the instance, or was answered 429 or
+  503 by it, is still tried again. A
   ``Retry-After`` of up to ``MAX_RETRY_AFTER_S`` is honoured; a longer one
   fails at once rather than holding a run's teardown for an hour. The waits
   are at least 0.5 s, 1 s and 2 s whatever ``Retry-After`` says, so an
@@ -75,7 +84,8 @@ here instead, on purpose:
 * **A payload goes to the storage the instance names, and nothing else of
   nimbus's goes with it** (``DataeraiHttp.put_payload``). The address is the
   instance's answer and is held to the host's rules before a connection is
-  tried (``storage_address``): plain HTTP to this machine only, a server
+  tried (``storage_address``): plain HTTP to this machine only, and only
+  where the instance itself is on this machine, a server
   named as a resolver takes it, no user or password, never the token. The
   ``PUT`` carries no ``Authorization`` and no cookie; it streams the file a
   piece at a time, hashing what it sends, and cuts the body short where the
@@ -119,8 +129,10 @@ from ..config import (
     _is_ipv6_literal,
     _is_loopback,
     _is_server_name,
+    _secrets,
     dataerai_server,
     holds_secret,
+    remember_secret,
     shown,
 )
 from .dataerai_signin import bearer_token
@@ -166,6 +178,11 @@ def refused_for_the_account(exc: BaseException) -> bool:
 #: Statuses worth another try: the instance said it is busy or a gateway
 #: between failed. Anything else is an answer, and repeating it changes nothing.
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+#: Of those, the two a gateway gives in the instance's place, which do not say
+#: whether the instance took the request: a request that must not arrive
+#: twice (``resend=False``) is not sent again after one.
+_GATEWAY_STATUSES = frozenset({502, 504})
 
 #: The longest ``Retry-After`` honoured. Longer means the instance is down for
 #: maintenance, and waiting it out inside a run's teardown would hold the
@@ -254,6 +271,19 @@ class DataeraiError(RuntimeError):
         self.detail = detail
         self.fields = fields
         self.code = code
+
+
+class Unanswered(DataeraiError):
+    """A request that was sent, got no answer nimbus can read, and is not sent a second time.
+
+    Raised only for a request made with ``resend=False``, one that makes
+    something new each time the instance takes it (a content version, a
+    transfer): the connection was made and the request went out, and then no
+    byte came, or a gateway answered 502 or 504 in the instance's place. The
+    instance may have acted on it or not, and nothing here can say which. A
+    caller that knows how to find and remove what it may have made does so,
+    and only then asks again.
+    """
 
 
 class BodyTooLarge(ValueError):
@@ -605,10 +635,28 @@ class DataeraiHttp:
         """The token for the next request: the operation's, asked for once, or a fresh one."""
         held = self._held
         if not getattr(held, "depth", 0):
-            return self._token_for(self._config.host)
+            return self._asked_token(self.operation_s)
         if held.token is None:
-            held.token = self._token_for(self._config.host)
+            held.token = self._asked_token(self._left(held.deadline))
         return held.token
+
+    def _asked_token(self, within: float) -> str:
+        """Ask for the token, within ``within`` seconds, and have every ``shown`` look for it from now on.
+
+        Dataerai's SDK refreshes a stored sign-in over the network when it is
+        asked for its token, with no bound of its own, so ``bearer_token`` is
+        told how long the operation has left and gives up there. The token
+        is named to ``config.remember_secret`` before anything else is done
+        with it: a stored sign-in's is in no variable, and a message made
+        anywhere in the process, of anything the instance says from here on,
+        must find it.
+        """
+        if self._token_for is bearer_token:
+            token = bearer_token(self._config.host, within=max(0.0, within))
+        else:
+            token = self._token_for(self._config.host)
+        remember_secret(token)
+        return token
 
     def shown(self, text: object, limit: int = MAX_SHOWN_CHARS) -> str:
         """``text`` the instance said, made safe to show, searched for this operation's token too.
@@ -628,8 +676,23 @@ class DataeraiHttp:
 
     def request(self, method: str, path: str, *,
                 query: dict[str, str] | None = None,
-                body: Any = None) -> Answer:
+                body: Any = None, resend: bool = True) -> Answer:
         """Send one request, with retries, and return the instance's answer.
+
+        **``resend=False`` is for a request that makes something new each
+        time the instance takes it**, as a content declaration makes a
+        version and a transfer request a transfer. Such a request is tried
+        again only where it cannot have arrived: the connection could not be
+        made, or the instance said it was busy (429, 503). Once it was sent,
+        no answer (no byte, a connection that closed, a gateway's 502 or
+        504) raises ``Unanswered`` at once, since the instance may have
+        acted on it and a second copy would make a second version, which
+        blocks the record for an hour. Every other request may be sent
+        again as it is: a read, a ``PATCH`` or a ``DELETE`` changes nothing
+        by being repeated, and each other ``POST`` nimbus sends is answered
+        by the instance as the first was or with a 409 nimbus reads as done
+        (a create of a title held, the folder tree, a write under the
+        metadata lock, an identical edge, a completion, an abort).
 
         Returns any 2xx and the 404 a caller may read as absent. Raises
         ``DataeraiError`` for every other status, for a redirect, for an answer
@@ -646,7 +709,8 @@ class DataeraiHttp:
         whole.
         """
         if _api_path_refused(path):
-            raise ValueError(f"not an API path nimbus sends: {shown(path, 120)}")
+            raise ValueError("not an API path nimbus sends: "
+                             + self.shown(path, 120))
         token = self._token()  # first: no token, no connection
         if not isinstance(token, str) or not _HEADER_SAFE.fullmatch(token):
             # Checked here because http.client's own refusal quotes the
@@ -690,11 +754,13 @@ class DataeraiHttp:
             last = attempt == MAX_ATTEMPTS
             failure: DataeraiError | None = None
             again = False
+            unreached: BaseException | None = None
+            sent = False
             if self._left(deadline) <= 0:
                 raise self._out_of_time(what)
             try:
                 status, answer_headers, raw = self._exchange(
-                    method, target, headers, payload, deadline)
+                    method, target, headers, payload, deadline, token)
             except _OutOfTime:
                 failure = self._out_of_time(what)
             except ssl.SSLCertVerificationError as exc:
@@ -729,29 +795,47 @@ class DataeraiHttp:
                     "what the API documents. The request reached it and was not "
                     "sent again."
                 )
-            except (socket.timeout, TimeoutError):
-                if last:
+            except _Unanswered as exc:
+                unreached, sent = exc.cause, True
+            except (OSError, http.client.HTTPException) as exc:
+                unreached = exc
+            except MemoryError:
+                failure = _out_of_memory(self.host, what)
+            if unreached is not None:
+                timed_out = isinstance(unreached, (socket.timeout, TimeoutError))
+                if sent and not resend:
+                    failure = Unanswered(
+                        f"{self.host} gave no answer to {what} ("
+                        + (f"no byte within {self._timeout:g} s" if timed_out else
+                           f"{type(unreached).__name__}: {_scrub(unreached, token)}")
+                        + "). The request was sent, and nimbus does not send this "
+                        "one twice: the instance may have acted on it.")
+                elif last and timed_out:
                     failure = DataeraiError(
                         f"{self.host} did not answer in time ({self._timeout:g} s "
                         f"per wait, {MAX_ATTEMPTS} tries) for {what}."
                     )
-                again = True
-            except (OSError, http.client.HTTPException) as exc:
-                if last:
+                elif last:
                     failure = DataeraiError(
                         f"could not reach {self.host} for {what} after "
-                        f"{MAX_ATTEMPTS} tries: {type(exc).__name__}: "
-                        f"{_scrub(exc, token)}"
+                        f"{MAX_ATTEMPTS} tries: {type(unreached).__name__}: "
+                        f"{_scrub(unreached, token)}"
                     )
                 again = True
-            except MemoryError:
-                failure = _out_of_memory(self.host, what)
             if failure is not None:
                 raise failure
             if again:
                 self._wait(self._backoff(attempt), deadline, what)
                 continue
 
+            if status in _GATEWAY_STATUSES and not resend:
+                # A gateway between answered in the instance's place: whether
+                # the instance took the request is not known.
+                raise Unanswered(
+                    f"{self.host} answered {status} to {what}: a gateway's answer, "
+                    "which does not say whether the instance took the request. "
+                    "nimbus does not send this one twice: the instance may have "
+                    "acted on it.", status=status)
             if status in RETRY_STATUSES:
                 asked = _retry_after(answer_headers.get("retry-after"), self._clock())
                 if asked is not None and asked > MAX_RETRY_AFTER_S:
@@ -794,6 +878,10 @@ class DataeraiHttp:
         if seconds >= self._left(deadline):
             raise self._out_of_time(what)
         self._sleep(seconds)
+
+    def pause(self, attempt: int) -> None:
+        """Wait as a request waits before its try ``attempt + 1``, for a caller that tries a step again itself."""
+        self._sleep(self._backoff(attempt))
 
     def _backoff(self, attempt: int) -> float:
         """The wait after try ``attempt``: its floor, plus up to a quarter more.
@@ -892,10 +980,11 @@ class DataeraiHttp:
         if self._scheme == "https":
             if self._tls is None:
                 self._tls = self._trust()
-            return http.client.HTTPSConnection(
+            return _quiet(http.client.HTTPSConnection(
                 self._hostname, self._port, timeout=self._timeout, context=self._tls
-            )
-        return http.client.HTTPConnection(self._hostname, self._port, timeout=self._timeout)
+            ))
+        return _quiet(http.client.HTTPConnection(
+            self._hostname, self._port, timeout=self._timeout))
 
     def _trust(self) -> ssl.SSLContext:
         """The CA bundle when one is named, else the system's store; nothing else."""
@@ -916,7 +1005,7 @@ class DataeraiHttp:
         raise failure
 
     def _exchange(self, method: str, target: str, headers: dict[str, str],
-                  payload: bytes | None, deadline: float,
+                  payload: bytes | None, deadline: float, token: str | None = None,
                   ) -> tuple[int, dict[str, str], bytes]:
         """One connection, one request, one answer read within its bounds.
 
@@ -945,6 +1034,10 @@ class DataeraiHttp:
         **A connection that the watchdog cut before any byte of an answer
         came is retried**, as one that timed out is; an answer that began and
         was cut is not, since the instance may have acted on the request.
+        A failure after the connection was made and before any byte of an
+        answer is raised as ``_Unanswered``, carrying its cause, so that
+        ``request`` can tell a request that may have arrived from one that
+        cannot have.
 
         **A header given twice is kept twice**, joined by ``", "`` as HTTP
         joins a repeated field: kept as the last of the two, ``X-Has-More:
@@ -1003,6 +1096,7 @@ class DataeraiHttp:
             slow = False
             began = False
             cut_short: BaseException | None = None
+            unanswered: BaseException | None = None
             try:
                 connection.request(method, target, body=payload, headers=headers)
                 response = connection.getresponse()
@@ -1016,12 +1110,15 @@ class DataeraiHttp:
                         answer_headers[name] = f"{answer_headers[name]}, {value}"
                     else:
                         answer_headers[name] = value
-                raw = self._read(response, expired)
+                raw = self._read(response, expired, token)
             except Exception as exc:
                 if expired.is_set():
                     slow = True  # raised below, outside this handler: no context
                 elif began and isinstance(exc, (OSError, http.client.HTTPException)):
                     cut_short = exc  # raised below, outside this handler
+                elif (isinstance(exc, (OSError, http.client.HTTPException))
+                        and not isinstance(exc, ssl.SSLError)):
+                    unanswered = exc  # raised below, outside this handler
                 else:
                     raise
             finally:
@@ -1034,6 +1131,8 @@ class DataeraiHttp:
                 raise self._too_slow()
             if cut_short is not None:
                 raise _AnswerCut(cut_short)
+            if unanswered is not None:
+                raise _Unanswered(unanswered)
             if repeated:
                 answer_headers[_REPEATED] = ", ".join(sorted(repeated))
             return response.status, answer_headers, raw
@@ -1058,7 +1157,8 @@ class DataeraiHttp:
         )
 
     def _read(self, response: http.client.HTTPResponse,
-              expired: threading.Event | None = None) -> bytes:
+              expired: threading.Event | None = None,
+              token: str | None = None) -> bytes:
         """The body, refused past ``MAX_ANSWER_BYTES`` or the answer's deadline.
 
         An announced length must be ASCII digits only, as ``_retry_after``
@@ -1072,12 +1172,12 @@ class DataeraiHttp:
             # given twice as one joined by a comma it drops; none is a length
             # HTTP allows, and none is read past.
             raise DataeraiError(
-                f"{self.host} announced an answer of {shown(declared, 40)} "
+                f"{self.host} announced an answer of {shown(declared, 40, token=token)} "
                 f"bytes, which is not a length. It is not what the API documents."
             )
         if declared and (len(declared) > 18 or int(declared) > MAX_ANSWER_BYTES):
             raise DataeraiError(
-                f"{self.host} announced an answer of {shown(declared, 40)} "
+                f"{self.host} announced an answer of {shown(declared, 40, token=token)} "
                 f"bytes, over the {MAX_ANSWER_BYTES} nimbus reads. It is not "
                 f"what the API documents."
             )
@@ -1106,8 +1206,13 @@ class DataeraiHttp:
     # --- a payload, to the storage ---------------------------------------------
 
     def storage_address(self, url: object) -> StorageAddress:
-        """``storage_address`` of ``url``, searched for this operation's token as well as the environment's."""
-        return storage_address(url, token=getattr(self._held, "token", None))
+        """``storage_address`` of ``url``, searched for this operation's token as well as the environment's.
+
+        Plain ``http`` to this machine is taken only where the instance
+        configured is itself on this machine.
+        """
+        return storage_address(url, token=getattr(self._held, "token", None),
+                               instance_is_loopback=_is_loopback(self._hostname))
 
     def put_payload(self, address: StorageAddress, path: str, size: int,
                     sha256: str) -> None:
@@ -1134,26 +1239,38 @@ class DataeraiHttp:
         body is sent, ``ANSWER_TIMEOUTS``; the body itself is not timed as a
         whole, since its bytes on their way are not the instance's delay.
         A redirect is not followed. Raises ``StorageFailed`` otherwise.
+
+        **A storage that stops reading ends the try**: each piece of
+        ``PAYLOAD_CHUNK_BYTES`` is given one timeout to be taken whole, so a
+        body that stalls is given up within it, and what the storage then
+        says, or its silence for one more timeout, is the try's outcome.
+
+        **A large body is not sent four times over.** A try that failed
+        after bytes went out is made again only while the tries that failed
+        have sent ``MAX_RESENT_BYTES`` or less between them; past that the
+        upload fails, saying how much was sent, rather than pushing a
+        gigabyte file at a storage that keeps dropping it.
         """
         where = address.shown
+        sent = [0]
         for attempt in range(1, MAX_ATTEMPTS + 1):
             last = attempt == MAX_ATTEMPTS
             failure: Exception | None = None
             unanswered: str | None = None
             outcome: tuple[int, dict[str, str], bytes] | None = None
             try:
-                outcome = self._put_once(address, path, size, sha256)
+                outcome = self._put_once(address, path, size, sha256, sent)
             except (PayloadChanged, StorageFailed) as exc:
                 failure = exc
             except ssl.SSLCertVerificationError as exc:
                 failure = StorageFailed(
                     f"the certificate of the storage at {where} could not be verified "
-                    f"({shown(exc.verify_message or exc, 120)}). It is trusted as the "
+                    f"({self.shown(exc.verify_message or exc, 120)}). It is trusted as the "
                     f"instance is, by the system's store or {CA_BUNDLE_ENV_VAR}.")
             except ssl.SSLError as exc:
                 failure = StorageFailed(
                     f"a TLS connection to the storage at {where} could not be made "
-                    f"({shown(exc, 120)}).")
+                    f"({self.shown(exc, 120)}).")
             except _AnswerCut as exc:
                 failure = StorageFailed(
                     f"the storage at {where} stopped partway through its answer to the "
@@ -1166,7 +1283,7 @@ class DataeraiHttp:
             except (socket.timeout, TimeoutError):
                 unanswered = f"it did not answer in time ({self._timeout:g} s per wait)"
             except (OSError, http.client.HTTPException) as exc:
-                unanswered = f"{type(exc).__name__}: {shown(exc, 120)}"
+                unanswered = f"{type(exc).__name__}: {self.shown(exc, 120)}"
             if failure is not None:
                 raise failure
             if unanswered is not None:
@@ -1177,6 +1294,7 @@ class DataeraiHttp:
                         "instance names could not be reached from this PC: an "
                         "administrator of the instance must give its storage an "
                         "endpoint a client can reach (REPO_AGENT_PUBLIC_ENDPOINT).")
+                self._refuse_resend(where, sent[0], unanswered)
                 self._sleep(self._backoff(attempt))
                 continue
             assert outcome is not None
@@ -1196,6 +1314,8 @@ class DataeraiHttp:
                         f"the storage at {where} answered {status} to the upload and "
                         f"asked to be retried after {asked:.0f} s, longer than nimbus "
                         f"waits ({MAX_RETRY_AFTER_S:.0f} s).", status=status, code=code)
+                self._refuse_resend(where, sent[0], f"it answered {status}", status=status,
+                                    code=code)
                 floor = BACKOFF_S[min(attempt, len(BACKOFF_S)) - 1]
                 self._sleep(self._backoff(attempt) if asked is None else max(asked, floor))
                 continue
@@ -1205,6 +1325,18 @@ class DataeraiHttp:
                 status=status, code=code,
                 too_large=status == 413 or code == "EntityTooLarge")
         raise AssertionError("unreachable")  # pragma: no cover
+
+    @staticmethod
+    def _refuse_resend(where: str, sent: int, why: str, *, status: int | None = None,
+                       code: str | None = None) -> None:
+        """Raise ``StorageFailed`` where the tries that failed have sent more than ``MAX_RESENT_BYTES``."""
+        if sent > MAX_RESENT_BYTES:
+            raise StorageFailed(
+                f"could not upload to the storage at {where}: {why}, after {sent} bytes "
+                f"of the file had been sent in tries that failed. nimbus sends a file "
+                f"again only while those tries have sent {MAX_RESENT_BYTES} bytes or "
+                "less, and stopped. Attach it again once the storage takes uploads.",
+                status=status, code=code)
 
     @staticmethod
     def _send_piece(connection: http.client.HTTPConnection, piece: bytes) -> bool:
@@ -1224,19 +1356,25 @@ class DataeraiHttp:
         if address.scheme == "https":
             if self._tls is None:
                 self._tls = self._trust()
-            return http.client.HTTPSConnection(
-                address.hostname, address.port, timeout=self._timeout, context=self._tls)
-        return http.client.HTTPConnection(address.hostname, address.port, timeout=self._timeout)
+            return _quiet(http.client.HTTPSConnection(
+                address.hostname, address.port, timeout=self._timeout, context=self._tls))
+        return _quiet(http.client.HTTPConnection(
+            address.hostname, address.port, timeout=self._timeout))
 
     def _put_once(self, address: StorageAddress, path: str, size: int,
-                  sha256: str) -> tuple[int, dict[str, str], bytes]:
+                  sha256: str, sent: list[int] | None = None,
+                  ) -> tuple[int, dict[str, str], bytes]:
         """One connection, one ``PUT`` of the file's bytes, one answer read within its bounds.
 
         The connection is bounded as ``_exchange`` bounds one, by a watchdog
         that shuts it down, and so is the answer once the body is sent. A
         storage that answers before it has read the whole body (as one
         refusing it may) and closes the connection is read for that answer.
+        ``sent[0]`` is added to by each piece handed to the connection, so
+        ``put_payload`` knows how much the tries that failed have cost.
         """
+        if sent is None:
+            sent = [0]
         connection = self._storage_connection(address)
         held: list[socket.socket] = []
 
@@ -1295,12 +1433,15 @@ class DataeraiHttp:
                 if read > size:
                     break
                 digest.update(piece)
-                if held_back and not self._send_piece(connection, held_back):
-                    stopped = True
-                    break
+                if held_back:
+                    sent[0] += len(held_back)
+                    if not self._send_piece(connection, held_back):
+                        stopped = True
+                        break
                 held_back = piece
             whole = read == size and digest.hexdigest() == sha256
             if not stopped and whole and held_back:
+                sent[0] += len(held_back)
                 stopped = not self._send_piece(connection, held_back)
             if not stopped and not whole:
                 raise PayloadChanged(shown(
@@ -1342,6 +1483,21 @@ class DataeraiHttp:
                 sock.close()
 
 
+def _quiet(connection: http.client.HTTPConnection) -> http.client.HTTPConnection:
+    """``connection`` with ``http.client``'s debug output off, whatever the process set.
+
+    At a debug level above 0 ``http.client`` prints every request it sends,
+    headers and all, to standard output: ``Authorization: Bearer`` with the
+    token, and a storage address with its signature. The level is a class
+    attribute that a line of someone's debugging (``HTTPConnection.debuglevel
+    = 1``) sets for every connection of the process, nimbus's included. It
+    is set to 0 on each connection nimbus makes; the answer's reader takes
+    its level from the connection.
+    """
+    connection.set_debuglevel(0)
+    return connection
+
+
 #: The key under which ``_exchange`` lists the names of headers given more
 #: than once. Not a header name: HTTP names hold no space.
 _REPEATED = " repeated"
@@ -1357,6 +1513,18 @@ def _armed(seconds: float, cut: Callable[[], None]) -> threading.Timer:
 
 class _OutOfTime(Exception):
     """The operation's time ran out during one exchange; reported by ``request``."""
+
+
+class _Unanswered(Exception):
+    """The request went out on a connection that was made, and no byte of an answer came.
+
+    Carries the failure rather than being raised from it, as ``_AnswerCut``
+    does. Whether the request is sent again is ``request``'s to decide.
+    """
+
+    def __init__(self, cause: BaseException):
+        super().__init__(type(cause).__name__)
+        self.cause = cause
 
 
 class _AnswerCut(Exception):
@@ -1384,6 +1552,13 @@ MAX_STORAGE_ANSWER_BYTES = 65536
 #: The piece of a payload read, hashed and sent at a time. A file is never
 #: held whole: an archive may be gigabytes.
 PAYLOAD_CHUNK_BYTES = 1024 * 1024
+
+#: The most bytes of one file that tries of its ``PUT`` that failed may have
+#: sent between them, for one more try to be made: 1 GiB. A file under it is
+#: tried ``MAX_ATTEMPTS`` times, as any request is; a larger one is sent
+#: again only while what failed was the front of it, so the worst an upload
+#: costs is this and twice the file, not four times the file.
+MAX_RESENT_BYTES = 1024 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -1429,7 +1604,8 @@ class PayloadChanged(ValueError):
     """The file is not what was declared for it any more: changed, gone, or unreadable, while it was sent."""
 
 
-def storage_address(url: object, *, token: str | None = None) -> StorageAddress:
+def storage_address(url: object, *, token: str | None = None,
+                    instance_is_loopback: bool = False) -> StorageAddress:
     """The address a transfer gave for a file's ``PUT``, **held to the rules the instance's host is**.
 
     The instance names the storage, and what it names is untrusted as
@@ -1438,8 +1614,15 @@ def storage_address(url: object, *, token: str | None = None) -> StorageAddress:
     otherwise than a resolver takes it, or through a user and password, is
     refused before a connection is tried (REQ-0001, "Trust" and "Shape").
     ``https`` is verified as the instance is; plain ``http`` is taken only
-    to this machine. An address that holds the token, or a run of it, is
-    refused too: the token is never sent to the storage, in any form.
+    to this machine, **and only where the instance itself is on this
+    machine** (``instance_is_loopback``, false unless the caller says so).
+    A Dataerai that runs on the control PC stores there too, as a developer's
+    does. An instance elsewhere that names ``http://127.0.0.1:<port>`` is
+    not naming its storage: it is choosing a port of this PC for nimbus to
+    send a run's file to, unauthenticated and in clear, and whatever listens
+    there is not a storage anyone configured. An address that holds the
+    token is refused too: the token is never sent to the storage, in any
+    form.
 
     Raises ``StorageAddressRefused`` saying what is wrong, never quoting the
     address, whose query is a live signature.
@@ -1478,6 +1661,10 @@ def storage_address(url: object, *, token: str | None = None) -> StorageAddress:
         raise StorageAddressRefused(
             "it is plain http to another machine, which would send the file in clear; "
             "only https is taken there")
+    if parts.scheme == "http" and not instance_is_loopback:
+        raise StorageAddressRefused(
+            "it is plain http to this PC, where the instance itself is on another "
+            "machine: a storage on this PC is taken only for an instance on this PC")
     if not parts.path.startswith("/") or any(
             part in (".", "..") for part in unquote_plus(parts.path).split("/")):
         raise StorageAddressRefused("its path is not absolute, or holds a . or .. part")
@@ -1499,9 +1686,14 @@ def _holds_token(url: str, token: str | None) -> bool:
     may share twelve characters with a token by chance (a bucket named
     for the site, a token that begins with it), and refusing it would refuse
     every upload of that site. The token whole is what the instance could
-    only have put there on purpose or by fault.
+    only have put there on purpose or by fault. Every token a request of
+    this process was given is looked for (``config.remember_secret``), a
+    stored sign-in's among them. What is **shown** of an address is another
+    matter: ``StorageAddress.shown`` goes through ``config.shown``, which
+    hides every run of a token, so a server's name made of a part of one is
+    never printed.
     """
-    secrets = [s for s in (token, os.environ.get(PAT_ENV_VAR)) if s]
+    secrets = _secrets(token)
     texts = (url.lower(), unquote_plus(url).lower())
     return any(secret.lower() in text for secret in secrets for text in texts)
 

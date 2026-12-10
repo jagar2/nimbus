@@ -274,6 +274,63 @@ def test_a_file_the_daemon_sent_is_found_unchanged_by_its_recorded_checksum(
     assert len(daemon.called("update_content")) == uploads
 
 
+def test_a_record_another_process_uploaded_to_first_is_not_given_to_the_daemon(
+        keeping, tmp_path, monkeypatch):
+    """A daemon upload has no base to be refused on: nimbus looks again before it, and stops.
+
+    The other files to send again were chosen from the version that was
+    current; where another process made a newer one meanwhile, a daemon
+    upload would drop what that process added, with nothing to say so.
+    """
+    backend, asset, daemon = _backend(keeping, monkeypatch, threshold=1000)
+    _two_files_by_put(backend, keeping, tmp_path)
+    archive = _file(tmp_path, "acquisition.nxs", 1000, 3)
+    reach = dataerai_daemon.reach
+
+    def reach_while_another_uploads(*args, **kwargs):
+        reached = reach(*args, **kwargs)
+        keeping.add_content(asset, [{"filename": "theirs.bin", "size": 3,
+                                     "checksum": "sha256:" + "ab" * 32}])
+        return reached
+
+    monkeypatch.setattr(dataerai_daemon, "reach", reach_while_another_uploads)
+    was = _current(keeping, asset)["id"]
+    before = len(keeping.seen)
+    with pytest.raises(DataeraiError, match="changed while nimbus prepared the upload") as raised:
+        _attach(backend, archive)
+    assert was in str(raised.value) and "Nothing of the file was sent" in str(raised.value)
+    assert raised.value.__context__ is None
+    assert daemon.called("update_content") == [] and _writes(keeping, before) == []
+    assert [f["filename"] for f in _current(keeping, asset)["files"]] == ["theirs.bin"]
+    assert daemon.called("close"), "the client was left open"
+
+
+def test_a_version_that_appears_while_the_daemon_uploads_is_warned_of(
+        keeping, tmp_path, monkeypatch):
+    """What cannot be prevented is said: the other process's file is not in the current content."""
+    backend, asset, daemon = _backend(keeping, monkeypatch, threshold=1000)
+    _two_files_by_put(backend, keeping, tmp_path)
+    archive = _file(tmp_path, "acquisition.nxs", 1000, 3)
+    theirs: list[str] = []
+
+    def another_upload_finishes_first():
+        theirs.append(keeping.add_content(
+            asset, [{"filename": "theirs.bin", "size": 3, "checksum": "sha256:" + "ab" * 32}]))
+        # Made before the daemon's version became available, so the daemon's
+        # is the later one and the current: the case nothing else catches.
+        versions = keeping.contents[asset]
+        versions.insert(len(versions) - 2, versions.pop())
+
+    daemon.while_uploading = another_upload_finishes_first
+
+    said = _attach(backend, archive)
+
+    assert len(said) == 1 and "1 other content version(s) appeared" in said[0], said
+    assert theirs[0] in said[0] and "attach that file again" in said[0]
+    assert sorted(f["filename"] for f in _current(keeping, asset)["files"]) == [
+        "acquisition.nxs", "preview.png"]
+
+
 def test_a_file_below_the_threshold_never_asks_for_the_daemon(keeping, tmp_path, monkeypatch):
     """Under ``NIMBUS_CATALOG_DATAERAI_DAEMON_MIN_BYTES`` the client is not even made."""
     backend, asset, daemon = _backend(keeping, monkeypatch, threshold=1000)

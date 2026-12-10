@@ -151,6 +151,17 @@ def main(argv: list[str] | None = None) -> int:
         "collection it lies in; reads only",
     )
     args = parser.parse_args(argv)
+    if args.places and args.write:
+        # Refused, not read as one of the two: --places lists and writes
+        # nothing, so a person who gave both would see a listing and believe
+        # the instance had been tried.
+        _say(
+            "--places and --write were given together, and nothing was sent. "
+            "--places only lists the projects and collections a token sees; "
+            "--write tries the instance on two records of its own. Run "
+            "nimbus check-catalog --places, and then nimbus check-catalog --write."
+        )
+        return 2
 
     from ..catalog import CatalogConfig, CatalogConfigError, KadiCatalog
 
@@ -388,9 +399,9 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
     from ..catalog.backends.dataerai_http import DataeraiError, refused_for_the_account
     from ..catalog.backends.dataerai_signin import (
         FROM_VARIABLE,
-        SIGN_IN_COMMAND,
         SignInError,
         describe_source,
+        sign_in_command,
         token_source,
     )
     from ..catalog.config import (
@@ -410,7 +421,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
             return 2
 
     source = token_source()
-    _say(f"token: from {describe_source(source)}")
+    _say(f"token: from {describe_source(source, config.host)}")
     instance = DataeraiInstance(config)
 
     def refused(exc: Exception, what: str) -> str:
@@ -425,7 +436,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
                 )
             return (
                 f"the token of the stored sign-in was refused or has expired "
-                f"(401). Sign in again on this PC with `{SIGN_IN_COMMAND}`, or "
+                f"(401). Sign in again on this PC with `{sign_in_command(config.host)}`, or "
                 f"set a token in {PAT_ENV_VAR}."
             )
         if getattr(exc, "status", None) == 403:
@@ -452,7 +463,7 @@ def _check_dataerai(config: Any, args: argparse.Namespace) -> int:
         _report("0", "is the token accepted?", f"FAILED — {refused(exc, 'the token')}")
         return 1
     _report("0", "is the token accepted?",
-            f"OK — the token was accepted (from {describe_source(source)}); "
+            f"OK — the token was accepted (from {describe_source(source, config.host)}); "
             f"signed in as {shown(me.name, 120)}.")
     _detail("This does not prove the token may write: a token without the write")
     _detail("scope is refused at the first deposit.")
@@ -697,6 +708,10 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
     in_use = (config.dataerai_collection or "").lower() or None
     under = ([p for p in collections if _under(p.id, parents, in_use)] if in_use else [])
     hidden = {p.id for p in under}
+    # The check's own collection lies under the parent too (--write makes it),
+    # and is no sample's: counted apart, so the number said to be samples is.
+    own = [p for p in under if p.parent == in_use and p.name == PROBE_PREFIX]
+    samples = len(under) - len(own)
     _say(f"\nCollections of project {shown(config.dataerai_project, 40)} ({len(collections)}), "
          f"for {DATAERAI_COLLECTION_ENV_VAR}, the parent of each sample's collection:")
     for place in collections:
@@ -711,8 +726,9 @@ def _dataerai_places(config: Any, instance: Any, refused: Any) -> int:
         line = f"  {shown(place.id, 40)}  {shown(place.name, 120)}  ({where})"
         if place.id == in_use:
             line += (f"  <- the parent in use ({DATAERAI_COLLECTION_ENV_VAR}), "
-                     f"with {len(under)} collection(s) under it, one for each "
-                     "sample, not listed")
+                     f"with {samples} collection(s) under it, one for each "
+                     "sample, not listed"
+                     + (f", and the check's own {PROBE_PREFIX}" if own else ""))
         _say(line)
     if not collections:
         _say("  (none)")

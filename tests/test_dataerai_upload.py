@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import threading
+import time
 from dataclasses import dataclass, field
 
 import pytest
@@ -106,7 +107,7 @@ def _http(waits: list[float] | None = None) -> DataeraiHttp:
 def _address(storage: Storage, name: str = "acquisition.nxs"):
     return storage_address(
         f"{storage.url}/bucket/alloc/asset/content/{name}?X-Amz-Expires=3539"
-        f"&X-Amz-Signature={SIGNATURE}")
+        f"&X-Amz-Signature={SIGNATURE}", instance_is_loopback=True)
 
 
 def _payload(tmp_path, size: int = 70001, seed: int = 6) -> tuple[str, int, str]:
@@ -165,8 +166,8 @@ def test_an_address_that_holds_the_token_is_refused_in_any_case_and_encoding(mon
 def test_an_address_that_shares_only_a_run_of_the_tokens_characters_is_taken(monkeypatch):
     """A bucket named for the site may begin as its token does; only the token whole is refused."""
     monkeypatch.setenv("NIMBUS_CATALOG_PAT", "fake-dataerai-token-41c7")
-    assert storage_address("http://127.0.0.1:1/fake-dataerai-bucket/acq.nxs").target == \
-        "/fake-dataerai-bucket/acq.nxs"
+    assert storage_address("http://127.0.0.1:1/fake-dataerai-bucket/acq.nxs",
+                           instance_is_loopback=True).target == "/fake-dataerai-bucket/acq.nxs"
 
 
 # --- the PUT ------------------------------------------------------------------------------
@@ -210,7 +211,13 @@ def test_a_file_changed_since_it_was_hashed_is_cut_short_and_said_so(storage, tm
         _http().put_payload(_address(storage), path, size + 10, sha)
     with pytest.raises(PayloadChanged, match="changed while it was uploaded"):
         _http().put_payload(_address(storage), path, size - 10, sha)
-    assert storage.puts and all(
+    # The storage records a PUT once it has read the body to its end, in a
+    # thread of its own, which may be after nimbus has raised: waited for,
+    # so that the three are judged and not however many had been recorded.
+    waited = time.monotonic() + 10.0
+    while len(storage.puts) < 3 and time.monotonic() < waited:
+        time.sleep(0.01)
+    assert len(storage.puts) == 3 and all(
         p.length < int(p.headers["content-length"][0]) for p in storage.puts)
 
 
@@ -258,12 +265,45 @@ def test_a_busy_storage_is_asked_again_after_the_backoff(storage, tmp_path):
     assert (storage.puts[-1].length, storage.puts[-1].sha256) == (size, sha)
 
 
+def test_a_large_file_is_not_sent_again_and_again_to_a_storage_that_fails(
+        storage, tmp_path, monkeypatch):
+    """What failed tries have sent is counted, and past ``MAX_RESENT_BYTES`` the file is not sent again.
+
+    Four tries of a 100 GB file to a storage that reads it and answers 503
+    would be 400 GB sent for nothing; a small file is still tried four times.
+    """
+    path, size, sha = _payload(tmp_path)
+    storage.answers.extend([(503, b"", {})] * 4)
+    waits: list[float] = []
+    with pytest.raises(StorageFailed):
+        _http(waits).put_payload(_address(storage), path, size, sha)
+    assert len(waits) == 3 and len(storage.puts) == 4, "under the cap: tried as before"
+
+    storage.puts.clear()
+    storage.answers[:] = [(503, b"", {})] * 4
+    monkeypatch.setattr(dataerai_http, "MAX_RESENT_BYTES", size - 1)
+    waits.clear()
+    with pytest.raises(StorageFailed, match=f"after {size} bytes of the file had been sent") as raised:
+        _http(waits).put_payload(_address(storage), path, size, sha)
+    assert len(storage.puts) == 1 and waits == []
+    assert raised.value.status == 503 and raised.value.__context__ is None
+
+    # At the cap itself the file is sent once more, and no further.
+    storage.puts.clear()
+    storage.answers[:] = [(503, b"", {})] * 4
+    monkeypatch.setattr(dataerai_http, "MAX_RESENT_BYTES", size)
+    with pytest.raises(StorageFailed, match=f"after {2 * size} bytes"):
+        _http().put_payload(_address(storage), path, size, sha)
+    assert len(storage.puts) == 2
+
+
 def test_a_storage_that_cannot_be_reached_is_tried_four_times_and_named(tmp_path):
     path, size, sha = _payload(tmp_path)
     waits: list[float] = []
     with pytest.raises(StorageFailed, match="after 4 tries") as raised:
-        _http(waits).put_payload(storage_address("http://127.0.0.1:9/b/acq.nxs?s=1"),
-                                 path, size, sha)
+        _http(waits).put_payload(
+            storage_address("http://127.0.0.1:9/b/acq.nxs?s=1", instance_is_loopback=True),
+            path, size, sha)
     assert len(waits) == 3
     assert "http://127.0.0.1:9" in str(raised.value) and "s=1" not in str(raised.value)
 

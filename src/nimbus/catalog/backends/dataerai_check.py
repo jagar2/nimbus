@@ -71,10 +71,10 @@ from typing import Any
 
 from ..config import DATAERAI_COLLECTION_ENV_VAR, PAT_ENV_VAR, shown
 from .dataerai import (
+    _UUID_RE,
     DataeraiCatalog,
     _not_documented,
     _page_shape,
-    _UUID_RE,
 )
 from .dataerai_http import Answer, DataeraiError, refused_for_the_account
 from .dataerai_record import (
@@ -85,7 +85,7 @@ from .dataerai_record import (
     differing_paths,
     normalised_tag,
 )
-from .dataerai_signin import SIGN_IN_COMMAND, SignInError
+from .dataerai_signin import SignInError, sign_in_command
 
 #: The prefix of what the check makes: the collection's title, and the start
 #: of each record's. Deliberately no sample ID: it must never be taken for an
@@ -233,7 +233,8 @@ class FirstContact:
                 return (f"{text} The token may read, as the checks above show, and may not "
                         "write: it was made with the read scope only. A token with read and "
                         f"write is needed: make one in Dataerai's web app and set it in "
-                        f"{PAT_ENV_VAR}, or sign in again with `{SIGN_IN_COMMAND}`.")
+                        f"{PAT_ENV_VAR}, or sign in again with "
+                        f"`{sign_in_command(self._catalog._config.host)}`.")
             self._stopped = ("the token's user has not accepted the instance's terms (see "
                              "above); nothing more was sent")
         return text
@@ -395,6 +396,14 @@ class FirstContact:
                 self._second = made
         except (DataeraiError, SignInError, ValueError) as exc:
             self._second_why = self._refusal(exc)
+            return
+        except Exception as exc:  # noqa: BLE001 - a reason, never a traceback
+            # As a numbered probe's catch-all (``_tried``): an answer of a
+            # shape nimbus did not expect where it reads one field. The
+            # findings that need this record then say why they were not
+            # tried, and the check still ends with its report.
+            self._second_why = (f"the probe stopped on {type(exc).__name__}: "
+                                f"{shown(str(exc), 300)}. Send this output back")
             return
         if made is None:
             self._second_why = "; ".join(problems) or "the instance gave no asset of it"
