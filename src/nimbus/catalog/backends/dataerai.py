@@ -689,6 +689,7 @@ class DataeraiCatalog:
         warning naming where (Q17). An asset nimbus did not write is never
         written to (Q21).
         """
+        self.written = None
         record, changed = replaced(record)
         checked(record)
         _check_links(record)
@@ -719,7 +720,6 @@ class DataeraiCatalog:
             raise ValueError(f"the record {record.identifier!r} cannot be written as "
                              "strict JSON. Nothing was sent.")
         refuse_large_body(size, f"POST /api/assets/ for the record {record.identifier!r}")
-        self.written = None
         with self._http.operation():
             asset = self._lookup(record.identifier)
             if asset is None:

@@ -802,12 +802,21 @@ def write_manifest(archive: RunArchive, *, experiment: str, sample_id: str,
     if "dataerai" not in placement and isinstance(went, dict):
         placement["dataerai"] = went
 
+    # A resumed run that made no deposit attempt of its own (no catalogue is
+    # configured now) keeps what its manifest said of the deposit made
+    # before, unchanged: until 2026-12-10 the key was dropped, and the
+    # manifest forgot that the run was ever deposited.
+    deposit = archive.deposit
+    before = (archive._resumed_manifest or {}).get("deposit")
+    if deposit is None and isinstance(before, dict):
+        deposit = before
+
     payload = {
         "run_id": archive.run_id,
-        # Present only when a catalog is configured. A sweep looking for runs
-        # that never made it in wants the ones where this is non-null and
-        # carries an error.
-        **({"deposit": archive.deposit} if archive.deposit is not None else {}),
+        # Present only when a catalog is configured, or was when the run
+        # was deposited before. A sweep looking for runs that never made it
+        # in wants the ones where this is non-null and carries an error.
+        **({"deposit": deposit} if deposit is not None else {}),
         "sample_id": sample_id,
         "experiment": experiment,
         # With personal sign-in on: the nimbus username logged in when the
@@ -842,16 +851,36 @@ def replace_manifest(path: Path, payload: dict[str, Any]) -> None:
     2026-12-10 this was one ``write_text``, which empties the file first:
     a crash or a full disk in the middle left half a manifest, and a
     manifest is what says where a run was deposited.
+
+    A manifest that is a symbolic link stays one: its target is replaced.
+    Where the folder does not let the temporary file be made or renamed
+    (``PermissionError``: a folder that cannot be written, around a
+    manifest that can) the manifest is written in place, as it was before,
+    which is not whole-or-nothing: a manifest that stays stale after a
+    deposit is worse than one a crash might cut. Any other failure (a full
+    disk) leaves the manifest as it was, and is raised.
     """
+    path = Path(os.path.realpath(path))
+    text = json.dumps(payload, indent=2, default=str)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, indent=2, default=str))
+        try:
+            handle = open(temporary, "w", encoding="utf-8")  # noqa: SIM115 - used below
+        except PermissionError:
+            path.write_text(text, encoding="utf-8")
+            return
+        with handle:
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         with contextlib.suppress(OSError):
             os.chmod(temporary, os.stat(path).st_mode & 0o7777)
-        os.replace(temporary, path)
+        try:
+            os.replace(temporary, path)
+        except PermissionError:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            path.write_text(text, encoding="utf-8")
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)

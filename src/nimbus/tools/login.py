@@ -150,6 +150,11 @@ def _answer(prompt: str, within: float | None = None) -> str:
         return input(prompt)
     print(prompt, end="", flush=True)
     if not select.select([sys.stdin], [], [], within)[0]:
+        # What was typed and not entered must not reach the shell after us.
+        with contextlib.suppress(Exception):
+            import termios
+
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
         raise TimeoutError(f"no answer within {within:.0f} s")
     return input()
 
@@ -384,7 +389,14 @@ def _main(argv: list[str] | None, held: contextlib.ExitStack) -> int:
         print("  Remove what is named above by hand, and log in again.")
         return 1
 
-    users = read_users()
+    try:
+        users = read_users()
+    except ValueError as exc:
+        # A registry that cannot be read (not JSON, or the mark of an
+        # unfinished write with no copy beside it) is said by name.
+        print(f"not logged in: the user registry {users_path()} could not be read "
+              f"({type(exc).__name__}). No session was started.")
+        return 1
     entry = users.get(username)
 
     if entry is None:
@@ -451,9 +463,7 @@ def _main(argv: list[str] | None, held: contextlib.ExitStack) -> int:
                     raise
                 with contextlib.suppress(OSError, ValueError):
                     print(f"\nnot logged in: interrupted. {done.said()}"
-                          + (f" The booking was not extended. The session of {username} is "
-                             "still live and holds no Dataerai sign-in now: log in again to "
-                             "deposit." if extends else ""))
+                          + (f" {_holds_nothing(username)}" if extends else ""))
                 return 1
         if account is None or session is None:
             return 1
@@ -555,6 +565,12 @@ def _not_extended(username: str) -> str:
             "and the sign-out scheduled for its end are as they were.")
 
 
+def _holds_nothing(username: str) -> str:
+    """What a login says that was to extend a live session and signed out the store under it."""
+    return (f"The booking was not extended. The session of {username} is still live and holds "
+            "no Dataerai sign-in now: log in again to deposit.")
+
+
 def _read_pat() -> str:
     """The person's own token from standard input: not echoed at a terminal, one line from a pipe.
 
@@ -587,6 +603,14 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
     the store is the live session's sign-in, and an interruption leaves it,
     the session and its scheduled sign-out as they were (until 2026-12-10
     the store was signed out under a session that stayed live).
+
+    With ``extends``, a sign-in of this login's own is begun only where the
+    stored one gives no token, or the instance refuses it (401 or 403).
+    Where the instance could not be asked (not reached, or any other
+    answer) nothing says the live session's sign-in no longer holds: the
+    login is refused, and store, session and timer are left as they were.
+    And wherever the store is signed out under the session that was to be
+    extended, the refusal says that it now holds no sign-in.
     """
     from ..catalog.backends import dataerai_personal as personal
     from ..catalog.backends.dataerai_http import DataeraiError
@@ -599,7 +623,12 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
     def refused(why: object, *, sign_out: bool) -> None:
         print(f"\nnot logged in: {shown(str(why), 2000)}")
         if sign_out:
-            print(personal.sign_out(username).said())
+            signed_out()
+
+    def signed_out() -> None:
+        print(personal.sign_out(username).said())
+        if extends:
+            print(_holds_nothing(username))
 
     try:
         store = personal.store_for(username, create=True)
@@ -619,7 +648,13 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
     if extends and personal.holds_sign_in(username):
         try:
             account = personal.account_of(config, personal.store_token(store, config.host))
-        except (SignInError, DataeraiError, CatalogConfigError):
+        except SignInError:
+            account = None
+        except (DataeraiError, CatalogConfigError) as exc:
+            if getattr(exc, "status", None) not in (401, 403):
+                print(f"\nnot logged in again: {shown(str(exc), 2000)}\n"
+                      f"{_not_extended(username)}")
+                return None
             account = None
     if account is None:
         try:
@@ -649,7 +684,7 @@ def _sign_in_personal(config, username: str, entry: dict, method: str, *,
         if bound["user_id"] != account.id:
             # D17: nothing is sent with it, both are named, and it is signed out.
             print("\nnot logged in: " + personal.mismatch(username, bound, account, origin))
-            print(personal.sign_out(username).said())
+            signed_out()
             return None
         return account
 

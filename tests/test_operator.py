@@ -496,3 +496,52 @@ def test_login_says_a_registry_cannot_be_written_and_does_not_crash(site, tmp_pa
     assert "not created: the user registry" in out and str(users) in out
     assert "could not be written" in out and "Nothing was changed" in out
     assert users.read_text(encoding="utf-8") == "{}" and read_session() is None
+
+
+def test_login_says_a_registry_cannot_be_read_and_does_not_crash(site, capsys):
+    """N9 (round 5): a registry marked unfinished with no copy beside it left ``nimbus login`` as a traceback."""
+    import os
+    from pathlib import Path
+
+    from nimbus.metadata.operator import read_session
+    from nimbus.tools.login import main
+
+    users = Path(os.environ["NIMBUS_USERS_FILE"])
+    users.write_bytes(b"\0" + users.read_bytes()[1:] if users.exists() else b"\0}")
+    assert main(["username=cyd", "walltime=1h"]) == 1
+    out = capsys.readouterr().out
+    assert "not logged in: the user registry" in out and str(users) in out
+    assert "could not be read" in out and read_session() is None
+
+
+def test_a_write_in_place_does_not_mark_the_registry_beside_an_older_copy(site, tmp_path):
+    """N7 (round 5): where the copy could not be made fresh, the mark was written beside an
+    older one, and a reader in the middle of the write took the older one for the registry."""
+    import os
+
+    from nimbus.metadata.operator import _backup_path, write_user
+
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    users = folder / "users.json"
+    users.write_text('{"now": {"name": "Now"}}', encoding="utf-8")
+    older = _backup_path(users)
+    older.write_text('{"older": {"name": "Older"}}', encoding="utf-8")
+    os.environ["NIMBUS_USERS_FILE"] = str(users)  # put back by the fixture's monkeypatch
+    os.chmod(older, 0o400)
+    os.chmod(folder, 0o500)
+    try:
+        with pytest.raises(OSError):
+            write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+        assert users.read_text(encoding="utf-8") == '{"now": {"name": "Now"}}'
+    finally:
+        os.chmod(folder, 0o700)
+    # One that can be removed is, before the mark: no reader is sent to it.
+    os.chmod(folder, 0o700)
+    older.unlink()
+    older.symlink_to(tmp_path / "elsewhere")  # cannot be written afresh (never through a link)
+    os.link(users, folder / "another-name-of-it")  # so it is written in place
+    write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    assert not os.path.lexists(older) and not (tmp_path / "elsewhere").exists()
+    assert json.loads(users.read_text(encoding="utf-8")).keys() == {"now", "cyd"}
+

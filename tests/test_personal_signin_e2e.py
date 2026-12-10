@@ -398,6 +398,44 @@ def test_a_login_that_extends_a_live_booking_keeps_the_sign_in(site: Site):
     assert site.credentials("ada").exists()
 
 
+def test_an_extension_that_cannot_reach_the_instance_leaves_the_live_sign_in(site: Site):
+    """S1 (round 5): the stored sign-in could not be checked, a new one was begun, and its
+    failure signed out the live session's valid sign-in, saying only "not logged in"."""
+    assert site.login("ada", "battery", TOKEN_ADA).returncode == 0
+    logins = len(site.cli.calls("auth", "login"))
+    session = (site.home / ".nimbus" / "session.json").read_bytes()
+    site.server.stop()
+    again = site.nimbus("login", "username=ada", "walltime=2h", "project=catalysis",
+                        "signin=pat", NIMBUS_CATALOG_DATAERAI_TIMEOUT_S="1")
+    assert again.returncode == 1, again.stdout + again.stderr
+    assert "not logged in again" in again.stdout, again.stdout
+    assert "The booking was not extended" in again.stdout and "as they were" in again.stdout
+    assert len(site.cli.calls("auth", "login")) == logins
+    assert site.cli.calls("auth", "logout") == []
+    assert site.credentials("ada").exists(), "the live session's sign-in was removed"
+    assert (site.home / ".nimbus" / "session.json").read_bytes() == session
+
+
+def test_an_extension_whose_new_sign_in_fails_says_the_session_holds_none(site: Site):
+    """S1 (round 5): the instance refuses the stored sign-in, the new one fails, and the
+    session that stays live holds no sign-in: the refusal has to say so."""
+    assert site.login("ada", "battery", TOKEN_ADA).returncode == 0
+    session = (site.home / ".nimbus" / "session.json").read_bytes()
+    logins = len(site.cli.calls("auth", "login"))
+    site.server.respond(lambda request: Canned(401, {"detail": "Invalid token."})
+                        if request.path == "/api/me/" else None)
+    again = site.nimbus("login", "username=ada", "walltime=2h", "project=battery",
+                        "signin=pat", stdin=f"{TOKEN_ADA}\n")
+    assert again.returncode == 1, again.stdout + again.stderr
+    assert len(site.cli.calls("auth", "login")) == logins + 1
+    assert not site.credentials("ada").exists()
+    assert "ada: signed out of Dataerai on this PC" in again.stdout, again.stdout
+    assert "The booking was not extended" in again.stdout
+    assert "holds no Dataerai sign-in now: log in again to deposit" in again.stdout
+    assert (site.home / ".nimbus" / "session.json").read_bytes() == session
+    site.no_token_was_shown()
+
+
 # --- the binding (D17) -------------------------------------------------------------------
 
 

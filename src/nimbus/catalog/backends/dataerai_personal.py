@@ -2110,8 +2110,10 @@ def placement_now() -> dict[str, Any] | None:
     site's list, the place (``dataerai``: the host's origin, the project's
     name and the two UUIDs). An ended session is signed out here, before the
     run begins, where that needs no waiting: the lock of a login under way
-    is not waited for (``end_expired_session(0)``), since bookkeeping never
-    delays an acquisition. Raises nothing a run could not survive: a
+    is not waited for (``end_expired_session(0)``). Where the lock is free
+    the sign-out is made here, before the run begins, and the run waits for
+    it: bounded, about 50 s at worst, 4 s measured with a slow command of
+    Dataerai's. Raises nothing a run could not survive: a
     configuration that is wrong gives ``None``, and the deposit reports it.
     """
     try:

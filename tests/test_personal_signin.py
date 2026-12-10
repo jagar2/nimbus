@@ -1720,6 +1720,146 @@ def test_an_extension_cancelled_before_its_own_sign_in_leaves_the_sessions(
     assert "not logged in: cancelled" in capsys.readouterr().out
 
 
+def test_an_extension_cancelled_in_its_own_sign_in_says_the_session_holds_none(
+        site, monkeypatch, capsys):
+    """S1 (round 5): cancelled after it began a sign-in of its own, an extension signed the
+    store out under the live session and said only "not logged in: cancelled"."""
+    from nimbus.tools import login
+
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    _logged_in("ada")
+
+    def no_longer_valid(store, host, *a, **k):
+        raise personal.PersonalSignInError("the sign-in has expired")
+
+    def interrupted(store, host, method, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(personal, "store_token", no_longer_valid)
+    monkeypatch.setattr(login, "_read_pat", lambda: TOKEN)
+    monkeypatch.setattr(personal, "sign_in", interrupted)
+    fresh: list[bool] = []
+    entry = operator.read_users()["ada"]
+    assert login._sign_in_personal(CatalogConfig.from_env(), "ada", entry, "pat",
+                                   extends=True, fresh=fresh) is None
+    said = capsys.readouterr().out
+    assert fresh == [True] and personal.holds_sign_in("ada") is False
+    assert "not logged in: cancelled" in said
+    assert "The booking was not extended" in said
+    assert "holds no Dataerai sign-in now: log in again to deposit" in said
+
+
+@pytest.mark.parametrize("status, begins", [(None, False), (503, False), (401, True)])
+def test_an_extension_begins_a_sign_in_only_where_the_instance_refused_the_old_one(
+        site, monkeypatch, capsys, status, begins):
+    """S1 (round 5): an instance that could not be asked was taken for one that had refused
+    the live session's sign-in, and a new sign-in begun in its place."""
+    from nimbus.catalog.backends.dataerai_http import DataeraiError
+    from nimbus.tools import login
+
+    monkeypatch.setattr(personal, "_run_sign_out", lambda store: "ran")
+    _logged_in("ada")
+    began: list[str] = []
+
+    def answered(config, token):
+        raise DataeraiError("the instance did not say whose it is", status=status)
+
+    def begun(store, host, method, **k):
+        began.append(method)
+        raise personal.PersonalSignInError("the sign-in was not made")
+
+    monkeypatch.setattr(personal, "store_token", lambda store, host, *a, **k: TOKEN)
+    monkeypatch.setattr(personal, "account_of", answered)
+    monkeypatch.setattr(login, "_read_pat", lambda: TOKEN)
+    monkeypatch.setattr(personal, "sign_in", begun)
+    fresh: list[bool] = []
+    entry = operator.read_users()["ada"]
+    assert login._sign_in_personal(CatalogConfig.from_env(), "ada", entry, "pat",
+                                   extends=True, fresh=fresh) is None
+    said = capsys.readouterr().out
+    assert (began == ["pat"]) is begins and bool(fresh) is begins
+    assert personal.holds_sign_in("ada") is not begins
+    assert "The booking was not extended" in said
+    assert ("holds no Dataerai sign-in now" if begins else "as they were") in said
+
+
+def test_a_question_nobody_answers_leaves_nothing_typed_for_the_shell(monkeypatch, capsys):
+    """N6 (round 5): what was typed and not entered when the wait ended stayed in the
+    terminal's queue, and went to the shell after the login."""
+    import io
+
+    from nimbus.tools import login
+
+    ours, theirs = os.openpty()
+    try:
+        terminal = io.TextIOWrapper(io.FileIO(theirs, "r", closefd=False))
+        monkeypatch.setattr(sys, "stdin", terminal)
+        os.write(ours, b"rm -rf half-typed")
+        with pytest.raises(TimeoutError):
+            login._answer("  Bind them? ", 0.3)
+        os.write(ours, b"\n")
+        assert os.read(theirs, 100) == b"\n"
+    finally:
+        os.close(ours)
+        os.close(theirs)
+
+
+def test_a_resumed_run_with_no_catalogue_keeps_what_its_manifest_says_of_the_deposit(
+        site, monkeypatch, tmp_path):
+    """S2 (round 5): resumed with no catalogue configured, a run's manifest lost its
+    ``deposit``, and with it that the run was ever deposited."""
+    for name in list(os.environ):
+        if name.startswith("NIMBUS_CATALOG"):
+            monkeypatch.delenv(name)
+    archive, snapshot = _interrupted_run(tmp_path / "data")
+    assert "deposit" not in _manifest(archive)
+    battery = {"host": HOST, "project_name": "battery", "project": P1, "collection": C1}
+    for deposit, place in (({"identifier": "rec-1", "error": None}, None),
+                           ({"identifier": "rec-1", "error": "the upload failed",
+                             "dataerai": battery}, battery)):
+        manifest = {k: v for k, v in _manifest(archive).items() if k != "dataerai"}
+        manifest["deposit"] = deposit
+        if place is not None:
+            manifest["dataerai"] = place
+        (archive.directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+        _resume(archive, snapshot, 1 if place is None else 2)
+        assert _manifest(archive).get("deposit") == deposit
+        assert _manifest(archive).get("dataerai") == place
+
+
+def test_a_manifest_in_a_folder_that_cannot_be_written_is_written_in_place(tmp_path):
+    """N3 (round 5): the rename had nothing to fall back on, and the manifest stayed stale."""
+    from nimbus.runs import storage
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    path = folder / "run.json"
+    path.write_text('{"run_id": "before"}', encoding="utf-8")
+    os.chmod(folder, 0o500)
+    try:
+        storage.replace_manifest(path, {"run_id": "after"})
+    finally:
+        os.chmod(folder, 0o700)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"run_id": "after"}
+    assert [p.name for p in folder.iterdir()] == ["run.json"]
+
+
+def test_a_manifest_that_is_a_link_stays_one_and_its_target_is_written(tmp_path):
+    """N4 (round 5): the rename put a regular file where the link was, and the target kept the old manifest."""
+    from nimbus.runs import storage
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    target = kept / "run.json"
+    target.write_text('{"run_id": "before"}', encoding="utf-8")
+    link = tmp_path / "run.json"
+    link.symlink_to(target)
+    storage.replace_manifest(link, {"run_id": "after"})
+    assert link.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"run_id": "after"}
+    assert [p.name for p in kept.iterdir()] == ["run.json"]
+
+
 def test_told_once_a_login_is_told_nothing_more_until_its_block_is_left(site, monkeypatch):
     """N12: between the block that made SIGTERM an exception and the sign-out that waits it out, it was the default again."""
     import signal

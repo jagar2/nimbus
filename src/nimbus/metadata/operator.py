@@ -418,7 +418,9 @@ def _write_in_place(target: Path, text: str) -> None:
 
     **Where the copy cannot be made** (the folder cannot be written, which
     is one reason to be here at all, and no copy lies there already) the
-    write goes on without it: a reader in the middle of it waits and reads
+    write goes on without it; an older copy that lies there and can be
+    neither written afresh nor removed stops the write, with ``OSError``,
+    before the registry is touched: a reader in the middle of it waits and reads
     again, and a crash in the middle of it leaves a registry that does not
     parse, said as that by whatever reads it, never an empty one.
     """
@@ -443,6 +445,13 @@ def _write_in_place(target: Path, text: str) -> None:
                     os.stat(target).st_mode & 0o777)
             except OSError:
                 descriptor = None  # the folder cannot be written: there is no copy
+                # An older copy that lies there and could not be made fresh
+                # must not be what a reader takes for the registry once the
+                # mark is down: it goes first, or nothing is written.
+                with contextlib.suppress(OSError):
+                    os.unlink(backup)
+                if os.path.lexists(backup):
+                    raise
             if descriptor is not None:
                 # A copy that can be begun and not finished (a full disk) stops
                 # the write here, with the registry itself not yet touched.

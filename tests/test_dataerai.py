@@ -3628,3 +3628,9 @@ def test_the_backend_says_an_asset_exists_from_the_moment_it_does(keeping, monke
     with pytest.raises(DataeraiError):
         backend.upsert(_record(sample_id=None, links=[("parent", J)]))
     assert backend.written == IDENT
+
+    # N5 of the fifth round: a record refused before anything is sent says none was made
+    # either; it kept the identifier of the upsert before.
+    with pytest.raises(ValueError, match="Nothing was sent"):
+        backend.upsert(_record(identifier="NOT AN IDENTIFIER", sample_id=None))
+    assert backend.written is None
