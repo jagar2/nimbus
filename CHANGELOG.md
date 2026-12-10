@@ -4,6 +4,11 @@
 
 ### Added
 
+- **An end-to-end test against a real Dataerai instance.**
+  `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
+  `--write` and `nimbus deposit` against an instance named by
+  `NIMBUS_E2E_DATAERAI_HOST`, `_PAT`, `_PROJECT` and `_COLLECTION`, deposits a
+  mock run twice and reads it back. It is skipped unless all four are set.
 - **Dataerai can be chosen, configured and checked.** `NIMBUS_CATALOG_BACKEND`
   is `kadi` (the default, when unset) or `dataerai`; any other value is
   refused by name. A Dataerai configuration names its project and collection

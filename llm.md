@@ -371,6 +371,15 @@ answered 500); `tests/test_fake_dataerai.py` holds that it does, and that
 the suite's record carries nothing it alters, so the suite's exact
 comparisons still mean something there.
 
+A double is only as right as the measurements behind it, so one module runs
+against an instance that exists: `tests/test_dataerai_live.py` runs
+`nimbus check-catalog` (with `--places` and `--write`) and `nimbus deposit` in
+a child process, deposits a mock run twice and reads it back. It is skipped
+unless `NIMBUS_E2E_DATAERAI_HOST`, `_PAT`, `_PROJECT` and `_COLLECTION` are all
+set, so the ordinary suite stays offline; point it at a throw-away project,
+since it leaves what `--write` and a deposit leave. Run it before a release and
+after any change to what nimbus assumes of the instance.
+
 Instrument-dependent behaviour is exercised through `MockMicroscope` and, for
 JEOL, the vendor's offline stubs. When a stub cannot supply a value honestly,
 the client declines to record it rather than archiving the stub's canned
