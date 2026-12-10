@@ -84,9 +84,8 @@ def _said(done: subprocess.CompletedProcess[str]) -> str:
     return text
 
 
-@pytest.fixture(scope="module")
-def run_directory(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A finished mock single-frame run on disk, made with no catalogue configured."""
+def _make_run(root: Path) -> Path:
+    """A finished mock single-frame run under ``root``, made with no catalogue configured."""
     import numpy as np
 
     from nimbus.experiments.single_frame import run_single_frame
@@ -98,11 +97,17 @@ def run_directory(tmp_path_factory: pytest.TempPathFactory) -> Path:
             warnings.simplefilter("ignore")
             result = run_single_frame(
                 MockMicroscope(rng=np.random.default_rng(0)), sample_id=SAMPLE,
-                shape=(32, 32), dwell=1e-5, data_root=tmp_path_factory.mktemp("runs"),
+                shape=(32, 32), dwell=1e-5, data_root=root,
             )
     finally:
         os.environ.update(saved)
     return Path(result.directory)
+
+
+@pytest.fixture(scope="module")
+def run_directory(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A finished mock single-frame run on disk, made with no catalogue configured."""
+    return _make_run(tmp_path_factory.mktemp("runs"))
 
 
 def test_the_read_only_check_passes_and_says_where_deposits_land():
@@ -171,7 +176,7 @@ PERSONAL_PAT = "NIMBUS_E2E_DATAERAI_PERSONAL_PAT"
                     reason=f"no personal sign-in case: set {PERSONAL_PAT} as well")
 @pytest.mark.skipif(not sys.platform.startswith("linux"),
                     reason="personal sign-in is measured, and allowed, on Linux only")
-def test_a_person_signs_in_deposits_as_themselves_and_is_signed_out(run_directory: Path):
+def test_a_person_signs_in_deposits_as_themselves_and_is_signed_out():
     """``nimbus login``, ``check-catalog``, ``deposit`` and ``logout`` with personal sign-in on.
 
     Needs Dataerai's command (``dataerai``) on ``PATH`` and its SDK
@@ -228,9 +233,9 @@ def test_a_person_signs_in_deposits_as_themselves_and_is_signed_out(run_director
         code, said = nimbus("check-catalog")
         assert code == 0 and "the binding holds" in said, said
 
-        # A copy, so the manifest of the run the other case deposits is not changed.
-        run = home / "run"
-        shutil.copytree(run_directory, run)
+        # A run of its own: one the other case deposited, with personal sign-in off,
+        # is refused here, since its manifest does not say into which project.
+        run = _make_run(home / "runs")
         code, said = nimbus("deposit", str(run))
         assert code == 0 and "as e2e, into the project e2e" in said, said
         manifest = json.loads((run / "run.json").read_text())
