@@ -2130,16 +2130,18 @@ class DataeraiCatalog:
         ``Date`` is the instance's time cut to its whole second, so the
         version's age by it is at most the time since the send, and more
         than minus one second (``DATE_GRAIN_S``): nothing is allowed on
-        the old side beyond that. A version declared before nimbus sent its
-        own, were it seconds before and of the very same file, is another
+        the old side beyond that. A version declared **a second or more**
+        before nimbus sent its own, were it of the very same file, is another
         process's and is left. ``keep``, a version nimbus has declared since
         and holds the ID of, is never taken.
 
         What cannot be told apart is this: another process that declared
         the same bytes under the same name for the same record **after**
-        nimbus sent its declaration and before it looked. That one is taken
-        for nimbus's; its upload then fails and is made again, which costs
-        less than a record blocked for an hour.
+        nimbus sent its declaration and before it looked, or **less than a
+        second before** it sent it, which the grain of ``Date`` does not
+        tell from after. That one is taken for nimbus's; its upload then
+        fails and is made again, which costs less than a record blocked for
+        an hour.
 
         **A matching version whose age cannot be read** (no ``Date``, or a
         ``created_at`` that is no time) is neither: it is left alone and

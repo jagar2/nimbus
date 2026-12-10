@@ -27,16 +27,20 @@ acquired, the record says both.
 this command** (the rule, in every mode):
 
 * the place is the manifest's ``dataerai``, or else where the manifest's own
-  ``deposit`` says the run went (a run begun with nobody logged in and
-  deposited at its end by whoever logged in meanwhile);
+  ``deposit`` says the record was made (a run begun with nobody logged in
+  and deposited at its end by whoever logged in meanwhile), **whether or
+  not that deposit then failed**: a deposit that made the record and failed
+  at the upload left a record there all the same, and this command writes
+  the place into the manifest when that happens to it;
 * with personal sign-in **off**, a manifest that names a Dataerai place
   other than the PC-wide one (``NIMBUS_CATALOG_DATAERAI_PROJECT`` and
   ``_COLLECTION`` at ``NIMBUS_CATALOG_HOST``) is refused: the run was
   acquired for a person's project, and sending it to the PC's would make a
   second record of it there;
-* with personal sign-in **on**, a manifest whose deposit succeeded and
-  names no place (deposited before the switch, with the PC's credential) is
-  refused too, since the session's project may not be where it lies. The
+* with personal sign-in **on**, a manifest whose deposit made a record and
+  names no place (deposited before the switch, with the PC's credential, or
+  into another catalogue) is refused too, since the session's project may
+  not be where it lies. The
   person says where it belongs, once, by name: ``nimbus deposit <run>
   --project <name of the site's list>``, and the manifest records it from
   then on. ``--project`` never moves a run whose manifest names a place:
@@ -57,6 +61,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from ..runs.storage import MANIFEST_NAME, STORE_NAME, deposit_run
@@ -143,6 +148,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if outcome["error"]:
         print(f"FAILED: {outcome['error']}")
+        made_in = outcome.get("dataerai")
+        if (outcome.get("identifier") and isinstance(made_in, dict)
+                and _manifest_place(manifest) is None):
+            # The record was made before the deposit failed, in a place the
+            # manifest did not name: it names it from now on, or the next
+            # deposit, by someone logged in for another project, would make
+            # a second record there.
+            manifest["dataerai"] = made_in
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, default=str), encoding="utf-8"
+            )
+            print(f"  The record {outcome['identifier']} was made before that, and the "
+                  "manifest now records where: the next deposit of this run goes there.")
         return 1
 
     print(f"deposited as {outcome['identifier']}")
@@ -150,6 +168,13 @@ def main(argv: list[str] | None = None) -> int:
     # The manifest is rewritten so the run stops looking undeposited. Merged
     # rather than regenerated: everything else in it describes the acquisition
     # and is not this command's to restate.
+    #
+    # A place the manifest names only inside the deposit that is about to be
+    # written over is written at the top first: an outcome with personal
+    # sign-in off names none, and the run would stop saying where it lies.
+    named = _manifest_place(manifest)
+    if named is not None:
+        manifest.setdefault("dataerai", named)
     manifest["deposit"] = outcome
     if placement is not None and "dataerai" not in manifest and outcome.get("dataerai"):
         # A run from before personal sign-in named no project: it went into
@@ -162,22 +187,32 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _manifest_place(manifest: dict) -> object:
-    """The Dataerai place a manifest names: its ``dataerai``, or else where its own deposit says the run went."""
+    """The Dataerai place a manifest names: its ``dataerai``, or else where its own deposit says the record was made.
+
+    Whether or not that deposit failed: an outcome names a place beside an
+    error only where the record was made there before the failure
+    (``runs.storage.deposit_run``).
+    """
     place = manifest.get("dataerai")
     if place is None:
         deposit = manifest.get("deposit")
-        if isinstance(deposit, dict) and deposit.get("identifier") and not deposit.get("error"):
+        if isinstance(deposit, dict):
             place = deposit.get("dataerai")
     return place
 
 
 def _was_deposited(manifest: dict) -> bool:
+    """Whether the manifest's own deposit says a record of the run exists: it names one.
+
+    An outcome names a record beside an error where the record was made
+    before the failure, or by an earlier deposit of a run since resumed.
+    """
     deposit = manifest.get("deposit")
-    return bool(isinstance(deposit, dict) and deposit.get("identifier")
-                and not deposit.get("error"))
+    return bool(isinstance(deposit, dict) and deposit.get("identifier"))
 
 
-def _placement(manifest: dict, project: str | None = None) -> tuple[dict | None, str | None]:
+def _placement(manifest: dict, project: str | None = None, *,
+               say: Callable[..., object] = print) -> tuple[dict | None, str | None]:
     """Whom the manifest says the run belongs to and where, and why it is not deposited, where it is not.
 
     The first is what ``deposit_run`` is given with personal sign-in on
@@ -190,7 +225,8 @@ def _placement(manifest: dict, project: str | None = None) -> tuple[dict | None,
     not the obvious way: a session whose project is another, a run someone
     else acquired, a manifest that names no project. What else stops the
     deposit is not said here; ``deposit_run`` reports it as the failure it
-    is.
+    is. ``say`` is what says it (a resumed run's own teardown asks for the
+    refusal alone, and says nothing).
     """
     import os
 
@@ -207,7 +243,11 @@ def _placement(manifest: dict, project: str | None = None) -> tuple[dict | None,
     try:
         from ..catalog import CatalogConfig
         from ..catalog.backends import dataerai_personal
-        from ..catalog.config import read_dataerai_projects, shown
+        from ..catalog.config import (
+            DATAERAI_PROJECTS_FILE_ENV_VAR,
+            read_dataerai_projects,
+            shown,
+        )
 
         config = CatalogConfig.from_env()
         if config is None or not config.dataerai_personal:
@@ -226,8 +266,8 @@ def _placement(manifest: dict, project: str | None = None) -> tuple[dict | None,
                      "collection": named.collection}
             if place is None:
                 placement["dataerai"] = asked
-                print(f"  into the project {named.name}, as --project says; the manifest "
-                      "named none, and records it from now on")
+                say(f"  into the project {named.name}, as --project says; the manifest "
+                    "named none, and records it from now on")
             elif not (isinstance(place, dict)
                       and str(place.get("project", "")).lower() == named.project
                       and str(place.get("collection", "")).lower() == named.collection):
@@ -240,21 +280,27 @@ def _placement(manifest: dict, project: str | None = None) -> tuple[dict | None,
             return placement, (
                 "this run was deposited before (as "
                 f"{shown(str(manifest['deposit']['identifier']), 120)}) and its manifest "
-                "does not say into which Dataerai project: it was deposited with personal "
-                "sign-in off. The session's project may not be where it lies, and nimbus "
-                "does not deposit a run a second time somewhere else. Say where it belongs, "
-                "by a name of the site's list: nimbus deposit <run> --project <name>. "
-                "Nothing was sent.")
+                "does not say into which Dataerai project: it was deposited with this PC's "
+                "shared credential (personal sign-in off), or into another catalogue. The "
+                "session's project may not be where it lies, and nimbus does not deposit a "
+                "run a second time somewhere else. Say where it belongs, by a name of the "
+                "site's list: nimbus deposit <run> --project <name>. If it lies in the "
+                "project and parent collection this PC deposited into then "
+                "(NIMBUS_CATALOG_DATAERAI_PROJECT and NIMBUS_CATALOG_DATAERAI_COLLECTION as "
+                "they were set), that place has to be in the site's list "
+                f"({DATAERAI_PROJECTS_FILE_ENV_VAR}) under a name first: an administrator "
+                "adds it. If it was never deposited into this Dataerai instance, name the "
+                "project it is to go into. Nothing was sent.")
         ended = dataerai_personal.end_expired_session()
         if ended is not None:
-            print(f"  The session had ended. {ended.said()}")
+            say(f"  The session had ended. {ended.said()}")
         person = dataerai_personal.person_for(config, placement)
     except Exception:  # noqa: BLE001 - the deposit itself reports what is wrong
         return placement, None
-    print(f"  as {person.username}, into the project {person.project.name} (project "
-          f"{person.project.project}, parent collection {person.project.collection})")
+    say(f"  as {person.username}, into the project {person.project.name} (project "
+        f"{person.project.project}, parent collection {person.project.collection})")
     for note in person.notes:
-        print(f"  note: {note}")
+        say(f"  note: {note}")
     return placement, None
 
 
@@ -292,15 +338,32 @@ def _refusal_of_another_place(place: object) -> str | None:
     name = place.get("project_name")
     named = f" {shown(name, 64)!r}" if isinstance(name, str) and name else ""
     where = shown(origin_text(*here), 200)
-    return (
+    belongs = (
         f"the run's manifest says it belongs in the Dataerai project{named} "
         f"({shown(str(place.get('project')), 40)}, parent collection "
-        f"{shown(str(place.get('collection')), 40)}), recorded with personal sign-in on, "
+        f"{shown(str(place.get('collection')), 40)})")
+    if not same_host:
+        # Another instance: no setting of the project and collection alone
+        # sends it there.
+        instance = (shown(origin_text(*there), 200) if there is not None
+                    else "an instance its manifest does not name as an address")
+        return (
+            f"{belongs} of the Dataerai instance {instance}, recorded with personal "
+            f"sign-in on, and NIMBUS_CATALOG_HOST is {where}. Depositing it here would make "
+            "a second record of the run, in another instance. Deposit it with "
+            "NIMBUS_CATALOG_HOST set to the manifest's instance, and there either with "
+            "personal sign-in on (NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1 and nimbus "
+            "login) or with NIMBUS_CATALOG_DATAERAI_PROJECT and "
+            "NIMBUS_CATALOG_DATAERAI_COLLECTION set to the manifest's project and parent "
+            "collection. Nothing was sent.")
+    return (
+        f"{belongs}, recorded with personal sign-in on, "
         f"and this PC now deposits into another place ({where}, "
         "NIMBUS_CATALOG_DATAERAI_PROJECT and NIMBUS_CATALOG_DATAERAI_COLLECTION). Depositing "
         "it there would make a second record of the run. Deposit it with personal sign-in "
-        "on (NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1 and nimbus login), or point the two "
-        "variables at the manifest's place. Nothing was sent.")
+        "on (NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1 and nimbus login), or set the two "
+        "variables to the manifest's project and parent collection, which are given above. "
+        "Nothing was sent.")
 
 
 if __name__ == "__main__":  # pragma: no cover

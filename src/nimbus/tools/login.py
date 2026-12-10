@@ -46,6 +46,14 @@ signs the store out and signs in afresh: a sign-in left behind by a logout
 that could not remove it, by an ended booking, or with no session at all is
 nobody's to pick up by typing a username.
 
+**A login and a sign-out do not cross, and an interrupted login leaves no
+sign-in.** From before it signs anyone out until its session is started a
+login holds a lock (``dataerai_personal.login_lock``): the sign-out
+scheduled for the booking before waits for it and never removes the sign-in
+a login has just made, and a second login beside it is refused. Told to end
+anywhere between Dataerai's sign-in and its session (Ctrl-C, ``SIGTERM``, a
+closed terminal), a login signs its store out again and ends with status 1.
+
 **A logout that could not remove a sign-in says so and ends with status
 1**: the session is ended, the credential is named with where it lies, and
 no login is taken on this PC until it is gone.
@@ -64,6 +72,7 @@ always did, and ``project=`` is an unknown setting.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 from datetime import timedelta
 
@@ -213,18 +222,23 @@ def _sign_out_leftovers(keep: str | None, *, keep_live: bool = False) -> list:
     from ..catalog.backends import dataerai_personal
 
     results = []
-    ended = dataerai_personal.end_expired_session()
-    if ended is not None:
-        print(f"The earlier session had ended. {ended.said()}")
-        results.append(ended)
-    if keep is None and keep_live:
-        # A live session's own sign-in is that session's, and stays.
-        session = read_session()
-        if session is not None and not session["expired"]:
-            keep = session.get("username")
-    for done in dataerai_personal.sign_out_others(keep):
-        print(done.said())
-        results.append(done)
+    # Not while a login is under way in another process: the sign-in it is
+    # making is no live session's yet. This login's own lock is held already.
+    with dataerai_personal.login_lock(dataerai_personal.UNASKED_LOCK_WAIT_S) as free:
+        if not free:
+            return results
+        ended = dataerai_personal.end_expired_session()
+        if ended is not None:
+            print(f"The earlier session had ended. {ended.said()}")
+            results.append(ended)
+        if keep is None and keep_live:
+            # A live session's own sign-in is that session's, and stays.
+            session = read_session()
+            if session is not None and not session["expired"]:
+                keep = session.get("username")
+        for done in dataerai_personal.sign_out_others(keep):
+            print(done.said())
+            results.append(done)
     return results
 
 
@@ -245,6 +259,13 @@ def _say_still_there(left: list, then: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Whatever a login holds while it is under way (the lock of
+    # ``dataerai_personal.login_lock``) is let go however it ends.
+    with contextlib.ExitStack() as held:
+        return _main(argv, held)
+
+
+def _main(argv: list[str] | None, held: contextlib.ExitStack) -> int:
     parser = argparse.ArgumentParser(
         description="Say who is at the microscope for this session."
     )
@@ -299,6 +320,22 @@ def main(argv: list[str] | None = None) -> int:
             project = _chosen_project(pairs)
             if project is None:
                 return 2
+    if personal:
+        # From here until the session is started, or this login is refused
+        # and its sign-in removed again, no other nimbus on this PC signs
+        # out "what no live session is using": between the sign-in and the
+        # session that is this login's own (the sign-out scheduled for the
+        # booking before removed it), and no second login runs beside it.
+        from ..catalog.backends import dataerai_personal
+
+        free = held.enter_context(dataerai_personal.login_lock(
+            dataerai_personal.LOGIN_LOCK_WAIT_S, create=True))
+        if not free:
+            print("not logged in: another nimbus login, or a sign-out of Dataerai, is under "
+                  "way on this PC and did not finish within "
+                  f"{dataerai_personal.LOGIN_LOCK_WAIT_S:.0f} s. Nothing was changed. Let it "
+                  "finish (or end it), and log in again.")
+            return 1
     # Whoever was here before is signed out of Dataerai before anything
     # else is done, whether or not this login then succeeds. A person's own
     # stored sign-in is kept only where their own session is still live (a
@@ -343,12 +380,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"registered in {where}")
 
     if personal:
-        account = _sign_in_personal(config, username, entry, pairs.get("signin", "device"),
-                                    extends=extends)
-        if account is None:
+        # One way out for a login that is told to end, at any point from
+        # before the sign-in until the session is written: Ctrl-C, SIGTERM
+        # or the terminal closing (SIGHUP) at Dataerai's sign-in, while the
+        # SDK or the instance is asked, at the question about the binding.
+        # The store is signed out, and the status is not zero. Without it a
+        # sign-in just made was left with no session and no sign-out
+        # scheduled.
+        account = session = None
+        try:
+            with dataerai_personal.ended_when_told():
+                account = _sign_in_personal(config, username, entry,
+                                            pairs.get("signin", "device"), extends=extends)
+                if account is not None:
+                    session = start_session(username, walltime,
+                                            project=None if setting_up else project.name)
+        except BaseException as exc:
+            # Whatever it was (an interruption, a terminal that is gone and
+            # cannot be written to, a session that cannot be written), no
+            # sign-in outlives a login that started no session.
+            done = dataerai_personal.sign_out_whatever_is_told(username)
+            if not isinstance(exc, KeyboardInterrupt):
+                raise
+            with contextlib.suppress(OSError, ValueError):
+                print(f"\nnot logged in: interrupted. {done.said()}")
             return 1
-        session = start_session(username, walltime,
-                                project=None if setting_up else project.name)
+        if account is None or session is None:
+            return 1
     else:
         session = start_session(username, walltime)
     print(f"\nlogged in for {timedelta(seconds=session['walltime_s'])}")
@@ -373,7 +431,8 @@ def main(argv: list[str] | None = None) -> int:
         if why_not is None:
             print("  sign-out → scheduled for the end of the booking, in "
                   f"{timedelta(seconds=session['walltime_s'])} (a timer of this OS account's "
-                  f"systemd, {dataerai_personal.SIGN_OUT_UNIT})")
+                  f"systemd, {dataerai_personal.sign_out_unit()}; it counts time the PC "
+                  "is running, so a PC that is suspended signs out that much later)")
         else:
             print(f"  sign-out → NOT scheduled for the end of the booking: {why_not}. The "
                   "sign-in stays on this PC after the booking ends until the next nimbus "
@@ -735,6 +794,14 @@ def _sign_out_expired() -> int:
     from ..catalog.backends import dataerai_personal
 
     results = dataerai_personal.sign_out_expired()
+    if results is None:
+        # A login is under way and has been for longer than a sign-in
+        # takes: it signed everyone else out before it began, and what is
+        # in its person's store is its own to keep or to remove.
+        print("Nothing was signed out: a nimbus login is under way on this PC, and the "
+              "sign-in it is making is not an ended session's. That login signed out "
+              "everyone else before it began.")
+        return 1
     for done in results:
         print(done.said())
     left = _still_there(results)

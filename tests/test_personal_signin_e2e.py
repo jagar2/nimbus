@@ -17,6 +17,7 @@ whose token went where.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -103,6 +105,11 @@ class Site:
             self.server.add_collection(collection, f"{name} runs", project)
         self.url = self.server.url
         self.accounts = {TOKEN_ADA: ADA, TOKEN_BOB: BOB}
+        #: How often the instance was asked whose a token is, and, where
+        #: set, what the second and later askings wait for: the first is
+        #: Dataerai's own command's, the second is nimbus's.
+        self.me_asked = 0
+        self.me_waits: threading.Event | None = None
         self.server.respond(self._me)
         self.sdk: StandInSdk = install_sdk(
             tmp_path / "stand-in-sdk", mode="environment", watch=[TOKEN_ADA, TOKEN_BOB])
@@ -113,6 +120,9 @@ class Site:
     def _me(self, request: Received) -> Canned | None:
         if request.path == "/api/me/" and request.method == "GET":
             account = self.accounts.get(_bearer(request) or "")
+            self.me_asked += 1
+            if self.me_waits is not None and self.me_asked >= 2:
+                self.me_waits.wait(60)
             if account is not None:
                 return Canned(200, dict(account))
         return None
@@ -1067,27 +1077,45 @@ def test_login_schedules_the_sign_out_for_the_bookings_end_and_logout_takes_it_b
     assert "sign-out → scheduled for the end of the booking" in done.stdout
     (job,) = site.cli.scheduled("systemd-run")
     argv = job["argv"]
-    assert "--user" in argv and "--unit=nimbus-dataerai-sign-out" in argv
+    # N5: the unit is this home's, so two homes of one OS account do not
+    # take each other's sign-out back.
+    unit = "nimbus-dataerai-sign-out-" + hashlib.sha256(
+        os.fsencode(os.path.realpath(site.home))).hexdigest()[:10]
+    assert "--user" in argv and f"--unit={unit}" in argv
     assert "--on-active=3605s" in argv and "--collect" in argv
-    assert argv[argv.index("--") + 1:][1:] == ["-m", "nimbus.tools", "logout", "--expired"]
+    # S3: nimbus's own sign-out, by the Python that scheduled it, isolated and
+    # in the root folder: not `-m`, which imports from the account's home.
+    command = argv[argv.index("--") + 1:]
+    assert command[1:3] == ["-I", "-c"] and "-m" not in command
+    assert command[-2:] == ["logout", "--expired"]
+    assert "--property=WorkingDirectory=/" in argv
     assert f"--setenv=HOME={site.home}" in argv
     assert not [a for a in argv if a.startswith("--setenv=") and "NIMBUS" in a]
     assert job["argv_holds"] == [] and job["env_holds"] == []
-    # One at a time: whatever was scheduled before is taken back first.
-    assert site.cli.scheduled()[0]["program"] == "systemctl"
-    assert site.cli.scheduled()[0]["argv"][-2:] == ["stop", "nimbus-dataerai-sign-out.timer"]
+    # One at a time: whatever was scheduled before is taken back first, the
+    # timer and then the job itself, should it be running (N5).
+    assert [c["program"] for c in site.cli.scheduled()[:2]] == ["systemctl", "systemctl"]
+    assert [c["argv"][-2:] for c in site.cli.scheduled()[:2]] == [
+        ["stop", f"{unit}.timer"], ["stop", f"{unit}.service"]]
+    # What was scheduled runs as it stands, from the home systemd starts it in.
+    ran = subprocess.run(command, env=subprocess_env({"PATH": site.variables()["PATH"]},
+                                                     site.home),
+                         cwd=str(site.home), capture_output=True, text=True, timeout=120,
+                         check=False)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert site.credentials("ada").exists(), "the booking has not ended"
 
     # A login that extends the booking moves the sign-out to the new end.
     again = site.nimbus("login", "username=ada", "walltime=2h", "project=battery")
     assert again.returncode == 0, again.stdout + again.stderr
     jobs = site.cli.scheduled("systemd-run")
     assert len(jobs) == 2 and "--on-active=7205s" in jobs[1]["argv"]
-    assert site.cli.scheduled()[-2]["program"] == "systemctl"
+    assert [c["program"] for c in site.cli.scheduled()[-3:-1]] == ["systemctl", "systemctl"]
 
-    # Logout takes it back.
+    # Logout takes it back: the timer, and the job.
     before = len(site.cli.scheduled("systemctl"))
     assert site.nimbus("logout").returncode == 0
-    assert len(site.cli.scheduled("systemctl")) == before + 1
+    assert len(site.cli.scheduled("systemctl")) == before + 2
     assert len(site.cli.scheduled("systemd-run")) == 2
 
 
@@ -1346,3 +1374,295 @@ def test_with_the_switch_off_a_deposit_is_the_shared_tokens_and_the_manifest_nam
     asset = site.assets_in(BATTERY[0])[0]
     assert "nimbus_deposit" not in asset["metadata"]
     assert ("GET", "/api/me/") not in [(r.method, r.path) for r in site.server.requests()]
+
+
+# --- the last review round (2026-12-10) -------------------------------------------------------
+
+
+class _Login:
+    """A ``nimbus login`` left running, with what it has said so far."""
+
+    def __init__(self, site: Site, *args: str):
+        self.site = site
+        self.child = subprocess.Popen(
+            [PYTHON, "-u", "-W", "ignore", "-m", "nimbus.tools", "login", *args],
+            env=subprocess_env(site.variables(), site.home), cwd=str(site.home),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self._said: list[str] = []
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        assert self.child.stdout is not None
+        while True:
+            piece = self.child.stdout.read(1)
+            if not piece:
+                return
+            self._said.append(piece)
+
+    @property
+    def said(self) -> str:
+        return "".join(self._said)
+
+    def type(self, text: str) -> None:
+        assert self.child.stdin is not None
+        self.child.stdin.write(text)
+        self.child.stdin.flush()
+
+    def until(self, reached: Any, what: str, within: float = 120.0) -> None:
+        deadline = time.monotonic() + within
+        while not reached():
+            assert self.child.poll() is None, f"the login ended before {what}: {self.said}"
+            assert time.monotonic() < deadline, f"no {what} within {within:.0f} s: {self.said}"
+            time.sleep(0.05)
+
+    def ended(self, within: float = 90.0) -> int:
+        code = self.child.wait(timeout=within)
+        self._reader.join(timeout=10)
+        self.site.said.append(self.said)
+        return code
+
+    def close(self) -> None:
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait()
+
+
+def test_the_sign_out_of_the_booking_before_waits_for_a_login_under_way(site: Site):
+    """S1: Ada's booking had ended, and its scheduled sign-out removed the sign-in Bob's login had just made."""
+    assert site.login("ada", "battery", TOKEN_ADA).returncode == 0
+    site.end_booking()
+    login = _Login(site, "username=bob", "walltime=1h", "project=catalysis", "signin=pat")
+    job: subprocess.Popen[str] | None = None
+    try:
+        # Bob is signed in and is being asked about the binding: no session is his yet.
+        login.type(f"{TOKEN_BOB}\n")
+        login.until(lambda: "Bind them?" in login.said, "question about the binding")
+        assert site.credentials("bob").exists() and site.session()["username"] == "ada"
+        assert not site.credentials("ada").exists(), "the login signed the ended booking out"
+        # The job scheduled for the end of Ada's booking fires now.
+        job = subprocess.Popen(
+            [PYTHON, "-W", "ignore", "-m", "nimbus.tools", "logout", "--expired"],
+            env=subprocess_env(site.variables(), site.home), cwd=str(site.home),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(3.0)
+        assert job.poll() is None, "it did not wait for the login: " + (job.stdout.read() or "")
+        assert site.credentials("bob").exists(), "the login's sign-in was removed under it"
+        login.type("yes\n")
+        assert login.ended() == 0, login.said
+        out, _ = job.communicate(timeout=120)
+        site.said.append(out)
+        assert job.returncode == 0, out
+    finally:
+        login.close()
+        if job is not None and job.poll() is None:
+            job.kill()
+            job.wait()
+    # Bob's session is live, and his sign-in is his.
+    assert site.session()["username"] == "bob" and site.credentials("bob").exists()
+    assert site.nimbus("check-catalog").returncode == 0
+    site.no_token_was_shown()
+
+
+def test_a_second_login_beside_one_under_way_is_refused_and_changes_nothing(site: Site):
+    """S1: two logins at once each signed the other's person out, or in."""
+    from nimbus.catalog.backends import dataerai_personal as personal
+
+    login = _Login(site, "username=bob", "walltime=1h", "project=catalysis", "signin=pat")
+    try:
+        login.type(f"{TOKEN_BOB}\n")
+        login.until(lambda: "Bind them?" in login.said, "question about the binding")
+        lock = site.home / ".nimbus" / "dataerai" / personal.LOGIN_LOCK_NAME
+        assert lock.is_file() and stat.S_IMODE(lock.stat().st_mode) == 0o600
+        started = time.monotonic()
+        beside = subprocess.run(
+            [PYTHON, "-W", "ignore", "-c",
+             ("import sys\n"
+              "from nimbus.catalog.backends import dataerai_personal\n"
+              "from nimbus.tools.login import main\n"
+              "dataerai_personal.LOGIN_LOCK_WAIT_S = 1.0\n"
+              "sys.exit(main(sys.argv[1:]))\n"),
+             "username=ada", "walltime=1h", "project=battery", "signin=pat"],
+            env=subprocess_env(site.variables(), site.home), cwd=str(site.home),
+            input=f"{TOKEN_ADA}\nyes\n", capture_output=True, text=True, timeout=120,
+            check=False)
+        site.said.append(beside.stdout + beside.stderr)
+        assert beside.returncode == 1, beside.stdout + beside.stderr
+        assert "another nimbus login" in beside.stdout and time.monotonic() - started < 60
+        assert site.credentials("bob").exists() and not site.credentials("ada").exists()
+        assert site.session() is None
+        login.type("yes\n")
+        assert login.ended() == 0, login.said
+    finally:
+        login.close()
+    assert site.session()["username"] == "bob"
+    site.no_token_was_shown()
+
+
+@pytest.mark.parametrize("ended_by", [signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("at", ["asking whose the sign-in is", "the question about the binding"])
+def test_a_login_told_to_end_after_the_sign_in_leaves_no_sign_in_behind(
+        site: Site, ended_by, at):
+    """S2: only Dataerai's own sign-in was guarded; a terminal closed a moment later left a fresh sign-in, no session, no timer."""
+    if at.startswith("asking"):
+        site.me_waits = threading.Event()
+    login = _Login(site, "username=ada", "walltime=1h", "project=battery", "signin=pat")
+    try:
+        login.type(f"{TOKEN_ADA}\n")
+        if at.startswith("asking"):
+            login.until(lambda: site.me_asked >= 2, "asking of the instance")
+            time.sleep(0.3)
+        else:
+            login.until(lambda: "Bind them?" in login.said, "question about the binding")
+        assert site.credentials("ada").exists(), "Dataerai's sign-in has stored it by now"
+        login.child.send_signal(ended_by)
+        code = login.ended()
+    finally:
+        if site.me_waits is not None:
+            site.me_waits.set()
+        login.close()
+    assert code not in (0, -ended_by), login.said
+    assert not site.credentials("ada").exists(), "a sign-in outlived the login that made it"
+    assert site.session() is None and site.cli.scheduled("systemd-run") == []
+    assert "not logged in" in login.said and "Traceback" not in login.said
+    assert "dataerai" not in site.users()["ada"], "and nothing was bound"
+    site.no_token_was_shown()
+
+
+def test_a_deposit_that_fails_after_the_record_was_made_says_where_it_was_made(
+        site: Site, run: RunOnDisk):
+    """S6: the record was made in Ada's project, the upload failed, and Bob's deposit made a second one in his."""
+    assert site.login("ada", "battery", TOKEN_ADA).returncode == 0
+    site.storage.respond(lambda r: Canned(403, {"error": "denied"}) if r.method == "PUT"
+                         else None)
+    failed = site.nimbus("deposit", str(run.directory))
+    assert failed.returncode == 1 and "FAILED" in failed.stdout, failed.stdout + failed.stderr
+    assert len(site.assets_in(BATTERY[0])) == 1, "the record was made before the upload failed"
+    place = {"host": site.server.url, "project_name": "battery",
+             "project": BATTERY[0], "collection": BATTERY[1]}
+    manifest = read_manifest(run.directory)
+    assert manifest["dataerai"] == place, "the manifest does not say where the record is"
+    assert "the manifest now records where" in failed.stdout
+
+    # Bob, logged in for another project, deposits it: it goes where the record is.
+    site.storage.respond(None)
+    assert site.login("bob", "catalysis", TOKEN_BOB).returncode == 0
+    done = site.nimbus("deposit", str(run.directory))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert site.assets_in(CATALYSIS[0]) == [] and len(site.assets_in(BATTERY[0])) == 1
+    site.no_token_was_shown()
+
+
+def test_a_run_whose_own_deposit_failed_after_the_record_was_made_records_the_place(site: Site):
+    """S6, at a run's end: begun with nobody logged in, its record made, its upload refused."""
+    site.storage.respond(lambda r: Canned(403, {"error": "denied"}) if r.method == "PUT"
+                         else None)
+    with _acquiring(site) as run:
+        assert site.login("bob", "catalysis", TOKEN_BOB).returncode == 0
+    manifest = read_manifest(run["directory"])
+    place = {"host": site.server.url, "project_name": "catalysis",
+             "project": CATALYSIS[0], "collection": CATALYSIS[1]}
+    assert manifest["deposit"]["error"] and manifest["deposit"]["identifier"]
+    assert manifest["deposit"]["dataerai"] == place and manifest["dataerai"] == place
+    assert len(site.assets_in(CATALYSIS[0])) == 1
+
+    site.storage.respond(None)
+    assert site.login("ada", "battery", TOKEN_ADA).returncode == 0
+    done = site.nimbus("deposit", str(run["directory"]))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert site.assets_in(BATTERY[0]) == [] and len(site.assets_in(CATALYSIS[0])) == 1
+
+
+def test_a_deposit_with_the_switch_off_does_not_forget_where_the_run_lies(site: Site):
+    """S7: the place was named only under ``deposit``, a deposit with the switch off wrote over it, and the next went elsewhere."""
+    with _acquiring(site) as run:
+        assert site.login("bob", "catalysis", TOKEN_BOB).returncode == 0
+    directory = run["directory"]
+    manifest = read_manifest(directory)
+    place = manifest.pop("dataerai")  # as a manifest written before the place was put at the top
+    assert manifest["deposit"]["dataerai"] == place
+    (directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert site.nimbus("logout").returncode == 0
+
+    # The PC-wide place is the run's own: the same record again.
+    same = site.nimbus("deposit", str(directory), **_off(TOKEN_BOB, CATALYSIS))
+    assert same.returncode == 0, same.stdout + same.stderr
+    manifest = read_manifest(directory)
+    assert manifest["dataerai"] == place, "the manifest no longer says where the run lies"
+    assert manifest["deposit"].keys() == {"identifier", "error"}
+
+    # The PC-wide variables are changed: the run is not sent to the new place.
+    seen = len(site.server.requests())
+    moved = site.nimbus("deposit", str(directory), **_off(TOKEN_ADA, BATTERY))
+    assert moved.returncode == 1, moved.stdout + moved.stderr
+    assert "second record" in moved.stdout and "Nothing was sent" in moved.stdout
+    assert len(site.server.requests()) == seen
+    assert site.assets_in(BATTERY[0]) == [] and len(site.assets_in(CATALYSIS[0])) == 1
+    site.no_token_was_shown()
+
+
+def test_a_session_begun_before_the_sites_list_existed_deposits_nothing_once_it_does(
+        site: Site, run: RunOnDisk):
+    """S8: the administrator's session named no project, and deposited all the same where a manifest or ``--project`` named one."""
+    site.projects_file.unlink()
+    done = site.nimbus("login", "username=ada", "walltime=30m", "signin=pat",
+                       stdin=f"{TOKEN_ADA}\nyes\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    site.projects_file.write_text(json.dumps({
+        "battery": {"project": BATTERY[0], "collection": BATTERY[1]}}), encoding="utf-8")
+    named = _second(run, site.data)
+    manifest = read_manifest(named.directory)
+    manifest["dataerai"] = {"host": site.server.url, "project_name": "battery",
+                            "project": BATTERY[0], "collection": BATTERY[1]}
+    (named.directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for args in ([str(run.directory), "--project", "battery"], [str(named.directory)]):
+        refused = site.nimbus("deposit", *args)
+        assert refused.returncode == 1, refused.stdout + refused.stderr
+        assert "names no Dataerai project" in refused.stdout
+        assert "Traceback" not in refused.stdout + refused.stderr
+    assert site.server.assets == {}
+    assert [r for r in site.server.requests() if r.method != "GET"] == []
+    assert "dataerai" not in read_manifest(run.directory)
+    # Logged in for a project, the same two deposits are made.
+    assert site.nimbus("login", "username=ada", "walltime=1h",
+                       "project=battery").returncode == 0
+    assert site.nimbus("deposit", str(run.directory)).returncode == 0
+    assert site.nimbus("deposit", str(named.directory)).returncode == 0
+    assert len(site.assets_in(BATTERY[0])) == 2
+    site.no_token_was_shown()
+
+
+def test_the_refusals_of_a_deposit_say_what_works(site: Site, run: RunOnDisk):
+    """N10: each named a remedy that did not work: the two variables for another instance; "sign-in off" for any catalogue."""
+    assert site.login("ada", "battery", TOKEN_ADA).returncode == 0
+    directory = _acquire(site)
+    assert site.nimbus("logout").returncode == 0
+    # Another instance than the manifest's: it is the host that has to change.
+    elsewhere = DataeraiServer(TOKEN_ADA).start()
+    there = elsewhere.url
+    try:
+        other = site.nimbus("deposit", str(directory),
+                            **{**_off(TOKEN_ADA, BATTERY), "NIMBUS_CATALOG_HOST": there})
+        assert elsewhere.requests() == []
+    finally:
+        elsewhere.stop()
+    assert other.returncode == 1, other.stdout + other.stderr
+    assert f"NIMBUS_CATALOG_HOST is {there}" in other.stdout
+    assert "NIMBUS_CATALOG_HOST set to the manifest's instance" in other.stdout
+    assert site.server.url in other.stdout and "Nothing was sent" in other.stdout
+    # The same instance, another place: the two variables, and what to set them to.
+    moved = site.nimbus("deposit", str(directory), **_off(TOKEN_ADA, CATALYSIS))
+    assert moved.returncode == 1
+    assert "set the two variables to the manifest's project and parent collection" in moved.stdout
+    assert BATTERY[0] in moved.stdout and BATTERY[1] in moved.stdout
+
+    # Deposited before with no place named: with the shared credential, or elsewhere.
+    first = site.nimbus("deposit", str(run.directory), **_off(TOKEN_ADA, BATTERY))
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert site.login("ada", "catalysis", TOKEN_ADA).returncode == 0
+    unsaid = site.nimbus("deposit", str(run.directory))
+    assert unsaid.returncode == 1
+    assert "shared credential (personal sign-in off), or into another catalogue" in unsaid.stdout
+    assert "has to be in the site's list" in unsaid.stdout
+    assert "an administrator adds it" in unsaid.stdout
+    site.no_token_was_shown()

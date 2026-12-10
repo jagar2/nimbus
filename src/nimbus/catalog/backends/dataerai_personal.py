@@ -170,12 +170,24 @@ DAEMON_START_TIMEOUT_S = 10.0
 #: SDK for a token, before it removes the sign-in all the same.
 SIGN_OUT_LOCK_WAIT_S = 5.0
 
-#: The systemd user unit that signs a person out when their booking ends,
-#: and how long after the booking's end it runs: the session must have
-#: ended by nimbus's own clock when it looks.
+#: The systemd user unit that signs a person out when their booking ends
+#: (``sign_out_unit`` adds which home it is for), and how long after the
+#: booking's end it runs: the session must have ended by nimbus's own clock
+#: when it looks.
 SIGN_OUT_UNIT = "nimbus-dataerai-sign-out"
 SIGN_OUT_AFTER_S = 5
 SCHEDULER_TIMEOUT_S = 15.0
+
+#: The file under ``~/.nimbus/dataerai`` whose lock says a login is under way
+#: on this PC (``login_lock``), and how long each side waits for the other:
+#: a login for a sign-out that is being made (bounded: one store after
+#: another); the sign-out scheduled for a booking's end for a login, as long
+#: as Dataerai's own device flow may take, since nobody waits on that job;
+#: and every other sign-out nimbus makes unasked, a moment.
+LOGIN_LOCK_NAME = ".login.lock"
+LOGIN_LOCK_WAIT_S = 120.0
+EXPIRED_LOCK_WAIT_S = DEVICE_TIMEOUT_S + 60.0
+UNASKED_LOCK_WAIT_S = 2.0
 
 
 class PersonalSignInError(SignInError):
@@ -299,7 +311,9 @@ _DIE_WITH_NIMBUS = (
 def _spawn(argv: list[str], env: dict[str, str], cwd: Path, **pipes: Any) -> subprocess.Popen:
     """Start one of Dataerai's tools for a person: its environment given outright, in a group of its own.
 
-    ``argv[0]`` is a whole path. A session and process group of its own, so
+    ``argv[0]`` is a whole path. Where it is this Python (a helper of
+    nimbus's own), the caller starts it isolated (``-I``) and in a folder
+    that is not the person's store. A session and process group of its own, so
     the whole of it (a helper it starts, a browser opener) is ended together
     by ``_end``, and a Ctrl-C at the terminal reaches nimbus alone, which
     then ends it; and it dies with nimbus (``_DIE_WITH_NIMBUS``). Status 127
@@ -337,7 +351,7 @@ def _end(child: subprocess.Popen, grace: float = 0.0) -> None:
 
 
 @contextlib.contextmanager
-def _ended_when_told() -> Iterator[None]:
+def ended_when_told() -> Iterator[None]:
     """Within the block, being told to end (``SIGTERM``) or losing the terminal (``SIGHUP``) is a ``KeyboardInterrupt``.
 
     Left to their default those two end the process at once, and no
@@ -363,6 +377,118 @@ def _ended_when_told() -> Iterator[None]:
         for sig, before in claimed.items():
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(sig, before)
+
+
+def sign_out_whatever_is_told(username: str) -> SignedOut:
+    """``sign_out`` that being told to end cannot cut short: Ctrl-C, ``SIGTERM`` and ``SIGHUP`` wait for it.
+
+    For the one place a sign-out is itself the answer to being told to end
+    (a login that is interrupted): a second Ctrl-C, or the terminal closing
+    after ``SIGTERM``, would otherwise end the sign-out half way and leave
+    the sign-in it was removing. The three are taken by a handler that does
+    nothing, for as long as the sign-out runs (it is bounded), and put back
+    after; a handler and not ``SIG_IGN``, which Dataerai's own sign-out
+    would inherit. Only in the main thread. ``SIGKILL`` cannot be waited
+    out: what is left then is removed by the next nimbus command.
+    """
+    before: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with contextlib.suppress(OSError, ValueError):
+                before[sig] = signal.signal(sig, lambda signum, frame: None)
+    try:
+        return sign_out(username)
+    finally:
+        for sig, handler in before.items():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(sig, handler)
+
+
+#: How many blocks of this process hold the login lock (``login_lock``), and
+#: the open file it is held on; both changed under ``_login_lock_guard``.
+_login_lock_depth = 0
+_login_lock_descriptor: int | None = None
+_login_lock_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def login_lock(wait: float, *, create: bool = False) -> Iterator[bool]:
+    """Hold this PC's "a login is under way" lock for the block; ``False``, nothing held, where another process holds it.
+
+    An exclusive ``flock`` on ``LOGIN_LOCK_NAME`` in the stores' folder.
+    **A login holds it from before it signs anybody out until its session
+    is started, or it is refused and its own sign-in removed again**; and
+    every sign-out nimbus makes unasked, of a sign-in "no live session is
+    using", is made under it, with the session read again once it is held
+    (``sign_out_expired``, ``end_expired_session``, ``sign_out_others``).
+    Between a login's sign-in and the start of its session the sign-in it
+    has just made belongs to no live session, and without the lock the
+    sign-out scheduled for the booking before (or any command that finds
+    that booking ended) removed it.
+
+    Waits ``wait`` seconds for another process and then yields ``False``;
+    the caller decides what that means (a login is refused; a sign-out is
+    left to the login under way, which has signed everybody else out
+    itself). A lock is the kernel's and ends with the process that holds
+    it, however it ends, so a login that dies leaves none. Asked for again
+    by the process that holds it already (a login's own sign-outs), it is
+    simply held. ``True`` with nothing held where there is no stores folder
+    (and ``create`` is not given: nothing is signed in then), the file
+    system has no locks, or there is no ``fcntl``: as it was before there
+    was a lock.
+    """
+    global _login_lock_depth, _login_lock_descriptor
+    with _login_lock_guard:
+        again = _login_lock_depth > 0
+        if again:
+            _login_lock_depth += 1
+    descriptor: int | None = None
+    if not again:
+        free = True
+        try:
+            import fcntl
+
+            if create:
+                _make_private(stores_root().parent, [stores_root()])
+            descriptor = os.open(stores_root() / LOGIN_LOCK_NAME,
+                                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            deadline = time.monotonic() + max(0.0, float(wait))
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        free = False
+                        break
+                    time.sleep(0.05)
+        except (OSError, ImportError):
+            if descriptor is not None:
+                os.close(descriptor)
+                descriptor = None
+        if not free:
+            if descriptor is not None:
+                os.close(descriptor)
+            yield False
+            return
+        with _login_lock_guard:
+            if _login_lock_depth == 0:
+                _login_lock_descriptor, descriptor = descriptor, None
+            _login_lock_depth += 1
+        if descriptor is not None:
+            # Another thread of this process took it meanwhile on a file of
+            # its own (a file system that lets both): one is enough.
+            os.close(descriptor)
+    try:
+        yield True
+    finally:
+        with _login_lock_guard:
+            _login_lock_depth -= 1
+            closing = None
+            if _login_lock_depth == 0:
+                closing, _login_lock_descriptor = _login_lock_descriptor, None
+        if closing is not None:
+            os.close(closing)
 
 
 def _refuse_unless_measured() -> None:
@@ -443,27 +569,7 @@ def store_for(username: str, *, create: bool = False) -> Store:
     home = stores_root().parent
     chain = [stores_root(), path, path / "dataerai"]
     if create:
-        made_home = False
-        if not home.exists():
-            home.mkdir(parents=True, exist_ok=True)
-            made_home = True
-        if made_home:
-            os.chmod(home, 0o700)
-        else:
-            # nimbus's own folder, made earlier under a permissive umask:
-            # nobody else needs to write to it, and Dataerai's daemon would
-            # refuse a store beneath one others can write.
-            with contextlib.suppress(OSError):
-                found = os.lstat(home)
-                if (stat.S_ISDIR(found.st_mode) and found.st_uid == os.getuid()
-                        and found.st_mode & 0o022):
-                    os.chmod(home, stat.S_IMODE(found.st_mode) & ~0o022)
-        for folder in chain:
-            try:
-                os.mkdir(folder, 0o700)
-            except FileExistsError:
-                continue
-            os.chmod(folder, 0o700)
+        _make_private(home, chain)
     for folder in chain:
         if not create and not os.path.lexists(folder):
             raise PersonalSignInError(
@@ -487,6 +593,31 @@ def store_for(username: str, *, create: bool = False) -> Store:
             f"the Dataerai sign-in store of {name!r} is at a path too long to hold "
             f"the daemon's socket ({store.path}). Nothing was sent.")
     return store
+
+
+def _make_private(home: Path, chain: list[Path]) -> None:
+    """Make nimbus's own folder ``home`` and each folder of ``chain`` beneath it, 0700 where it makes one."""
+    made_home = False
+    if not home.exists():
+        home.mkdir(parents=True, exist_ok=True)
+        made_home = True
+    if made_home:
+        os.chmod(home, 0o700)
+    else:
+        # nimbus's own folder, made earlier under a permissive umask:
+        # nobody else needs to write to it, and Dataerai's daemon would
+        # refuse a store beneath one others can write.
+        with contextlib.suppress(OSError):
+            found = os.lstat(home)
+            if (stat.S_ISDIR(found.st_mode) and found.st_uid == os.getuid()
+                    and found.st_mode & 0o022):
+                os.chmod(home, stat.S_IMODE(found.st_mode) & ~0o022)
+    for folder in chain:
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            continue
+        os.chmod(folder, 0o700)
 
 
 def _how_to_log_in_bare(username: str) -> str:
@@ -633,7 +764,7 @@ def sign_in(store: Store, host: str, method: str, *, pat: str | None = None,
         # way could otherwise write a credential after the store was
         # signed out, with no session it belongs to.
         try:
-            with _ended_when_told():
+            with ended_when_told():
                 if method == "pat":
                     assert child.stdin is not None
                     try:
@@ -1057,12 +1188,17 @@ def sign_out_others(keep: str | None) -> list[SignedOut]:
     """Sign out every store on this PC but ``keep``'s that holds anything of a sign-in. What was done, for each.
 
     A store with no sign-in file and a daemon's socket in it is signed out
-    too (``holds_anything``): the daemon holds the sign-in.
+    too (``holds_anything``): the daemon holds the sign-in. **None is
+    signed out while a login is under way in another process**
+    (``login_lock``): that login has signed out everybody but its own
+    person already, and what is left is the sign-in it is making.
     """
     done = []
-    for name in stored_usernames():
-        if name != keep and holds_anything(name):
-            done.append(sign_out(name))
+    with login_lock(UNASKED_LOCK_WAIT_S) as free:
+        if free:
+            for name in stored_usernames():
+                if name != keep and holds_anything(name):
+                    done.append(sign_out(name))
     return done
 
 
@@ -1071,18 +1207,25 @@ def end_expired_session() -> SignedOut | None:
 
     Called before anything that would use the session, so an ended
     booking's sign-in is never used. ``None`` where there is no session, it
-    is live, or its store holds nothing of a sign-in already.
+    is live, or its store holds nothing of a sign-in already; and where a
+    login is under way in another process (``login_lock``), which has
+    signed the ended session's person out itself, or is signing that very
+    person in again. The session is read once the lock is held: one a
+    login started meanwhile is live, and is left alone.
     """
-    session = operator.read_session()
-    if session is None or not session.get("expired"):
-        return None
-    username = session.get("username")
-    if not isinstance(username, str) or not holds_anything(username):
-        return None
-    return sign_out(username)
+    with login_lock(UNASKED_LOCK_WAIT_S) as free:
+        if not free:
+            return None
+        session = operator.read_session()
+        if session is None or not session.get("expired"):
+            return None
+        username = session.get("username")
+        if not isinstance(username, str) or not holds_anything(username):
+            return None
+        return sign_out(username)
 
 
-def sign_out_expired() -> list[SignedOut]:
+def sign_out_expired(wait: float | None = None) -> list[SignedOut] | None:
     """Sign out every store on this PC that no live session is using. What was done, for each.
 
     What the job scheduled for a booking's end runs (``nimbus logout
@@ -1090,15 +1233,28 @@ def sign_out_expired() -> list[SignedOut]:
     session that is still live is left alone, whoever's it is, so a job
     that fires after its booking was extended, or after another person
     logged in, signs out only what has really ended.
+
+    **And never the sign-in of a login that is under way**, which belongs
+    to no session yet: the whole of it is done under ``login_lock``, waited
+    for ``wait`` seconds (``EXPIRED_LOCK_WAIT_S`` where none is given: as
+    long as a sign-in may take, since a login that dies lets go of the lock
+    at once and what it left is then signed out here), with the session
+    read once the lock is held. ``None``, with nothing done, where a login
+    still holds it then: that login signed out everyone but its own person
+    before it signed them in, and it either starts their session, which
+    schedules this again, or signs them out itself.
     """
-    session = operator.read_session()
-    keep: str | None = None
-    if session is not None and not session.get("expired"):
-        username = session.get("username")
-        if isinstance(username, str):
-            with contextlib.suppress(PersonalSignInError):
-                keep = _store_path(username)[0]
-    return sign_out_others(keep)
+    with login_lock(EXPIRED_LOCK_WAIT_S if wait is None else wait) as free:
+        if not free:
+            return None
+        session = operator.read_session()
+        keep: str | None = None
+        if session is not None and not session.get("expired"):
+            username = session.get("username")
+            if isinstance(username, str):
+                with contextlib.suppress(PersonalSignInError):
+                    keep = _store_path(username)[0]
+        return sign_out_others(keep)
 
 
 def _scheduler(command: str) -> str | None:
@@ -1115,25 +1271,107 @@ def _run_scheduler(argv: list[str]) -> int | None:
         return None
 
 
+def _import_path() -> list[str]:
+    """This process's import path, as a helper interpreter is given it: whole paths, and none a person's state.
+
+    A helper (the child that asks Dataerai's SDK, the job that signs out at
+    a booking's end) is started isolated (``-I``) and must find what this
+    process finds, the SDK and nimbus itself, so it is given this list
+    outright. Left out of it: the folder nimbus happened to be started in,
+    where Python put it first (``""``, or that folder by name: ``python -c``
+    and ``python -m``), since what a helper imports must not depend on where
+    a person stood, or stands later; and anything inside nimbus's own folder
+    of state (``~/.nimbus``, with each person's store in it), which
+    Dataerai's tools write to by design.
+    """
+    state = os.path.realpath(stores_root().parent)
+    here = os.path.realpath(os.getcwd())
+    found: list[str] = []
+    for index, entry in enumerate(sys.path):
+        if not isinstance(entry, str):
+            continue
+        real = os.path.realpath(entry) if entry else here
+        if index == 0 and real == here:
+            continue
+        if real == state or real.startswith(state + os.sep):
+            continue
+        whole = os.path.abspath(entry)
+        if whole not in found:
+            found.append(whole)
+    # nimbus itself, by the folder this very module was loaded from, last:
+    # found by an import hook in this process (an editable install in the
+    # user's site folder), it would be on no path a helper is given.
+    own = str(Path(__file__).resolve().parents[3])
+    if own not in found:
+        found.append(own)
+    return found
+
+
+#: What the scheduled job runs (``python -I -c``): the import path it is
+#: given, as so many arguments after their count, then nimbus's own command
+#: line with the rest. No ``-m``, which would put the unit's working folder
+#: (the account's home, by systemd's default) first on the path, where a
+#: file named ``nimbus.py`` would be run in the package's stead.
+#: One line, of letters, digits and plain punctuation: it is an argument of a
+#: systemd unit, where a line break, ``$`` or ``%`` may mean something.
+_RUN_NIMBUS = (
+    "import sys; n = int(sys.argv[1]); sys.path[:] = sys.argv[2:2 + n]; "
+    "sys.argv[1:] = sys.argv[2 + n:]; from nimbus.tools.__main__ import main; "
+    "sys.exit(main())"
+)
+
+
 def expiry_command() -> list[str]:
-    """What the scheduled job runs: nimbus's own sign-out of whatever has ended, by this Python."""
-    return [sys.executable, "-m", "nimbus.tools", "logout", "--expired"]
+    """What the scheduled job runs: nimbus's own sign-out of whatever has ended, by this Python.
+
+    Isolated (``-I``: no ``PYTHON*`` variable, no user site, and neither the
+    working folder nor a script's on the path), with the import path this
+    process has (``_import_path``), so it runs the nimbus that scheduled it
+    wherever systemd starts it.
+    """
+    path = _import_path()
+    return [sys.executable, "-I", "-c", _RUN_NIMBUS, str(len(path)), *path,
+            "logout", "--expired"]
+
+
+def sign_out_unit() -> str:
+    """The name of the systemd user unit that signs out at a booking's end, for this home.
+
+    ``SIGN_OUT_UNIT`` and ten hexadecimal digits of the SHA-256 of the home
+    folder's real path. One OS account has one systemd and may run nimbus
+    with more than one home (``HOME`` set apart for a second instrument, or
+    for a test): under one fixed name the login of one would take back and
+    replace the sign-out scheduled for the other.
+    """
+    home = os.path.realpath(os.path.expanduser("~"))
+    return f"{SIGN_OUT_UNIT}-{hashlib.sha256(os.fsencode(home)).hexdigest()[:10]}"
 
 
 def schedule_argv(seconds: float) -> list[str]:
     """``systemd-run`` as nimbus runs it to sign a person out ``seconds`` from now, less the program's own path.
 
     A transient timer of the OS account's own systemd (``--user``), named
-    ``SIGN_OUT_UNIT`` so there is one at a time and a new login replaces
-    it; it runs ``expiry_command`` once, ``SIGN_OUT_AFTER_S`` after the
-    booking's end, and is forgotten whether that succeeds or not
-    (``--collect``). The job is given this process's ``HOME`` and ``PATH``,
-    which is all it needs to find the session, the stores and Dataerai's
-    command; no credential and no ``NIMBUS_*`` variable is passed.
+    ``sign_out_unit()`` so there is one at a time for a home and a new
+    login replaces it; it runs ``expiry_command`` once, ``SIGN_OUT_AFTER_S``
+    after the booking's end, in the root folder (``WorkingDirectory=/``:
+    not the account's home, which is where anyone at the PC keeps files),
+    and is forgotten whether that succeeds or not (``--collect``). The job
+    is given this process's ``HOME`` and ``PATH``, which is all it needs to
+    find the session, the stores and Dataerai's command; no credential and
+    no ``NIMBUS_*`` variable is passed.
+
+    **The timer counts time the PC is running** (``--on-active``,
+    systemd's monotonic clock, which stands still while a PC is
+    suspended): on a PC that sleeps through the booking's end the job runs
+    that much later after it wakes. Until it has run the sign-in is still
+    on the PC and still not used: the first nimbus command after the
+    booking's end signs out before anything else, as it does where no
+    timer could be scheduled.
     """
     after = max(1, int(seconds) + SIGN_OUT_AFTER_S)
-    argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={SIGN_OUT_UNIT}",
+    argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={sign_out_unit()}",
             f"--on-active={after}s", "--timer-property=AccuracySec=1s",
+            "--property=WorkingDirectory=/",
             "--description=nimbus: sign out of Dataerai at the booking's end"]
     for name in ("HOME", "PATH"):
         if os.environ.get(name):
@@ -1142,10 +1380,18 @@ def schedule_argv(seconds: float) -> list[str]:
 
 
 def cancel_scheduled_sign_out() -> None:
-    """Take back the sign-out scheduled for a booking's end, where one is. Raises nothing."""
+    """Take back the sign-out scheduled for a booking's end, where one is. Raises nothing.
+
+    The timer, and then the job itself where it is running: a job that has
+    fired may still be waiting for a login to finish (``sign_out_expired``),
+    and while its service exists no timer of the same name can be scheduled.
+    The timer first, so it cannot start the job after the job was stopped.
+    """
     systemctl = _scheduler("systemctl")
     if systemctl:
-        _run_scheduler([systemctl, "--user", "--quiet", "stop", f"{SIGN_OUT_UNIT}.timer"])
+        unit = sign_out_unit()
+        for kind in ("timer", "service"):
+            _run_scheduler([systemctl, "--user", "--quiet", "stop", f"{unit}.{kind}"])
 
 
 def schedule_sign_out(seconds: float) -> str | None:
@@ -1177,8 +1423,13 @@ def schedule_sign_out(seconds: float) -> str | None:
 # --- the token of a store, and whose it is ----------------------------------------------
 
 
-#: What the child that asks Dataerai's SDK runs (``python -c``). It is given
-#: this process's import path, so it finds the SDK this process would; its
+#: What the child that asks Dataerai's SDK runs (``python -I -B -c``, in the
+#: root folder). Isolated, so nothing is imported from the folder it runs in,
+#: from a ``PYTHON*`` variable or from the user's site folder, and the
+#: standard library it imports first is Python's own; then it is given this
+#: process's import path (``_import_path``), so it finds the SDK this process
+#: would, and never a file in the person's store, which Dataerai's tools
+#: write to. Its
 #: environment is the person's from its first instruction; and it answers one
 #: JSON line for each word it is sent on its standard input (``where``,
 #: ``server``, ``token``). Whatever the SDK prints goes nowhere: the answers
@@ -1250,8 +1501,11 @@ class _SdkChild:
     """A child process in which Dataerai's SDK is asked for one person's sign-in.
 
     ``with _sdk_child(store) as sdk``: the child is started with
-    ``store.child_env()`` as its environment and the store as its working
-    folder, and **is killed, with its process group, when the block is
+    ``store.child_env()`` as its environment, isolated (``-I -B``) and in
+    the root folder, never the store (until 2026-12-10 it ran ``python -c``
+    in the store, where Python looks first for every module: a file named
+    ``json.py`` there was run with the person's sign-in in reach), and **is
+    killed, with its process group, when the block is
     left**, answered or not. So a call of the SDK that never returns ends
     with the block that asked, holding nothing of this process's, and can
     neither read nor refresh any sign-in afterwards; and nothing of this
@@ -1264,10 +1518,9 @@ class _SdkChild:
         self._buffer = b""
 
     def start(self) -> None:
-        path = [os.getcwd() if entry == "" else entry for entry in sys.path]
         self._child = _spawn(
-            [sys.executable, "-c", _SDK_CHILD, json.dumps(path)],
-            {**self._store.child_env(), "PYTHONDONTWRITEBYTECODE": "1"}, self._store.path,
+            [sys.executable, "-I", "-B", "-c", _SDK_CHILD, json.dumps(_import_path())],
+            self._store.child_env(), Path("/"),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def end(self) -> None:
@@ -1611,7 +1864,9 @@ def _session_person() -> tuple[dict[str, Any], str]:
     if not isinstance(username, str):
         raise PersonalSignInError("the session names no user. Nothing was sent.")
     if session.get("expired"):
-        done = sign_out(username) if holds_anything(username) else None
+        # Under the login lock, and not while a login is under way: that
+        # login may be signing this very person in again.
+        done = end_expired_session()
         over = int(-float(session.get("remaining_s", 0)) // 60)
         raise PersonalSignInError(
             f"the session of {username!r} ended {over} minutes ago, and an ended "
@@ -1652,9 +1907,12 @@ def _place_of_manifest(placement: dict[str, Any] | None, origin_now: str,
         "the run's manifest names a Dataerai project"
         + (f" ({shown(named, 64)!r})" if isinstance(named, str) and named else "")
         + f" that is not in the site's list ({DATAERAI_PROJECTS_FILE_ENV_VAR}) by its "
-        "project and collection IDs. nimbus deposits only into a place the site lists, "
-        "and never into the session's project in its stead; an administrator adds the "
-        "project back to the list. Nothing was sent.")
+        f"project and collection IDs (project {wanted[0]}, parent collection {wanted[1]}): "
+        "the project was taken off the list, or is listed with another parent collection. "
+        "nimbus deposits only into a place the site lists, and never into the session's "
+        "project in its stead; an administrator adds an entry to the list with that "
+        "project and that parent collection, under any name (a project may be listed "
+        "once for each parent collection). Nothing was sent.")
 
 
 def person_for(config: CatalogConfig, placement: dict[str, Any] | None = None, *,
@@ -1674,6 +1932,14 @@ def person_for(config: CatalogConfig, placement: dict[str, Any] | None = None, *
     (signed out first); a person the registry does not bind to a Dataerai
     account at this host; a store that is not private; no project.
     ``CatalogConfigError`` for a projects file that is wrong.
+
+    **A session that names no project of the site's list deposits
+    nothing, whatever the manifest says** (``need_project``): such a
+    session is an administrator's, begun before the list existed to write
+    it, or one whose project has since left the list, and neither was
+    given a place to deposit into by the site. Until 2026-12-10 a manifest
+    that named a place, or ``nimbus deposit --project``, let it deposit
+    there all the same.
     """
     if not config.dataerai_personal:
         raise ValueError("personal sign-in is not on in this configuration")
@@ -1696,16 +1962,16 @@ def person_for(config: CatalogConfig, placement: dict[str, Any] | None = None, *
     named = session.get("project")
     session_project = projects.get(named) if isinstance(named, str) else None
     notes: list[str] = []
+    if need_project and session_project is None:
+        raise PersonalSignInError(
+            f"the session of {username!r} names no Dataerai project of the site's "
+            f"list ({DATAERAI_PROJECTS_FILE_ENV_VAR}), so there is nowhere to "
+            f"deposit. {_how_to_log_in_bare(username)}, with project= one of: "
+            f"{', '.join(sorted(projects))}. Nothing was sent.")
     project = _place_of_manifest(placement, origin_now, projects)
-    if project is None and session_project is None and not need_project:
-        pass
+    if project is None and session_project is None:
+        pass  # only without need_project: a person who lists places and deposits nothing
     elif project is None:
-        if session_project is None:
-            raise PersonalSignInError(
-                f"the session of {username!r} names no Dataerai project of the site's "
-                f"list ({DATAERAI_PROJECTS_FILE_ENV_VAR}), so there is nowhere to "
-                f"deposit. {_how_to_log_in_bare(username)}, with project= one of: "
-                f"{', '.join(sorted(projects))}. Nothing was sent.")
         project = session_project
         if isinstance(placement, dict):
             notes.append(f"the run's manifest names no project, so it is deposited into "

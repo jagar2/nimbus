@@ -300,6 +300,9 @@ MAX_REMEMBERED_SECRETS = 16
 _remembered: list[str] = []
 _remembered_lock = threading.Lock()
 
+#: What ``NIMBUS_CATALOG_PAT`` held when ``_secrets`` last looked.
+_pat_seen: str | None = None
+
 
 def remember_secret(secret: object) -> None:
     """Have ``shown``, ``hidden`` and ``holds_secret`` look for ``secret`` from now on, whoever calls them.
@@ -322,16 +325,24 @@ def remember_secret(secret: object) -> None:
     if not isinstance(secret, str) or not secret:
         return
     with _remembered_lock:
+        known = set(_remembered)
         if secret in _remembered:
             _remembered.remove(secret)
         _remembered.append(secret)
         del _remembered[:-MAX_REMEMBERED_SECRETS]
+        changed = set(_remembered) != known
+    if changed:
+        # The patterns kept are keyed by the secrets they were made of, and
+        # hold their runs: one no longer remembered would live on there.
+        _pattern_of.cache_clear()
 
 
 def forget_secrets() -> None:
     """Forget what ``remember_secret`` was told. For tests, which each start knowing none."""
+    global _pat_seen
     with _remembered_lock:
         _remembered.clear()
+    _pat_seen = None
     _pattern_of.cache_clear()  # a pattern holds the runs of the secrets it was made of
 
 
@@ -343,10 +354,17 @@ def _secrets(token: str | None) -> list[str]:
     it can, and this catches it where it cannot. Longest first, so a token
     that holds another is replaced whole.
     """
+    global _pat_seen
     with _remembered_lock:
         remembered = tuple(_remembered)
+    pat = os.environ.get(PAT_ENV_VAR)
+    if pat != _pat_seen:
+        # A token the variable no longer holds is no longer looked for, and
+        # is not kept either, in the keys of the patterns made while it was.
+        _pat_seen = pat
+        _pattern_of.cache_clear()
     found = set()
-    for secret in (token, os.environ.get(PAT_ENV_VAR), *remembered):
+    for secret in (token, pat, *remembered):
         if secret:
             found.add(secret)
             found.add(repr(secret)[1:-1])
@@ -375,7 +393,12 @@ def _secret_pattern(secrets: list[str]) -> re.Pattern[str] | None:
     every ``shown`` asks for it, a deposit calls ``shown`` thousands of
     times, and sixteen long tokens are some eight thousand runs to escape,
     sort and compile (measured in review, 2026-12-10: one upsert went from
-    0.34 s to 1.15 s). The secrets known change only when one is named.
+    0.34 s to 1.15 s). The secrets known change only when one is named,
+    and **every pattern kept is dropped when they do** (a token named, one
+    of the oldest forgotten for it, or ``NIMBUS_CATALOG_PAT`` changed): a
+    kept pattern and its key hold the secrets they were made of, and until
+    2026-12-10 a token no longer remembered stayed in memory there for as
+    long as three newer sets had not pushed it out.
     """
     return _pattern_of(tuple(secrets))
 

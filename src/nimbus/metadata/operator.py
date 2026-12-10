@@ -144,7 +144,50 @@ def read_users() -> dict[str, dict[str, Any]]:
     path = users_path()
     if path is None or not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _read_registry(path)
+
+
+#: How often a registry that does not parse is read again, and how long is
+#: waited between: a write in place (``_write_in_place``) is under way for
+#: milliseconds.
+REGISTRY_READ_TRIES = 3
+REGISTRY_READ_WAIT_S = 0.02
+
+
+def _backup_path(target: Path) -> Path:
+    """Where a write in place keeps the registry as it was, beside the registry's real file."""
+    return target.with_name(f".{target.name}.bak")
+
+
+def _read_registry(path: Path) -> Any:
+    """The registry at ``path``; where it does not parse, read again, and else the copy a write in place kept.
+
+    Reads take no lock, so one can fall in the middle of a write in place
+    (``_write_in_place``), or find what a crash in the middle of one left.
+    Such a registry is made unreadable as JSON on purpose for as long as it
+    is not whole, and the registry as it was lies beside it
+    (``_backup_path``) until the write is done: so what does not parse is
+    read again, then the copy is read, ``REGISTRY_READ_TRIES`` times.
+    Only then is the fault raised, as it always was for a registry that is
+    not JSON: an empty registry in its stead would let a login write one
+    entry over everybody's. (``current_operator``, which an acquisition
+    calls, catches it.)
+    """
+    fault: ValueError | None = None
+    for attempt in range(REGISTRY_READ_TRIES):
+        if attempt:
+            time.sleep(REGISTRY_READ_WAIT_S)
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:  # not JSON, or not UTF-8
+            fault = exc
+        try:
+            backup = _backup_path(Path(os.path.realpath(path)))
+            return json.loads(backup.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    assert fault is not None
+    raise fault
 
 
 def write_user(username: str, entry: dict[str, Any]) -> Path:
@@ -280,12 +323,16 @@ def _write_registry(path: Path, text: str) -> None:
     over it; so a reader never finds half a registry and a crash leaves the
     old one. A new registry gets the mode any new file gets.
 
-    **Otherwise in place, as before there was a rename**: where the folder
-    cannot be written (a registry the site made writable in a folder that is
-    not), where the file's owner or group cannot be given to a new file, or
-    where the file has other names (hard links) a rename would leave behind.
-    That is what every site's registry was written by until 2026-12, and it
-    keeps the same file, so nothing about it changes but its content.
+    **Otherwise in place** (``_write_in_place``): where the folder cannot
+    be written (a registry the site made writable in a folder that is not),
+    where the file's owner or group cannot be given to a new file, or where
+    the file has other names (hard links) a rename would leave behind. It
+    keeps the same file, so nothing about it changes but its content; it is
+    not whole-or-nothing, and what holds in its stead is said there.
+
+    A copy left by a write in place that did not finish is removed once the
+    registry has been written whole, by either way: it is the registry as
+    it was before that write, and must not be read for it later.
     """
     import tempfile
 
@@ -331,8 +378,83 @@ def _write_registry(path: Path, text: str) -> None:
                 with contextlib.suppress(OSError):
                     os.unlink(temporary)
     if in_place:
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        _write_in_place(target, text)
+    else:
+        with contextlib.suppress(OSError):
+            os.unlink(_backup_path(target))
+
+
+def _write_in_place(target: Path, text: str) -> None:
+    """Write ``text`` into the registry's own file, so that what is half written is never taken for a registry.
+
+    Until 2026-12-10 this was ``open(target, "w")``, which empties the file
+    first: a crash then left an empty registry, and a reader at that moment
+    (reads take no lock, and an acquisition reads it for the operator) found
+    nothing, or half of it.
+
+    Now, in order: the registry as it is, where it parses, is copied beside
+    it (``_backup_path``) and flushed to the disk; the file's first byte is
+    made a NUL, so that **from then until the last step it is not JSON,
+    whatever of the old and the new it holds**; the rest of the new text is
+    written over the old, the file cut to its length and flushed; and last
+    the first byte is written, and the copy removed. ``_read_registry``
+    reads the copy for as long as the file does not parse. So a reader
+    finds the registry as it was or as it is, and after a crash the
+    registry as it was, which the next write then makes whole again.
+
+    **Where the copy cannot be made** (the folder cannot be written, which
+    is one reason to be here at all, and no copy lies there already) the
+    write goes on without it: a reader in the middle of it waits and reads
+    again, and a crash in the middle of it leaves a registry that does not
+    parse, said as that by whatever reads it, never an empty one.
+    """
+    data = text.encode("utf-8")
+    backup = _backup_path(target)
+    try:
+        before: bytes | None = target.read_bytes()
+        json.loads(before.decode("utf-8"))
+    except FileNotFoundError:
+        before = None
+    except ValueError:
+        # Not whole: the copy a write that did not finish left is the
+        # registry, and is kept as it is.
+        before = None
+    if before is not None:
+        try:
+            descriptor: int | None = os.open(
+                backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                os.stat(target).st_mode & 0o777)
+        except OSError:
+            descriptor = None  # the folder cannot be written: there is no copy
+        if descriptor is not None:
+            # A copy that can be begun and not finished (a full disk) stops
+            # the write here, with the registry itself not yet touched.
+            with os.fdopen(descriptor, "wb") as kept:
+                kept.write(before)
+                kept.flush()
+                os.fsync(kept.fileno())
+    with open(target, "r+b" if target.exists() else "wb") as handle:
+        handle.write(b"\0")
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.write(data[1:])
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.seek(0)
+        handle.write(data[:1])
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        os.unlink(backup)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        # It cannot be removed (it lay there before, in a folder that
+        # cannot be written): it is made the registry as it is now, so it
+        # is never an older one.
+        with contextlib.suppress(OSError), open(backup, "wb") as kept:
+            kept.write(data)
 
 
 # --- which Dataerai account a person is ------------------------------------
@@ -560,7 +682,18 @@ def current_operator() -> dict[str, str] | None:
         session = None
 
     if session is not None:
-        entry = read_users().get(session["username"])
+        try:
+            entry = read_users().get(session["username"])
+        except (OSError, ValueError, AttributeError) as exc:
+            # A registry that cannot be read (not JSON, or half written by
+            # a write that was cut short, with no copy beside it) is
+            # bookkeeping too: the run goes on, and says who acquired it
+            # only where the environment does.
+            warnings.warn(
+                f"the user registry could not be read ({type(exc).__name__}), so this "
+                "archive records who acquired it only where NIMBUS_OPERATOR says. "
+                "The run goes on.", RuntimeWarning, stacklevel=3)
+            entry = None
         if entry:
             operator = {k: entry[k] for k in USER_FIELDS if entry.get(k)}
             if operator.get("name"):
