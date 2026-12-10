@@ -144,8 +144,16 @@ def read_users() -> dict[str, dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def write_user(username: str, entry: dict[str, str]) -> Path:
-    """Add or replace one registry entry, returning where it was written."""
+def write_user(username: str, entry: dict[str, Any]) -> Path:
+    """Add or replace one registry entry, returning where it was written.
+
+    **Written whole to a file beside it and renamed over it**, so a reader
+    never finds half a registry and a crash mid-write leaves the old one:
+    the registry now also says which Dataerai account each person is bound
+    to (``DATAERAI_BINDINGS_KEY``), and a registry cut short would unbind
+    everybody. The file keeps the mode it had; a new one gets the mode any
+    new file gets.
+    """
     path = users_path()
     if path is None:
         raise RuntimeError(
@@ -155,20 +163,132 @@ def write_user(username: str, entry: dict[str, str]) -> Path:
     users = read_users()
     users[username] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(users, indent=2, sort_keys=True), encoding="utf-8")
+    _write_atomically(path, json.dumps(users, indent=2, sort_keys=True))
     return path
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """Write ``text`` as ``path``: a temporary file in the same folder, flushed, then renamed over it."""
+    import tempfile
+
+    mode: int | None = None
+    try:
+        mode = path.stat().st_mode & 0o7777
+    except OSError:
+        mode = None
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is None:
+            # mkstemp makes the file 0600; a new registry gets what
+            # write_text gave it before: the process's umask decides.
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+# --- which Dataerai account a person is ------------------------------------
+
+#: The key of a registry entry that holds the person's Dataerai accounts, one
+#: for each instance they have signed in to through ``nimbus login``, by that
+#: instance's origin (``https://dataerai.example.org``): ``user_id`` (the
+#: instance's ID of the account), ``name`` (its display name when bound,
+#: never an email) and ``bound_utc``. Written the first time a person signs
+#: in, once they have confirmed it, and compared at every sign-in and every
+#: deposit after (the developer's decision D17 of 2026-12-10). Plain data
+#: here; ``catalog/backends/dataerai_personal.py`` is what reads and decides.
+DATAERAI_BINDINGS_KEY = "dataerai"
+
+
+def dataerai_binding(entry: dict[str, Any] | None, origin: str) -> dict[str, str] | None:
+    """The Dataerai account ``entry`` is bound to at ``origin``, or ``None``.
+
+    ``None`` for anything that is not a binding as ``bind_dataerai`` writes
+    one, so a registry edited into another shape reads as unbound, and is
+    then refused or bound again in the open, never half believed.
+    """
+    if not isinstance(entry, dict):
+        return None
+    bindings = entry.get(DATAERAI_BINDINGS_KEY)
+    if not isinstance(bindings, dict):
+        return None
+    bound = bindings.get(origin)
+    if not isinstance(bound, dict) or not isinstance(bound.get("user_id"), str) \
+            or not bound["user_id"]:
+        return None
+    name = bound.get("name")
+    return {"user_id": bound["user_id"].lower(),
+            "name": name if isinstance(name, str) else ""}
+
+
+def bind_dataerai(username: str, origin: str, user_id: str, name: str) -> Path:
+    """Record that ``username`` is the Dataerai account ``user_id`` at ``origin``.
+
+    Refuses to write over a binding to another account: re-binding is
+    ``unbind_dataerai`` first, a step of its own that a person asks for.
+    """
+    users = read_users()
+    entry = users.get(username)
+    if entry is None or not isinstance(entry, dict):
+        raise RuntimeError(f"no user {username!r} in the registry to bind")
+    held = dataerai_binding(entry, origin)
+    if held is not None and held["user_id"] != user_id.lower():
+        raise RuntimeError(
+            f"{username!r} is already bound to another Dataerai account at {origin}")
+    bindings = entry.get(DATAERAI_BINDINGS_KEY)
+    bindings = dict(bindings) if isinstance(bindings, dict) else {}
+    bindings[origin] = {
+        "user_id": user_id.lower(),
+        "name": name,
+        "bound_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    return write_user(username, {**entry, DATAERAI_BINDINGS_KEY: bindings})
+
+
+def unbind_dataerai(username: str, origin: str) -> bool:
+    """Forget ``username``'s Dataerai account at ``origin``. ``True`` if there was one."""
+    users = read_users()
+    entry = users.get(username)
+    if dataerai_binding(entry, origin) is None:
+        return False
+    bindings = dict(entry[DATAERAI_BINDINGS_KEY])
+    del bindings[origin]
+    changed = {k: v for k, v in entry.items() if k != DATAERAI_BINDINGS_KEY}
+    if bindings:
+        changed[DATAERAI_BINDINGS_KEY] = bindings
+    write_user(username, changed)
+    return True
 
 
 # --- the session ---------------------------------------------------------
 
 
-def start_session(username: str, walltime: timedelta) -> dict[str, Any]:
-    """Record who is at this machine, and for how long."""
-    session = {
+def start_session(username: str, walltime: timedelta, *,
+                  project: str | None = None) -> dict[str, Any]:
+    """Record who is at this machine, and for how long.
+
+    ``project`` is the name of the Dataerai project the person picked from
+    the site's list, where personal sign-in is on (the developer's decision
+    D16 of 2026-12-10); without it the session is what it always was.
+    """
+    session: dict[str, Any] = {
         "username": username,
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "walltime_s": int(walltime.total_seconds()),
     }
+    if project is not None:
+        session["project"] = project
     SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
     SESSION_PATH.write_text(json.dumps(session, indent=2), encoding="utf-8")
     return session

@@ -129,6 +129,37 @@ DATAERAI_TIMEOUT_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_TIMEOUT_S"
 DATAERAI_DEFAULT_TIMEOUT_S = 30.0
 DATAERAI_TIMEOUT_RANGE_S = (1.0, 300.0)
 
+#: Set to ``1`` to turn personal sign-in on for the Dataerai backend (the
+#: developer's decisions D15 to D17 of 2026-12-10). **Unset, empty or ``0`` is
+#: off, and off is exactly what nimbus did before the switch existed**: one
+#: credential and one project for the control PC. On, each person signs in to
+#: Dataerai as themselves at ``nimbus login``, into a store of their own, and
+#: picks the project from the site's list (``DATAERAI_PROJECTS_FILE_ENV_VAR``);
+#: a credential shared by the PC (``PAT_ENV_VAR``, ``SDK_CREDENTIAL_ENV_VARS``)
+#: and the PC-wide project and collection are then refused, by name. Any other
+#: value is refused, so ``true`` cannot quietly mean off.
+DATAERAI_PERSONAL_SIGN_IN_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN"
+
+#: The site's list of Dataerai projects a person may pick at ``nimbus login
+#: project=<name>``: a JSON file, read only with personal sign-in on. Unset,
+#: it is ``DATAERAI_PROJECTS_FILE_NAME`` beside the users file, as
+#: ``users.json`` is beside the material list.
+DATAERAI_PROJECTS_FILE_ENV_VAR = "NIMBUS_CATALOG_DATAERAI_PROJECTS_FILE"
+
+#: The projects file's name where ``DATAERAI_PROJECTS_FILE_ENV_VAR`` is unset.
+DATAERAI_PROJECTS_FILE_NAME = "dataerai-projects.json"
+
+#: The most bytes a projects file may hold: a site has tens of projects.
+DATAERAI_PROJECTS_FILE_MAX_BYTES = 1048576
+
+#: The variables from which Dataerai's SDK, command and daemon take a
+#: credential before any stored sign-in (measured, second live report of
+#: 2026-12-08, D.5f to D.5h and D.20). Each is one credential for the whole
+#: control PC, so each is refused, by name, where personal sign-in is on.
+SDK_CREDENTIAL_ENV_VARS = (
+    "DATAERAI_TOKEN", "DATAERAI_CREDENTIALS_JSON", "DATAERAI_CREDENTIALS_JSON_FILE",
+)
+
 #: A UUID as Dataerai writes one: 8-4-4-4-12 hex digits. Braces, a ``urn:``
 #: prefix or missing hyphens are refused rather than repaired, so what a
 #: person pasted is what nimbus uses, visibly.
@@ -756,6 +787,209 @@ def _dataerai_timeout() -> float:
     return seconds
 
 
+def dataerai_personal_sign_in() -> bool:
+    """Whether ``DATAERAI_PERSONAL_SIGN_IN_ENV_VAR`` turns personal sign-in on. Reads nothing else.
+
+    ``1`` is on; unset, empty and ``0`` are off. Anything else is refused,
+    as ``NIMBUS_CATALOG_INSECURE`` is for Dataerai: a switch that decides
+    whose credential a deposit goes with is not guessed at.
+    """
+    value = os.environ.get(DATAERAI_PERSONAL_SIGN_IN_ENV_VAR, "")
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise CatalogConfigError(
+        DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
+        "the value is neither 1 (each person signs in to Dataerai as "
+        "themselves at nimbus login) nor 0 or unset (one credential for this "
+        "control PC). Nothing was sent.",
+    )
+
+
+def _refuse_what_personal_sign_in_replaces() -> None:
+    """With personal sign-in on: no credential of the whole PC, and no PC-wide place.
+
+    A token in ``NIMBUS_CATALOG_PAT``, or one Dataerai's own tools would
+    take from their environment, is the same for whoever sits down, which is
+    what personal sign-in exists to end; a deposit that went with it would
+    be recorded as its owner's whoever made it. **Refused, not ignored**, so
+    that a site that turned the switch on and left the old token in a
+    profile is told, by the variable's name, rather than believing both
+    hold. The PC-wide project and collection are refused the same way: the
+    place is the session's, from the site's list, and a variable that named
+    another would be read by a person as where their runs go.
+    """
+    for variable in (PAT_ENV_VAR, *SDK_CREDENTIAL_ENV_VARS):
+        if os.environ.get(variable):
+            raise CatalogConfigError(
+                variable,
+                f"is set while {DATAERAI_PERSONAL_SIGN_IN_ENV_VAR} is 1. It is one "
+                "credential for everyone at this control PC, and with personal "
+                "sign-in each deposit goes with the signed-in person's own. Unset "
+                "it (its value is not repeated here); each person signs in with "
+                "nimbus login. Nothing was sent.",
+            )
+    for variable in (DATAERAI_PROJECT_ENV_VAR, DATAERAI_COLLECTION_ENV_VAR):
+        if os.environ.get(variable):
+            raise CatalogConfigError(
+                variable,
+                f"is set while {DATAERAI_PERSONAL_SIGN_IN_ENV_VAR} is 1. With "
+                "personal sign-in the project and its parent collection are the "
+                "ones a person picks at nimbus login project=<name>, from the "
+                f"site's list ({DATAERAI_PROJECTS_FILE_ENV_VAR}). Unset it, and "
+                "put the place in that list. Nothing was sent.",
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class DataeraiProject:
+    """One entry of the site's projects file: a short name, and where its runs go."""
+
+    #: The name a person gives at ``nimbus login project=<name>``.
+    name: str
+    #: The Dataerai project's UUID, lower case.
+    project: str
+    #: The UUID, lower case, of the parent collection under which each
+    #: sample's runs get a collection of their own.
+    collection: str
+
+
+def dataerai_projects_path() -> str:
+    """Where the site's projects file is: the variable, or beside the users file.
+
+    Raises ``CatalogConfigError`` naming the variable where neither says.
+    """
+    explicit = (os.environ.get(DATAERAI_PROJECTS_FILE_ENV_VAR) or "").strip()
+    if explicit:
+        return os.path.expanduser(explicit)
+    from ..metadata.operator import users_path
+
+    users = users_path()
+    if users is None:
+        raise CatalogConfigError(
+            DATAERAI_PROJECTS_FILE_ENV_VAR,
+            "is not set, and there is no users file to look beside "
+            "(NIMBUS_USERS_FILE or NIMBUS_MATERIALS_FILE). Give the path of the "
+            "site's list of Dataerai projects.",
+        )
+    return str(users.parent / DATAERAI_PROJECTS_FILE_NAME)
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object's members as a mapping; a name given twice is refused, not let overwrite."""
+    found: dict[str, object] = {}
+    for key, value in pairs:
+        if key in found:
+            raise _DuplicateKey(key)
+        found[key] = value
+    return found
+
+
+class _DuplicateKey(ValueError):
+    def __init__(self, key: str):
+        super().__init__(key)
+        self.key = key
+
+
+def read_dataerai_projects() -> dict[str, DataeraiProject]:
+    """The site's projects, by name, **validated whole**: one fault refuses the file.
+
+    The file is one JSON object, each member a project a person may pick::
+
+        {"battery": {"project": "<UUID>", "collection": "<UUID>"},
+         "catalysis": {"project": "<UUID>", "collection": "<UUID>"}}
+
+    Held as tightly as the variables are: a name by the rule a username
+    follows (lower-case letters, digits, hyphens and underscores, at most 64
+    characters), since a person types it and a manifest records it; each
+    entry exactly ``project`` and ``collection``, each a UUID, any other key
+    refused; no name twice, and no two names for one project and collection,
+    which is what a copied entry whose IDs nobody changed looks like, and
+    would send one group's runs into another's collection. A refusal names
+    ``DATAERAI_PROJECTS_FILE_ENV_VAR`` and the entry, and never repeats an ID.
+    """
+    import json
+
+    from ..metadata.operator import normalise_username
+
+    variable = DATAERAI_PROJECTS_FILE_ENV_VAR
+    path = dataerai_projects_path()
+
+    def refused(why: str) -> CatalogConfigError:
+        return CatalogConfigError(variable, f"the projects file {_shown(path)} {why}")
+
+    failure: CatalogConfigError | None = None
+    raw = b""
+    try:
+        if not os.path.isfile(path):
+            failure = refused(
+                "is not a file. It lists the Dataerai projects a person may pick at "
+                'nimbus login: {"<name>": {"project": "<UUID>", "collection": "<UUID>"}}.')
+        elif os.path.getsize(path) > DATAERAI_PROJECTS_FILE_MAX_BYTES:
+            failure = refused(f"is larger than {DATAERAI_PROJECTS_FILE_MAX_BYTES} bytes.")
+        else:
+            with open(path, "rb") as fh:
+                raw = fh.read(DATAERAI_PROJECTS_FILE_MAX_BYTES + 1)
+    except OSError as exc:
+        failure = refused(f"could not be read ({type(exc).__name__}).")
+    if failure is not None:
+        raise failure
+
+    listed: object = None
+    try:
+        listed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except _DuplicateKey as exc:
+        failure = refused(f"gives {_shown(exc.key)} twice.")
+    except (ValueError, RecursionError):
+        failure = refused("is not JSON in UTF-8.")
+    if failure is not None:
+        raise failure
+    if not isinstance(listed, dict) or not listed:
+        raise refused('is not a JSON object of projects, or names none: '
+                      '{"<name>": {"project": "<UUID>", "collection": "<UUID>"}}.')
+
+    projects: dict[str, DataeraiProject] = {}
+    places: dict[tuple[str, str], str] = {}
+    for name, entry in listed.items():
+        normal: str | None = None
+        try:
+            normal = normalise_username(name)
+        except ValueError:
+            normal = None
+        if normal is None or normal != name or len(name) > 64:
+            raise refused(
+                f"names a project {_shown(name)}, which is not a name nimbus takes: "
+                "lower-case letters, digits, hyphens and underscores, at most 64 "
+                "characters, written exactly so.")
+        if not isinstance(entry, dict):
+            raise refused(f"gives {_shown(name)} something other than an object with "
+                          "'project' and 'collection'.")
+        unknown = sorted(set(entry) - {"project", "collection"})
+        if unknown:
+            raise refused(f"gives {_shown(name)} a key nimbus does not know, "
+                          f"{_shown(unknown[0])}: an entry holds 'project' and "
+                          "'collection' and nothing else.")
+        ids = []
+        for key in ("project", "collection"):
+            value = entry.get(key)
+            if not isinstance(value, str) or not _UUID_RE.fullmatch(value):
+                raise refused(
+                    f"gives {_shown(name)} a '{key}' that is not a UUID (8-4-4-4-12 "
+                    "hexadecimal digits): give the ID itself, as nimbus "
+                    "check-catalog --places prints it.")
+            ids.append(value.lower())
+        place = (ids[0], ids[1])
+        if place in places:
+            raise refused(
+                f"gives {_shown(places[place])} and {_shown(name)} the same project and "
+                "collection. Two names for one place is what a copied entry whose "
+                "IDs were not changed looks like; give each project its own.")
+        places[place] = name
+        projects[name] = DataeraiProject(name=name, project=ids[0], collection=ids[1])
+    return projects
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class CatalogConfig:
     """Where records go and how large payloads are handled.
@@ -789,6 +1023,10 @@ class CatalogConfig:
     timeout_s: float = DATAERAI_DEFAULT_TIMEOUT_S
     #: Dataerai only: the size from which a file goes through Dataerai's daemon.
     daemon_min_bytes: int = DATAERAI_DEFAULT_DAEMON_MIN_BYTES
+    #: Dataerai only: whether each person signs in as themselves
+    #: (``DATAERAI_PERSONAL_SIGN_IN_ENV_VAR``). The project and the
+    #: collection are then ``None`` here: they are the session's.
+    dataerai_personal: bool = False
 
     def __repr__(self) -> str:
         fields = []
@@ -877,6 +1115,9 @@ class CatalogConfig:
                 f"certificate in {CA_BUNDLE_ENV_VAR}.",
             )
         dataerai_server(host)
+        personal = dataerai_personal_sign_in()
+        if personal:
+            _refuse_what_personal_sign_in_replaces()
         ca_bundle = os.environ.get(CA_BUNDLE_ENV_VAR) or None
         if ca_bundle is not None and not os.path.isfile(ca_bundle):
             raise CatalogConfigError(
@@ -893,6 +1134,7 @@ class CatalogConfig:
             dataerai_collection=_uuid_variable(DATAERAI_COLLECTION_ENV_VAR),
             timeout_s=_dataerai_timeout(),
             daemon_min_bytes=_dataerai_daemon_min_bytes(),
+            dataerai_personal=personal,
         )
 
     def require_dataerai_place(self) -> tuple[str, str]:
@@ -908,6 +1150,14 @@ class CatalogConfig:
         path of a request that carries the token. Returned lower-cased, as
         ``from_env`` gives them.
         """
+        if self.dataerai_personal and not (self.dataerai_project and self.dataerai_collection):
+            raise CatalogConfigError(
+                DATAERAI_PERSONAL_SIGN_IN_ENV_VAR,
+                "is 1, so the project and its parent collection are the ones "
+                "the logged-in person picked at nimbus login project=<name>, and "
+                "this configuration was not given them. A backend for a deposit "
+                "is made by nimbus.catalog.backend_for, which reads the session.",
+            )
         if not self.dataerai_project:
             raise CatalogConfigError(
                 DATAERAI_PROJECT_ENV_VAR,
