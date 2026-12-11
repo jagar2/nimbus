@@ -80,7 +80,10 @@ def test_the_bundle_is_copied_from_the_installed_package_not_a_checked_in_copy(t
     copies = [
         p
         for p in repo.rglob("server.py")
-        if "jeol" in p.parts and ".git" not in p.parts and "scratchpad" not in str(p)
+        # Judged by the path inside the repository, so a checkout that itself
+        # sits under a scratchpad folder still finds its own copy.
+        if "jeol" in p.relative_to(repo).parts and ".git" not in p.relative_to(repo).parts
+        and "scratchpad" not in str(p.relative_to(repo))
     ]
     assert len(copies) == 1, f"more than one jeol/server.py in the repo: {copies}"
 

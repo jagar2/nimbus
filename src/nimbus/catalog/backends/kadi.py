@@ -1,7 +1,8 @@
 """The Kadi4Mat backend.
 
-Kadi is the institute's catalog and the choice is settled; this is the
-implementation of the protocol against it.
+Kadi4Mat is the institute's catalog, and the backend nimbus uses when
+``NIMBUS_CATALOG_BACKEND`` is unset; this is the implementation of the
+protocol against it. Dataerai, the other, is in ``dataerai.py``.
 
 **The manager is injectable.** ``KadiCatalog(config, manager=...)`` takes a
 ``KadiManager``-shaped object rather than always building one, so tests supply

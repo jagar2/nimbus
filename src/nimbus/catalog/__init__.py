@@ -4,14 +4,18 @@ Records are built from the NXem tree and written through a backend protocol,
 never by importing a catalog client at the call site.
 """
 
+from .backends import backend_for
 from .backends.base import CatalogBackend
+from .backends.dataerai import DataeraiCatalog
 from .backends.kadi import KadiCatalog
 from .backends.memory import MemoryCatalog
 from .config import (
+    BACKEND_ENV_VAR,
     EXTERNAL_BASE_URI_ENV_VAR,
     HOST_ENV_VAR,
     PAT_ENV_VAR,
     CatalogConfig,
+    CatalogConfigError,
 )
 from .record import (
     CatalogRecord,
@@ -24,12 +28,16 @@ from .record import (
 __all__ = [
     "CatalogBackend",
     "CatalogConfig",
+    "CatalogConfigError",
     "CatalogRecord",
+    "DataeraiCatalog",
     "KadiCatalog",
     "MemoryCatalog",
+    "BACKEND_ENV_VAR",
     "EXTERNAL_BASE_URI_ENV_VAR",
     "HOST_ENV_VAR",
     "PAT_ENV_VAR",
+    "backend_for",
     "extras_from_tree",
     "make_identifier",
     "record_from_tree",

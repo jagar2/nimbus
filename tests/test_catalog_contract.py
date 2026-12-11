@@ -31,6 +31,7 @@ from nimbus.catalog import (
     MemoryCatalog,
     record_from_tree,
 )
+from .fake_dataerai import contract_backend as dataerai_contract_backend
 from .fake_kadi import FakeKadiManager
 from nimbus.metadata.sample import StaticSampleSource
 from nimbus.metadata.snapshot import acquisition_snapshot
@@ -49,6 +50,7 @@ BACKENDS = {
     "KadiCatalog": lambda: KadiCatalog(
         CatalogConfig(host="https://kadi.invalid"), manager=FakeKadiManager()
     ),
+    "DataeraiCatalog": dataerai_contract_backend,
 }
 
 

@@ -84,6 +84,18 @@ companion = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
 # microscope PC writes archives and never deposits, and may not be a
 # machine you can pip-install onto freely.
 catalog = ["kadi-apy>=0.51"]
+# Dataerai's own software, for the two things the Dataerai backend uses it
+# for and nothing else: finding the sign-in `dataerai auth login` stored, and
+# uploading a large file through its daemon. Records go over Dataerai's REST
+# API with the standard library, so a control PC without this extra still
+# deposits, with NIMBUS_CATALOG_PAT, and uploads every file by presigned PUT.
+# The SDK is imported only when a token is needed and the variable is unset,
+# or when a file at or above the daemon's threshold is uploaded. Bounded
+# above at the versions measured on 2026-12-08 (sdk 0.3.1, cli 0.1.2), whose
+# interfaces nimbus calls. dataerai-sdk is proprietary today and nimbus is
+# GPL-3.0-only: the licence is its owner's to settle before this is proposed
+# upstream.
+dataerai = ["dataerai-sdk[rest]>=0.3.1,<0.4", "dataerai-cli>=0.1.2,<0.2"]
 quantem = ["quantem"]
 hyperspy = ["hyperspy", "exspy"]
 # NeXus/NXem writing and validation.

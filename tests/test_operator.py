@@ -329,3 +329,219 @@ def test_logout_clears_attribution(site):
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         assert current_operator() is None
+
+
+# --- the registry file: one writer at a time, and the same file afterwards ----------------
+
+
+def test_a_registry_write_waits_for_another_writer_and_is_then_made(site):
+    """S3: read, change, write with no lock: two logins at once lost one of the two entries."""
+    import fcntl
+    import os
+    import threading
+
+    from nimbus.metadata.operator import read_users, write_user
+
+    write_user("tpm", {"name": "Tara Matsci", "email": "t@fkf.mpg.de"})
+    lock = site / ".users.json.lock"
+    held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(held, fcntl.LOCK_EX)  # another nimbus is in the middle of its write
+    written = threading.Event()
+    failed: list[BaseException] = []
+
+    def write():
+        try:
+            write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+        except BaseException as exc:  # noqa: BLE001 - shown by the test
+            failed.append(exc)
+        written.set()
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        assert not written.wait(0.5), "written while another writer held the registry"
+        assert set(read_users()) == {"tpm"}
+    finally:
+        fcntl.flock(held, fcntl.LOCK_UN)
+        os.close(held)
+    assert written.wait(20) and not failed, failed
+    writer.join(5)
+    assert set(read_users()) == {"tpm", "cyd"}
+    assert [p.name for p in site.iterdir() if p.name.startswith(".")] == [], "no lock is left"
+
+
+def test_a_registry_that_stays_held_is_not_written_without_the_lock(site, monkeypatch):
+    import fcntl
+    import os
+
+    from nimbus.metadata import operator as module
+
+    module.write_user("tpm", {"name": "Tara Matsci", "email": "t@fkf.mpg.de"})
+    before = (site / "users.json").read_bytes()
+    monkeypatch.setattr(module, "REGISTRY_LOCK_WAIT_S", 0.3)
+    held = os.open(site / ".users.json.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(TimeoutError, match="being written by another nimbus"):
+            module.write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    finally:
+        os.close(held)
+    assert (site / "users.json").read_bytes() == before
+
+
+def test_many_processes_writing_the_registry_at_once_lose_nothing(site):
+    """S3, across processes: every entry of every writer is there at the end."""
+    import os
+    import subprocess
+    import sys
+
+    from nimbus.metadata.operator import read_users
+
+    script = (
+        "import sys\n"
+        "from nimbus.metadata.operator import write_user\n"
+        "for n in range(8):\n"
+        "    write_user(f'w{sys.argv[1]}n{n}', {'name': 'W', 'email': 'w@fkf.example'})\n"
+    )
+    writers = [subprocess.Popen([sys.executable, "-c", script, str(k)], env=dict(os.environ))
+               for k in range(6)]
+    assert [w.wait(timeout=120) for w in writers] == [0] * 6
+    assert set(read_users()) == {f"w{k}n{n}" for k in range(6) for n in range(8)}
+    assert sorted(p.name for p in site.iterdir()) == ["users.json"]
+
+
+def test_a_registry_that_is_a_link_is_written_through_and_stays_a_link(site, tmp_path):
+    """S4: the write replaced the link with a file, and the shared registry it pointed at went stale."""
+    import os
+
+    from nimbus.metadata.operator import read_users, write_user
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    real = shared / "registry.json"
+    real.write_text(json.dumps({"tpm": {"name": "Tara Matsci", "email": "t@fkf.mpg.de"}}),
+                    encoding="utf-8")
+    os.chmod(real, 0o664)
+    link = site / "users.json"
+    os.symlink(real, link)
+    write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    assert link.is_symlink() and os.readlink(link) == str(real)
+    assert set(json.loads(real.read_text(encoding="utf-8"))) == {"tpm", "cyd"}
+    assert set(read_users()) == {"tpm", "cyd"}
+    assert real.stat().st_mode & 0o777 == 0o664
+    assert sorted(p.name for p in shared.iterdir()) == ["registry.json"]
+
+
+def test_a_registry_with_another_name_keeps_both_names(site):
+    """S4: a hard-linked registry is written in place: a rename would leave the other name stale."""
+    import os
+
+    from nimbus.metadata.operator import write_user
+
+    users = site / "users.json"
+    users.write_text("{}", encoding="utf-8")
+    os.link(users, site / "also.json")
+    inode = users.stat().st_ino
+    write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    assert users.stat().st_ino == inode and users.stat().st_nlink == 2
+    assert "cyd" in json.loads((site / "also.json").read_text(encoding="utf-8"))
+
+
+def test_a_registry_in_a_folder_that_cannot_be_written_is_written_in_place(site, tmp_path):
+    """S4: before the rename, a writable file in a read-only folder could be written; it can again."""
+    import os
+
+    from nimbus.metadata.operator import read_users, write_user
+
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    users = folder / "users.json"
+    users.write_text("{}", encoding="utf-8")
+    os.environ["NIMBUS_USERS_FILE"] = str(users)  # put back by the fixture's monkeypatch
+    inode = users.stat().st_ino
+    os.chmod(folder, 0o500)
+    try:
+        write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+        assert users.stat().st_ino == inode
+        assert set(read_users()) == {"cyd"}
+    finally:
+        os.chmod(folder, 0o700)
+    assert sorted(p.name for p in folder.iterdir()) == ["users.json"]
+
+
+def test_login_says_a_registry_cannot_be_written_and_does_not_crash(site, tmp_path, capsys):
+    """S4: ``PermissionError`` went uncaught out of ``nimbus login``, as a traceback."""
+    import io
+    import os
+    import sys
+
+    from nimbus.metadata.operator import read_session
+    from nimbus.tools.login import main
+
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    users = folder / "users.json"
+    users.write_text("{}", encoding="utf-8")
+    os.environ["NIMBUS_USERS_FILE"] = str(users)
+    os.chmod(users, 0o400)
+    os.chmod(folder, 0o500)
+    sys.stdin = io.StringIO("Cyd\ncyd@fkf.example\n\n")
+    try:
+        assert main(["username=cyd", "walltime=1h"]) == 1
+    finally:
+        sys.stdin = sys.__stdin__
+        os.chmod(folder, 0o700)
+        os.chmod(users, 0o600)
+    out = capsys.readouterr().out
+    assert "not created: the user registry" in out and str(users) in out
+    assert "could not be written" in out and "Nothing was changed" in out
+    assert users.read_text(encoding="utf-8") == "{}" and read_session() is None
+
+
+def test_login_says_a_registry_cannot_be_read_and_does_not_crash(site, capsys):
+    """N9 (round 5): a registry marked unfinished with no copy beside it left ``nimbus login`` as a traceback."""
+    import os
+    from pathlib import Path
+
+    from nimbus.metadata.operator import read_session
+    from nimbus.tools.login import main
+
+    users = Path(os.environ["NIMBUS_USERS_FILE"])
+    users.write_bytes(b"\0" + users.read_bytes()[1:] if users.exists() else b"\0}")
+    assert main(["username=cyd", "walltime=1h"]) == 1
+    out = capsys.readouterr().out
+    assert "not logged in: the user registry" in out and str(users) in out
+    assert "could not be read" in out and read_session() is None
+
+
+def test_a_write_in_place_does_not_mark_the_registry_beside_an_older_copy(site, tmp_path):
+    """N7 (round 5): where the copy could not be made fresh, the mark was written beside an
+    older one, and a reader in the middle of the write took the older one for the registry."""
+    import os
+
+    from nimbus.metadata.operator import _backup_path, write_user
+
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    users = folder / "users.json"
+    users.write_text('{"now": {"name": "Now"}}', encoding="utf-8")
+    older = _backup_path(users)
+    older.write_text('{"older": {"name": "Older"}}', encoding="utf-8")
+    os.environ["NIMBUS_USERS_FILE"] = str(users)  # put back by the fixture's monkeypatch
+    os.chmod(older, 0o400)
+    os.chmod(folder, 0o500)
+    try:
+        with pytest.raises(OSError):
+            write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+        assert users.read_text(encoding="utf-8") == '{"now": {"name": "Now"}}'
+    finally:
+        os.chmod(folder, 0o700)
+    # One that can be removed is, before the mark: no reader is sent to it.
+    os.chmod(folder, 0o700)
+    older.unlink()
+    older.symlink_to(tmp_path / "elsewhere")  # cannot be written afresh (never through a link)
+    os.link(users, folder / "another-name-of-it")  # so it is written in place
+    write_user("cyd", {"name": "Cyd", "email": "cyd@fkf.example"})
+    assert not os.path.lexists(older) and not (tmp_path / "elsewhere").exists()
+    assert json.loads(users.read_text(encoding="utf-8")).keys() == {"now", "cyd"}
+

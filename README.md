@@ -16,6 +16,8 @@ Peter Ercius, Mary Scott
 > routines that require a scientist present, and the vendor calls this
 > abstraction deliberately does not expose.
 
+**New here?** [`QUICKSTART.md`](QUICKSTART.md) goes from a fresh clone to a run deposited in Dataerai, and its first steps need no microscope.
+
 ---
 
 ## Why write the record during the acquisition
@@ -66,7 +68,30 @@ that could not write NXem would fail on the first acquisition.
 ```bash
 pip install -e ".[dev,analysis]"   # + drift correction and particle finding
 pip install -e ".[dev,catalog]"    # + Kadi4Mat deposition
+pip install -e ".[dev,dataerai]"   # + Dataerai's stored sign-in and large uploads through its daemon
 ```
+
+Depositing into Dataerai needs no extra: nimbus speaks to its REST API with
+Python's standard library. The `dataerai` extra adds what Dataerai's own
+software gives: the sign-in `dataerai auth login` stores, in place of a token
+in the environment, and large uploads through Dataerai's daemon. How to set
+either catalogue up, and what an administrator of a Dataerai instance must
+have done first, is in [`DEPLOYMENT.md`](DEPLOYMENT.md).
+
+On a shared control PC a site can have each person deposit into Dataerai as
+themselves (`NIMBUS_CATALOG_DATAERAI_PERSONAL_SIGN_IN=1`, with the `dataerai`
+extra, on Linux): `nimbus login username=<you> walltime=4h project=<name>`
+signs the person in with Dataerai's own sign-in and records the project their
+runs go into, and `nimbus logout` signs them out, as does a job scheduled for
+the booking's end (`nimbus logout --expired`). An administrator finds the IDs
+for the site's list of projects with `nimbus check-catalog --places` and
+`nimbus check-catalog --places --project <project ID>`, after a login without
+`project=` that is taken only while that list does not exist. A run is
+deposited into the project its manifest records, whoever runs
+`nimbus deposit <run>`; `nimbus deposit <run> --project <name>` says where a
+run deposited before the switch belongs. It is off unless set;
+[`DEPLOYMENT.md`](DEPLOYMENT.md) says how to set it up and what it does not
+protect against.
 
 `analysis` is for deciding *where to look* — cross-correlating tilts, detecting
 blobs. Acquisition and archiving never need it.
@@ -187,9 +212,11 @@ COM or a live catalogue is skipped and says so.
 
 | | |
 |---|---|
+| [`QUICKSTART.md`](QUICKSTART.md) | The shortest path from a fresh clone to a run deposited in Dataerai, in the order you would take it |
 | [`llm.md`](llm.md) | **The package map** — one row per subpackage, so start here for where something lives. Also the architecture, the data path, the four abstractions, and the invariants that must not be "simplified". Written for an agent reading the repo cold, and equally useful to a person |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Site configuration, the two-machine install, server staging, on-scope discovery |
 | [`SAFETY.md`](SAFETY.md) | What needs a scientist present, and what is deliberately not exposed |
+| [`demos/dataerai/`](demos/dataerai/README.md) | Two runnable mock demos of depositing into Dataerai (shared credential, personal sign-in), each with a transcript of a real run; no instance and no microscope needed |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed between releases |
 
 ---

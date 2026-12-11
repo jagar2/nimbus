@@ -70,6 +70,15 @@ class CatalogRecord:
     #: Payloads too large to upload, referenced with URI, size and checksum.
     external: list[dict[str, Any]] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    #: The sample the run was made of, in nimbus's own words. A catalogue
+    #: that files records by sample may use it; one that does not ignores
+    #: it. ``None`` for a record that is of no one sample.
+    sample_id: str | None = None
+    #: The experiment that made the run (``single_frame``, ``eds_map`` ...),
+    #: as the run's manifest names it. ``record_type`` is what the record is;
+    #: this is how it was acquired, which a catalogue with finer types than
+    #: ``experiment`` may want. ``None`` when the caller did not say.
+    experiment: str | None = None
 
 
 def make_identifier(sample_id: str, run_id: str | None = None) -> str:
@@ -186,6 +195,7 @@ def record_from_tree(
     parent_id: str | None = None,
     record_type: str = "experiment",
     title: str | None = None,
+    experiment: str | None = None,
 ) -> CatalogRecord:
     """Build a catalog record from a written NXem tree.
 
@@ -193,6 +203,10 @@ def record_from_tree(
     disappears from the record too — which is the point, because the
     alternative is a record that keeps claiming something the file no longer
     contains.
+
+    The sample's ID and the experiment are carried on the record as given,
+    so a backend that files by sample, or types by technique, need not parse
+    them back out of the identifier or the extras.
     """
     validate_sample_id(sample_id)
     extras = extras_from_tree(tree)
@@ -226,4 +240,6 @@ def record_from_tree(
         extras=extras,
         links=links,
         tags=tags,
+        sample_id=sample_id,
+        experiment=experiment,
     )
