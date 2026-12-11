@@ -16,6 +16,8 @@ Peter Ercius, Mary Scott
 > routines that require a scientist present, and the vendor calls this
 > abstraction deliberately does not expose.
 
+**New here?** [`QUICKSTART.md`](QUICKSTART.md) goes from a fresh clone to a run deposited in Dataerai, and its first steps need no microscope.
+
 ---
 
 ## Why write the record during the acquisition
@@ -210,6 +212,7 @@ COM or a live catalogue is skipped and says so.
 
 | | |
 |---|---|
+| [`QUICKSTART.md`](QUICKSTART.md) | The shortest path from a fresh clone to a run deposited in Dataerai, in the order you would take it |
 | [`llm.md`](llm.md) | **The package map** — one row per subpackage, so start here for where something lives. Also the architecture, the data path, the four abstractions, and the invariants that must not be "simplified". Written for an agent reading the repo cold, and equally useful to a person |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Site configuration, the two-machine install, server staging, on-scope discovery |
 | [`SAFETY.md`](SAFETY.md) | What needs a scientist present, and what is deliberately not exposed |
