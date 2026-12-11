@@ -217,6 +217,7 @@ COM or a live catalogue is skipped and says so.
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Site configuration, the two-machine install, server staging, on-scope discovery |
 | [`SAFETY.md`](SAFETY.md) | What needs a scientist present, and what is deliberately not exposed |
 | [`demos/dataerai/`](demos/dataerai/README.md) | Two runnable mock demos of depositing into Dataerai (shared credential, personal sign-in), each with a transcript of a real run; no instance and no microscope needed |
+| [`docs/`](docs/adr/0001-dataerai-catalogue-backend.md) | Why the Dataerai backend is built as it is ([ADR 0001](docs/adr/0001-dataerai-catalogue-backend.md)) and what it must do, statement by statement ([the requirement](docs/requirements/dataerai-catalogue-backend.md)) |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed between releases |
 
 ---
