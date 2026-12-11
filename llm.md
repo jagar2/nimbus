@@ -514,6 +514,7 @@ answer.
 | Change what a run writes | `runs/storage.py` (`archived_run`, `_finish_run`) and `nxem/sink.py` |
 | Go from a fresh clone to a run deposited in Dataerai | `QUICKSTART.md`: the commands in order, with links to `DEPLOYMENT.md` for the rest; `tests/test_quickstart.py` holds its variables, subcommands, options and links to the source |
 | See a Dataerai deposit end to end without an instance | `demos/dataerai/` (`README.md` there): two scripts that run the real commands against the test stand-ins and `MockMicroscope`, each with a committed transcript; `tests/test_dataerai_demos.py` runs both |
+| Learn why the Dataerai backend is built as it is, or what it must do | `docs/adr/0001-dataerai-catalogue-backend.md` (the decisions and their costs) and `docs/requirements/dataerai-catalogue-backend.md` (numbered statements, each with its test); `tests/test_dataerai_documents.py` holds both to the source |
 | Understand a failure mid-run | `runs/errors.py` for classification and retry, `runs/teardown.py` for what is guaranteed |
 | Diagnose an instrument link | `nimbus check-link`, then the server console. The client stack only ever says "no reply yet" — **instrument the server** |
 

@@ -103,6 +103,7 @@
   transcript of each (shared credential; personal sign-in), and
   `tests/test_dataerai_demos.py` runs both.
 - **A quickstart.** `QUICKSTART.md` goes from a fresh clone to a run deposited in Dataerai; `tests/test_quickstart.py` holds it to the source.
+- **An architecture decision record and a requirement for the Dataerai backend.** `docs/adr/0001-dataerai-catalogue-backend.md` and `docs/requirements/dataerai-catalogue-backend.md`; `tests/test_dataerai_documents.py` holds them to the source.
 - **An end-to-end test against a real Dataerai instance.**
   `tests/test_dataerai_live.py` runs `nimbus check-catalog`, `--places`,
   `--write` and `nimbus deposit` against an instance named by
