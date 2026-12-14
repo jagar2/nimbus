@@ -1,6 +1,6 @@
 # REQ-0002 — First contact with a real Dataerai instance (beta), no microscope
 
-Status: in progress, 2026-12-13. Owner: Josh Agar.
+Status: done, 2026-12-13 (all of AC-0002-01..09 met on beta after merge_metadata was enabled there). Owner: Josh Agar.
 Source: Tara's review of jagar2/nimbus `dataerai-catalog-backend`, step 1 of the two she proposed:
 "Run nimbus check-catalog, then --write, and a mock-run deposit against the real Dataerai
 instance." The instance chosen by the owner is **beta**, `https://beta.dataerai.com`.
@@ -40,3 +40,20 @@ the rebase is owed before step 2 (instrument run in Berkeley) and is out of scop
 
 `/home/josh/nimbus-beta-20261213/evidence/` (transcripts, numbered in run order) and
 `NOTES.md` there. Tokens are never written into evidence or git.
+
+## Result (2026-12-13)
+
+| Criterion | Result |
+|---|---|
+| AC-0002-01 | met |
+| AC-0002-02 | met |
+| AC-0002-03 | not met at first: beta answered 403 to merge-metadata, a feature withdrawn platform-wide on beta. Met once it was enabled there |
+| AC-0002-04 | met (asset 1668c3a4…, both files verified by sha256) |
+| AC-0002-05 | met (asset 37d7c374…, both files verified by sha256) |
+| AC-0002-06 | met (no new asset, content version unchanged) |
+| AC-0002-07 | met: 4 passed, 1 skipped (personal sign-in, no personal token given) |
+| AC-0002-08 | recorded: all nine DSS-6870 types refused; written as `measurement` with nimbus's type in metadata |
+| AC-0002-09 | listed in the evidence notes |
+
+Findings: a Dataerai instance must offer `merge_metadata` (to go in DEPLOYMENT.md); check [7]
+misnames a disabled feature as a missing permission.
